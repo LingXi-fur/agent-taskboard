@@ -47,7 +47,7 @@ atb export --json --max-days 30               # 限制会话扫描范围
 | `tasks[].sessions[].from` | ISO-8601 字符串（UTC）\| null | 该**段**的起始时间。 |
 | `tasks[].sessions[].to` | ISO-8601 字符串（UTC）\| null | 该段的结束时间。 |
 | `tasks[].sessions[].basis` | 字符串 | 这一段靠哪种证据归属：`worktree`、`command`、`time_window`。 |
-| `tasks[].sessions[].usage` | 对象 \| null | **这一段**的 token 合计（`input`、`output`、`cache_read`、`cache_write`、`total`）；没有记录时为 `null`。 |
+| `tasks[].sessions[].usage` | 对象 \| null | **这一段**的 token 合计（`input`、`output`、`cache_read`、`cache_write`、`total`）；没有记录时为 `null`。`total` 按各工具自己的口径：Codex 的 `input` 已含 `cache_read`，`total` 取 Codex 的 `total_tokens`（没有时为 `input + output`），不重复计缓存读。 |
 | `tasks[].usage` | 对象 \| null | 该任务各段用量之和；没有任何段记录用量时为 `null`。只统计 token，atb 没有价格表。 |
 
 ## 会话分段

@@ -229,8 +229,8 @@ class ExportTests(unittest.TestCase):
                 self.assertEqual(session["basis"], "worktree")
 
             # usage is the sum of the mapped sessions, tokens only
-            self.assertEqual(t1["usage"]["input"], 1200 + 900 + 11223)
-            self.assertEqual(t1["usage"]["total"], 11040 + 4250 + 116760)
+            self.assertEqual(t1["usage"]["input"], 1200 + 3900 + 11223)
+            self.assertEqual(t1["usage"]["total"], 11040 + 4150 + 116760)
 
             t2 = payload["tasks"][1]
             self.assertIsNone(t2["usage"])       # no sessions -> null

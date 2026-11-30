@@ -223,8 +223,10 @@ class CodexAdapterTests(unittest.TestCase):
         self.assertEqual(
             session.usage,
             {
-                "input": 900, "output": 250, "cache_read": 3000,
-                "cache_write": 100, "total": 4250,
+                # Codex input_tokens already include the 3000 cache reads,
+                # so total is the native total_tokens (input + output).
+                "input": 3900, "output": 250, "cache_read": 3000,
+                "cache_write": 100, "total": 4150,
             },
         )
         self.assertEqual(session.extra["originator"], "codex-cli")

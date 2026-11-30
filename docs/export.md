@@ -49,7 +49,7 @@ JSON is the only output format, and stdout contains nothing else.
 | `tasks[].sessions[].from` | ISO-8601 string (UTC) \| null | Start of this **segment** of the session. |
 | `tasks[].sessions[].to` | ISO-8601 string (UTC) \| null | End of this segment. |
 | `tasks[].sessions[].basis` | string | How the segment was attributed: `worktree`, `command` or `time_window`. |
-| `tasks[].sessions[].usage` | object \| null | Token totals of **this segment** (`input`, `output`, `cache_read`, `cache_write`, `total`); `null` when the store recorded nothing for it. |
+| `tasks[].sessions[].usage` | object \| null | Token totals of **this segment** (`input`, `output`, `cache_read`, `cache_write`, `total`); `null` when the store recorded nothing for it. `total` follows each tool's own count: for Codex, `input` already includes `cache_read`, so `total` is Codex's `total_tokens` (or `input + output`) and does not add cache reads again. |
 | `tasks[].usage` | object \| null | Sum of the task's segment usages, `null` when no segment recorded tokens. Tokens only — atb has no price table. |
 
 ## Session segmentation

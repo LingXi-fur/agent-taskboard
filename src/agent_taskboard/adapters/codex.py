@@ -95,8 +95,30 @@ class CodexAdapter:
         return meta
 
     @staticmethod
-    def _usage_from(total: dict) -> dict[str, int] | None:
-        """Map codex token fields to the shared usage keys (only present ones)."""
+    def _native_total(raw: dict) -> int | None:
+        """Total for one Codex usage dict, counted the way Codex counts it.
+
+        Codex's ``input_tokens`` already includes ``cached_input_tokens``, so
+        the generic component sum in :func:`finish_usage` would count cache
+        reads twice. Prefer the native ``total_tokens``; without it use
+        ``input_tokens + output_tokens`` (the same rule tokens applies).
+        Returns ``None`` when neither input nor output was recorded.
+        """
+        native = raw.get("total_tokens")
+        if isinstance(native, int) and not isinstance(native, bool) and native >= 0:
+            return native
+        inp, out = raw.get("input_tokens"), raw.get("output_tokens")
+        if inp is None and out is None:
+            return None
+        return int(inp or 0) + int(out or 0)
+
+    @classmethod
+    def _usage_from(cls, total: dict) -> dict[str, int] | None:
+        """Map codex token fields to the shared usage keys (only present ones).
+
+        ``input`` keeps the native ``input_tokens`` (cache reads included);
+        see :meth:`_native_total` for why ``total`` is not the component sum.
+        """
         totals, present = usage_bucket()
         add_usage(totals, present, "input", total.get("input_tokens"))
         add_usage(totals, present, "output", total.get("output_tokens"))
@@ -104,7 +126,7 @@ class CodexAdapter:
         add_usage(
             totals, present, "cache_write", total.get("cache_write_input_tokens")
         )
-        return finish_usage(totals, present)
+        return finish_usage(totals, present, cls._native_total(total))
 
     def _events_for_file(self, path: Path) -> list[SessionEvent]:
         """Function-call evidence and per-turn usage from a rollout."""
@@ -177,6 +199,7 @@ class CodexAdapter:
         model = ""
         usage: dict[str, int] | None = None
         turn_totals, turn_present = usage_bucket()
+        turn_total: int | None = None
         seen_turns: set[str] = set()
         last_active: datetime | None = None
         last_text = ""
@@ -221,6 +244,9 @@ class CodexAdapter:
                                       per_turn.get("cached_input_tokens"))
                             add_usage(turn_totals, turn_present, "cache_write",
                                       per_turn.get("cache_write_input_tokens"))
+                            native = self._native_total(per_turn)
+                            if native is not None:
+                                turn_total = (turn_total or 0) + native
             elif kind == "response_item":
                 role = payload.get("role")
                 if role in ("user", "assistant"):
@@ -239,7 +265,7 @@ class CodexAdapter:
                         last_text = text
 
         if usage is None:
-            usage = finish_usage(turn_totals, turn_present)
+            usage = finish_usage(turn_totals, turn_present, turn_total)
         if last_active is None or last_active < since:
             return None
         return Session(
