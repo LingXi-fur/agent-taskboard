@@ -86,7 +86,8 @@ conflicts, mergeable, drift, acceptance[{text, checked}], notes, usage,
 ready, blockers, warnings, events}`. `usage` is the token usage of the
 agent sessions mapped to this task: `{sessions, with_usage, missing}` plus
 any of `input`, `output`, `cache_read`, `cache_write`, `total` that were
-recorded (tokens only — atb does not price them). `blockers` are the reasons a merge is
+recorded (tokens only — atb does not price them; for Codex `input`
+already includes `cache_read`, so `total` does not add it again). `blockers` are the reasons a merge is
 refused (only target-branch conflicts do that); `warnings` are advisory —
 overlaps with other active tasks (`code: task_conflict`) that do not stop
 the merge.

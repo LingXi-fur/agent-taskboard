@@ -159,8 +159,10 @@ class CodexUsageTests(unittest.TestCase):
             sessions = list(CodexAdapter(root=root).sessions(SINCE))
             self.assertEqual(
                 sessions[0].usage,
+                # input_tokens already include cached_input_tokens, so the
+                # total must not add the 800 cache reads again.
                 {"input": 1500, "output": 160, "cache_read": 800,
-                 "cache_write": 0, "total": 2460},
+                 "cache_write": 0, "total": 1660},
             )
 
     def test_per_turn_usage_dedupes_response_ids(self):
@@ -188,6 +190,53 @@ class CodexUsageTests(unittest.TestCase):
                 {"input": 300, "output": 30, "total": 330},
             )
 
+
+    def test_per_turn_cached_input_is_not_counted_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stamp = _now_iso()
+            rows = [
+                {"type": "session_meta", "timestamp": stamp,
+                 "payload": {"session_id": "c3", "cwd": "/wt",
+                             "timestamp": stamp}},
+                # native total_tokens wins when present
+                {"type": "token_usage_record", "timestamp": stamp,
+                 "payload": {"response_id": "r1", "usage": {
+                     "input_tokens": 1000, "cached_input_tokens": 600,
+                     "output_tokens": 50, "total_tokens": 1050}}},
+                # without it: input + output (cache reads already in input)
+                {"type": "token_usage_record", "timestamp": stamp,
+                 "payload": {"response_id": "r2", "usage": {
+                     "input_tokens": 400, "cached_input_tokens": 300,
+                     "output_tokens": 20}}},
+            ]
+            self._rollout(root, rows)
+            sessions = list(CodexAdapter(root=root).sessions(SINCE))
+            self.assertEqual(
+                sessions[0].usage,
+                {"input": 1400, "output": 70, "cache_read": 900,
+                 "total": 1470},
+            )
+
+    def test_event_usage_uses_codex_total(self):
+        # per-turn events feed session segments (T041) through _usage_from
+        self.assertEqual(
+            CodexAdapter._usage_from({
+                "input_tokens": 500, "cached_input_tokens": 450,
+                "output_tokens": 30, "reasoning_output_tokens": 10,
+                "total_tokens": 530}),
+            {"input": 500, "output": 30, "cache_read": 450, "total": 530},
+        )
+        self.assertEqual(
+            CodexAdapter._usage_from({"input_tokens": 500,
+                                      "cached_input_tokens": 450,
+                                      "output_tokens": 30}),
+            {"input": 500, "output": 30, "cache_read": 450, "total": 530},
+        )
+        self.assertEqual(
+            CodexAdapter._usage_from({"cached_input_tokens": 7}),
+            {"cache_read": 7, "total": 7},
+        )
 
 class UsageAggregationTests(unittest.TestCase):
     def _env(self, base: Path) -> dict[str, str]:
