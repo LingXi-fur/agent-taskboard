@@ -7,18 +7,39 @@ never writes anything: adapters are read-only observers.
 
 from __future__ import annotations
 
+import inspect
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import adapters, config
 from .adapters.base import USAGE_KEYS
 from .sheet import Sheet
 
+if TYPE_CHECKING:
+    from .cache import ParseCache
+
+
+def _iter_adapter_sessions(adapter, since, cache: ParseCache | None):
+    if cache is None:
+        return adapter.sessions(since)
+    try:
+        params = inspect.signature(adapter.sessions).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "cache" in params:
+        return adapter.sessions(since, cache=cache)
+    return adapter.sessions(since)
+
 
 def collect_sessions(
-    since, adapter_filter: str | None
+    since,
+    adapter_filter: str | None,
+    *,
+    cache: ParseCache | None = None,
 ) -> tuple[list, list[dict]]:
     """Gather sessions from every adapter; one adapter failing never stops."""
     state = adapters.load_adapters()
@@ -46,11 +67,16 @@ def collect_sessions(
             entry["error"] = f"{type(exc).__name__}: {exc}"
         if entry["available"] and entry["error"] is None:
             try:
-                for session in adapter.sessions(since):
+                for session in _iter_adapter_sessions(adapter, since, cache):
                     collected.append(session)
                     entry["count"] += 1
             except Exception as exc:
                 entry["error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                if cache is not None:
+                    cache.mark_adapter_complete(adapter.name)
+        elif entry["error"] is None and cache is not None:
+            cache.mark_adapter_complete(adapter.name)
         entries.append(entry)
     return collected, entries
 
@@ -136,17 +162,53 @@ class SessionSegment:
     usage: dict[str, int] | None
 
 
+@dataclass(frozen=True)
+class _WorktreeMatchers:
+    """Precomputed worktree path strings sorted longest-first (ties keep order)."""
+
+    pairs: tuple[tuple[str, str], ...]
+    prefix: str
+
+
+def _prepare_worktrees(
+    worktrees: list[tuple[Path, str]]
+) -> _WorktreeMatchers:
+    """Build reusable substring matchers once for all worktree paths."""
+    pairs: list[tuple[str, str]] = []
+    for path, task_id in worktrees:
+        native = str(path)
+        posix = path.as_posix()
+        if native:
+            pairs.append((native, task_id))
+        if posix and posix != native:
+            pairs.append((posix, task_id))
+    # Timsort is stable: longest path comes first, equal-length ties preserve
+    # the earlier entry in ``worktrees``.
+    pairs.sort(key=lambda item: -len(item[0]))
+    prefix = (
+        os.path.commonprefix([form for form, _ in pairs])
+        if len(pairs) >= 2
+        else ""
+    )
+    return _WorktreeMatchers(tuple(pairs), prefix)
+
+
 def _worktree_hit(
-    text: str, worktrees: list[tuple[Path, str]]
+    text: str,
+    worktrees: list[tuple[Path, str]] | _WorktreeMatchers,
 ) -> str | None:
     """Return the task whose worktree path appears in ``text`` (longest wins)."""
-    best: tuple[int, str] | None = None
-    for path, task_id in worktrees:
-        for form in {str(path), path.as_posix()}:
-            if form and form in text:
-                if best is None or len(form) > best[0]:
-                    best = (len(form), task_id)
-    return best[1] if best else None
+    matchers = (
+        worktrees
+        if isinstance(worktrees, _WorktreeMatchers)
+        else _prepare_worktrees(worktrees)
+    )
+    if matchers.prefix and matchers.prefix not in text:
+        return None
+    for form, task_id in matchers.pairs:
+        if form in text:
+            return task_id
+    return None
 
 
 def _segment_usage(totals: dict[str, int], present: set[str]):
@@ -164,6 +226,8 @@ def segment_session(
     branches: dict[str, str],
     windows: dict[str, tuple[float, float | None]],
     known_ids: set[str],
+    *,
+    worktree_matchers: _WorktreeMatchers | None = None,
 ) -> list[SessionSegment]:
     """Split one session into per-task segments using evidence.
 
@@ -183,6 +247,11 @@ def segment_session(
     if not events:
         return []
 
+    matchers = (
+        worktree_matchers
+        if worktree_matchers is not None
+        else _prepare_worktrees(worktrees)
+    )
     segments: list[SessionSegment] = []
     current: dict | None = None
 
@@ -203,7 +272,7 @@ def segment_session(
         task_id: str | None = None
         basis: str | None = None
         if event.evidence:
-            task_id = _worktree_hit(event.evidence, worktrees)
+            task_id = _worktree_hit(event.evidence, matchers)
             if task_id is not None:
                 basis = BASIS_WORKTREE
             else:
@@ -274,10 +343,16 @@ def task_segments(
     known_ids: set[str],
 ) -> dict[str, list[SessionSegment]]:
     """Segment every session and group the pieces by task id."""
+    matchers = _prepare_worktrees(worktrees)
     grouped: dict[str, list[SessionSegment]] = {}
     for session in collected:
         for segment in segment_session(
-            session, worktrees, branches, windows, known_ids
+            session,
+            worktrees,
+            branches,
+            windows,
+            known_ids,
+            worktree_matchers=matchers,
         ):
             grouped.setdefault(segment.task_id, []).append(segment)
     return grouped

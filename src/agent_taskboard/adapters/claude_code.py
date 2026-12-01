@@ -18,6 +18,7 @@ import os
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .base import (
     USAGE_SCAN_LIMIT,
@@ -41,6 +42,9 @@ from .base import (
     utcnow,
 )
 
+if TYPE_CHECKING:
+    from ..cache import ParseCache
+
 NAME = "claude-code"
 
 
@@ -59,7 +63,9 @@ class ClaudeCodeAdapter:
     def available(self) -> bool:
         return self.store().is_dir()
 
-    def sessions(self, since: datetime) -> Iterator[Session]:
+    def sessions(
+        self, since: datetime, *, cache: ParseCache | None = None
+    ) -> Iterator[Session]:
         store = self.store()
         if not store.is_dir():
             return
@@ -67,8 +73,10 @@ class ClaudeCodeAdapter:
         for path in sorted(store.rglob("*.jsonl")):
             if "subagents" in path.parts:
                 continue  # sub-agent transcripts are not user sessions
+            if cache is not None:
+                cache.mark_seen(NAME, path)
             try:
-                session = self._session_from_file(path, since, now)
+                session = self._session_from_file(path, since, now, cache=cache)
             except AdapterError:
                 raise
             except OSError as exc:
@@ -182,69 +190,129 @@ class ClaudeCodeAdapter:
         return events
 
     def _session_from_file(
-        self, path: Path, since: datetime, now: datetime
+        self,
+        path: Path,
+        since: datetime,
+        now: datetime,
+        *,
+        cache: ParseCache | None = None,
     ) -> Session | None:
-        mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=now.tzinfo)
+        st = path.stat()
+        mtime = datetime.fromtimestamp(st.st_mtime, tz=now.tzinfo)
         if mtime < since:
             return None
-        session_id = path.stem
 
-        started: datetime | None = None
-        head = read_head(path)
-        for obj in json_lines(head):
-            stamp = parse_iso(obj.get("timestamp"))
-            if stamp is not None:
-                started = stamp
-                break
+        record = cache.get(NAME, path, st) if cache is not None else None
+        if record is not None:
+            meta = record.meta
+        else:
+            session_id = path.stem
 
-        cwd = ""
-        branch = ""
-        model = ""
-        last_active: datetime | None = None
-        last_text = ""
-        pending_user_turn = False
+            started: datetime | None = None
+            head = read_head(path)
+            for obj in json_lines(head):
+                stamp = parse_iso(obj.get("timestamp"))
+                if stamp is not None:
+                    started = stamp
+                    break
 
-        for obj in json_lines(read_tail(path)):
-            stamp = parse_iso(obj.get("timestamp"))
-            if stamp is not None:
-                last_active = stamp
-            if obj.get("cwd"):
-                cwd = obj["cwd"]
-            if obj.get("gitBranch"):
-                branch = obj["gitBranch"]
-            role = obj.get("type")
-            message = obj.get("message")
-            if not isinstance(message, dict):
-                continue
-            if message.get("model"):
-                model = pretty_model(str(message["model"]))
-            text = summarize(text_from_content(message.get("content")))
-            if not text:
-                continue
-            if role == "user":
-                pending_user_turn = True
-                last_text = text
-            elif role == "assistant":
-                pending_user_turn = False
-                last_text = text
+            cwd = ""
+            branch = ""
+            model = ""
+            last_active: datetime | None = None
+            last_text = ""
+            pending_user_turn = False
 
+            for obj in json_lines(read_tail(path)):
+                stamp = parse_iso(obj.get("timestamp"))
+                if stamp is not None:
+                    last_active = stamp
+                if obj.get("cwd"):
+                    cwd = obj["cwd"]
+                if obj.get("gitBranch"):
+                    branch = obj["gitBranch"]
+                role = obj.get("type")
+                message = obj.get("message")
+                if not isinstance(message, dict):
+                    continue
+                if message.get("model"):
+                    model = pretty_model(str(message["model"]))
+                text = summarize(text_from_content(message.get("content")))
+                if not text:
+                    continue
+                if role == "user":
+                    pending_user_turn = True
+                    last_text = text
+                elif role == "assistant":
+                    pending_user_turn = False
+                    last_text = text
+
+            meta = {
+                "id": session_id,
+                "cwd": cwd,
+                "branch": branch,
+                "started_at": started,
+                "last_active_at": last_active,
+                "pending_user_turn": pending_user_turn,
+                "model": model,
+                "last_message": last_text,
+                "extra": {},
+            }
+            if cache is not None:
+                record = cache.put(NAME, path, st, meta)
+
+        last_active = meta["last_active_at"]
         if last_active is None or last_active < since:
             return None
+
+        if record is not None and record.has_usage:
+            usage = dict(record.usage) if record.usage is not None else None
+            usage_loader = None
+        elif cache is not None and record is not None:
+            usage = None
+
+            def _load_usage(
+                path=path, record=record, cache=cache
+            ) -> dict[str, int] | None:
+                result = self._usage_from_file(path)
+                cache.set_usage(record, result)
+                return result
+
+            usage_loader = _load_usage
+        else:
+            usage = None
+            usage_loader = lambda path=path: self._usage_from_file(path)
+
+        if cache is not None and record is not None:
+            def _load_events(
+                path=path, record=record, cache=cache
+            ) -> list[SessionEvent]:
+                decoded = cache.decode_events(record)
+                if decoded is not None:
+                    return decoded
+                events = self._events_for_file(path)
+                cache.set_events(record, events)
+                return events
+
+            events_loader = _load_events
+        else:
+            events_loader = lambda path=path: self._events_for_file(path)
+
         return Session(
             adapter=NAME,
-            id=session_id,
-            cwd=cwd,
-            branch=branch,
-            started_at=started,
+            id=meta["id"],
+            cwd=meta["cwd"],
+            branch=meta["branch"],
+            started_at=meta["started_at"],
             last_active_at=last_active,
             state=classify_state(
-                last_user_after_reply=pending_user_turn,
+                last_user_after_reply=meta["pending_user_turn"],
                 last_active=last_active,
                 now=now,
             ),
-            model=model,
-            last_message=last_text,
-            usage=None,
-            usage_loader=lambda path=path: self._usage_from_file(path),
-            events_loader=lambda path=path: self._events_for_file(path),
+            model=meta["model"],
+            last_message=meta["last_message"],
+            usage=usage,
+            usage_loader=usage_loader,
+            events_loader=events_loader,
         )

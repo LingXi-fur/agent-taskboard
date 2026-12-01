@@ -300,6 +300,7 @@ class ExportSegmentsTests(unittest.TestCase):
                 "ATB_CLAUDE_HOME": str(base / "empty-claude"),
                 "ATB_CODEX_HOME": str(base / "empty-codex"),
                 "ATB_GEMINI_HOME": str(base / "empty-gemini"),
+                "ATB_CACHE_DIR": str(base / "atb-cache"),
             }
             result = self._atb(repo, "export", "--json", env_extra=env)
             self.assertEqual(result.returncode, 0, result.stderr)

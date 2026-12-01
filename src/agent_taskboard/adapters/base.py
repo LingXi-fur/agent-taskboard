@@ -26,7 +26,7 @@ import sqlite3  # noqa: F401  (re-exported for adapters)
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Protocol
+from typing import Any, Callable, Iterable, Iterator, Protocol
 
 #: How long a session stays "waiting" after its last activity.
 IDLE_WINDOW = timedelta(minutes=30)
@@ -146,8 +146,10 @@ class Session:
     def resolved_usage(self) -> dict[str, int] | None:
         """Return usage, running the lazy loader at most once."""
         if self.usage is None and self.usage_loader is not None:
+            loader = self.usage_loader
+            self.usage_loader = None
             try:
-                self.usage = self.usage_loader()
+                self.usage = loader()
             except OSError:
                 self.usage = None
         return self.usage
@@ -155,8 +157,10 @@ class Session:
     def resolved_events(self) -> list[SessionEvent]:
         """Return the segmentation events, reading them at most once."""
         if not self.events and self.events_loader is not None:
+            loader = self.events_loader
+            self.events_loader = None
             try:
-                self.events = list(self.events_loader() or [])
+                self.events = list(loader() or [])
             except OSError:
                 self.events = []
         return self.events
@@ -364,13 +368,75 @@ def read_tail(path: Path, limit: int = TAIL_BYTES) -> str:
     return _tail_plain(path, limit)
 
 
+def scan_zstd(
+    path: Path,
+    *,
+    head_limit: int = HEAD_BYTES,
+    tail_limit: int = TAIL_BYTES,
+    line_limit: int = USAGE_SCAN_LIMIT,
+    on_raw_line: Callable[[bytes], None] | None = None,
+) -> tuple[str, str]:
+    """Decompress a ``.zst`` file once, returning ``(head, tail)`` and feeding lines.
+
+    Streams ``zstd -dc`` a single time with bounded memory: captures the first
+    ``head_limit`` bytes, keeps a rolling ``tail_limit`` window to EOF, and
+    calls ``on_raw_line`` for every newline-delimited raw line within the first
+    ``line_limit`` decompressed bytes.
+    """
+    proc = _stream_decompressed(path)
+    head_parts: list[bytes] = []
+    head_len = 0
+    window = b""
+    line_consumed = 0
+    line_buffer = b""
+    succeeded = False
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            if head_len < head_limit:
+                take = chunk[: head_limit - head_len]
+                head_parts.append(take)
+                head_len += len(take)
+            if on_raw_line is not None and line_consumed < line_limit:
+                line_consumed += len(chunk)
+                line_buffer += chunk
+                if b"\n" in line_buffer:
+                    lines = line_buffer.split(b"\n")
+                    line_buffer = lines.pop()
+                    for line in lines:
+                        on_raw_line(line)
+                if line_consumed >= line_limit and line_buffer:
+                    on_raw_line(line_buffer)
+                    line_buffer = b""
+            if tail_limit > 0:
+                if len(chunk) >= tail_limit:
+                    window = chunk[-tail_limit:]
+                else:
+                    window = (window + chunk)[-tail_limit:]
+        if on_raw_line is not None and line_buffer:
+            on_raw_line(line_buffer)
+        succeeded = True
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if not succeeded:
+            proc.kill()
+        proc.wait()
+    head = b"".join(head_parts).decode("utf-8", errors="replace")
+    tail = window.decode("utf-8", errors="replace")
+    return head, tail
+
+
 def iter_lines_bounded(
     path: Path, limit: int = USAGE_SCAN_LIMIT
 ) -> Iterator[str]:
     """Yield decoded lines from a plain/zstd store, bounded and streaming.
 
-    Only ``limit`` compressed bytes are consumed; lines are decoded one at a
-    time so a huge transcript never lands in memory at once.
+    Only ``limit`` bytes are consumed; lines are decoded one at a time so a
+    huge transcript never lands in memory at once.
     """
     if path.suffix == ".zst":
         proc = _stream_decompressed(path)
@@ -384,9 +450,11 @@ def iter_lines_bounded(
                     break
                 consumed += len(chunk)
                 buffer += chunk
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
-                    yield line.decode("utf-8", errors="replace")
+                if b"\n" in buffer:
+                    lines = buffer.split(b"\n")
+                    buffer = lines.pop()
+                    for line in lines:
+                        yield line.decode("utf-8", errors="replace")
             if buffer:
                 yield buffer.decode("utf-8", errors="replace")
         finally:

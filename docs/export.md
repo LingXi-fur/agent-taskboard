@@ -8,6 +8,7 @@ it never writes an agent session store and never changes `.taskboard/`.
 atb export --json > export.json
 atb export --json --since 2026-11-01          # tasks active on/after a date
 atb export --json --max-days 30               # bound the session scan
+atb export --json --no-cache                  # bypass the per-file parse cache
 ```
 
 Without `--json` the command prints a usage line and exits with code 2 —
@@ -75,15 +76,45 @@ A session whose working directory (or branch) already belongs to one task
 stays a single whole-session segment with `basis: "worktree"`, `from`/`to`
 equal to the session bounds — existing data keeps its meaning.
 
-Only tool names, paths and commands are read for evidence; message bodies
-are never stored in the export or in a cache.
+Only tool names, paths, commands, and short text prefixes are read for
+evidence; full message bodies and tool outputs are never stored in the
+export or in the parse cache.
+
+## Parse cache
+
+Repeated `atb export` runs reuse a per-file parse cache so unchanged session
+files are not re-read or re-decompressed on every invocation.
+
+- **Location**: `$ATB_CACHE_DIR`; if unset, `$XDG_CACHE_HOME/agent-taskboard/`;
+  otherwise `~/.cache/agent-taskboard/`.
+- **Cache key**: real path (`os.path.realpath`), file size, `st_mtime_ns`,
+  adapter name, and an internal `CACHE_VERSION` constant. Any file change or
+  parser version bump invalidates the entry; unreadable or corrupt cache files
+  are silently ignored and re-parsed. Files that no longer exist on disk are
+  pruned from the cache after a completed adapter scan.
+- **What is cached**: per-file parsed output for file-based adapters
+  (`claude-code`, `codex`, `gemini-cli`): session metadata (`id`, `cwd`,
+  `branch`, `started_at`, `last_active_at`, `model`, the 120-character
+  `last_message` summary, pending-turn flag, `extra`), session token usage,
+  and the `SessionEvent` list (timestamp, evidence string, per-event usage).
+  **Note on sensitivity**: evidence summaries may contain file paths, tool
+  names, command snippets, and short message text prefixes used for task
+  attribution (full message bodies and tool outputs are never cached).
+  OpenCode reads its SQLite database directly without file caching.
+- **File permissions and safety**: each entry is written atomically to a
+  temporary file and moved into place via `os.replace`, with permissions set
+  to `0600` (owner read/write only).
+- **How to disable**: pass `--no-cache` (`atb export --json --no-cache`) or
+  set `ATB_NO_CACHE=1`. When disabled, the cache directory is neither read nor
+  written and behavior matches an uncached run.
 
 ## Windows and performance
 
 - Like every atb command, `export` runs on Windows, macOS and Linux; paths
   in the payload are absolute paths of the machine that produced it.
-- Sessions are scanned from all history by default. On a machine with a
-  large Claude Code store this is the slow part (seconds); `--max-days N`
-  bounds the scan to sessions active in the last N days.
+- Sessions are scanned from all history by default. On a cold cache this
+  parses every session file (compressed Codex `.zst` rollouts are decompressed
+  once per file); subsequent warm-cache exports skip unchanged files.
+  `--max-days N` bounds the scan to sessions active in the last N days.
 - Session metadata is read through the adapters' bounded head/tail windows;
   usage is resolved only for sessions that map to a task.

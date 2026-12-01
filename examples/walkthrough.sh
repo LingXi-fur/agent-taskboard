@@ -11,6 +11,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Keep any parse cache inside the throwaway directory rather than the user's HOME.
+export ATB_CACHE_DIR="$TMP_ROOT/atb-cache"
+
 DEMO_REPO="$TMP_ROOT/demo-repo"
 mkdir -p "$DEMO_REPO"
 cd "$DEMO_REPO"

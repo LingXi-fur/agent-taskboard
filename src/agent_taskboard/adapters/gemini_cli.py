@@ -18,6 +18,7 @@ import os
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .base import (
     AdapterError,
@@ -34,6 +35,9 @@ from .base import (
     summarize,
     utcnow,
 )
+
+if TYPE_CHECKING:
+    from ..cache import ParseCache
 
 NAME = "gemini-cli"
 
@@ -56,25 +60,49 @@ class GeminiCliAdapter:
     def available(self) -> bool:
         return self.store().is_dir()
 
-    def sessions(self, since: datetime) -> Iterator[Session]:
+    def sessions(
+        self, since: datetime, *, cache: ParseCache | None = None
+    ) -> Iterator[Session]:
         store = self.store()
         if not store.is_dir():
             return
         now = utcnow()
+        project_roots: dict[Path, str] = {}
         for path in sorted(store.rglob("chats/session-*.json")):
+            if cache is not None:
+                cache.mark_seen(NAME, path)
             try:
-                session = self._session_from_file(path, since, now)
+                session = self._session_from_file(
+                    path, since, now, cache=cache, project_roots=project_roots
+                )
             except OSError as exc:
                 raise AdapterError(f"cannot read {path.name}: {exc}") from exc
             if session is not None:
                 yield session
 
-    def _project_root(self, scratch: Path) -> str:
+    def _project_root(
+        self, scratch: Path, project_roots: dict[Path, str] | None = None
+    ) -> str:
+        if project_roots is not None and scratch in project_roots:
+            return project_roots[scratch]
         marker = scratch / ".project_root"
         try:
-            return marker.read_text(encoding="utf-8", errors="replace").strip()
+            root = marker.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
-            return ""
+            root = ""
+        if project_roots is not None:
+            project_roots[scratch] = root
+        return root
+
+    def _messages_from_file(self, path: Path) -> list:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        messages = data.get("messages")
+        return messages if isinstance(messages, list) else []
 
     def _events_from_messages(self, messages: list) -> list[SessionEvent]:
         """Tool-call evidence and per-message tokens from the chat JSON."""
@@ -114,86 +142,143 @@ class GeminiCliAdapter:
         return events
 
     def _session_from_file(
-        self, path: Path, since: datetime, now: datetime
+        self,
+        path: Path,
+        since: datetime,
+        now: datetime,
+        *,
+        cache: ParseCache | None = None,
+        project_roots: dict[Path, str] | None = None,
     ) -> Session | None:
-        if path.stat().st_size > MAX_CHAT_BYTES:
-            return None
-        try:
-            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise AdapterError(f"{path.name} is not valid JSON: {exc}") from exc
-        if not isinstance(data, dict):
+        st = path.stat()
+        if st.st_size > MAX_CHAT_BYTES:
             return None
 
-        started = parse_iso(data.get("startTime"))
-        last_active = parse_iso(data.get("lastUpdated"))
-        messages = data.get("messages")
-        if not isinstance(messages, list):
-            messages = []
-        if last_active is None:
+        record = cache.get(NAME, path, st) if cache is not None else None
+        messages: list | None = None
+        if record is not None:
+            meta = record.meta
+            usage = dict(record.usage) if record.usage is not None else None
+        else:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            except (json.JSONDecodeError, ValueError) as exc:
+                raise AdapterError(f"{path.name} is not valid JSON: {exc}") from exc
+            if not isinstance(data, dict):
+                return None
+
+            started = parse_iso(data.get("startTime"))
+            last_active = parse_iso(data.get("lastUpdated"))
+            raw_messages = data.get("messages")
+            messages = raw_messages if isinstance(raw_messages, list) else []
+            if last_active is None:
+                for message in reversed(messages):
+                    if isinstance(message, dict):
+                        last_active = parse_iso(message.get("timestamp"))
+                        if last_active is not None:
+                            break
+
+            model = ""
+            last_text = ""
+            last_role = ""
             for message in reversed(messages):
-                if isinstance(message, dict):
-                    last_active = parse_iso(message.get("timestamp"))
-                    if last_active is not None:
-                        break
+                if not isinstance(message, dict):
+                    continue
+                kind = message.get("type")
+                if not model and message.get("model"):
+                    model = pretty_model(str(message["model"]))
+                if not last_role and kind in ("user", "gemini"):
+                    last_role = str(kind)
+                    text = summarize(str(message.get("content") or ""))
+                    if text:
+                        last_text = text
+                if model and last_role:
+                    break  # newest message and model are all in hand
+
+            # token usage: sum every message's tokens (the chat file is parsed
+            # whole, so no streaming needed); cached -> cache_read, no cache_write
+            totals, present = usage_bucket()
+            usage_total: int | None = None
+            for message in messages:
+                if not isinstance(message, dict):
+                    continue
+                tokens = message.get("tokens")
+                if not isinstance(tokens, dict):
+                    continue
+                add_usage(totals, present, "input", tokens.get("input"))
+                add_usage(totals, present, "output", tokens.get("output"))
+                add_usage(totals, present, "cache_read", tokens.get("cached"))
+                if tokens.get("total") is not None:
+                    usage_total = (usage_total or 0) + int(tokens["total"])
+            usage = finish_usage(totals, present, usage_total)
+
+            meta = {
+                "id": str(data.get("sessionId") or path.stem),
+                "cwd": "",
+                "branch": "",
+                "started_at": started,
+                "last_active_at": last_active,
+                "pending_user_turn": last_role == "user",
+                "model": model,
+                "last_message": last_text,
+                "extra": {},
+            }
+            if cache is not None:
+                record = cache.put(
+                    NAME,
+                    path,
+                    st,
+                    meta,
+                    has_usage=True,
+                    usage=usage,
+                )
+
+        last_active = meta["last_active_at"]
         if last_active is None or last_active < since:
             return None
 
-        model = ""
-        last_text = ""
-        last_role = ""
-        for message in reversed(messages):
-            if not isinstance(message, dict):
-                continue
-            kind = message.get("type")
-            if not model and message.get("model"):
-                model = pretty_model(str(message["model"]))
-            if not last_role and kind in ("user", "gemini"):
-                last_role = str(kind)
-                text = summarize(str(message.get("content") or ""))
-                if text:
-                    last_text = text
-            if model and last_role:
-                break  # newest message and model are all in hand
+        state = classify_state(
+            last_user_after_reply=meta["pending_user_turn"],
+            last_active=last_active,
+            now=now,
+        )
 
-        # token usage: sum every message's tokens (the chat file is parsed
-        # whole, so no streaming needed); cached -> cache_read, no cache_write
-        totals, present = usage_bucket()
-        usage_total: int | None = None
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            tokens = message.get("tokens")
-            if not isinstance(tokens, dict):
-                continue
-            add_usage(totals, present, "input", tokens.get("input"))
-            add_usage(totals, present, "output", tokens.get("output"))
-            add_usage(totals, present, "cache_read", tokens.get("cached"))
-            if tokens.get("total") is not None:
-                usage_total = (usage_total or 0) + int(tokens["total"])
-        usage = finish_usage(totals, present, usage_total)
+        if cache is not None and record is not None:
+            def _load_events(
+                path=path,
+                messages=messages,
+                record=record,
+                cache=cache,
+            ) -> list[SessionEvent]:
+                decoded = cache.decode_events(record)
+                if decoded is not None:
+                    return decoded
+                loaded = (
+                    messages
+                    if messages is not None
+                    else self._messages_from_file(path)
+                )
+                events = self._events_from_messages(loaded)
+                cache.set_events(record, events)
+                return events
 
-        if last_role == "user":
-            # a user turn without an assistant reply: the run is in flight
-            state = classify_state(
-                last_user_after_reply=True, last_active=last_active, now=now
-            )
+            events_loader = _load_events
         else:
-            state = classify_state(
-                last_user_after_reply=False, last_active=last_active, now=now
+            events_loader = (
+                lambda messages=messages: self._events_from_messages(
+                    messages if messages is not None else []
+                )
             )
 
         return Session(
             adapter=NAME,
-            id=str(data.get("sessionId") or path.stem),
-            cwd=self._project_root(path.parent.parent),
-            started_at=started,
+            id=meta["id"],
+            cwd=self._project_root(path.parent.parent, project_roots),
+            started_at=meta["started_at"],
             last_active_at=last_active,
             state=state,
-            model=model,
-            last_message=last_text,
+            model=meta["model"],
+            last_message=meta["last_message"],
             usage=usage,
-            events_loader=(
-                lambda messages=messages: self._events_from_messages(messages)
-            ),
+            events_loader=events_loader,
         )
