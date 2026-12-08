@@ -14,12 +14,17 @@ from types import SimpleNamespace
 from unittest import mock
 
 from agent_taskboard import adapters
+from agent_taskboard import cache as cache_mod
+from agent_taskboard import sessions as sessions_mod
+from agent_taskboard.adapters import antigravity
 from agent_taskboard.adapters import base
+from agent_taskboard.adapters.antigravity import AntigravityAdapter
 from agent_taskboard.adapters.base import AdapterError
 from agent_taskboard.adapters.claude_code import ClaudeCodeAdapter
 from agent_taskboard.adapters.codex import CodexAdapter
 from agent_taskboard.adapters.gemini_cli import GeminiCliAdapter
 from agent_taskboard.adapters.opencode import OpenCodeAdapter
+from tests.fixtures import antigravity as antigravity_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "adapters"
@@ -344,10 +349,239 @@ class OpenCodeAdapterTests(unittest.TestCase):
                 self.assertEqual(len(list(adapter.sessions(SINCE))), 1)
 
 
+class AntigravityAdapterTests(unittest.TestCase):
+    START = int(datetime(2026, 11, 19, 9, tzinfo=timezone.utc).timestamp())
+    SESSION_ID = "a1b2c3d4-0000-4000-8000-000000000001"
+
+    def _write(self, root: Path, **kwargs) -> Path:
+        path = root / f"{self.SESSION_ID}.db"
+        antigravity_fixture.conversation(path, **kwargs)
+        return path
+
+    def test_conversation_fields_usage_and_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            calls = [
+                {"input": 100, "output": 20, "cache_read": 5,
+                 "model": "gemini-4-hydrogen", "step_index": 1,
+                 "request_id": "req-1"},
+                # The same request_id must never count twice.
+                {"input": 100, "output": 20, "cache_read": 5,
+                 "model": "gemini-4-hydrogen", "step_index": 1,
+                 "request_id": "req-1"},
+                {"input": 50, "output": 10, "cache_read": 0,
+                 "model": "gemini-3.8-flash", "step_index": 1,
+                 "request_id": "req-2"},
+                # Zero-token rows are skipped, exactly like the tokens reader.
+                {"input": 0, "output": 0, "cache_read": 0,
+                 "model": "gemini-3.8-flash", "step_index": 1,
+                 "request_id": "req-3"},
+            ]
+            path = self._write(
+                root,
+                timestamp=self.START,
+                paths=["/wts/T001/src/%E4%BB%A3%E7%A0%81.py"],
+                calls=calls,
+            )
+            adapter = AntigravityAdapter(root=root)
+            self.assertTrue(adapter.available())
+            sessions = list(adapter.sessions(SINCE))
+            self.assertEqual(len(sessions), 1)
+            session = sessions[0]
+            self.assertEqual(session.id, path.stem)
+            self.assertEqual(session.cwd, "")
+            self.assertEqual(session.branch, "")
+            self.assertEqual(
+                session.started_at,
+                datetime.fromtimestamp(self.START, tz=timezone.utc),
+            )
+            self.assertEqual(
+                session.last_active_at,
+                datetime.fromtimestamp(self.START + 60, tz=timezone.utc),
+            )
+            # most common model across the (deduplicated) calls
+            self.assertEqual(session.model, "gemini-4-hydrogen")
+            self.assertEqual(session.state, "idle")
+            self.assertEqual(
+                session.resolved_usage(),
+                {"input": 150, "output": 30, "cache_read": 5, "total": 185},
+            )
+            events = session.resolved_events()
+            self.assertEqual(len(events), 1)
+            self.assertIn("/wts/T001/src/代码.py", events[0].evidence)
+            self.assertEqual(
+                events[0].usage,
+                {"input": 150, "output": 30, "cache_read": 5, "total": 185},
+            )
+
+    def test_each_step_with_usage_or_a_tool_gets_an_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                timestamp=self.START,
+                paths=["/wts/T044/a.py", "/wts/T044/b.py"],
+                calls=[
+                    {"input": 10, "output": 1, "cache_read": 0,
+                     "model": "gemini-4-hydrogen", "step_index": 1,
+                     "request_id": "req-1"},
+                    {"input": 20, "output": 2, "cache_read": 3,
+                     "model": "gemini-4-hydrogen", "step_index": 2,
+                     "request_id": "req-2"},
+                ],
+            )
+            session = next(AntigravityAdapter(root=root).sessions(SINCE))
+            events = session.resolved_events()
+            self.assertEqual(2, len(events))
+            self.assertEqual(
+                [datetime.fromtimestamp(self.START + 60, tz=timezone.utc),
+                 datetime.fromtimestamp(self.START + 120, tz=timezone.utc)],
+                [event.timestamp for event in events],
+            )
+            self.assertIn("/wts/T044/a.py", events[0].evidence)
+            self.assertIn("/wts/T044/b.py", events[1].evidence)
+            self.assertEqual(
+                {"input": 10, "output": 1, "cache_read": 0, "total": 11},
+                events[0].usage,
+            )
+            self.assertEqual(
+                {"input": 20, "output": 2, "cache_read": 3, "total": 25},
+                events[1].usage,
+            )
+
+    def test_placeholder_path_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                timestamp=self.START,
+                paths=["/absolute/path/to/file"],
+                calls=[{"input": 10, "output": 2, "cache_read": 0,
+                        "model": "gemini-4-hydrogen", "step_index": 1,
+                        "request_id": "req-1"}],
+            )
+            session = next(AntigravityAdapter(root=root).sessions(SINCE))
+            evidence = session.resolved_events()[0].evidence
+            self.assertEqual("read_file", evidence)
+
+    def test_worktree_path_segments_the_session_into_a_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            worktree = base / "wts" / "T044"
+            worktree.mkdir(parents=True)
+            root = base / "antigravity"
+            self._write(
+                root,
+                timestamp=self.START,
+                paths=[str(worktree / "src" / "app.py")],
+                calls=[{"input": 100, "output": 20, "cache_read": 5,
+                        "model": "gemini-4-hydrogen", "step_index": 1,
+                        "request_id": "req-1"}],
+            )
+            session = next(AntigravityAdapter(root=root).sessions(SINCE))
+            segments = sessions_mod.segment_session(
+                session, [(worktree, "T044")], {}, {}, {"T044"}
+            )
+            self.assertEqual(1, len(segments))
+            self.assertEqual("T044", segments[0].task_id)
+            self.assertEqual("worktree", segments[0].basis)
+            self.assertEqual(
+                segments[0].usage,
+                {"input": 100, "output": 20, "cache_read": 5, "total": 125},
+            )
+
+    def test_wal_sidecar_change_invalidates_the_parse_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "antigravity"
+            cache_dir = base / "cache"
+            path = self._write(
+                root,
+                timestamp=self.START,
+                paths=["/wts/T044/src/app.py"],
+                calls=[{"input": 10, "output": 2, "cache_read": 0,
+                        "model": "gemini-4-hydrogen", "step_index": 1,
+                        "request_id": "req-1"}],
+            )
+            adapter = AntigravityAdapter(root=root)
+            parse_cache = cache_mod.open_cache(enabled=True, directory=cache_dir)
+            sessions = list(adapter.sessions(SINCE, cache=parse_cache))
+            self.assertEqual(1, len(sessions))
+            record = parse_cache.get(
+                antigravity.NAME, path, antigravity._stamp(path)
+            )
+            self.assertIsNotNone(record)
+            self.assertIsNotNone(parse_cache.decode_events(record))
+
+            # Simulate Antigravity writing only into the WAL sidecar.
+            wal = path.with_name(path.name + "-wal")
+            wal.write_bytes(b"wal-data" * 8)
+            future = int(datetime.now(tz=timezone.utc).timestamp() * 1e9)
+            os.utime(wal, ns=(future, future))
+            self.assertIsNone(
+                parse_cache.get(antigravity.NAME, path, antigravity._stamp(path))
+            )
+
+    def test_corrupt_and_locked_databases_are_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                timestamp=self.START,
+                calls=[{"input": 10, "output": 2, "cache_read": 0,
+                        "model": "gemini-4-hydrogen", "step_index": 0,
+                        "request_id": "req-1"}],
+            )
+            (root / "broken.db").write_bytes(b"not a database at all")
+            adapter = AntigravityAdapter(root=root)
+            ids = [session.id for session in adapter.sessions(SINCE)]
+            self.assertEqual([self.SESSION_ID], ids)
+
+            real_connect = antigravity._connect_ro
+
+            def connect(path):
+                if path.name == f"{self.SESSION_ID}.db":
+                    raise sqlite3.OperationalError("database is locked")
+                return real_connect(path)
+
+            with mock.patch.object(
+                antigravity, "_connect_ro", side_effect=connect
+            ):
+                self.assertEqual([], list(adapter.sessions(SINCE)))
+
+    def test_summaries_database_is_not_a_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.mkdir(exist_ok=True)
+            (root / "conversation_summaries.db").write_bytes(b"sqlite-ish")
+            adapter = AntigravityAdapter(root=root)
+            self.assertTrue(adapter.available())
+            self.assertEqual([], list(adapter.sessions(SINCE)))
+
+    def test_env_override_and_missing_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "antigravity"
+            self._write(
+                root,
+                timestamp=self.START,
+                calls=[{"input": 1, "output": 2, "cache_read": 0,
+                        "model": "gemini-4-hydrogen", "step_index": 0,
+                        "request_id": None}],
+            )
+            with mock.patch.dict(os.environ, {"ATB_ANTIGRAVITY_DIR": str(root)}):
+                adapter = AntigravityAdapter()
+                self.assertEqual(root, adapter.store())
+                self.assertEqual(1, len(list(adapter.sessions(SINCE))))
+            missing = AntigravityAdapter(root=Path(tmp) / "nope")
+            self.assertFalse(missing.available())
+            self.assertEqual([], list(missing.sessions(SINCE)))
+
+
 class LoaderTests(unittest.TestCase):
     def test_builtins_present(self):
         state = adapters.load_adapters()
         names = [adapter.name for adapter in state.adapters]
+        self.assertIn("antigravity", names)
         self.assertIn("claude-code", names)
         self.assertIn("codex", names)
         self.assertIn("gemini-cli", names)

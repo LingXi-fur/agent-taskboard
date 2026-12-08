@@ -384,7 +384,7 @@ stateDiagram-v2
 | `atb done ID [--merge] [--clean] [--force] [--push \| --no-push]` | 校验并收尾；`--merge` 用与 `review --json` 相同的 blocker 拒绝不 ready 的任务（`--force` 列出并忽略，或配置 `require_ready_for_done = false` 只警告）；可选清理与非强推。 |
 | `atb sync ID [--rebase \| --merge] [--dry-run]` | 在任务 worktree 内把目标分支同步进任务分支（默认 `--rebase`；脏 worktree 拒绝、冲突自动 abort 复原、`--dry-run` 用 merge-tree 预测）。 |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | 按 agent 汇总产出、返工率、周期与测试健康度。 |
-| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Claude Code / Codex / Gemini CLI / OpenCode 会话并对应到任务。 |
+| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Antigravity / Claude Code / Codex / Gemini CLI / OpenCode 会话并对应到任务。 |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 和分支。 |
 | `atb doctor [--json]` | 一次性只读环境体检（每个会话 adapter 一行）。 |
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
@@ -415,11 +415,13 @@ stateDiagram-v2
   （`--merge` 改为合并）、有未提交改动时拒绝、冲突时自动 `--abort` 恢复
   原状并列出冲突文件、`--dry-run` 用 `git merge-tree` 预测。分支已在远端
   时只提醒 agent 自己执行 `git push --force-with-lease`，atb 从不推送它。
-- **`atb sessions`** 只读观察本机所有已安装的 agent（内置 Claude Code、
-  Codex、Gemini CLI、OpenCode，其他工具经 `agent_taskboard.adapters`
-  入口点注册）。会话按工作目录或分支对应到任务，其余为自由会话。大的
-  JSONL 只读头尾，OpenCode 的 SQLite 以只读模式打开，不影响正在运行的
-  OpenCode。`--redact` 完全隐藏消息摘要。
+- **`atb sessions`** 只读观察本机所有已安装的 agent（内置 Antigravity、
+  Claude Code、Codex、Gemini CLI、OpenCode，其他工具经
+  `agent_taskboard.adapters` 入口点注册）。会话按工作目录或分支对应到
+  任务，其余为自由会话。大的 JSONL 只读头尾，OpenCode 和 Antigravity 的
+  SQLite 都以只读模式打开，不影响正在运行的应用。Antigravity 不记录工作
+  目录，只能靠工具调用里的文件路径和任务时间窗口判断某一段属于哪个任务。
+  `--redact` 完全隐藏消息摘要。
 - **`atb serve`** 启动本地控制台（<http://127.0.0.1:8766>）：汇总条、按
   agent 的今日泳道、带证据标签的任务详情，SSE 实时刷新——纯标准库 Python
   加原生 JS/CSS，完全离线。JSON API v1 契约见 `docs/api.md`。

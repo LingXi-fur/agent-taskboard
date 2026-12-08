@@ -2,7 +2,7 @@
 
 > [中文文档](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.zh-CN.md) · [Workflow Guide](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.md) · Status: pre-alpha, under active development. See [DESIGN.md](https://github.com/LingXi-fur/agent-taskboard/blob/main/DESIGN.md).
 
-Run several AI coding agents (Claude Code, Codex, OpenCode, Gemini CLI, ...) in parallel without losing control: write a task sheet, hand it off in its own git worktree, check scope and tests, catch cross-task conflicts before merging, and review against an acceptance checklist.
+Run several AI coding agents (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, ...) in parallel without losing control: write a task sheet, hand it off in its own git worktree, check scope and tests, catch cross-task conflicts before merging, and review against an acceptance checklist.
 
 ```console
 $ atb new "Update greeting message" --agent claude --allow "src/app.py" --deny "src/core.py"
@@ -130,7 +130,7 @@ created = 2026-11-14T08:00:00Z
 | `atb done ID [--merge] [--clean] [--force] [--push \| --no-push]` | Verify checks pass, merge with `--no-ff` — refusing tasks that are not ready (the same blockers as `review --json`; `--force` lists and ignores them, `require_ready_for_done = false` only warns) — optionally clean up worktree/branch, and push only on `--push` (or `push_after_done = true` unless `--no-push`) | Implemented |
 | `atb sync ID [--rebase \| --merge] [--dry-run]` | Bring the target up to date inside the task worktree (default `--rebase`; refuses dirty worktrees, aborts conflicts back to the original state, `--dry-run` predicts them with `git merge-tree`) | Implemented |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | Per-agent throughput, rework rate, cycle median/P90, review-wait median, and last-test failure rate | Implemented |
-| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only observation of local Claude Code / Codex / Gemini CLI / OpenCode sessions, mapped to tasks by cwd or branch (other tools via the `agent_taskboard.adapters` entry point) | Implemented |
+| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only observation of local Antigravity / Claude Code / Codex / Gemini CLI / OpenCode sessions, mapped to tasks by cwd or branch (other tools via the `agent_taskboard.adapters` entry point) | Implemented |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | Local live console and JSON API v1 (stdlib only, no CDN, fully offline; see `docs/api.md`). `--observe` serves local agent sessions only and works in any directory | Implemented |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | Preview or safely clean up leftover worktrees and branches (`git branch -d` only) for `done`/`dropped` tasks | Implemented |
 | `atb doctor [--json]` | One-shot read-only health check: git version, config, task sheets, active worktrees, leftovers, and orphans | Implemented |
@@ -175,7 +175,8 @@ tokens_per_day = 30000000
 ```
 
 Both keys are optional; the agent name is the adapter name shown by
-`atb sessions` (`claude-code`, `codex`, `gemini-cli`, `opencode`). Usage is
+`atb sessions` (`antigravity`, `claude-code`, `codex`, `gemini-cli`,
+`opencode`). Usage is
 attributed to the local day/week (Monday start) of each session's last
 activity. `atb stats` prints a "Token budgets" section (✓ ok / ◔ near limit
 from 80% / ✗ over budget at 100% / ○ no data), the console shows a budget

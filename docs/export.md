@@ -43,8 +43,8 @@ JSON is the only output format, and stdout contains nothing else.
 | `tasks[].merge_commit` | string \| null | That merge commit's full sha. |
 | `tasks[].rework_count` | int | Number of rework notes in the sheet. |
 | `tasks[].sessions` | array | Agent sessions mapped to this task (worktree cwd first, branch second). |
-| `tasks[].sessions[].adapter` | string | `claude-code`, `codex`, `gemini-cli`, `opencode`, or a plugin adapter name. |
-| `tasks[].sessions[].id` | string | The tool's **native** session id (Claude Code `sessionId`, Codex rollout session id, Gemini `sessionId`, OpenCode session id) — use it to join your own data. |
+| `tasks[].sessions[].adapter` | string | `antigravity`, `claude-code`, `codex`, `gemini-cli`, `opencode`, or a plugin adapter name. |
+| `tasks[].sessions[].id` | string | The tool's **native** session id (Antigravity conversation uuid, Claude Code `sessionId`, Codex rollout session id, Gemini `sessionId`, OpenCode session id) — use it to join your own data. |
 | `tasks[].sessions[].started_at` | ISO-8601 string (UTC) \| null | Session start (the whole session). |
 | `tasks[].sessions[].last_active_at` | ISO-8601 string (UTC) \| null | Last activity (the whole session). |
 | `tasks[].sessions[].from` | ISO-8601 string (UTC) \| null | Start of this **segment** of the session. |
@@ -76,6 +76,11 @@ A session whose working directory (or branch) already belongs to one task
 stays a single whole-session segment with `basis: "worktree"`, `from`/`to`
 equal to the session bounds — existing data keeps its meaning.
 
+Antigravity sessions have no working directory (its temporary-project
+conversations only carry `outside-*` ids), so they are attributed only by the
+absolute file paths in their tool calls (decoded from `file://` URLs) and by
+the task time window.
+
 Only tool names, paths, commands, and short text prefixes are read for
 evidence; full message bodies and tool outputs are never stored in the
 export or in the parse cache.
@@ -93,7 +98,7 @@ files are not re-read or re-decompressed on every invocation.
   are silently ignored and re-parsed. Files that no longer exist on disk are
   pruned from the cache after a completed adapter scan.
 - **What is cached**: per-file parsed output for file-based adapters
-  (`claude-code`, `codex`, `gemini-cli`): session metadata (`id`, `cwd`,
+  (`claude-code`, `codex`, `gemini-cli`, `antigravity`): session metadata (`id`, `cwd`,
   `branch`, `started_at`, `last_active_at`, `model`, the 120-character
   `last_message` summary, pending-turn flag, `extra`), session token usage,
   and the `SessionEvent` list (timestamp, evidence string, per-event usage).
@@ -101,6 +106,9 @@ files are not re-read or re-decompressed on every invocation.
   names, command snippets, and short message text prefixes used for task
   attribution (full message bodies and tool outputs are never cached).
   OpenCode reads its SQLite database directly without file caching.
+  Antigravity's cache key also covers the `<uuid>.db-wal` sidecar size and
+  mtime, because the running app may write only to the WAL while the main
+  database file stays unchanged.
 - **File permissions and safety**: each entry is written atomically to a
   temporary file and moved into place via `os.replace`, with permissions set
   to `0600` (owner read/write only).

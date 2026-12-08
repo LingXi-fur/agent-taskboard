@@ -129,7 +129,7 @@ created = 2026-11-14T08:00:00Z
 | `atb done ID [--merge] [--clean] [--force] [--push \| --no-push]` | 校验检查通过后执行 `merge --no-ff`；有 blocker（与 `review --json` 同一套判定）时拒绝合并——`--force` 列出并忽略，`require_ready_for_done = false` 只警告；可选清理 worktree/分支；仅在传 `--push` 或开启 `push_after_done = true`（未传 `--no-push`）时推送 | 已实现 |
 | `atb sync ID [--rebase \| --merge] [--dry-run]` | 在任务 worktree 内把目标分支同步进任务分支（默认 `--rebase`；脏 worktree 拒绝、冲突自动 abort 复原、`--dry-run` 用 `git merge-tree` 预测） | 已实现 |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | 按 agent 汇总产出、返工率、周期中位/P90、等待审查中位与最近测试失败率 | 已实现 |
-| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Claude Code / Codex / Gemini CLI / OpenCode 会话，按工作目录或分支对应到任务（其他工具经 `agent_taskboard.adapters` 入口点注册） | 已实现 |
+| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Antigravity / Claude Code / Codex / Gemini CLI / OpenCode 会话，按工作目录或分支对应到任务（其他工具经 `agent_taskboard.adapters` 入口点注册） | 已实现 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | 启动本地实时控制台与 JSON API v1（只用标准库、无 CDN、完全离线；见 `docs/api.md`）；`--observe` 只显示本机 agent 会话，可在任意目录启动 | 已实现 |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 与分支（只用 `git branch -d`） | 已实现 |
 | `atb doctor [--json]` | 一次性只读环境体检：git 版本、配置、任务单、活跃 worktree、残留与孤儿 worktree | 已实现 |
@@ -167,8 +167,8 @@ tokens_per_week = 200000000
 tokens_per_day = 30000000
 ```
 
-两个键都可选；agent 名用 `atb sessions` 显示的 adapter 名（`claude-code`、
-`codex`、`gemini-cli`、`opencode`）。用量按会话最后活动时间归属到本地自然日/
+两个键都可选；agent 名用 `atb sessions` 显示的 adapter 名（`antigravity`、
+`claude-code`、`codex`、`gemini-cli`、`opencode`）。用量按会话最后活动时间归属到本地自然日/
 自然周（周一为一周开始）。`atb stats` 会多出"预算（token）"一节（✓ 正常 /
 ◔ 接近上限（80% 起）/ ✗ 已超出（100% 起）/ ○ 无数据），控制台在任务表下方
 显示预算面板，`/api/v1/overview` 返回 `budgets` 字段；配置写错时 `atb doctor`

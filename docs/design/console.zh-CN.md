@@ -48,12 +48,12 @@ Status: accepted (2026-11-19). English version: `console.md`.
 - 包 `agent_taskboard.adapters`。每个工具一个模块，实现：
   ```python
   class Adapter(Protocol):
-      name: str                    # "claude-code", "codex", "gemini-cli", "opencode", …
+      name: str                    # "antigravity", "claude-code", "codex", "gemini-cli", "opencode", …
       def available(self) -> bool  # store exists on this machine
       def sessions(self, since: datetime) -> Iterable[Session]
   ```
 - `Session`：`adapter`、`id`、`cwd`、`started_at`、`last_active_at`、`state`（`working` / `waiting` / `idle` / `unknown`）、`model`、`last_message`（摘要、可截断、可脱敏）、`usage`（已知时的 input/output/cache token）。
-- 内置 adapter：Claude Code、Codex、Gemini CLI、OpenCode。第三方通过 `agent_taskboard.adapters` entry-point 组注册。
+- 内置 adapter：Antigravity、Claude Code、Codex、Gemini CLI、OpenCode。第三方通过 `agent_taskboard.adapters` entry-point 组注册。
 - Adapter 只读，绝不写入存储、绝不持有锁（SQLite 以只读方式打开，并在安全的前提下使用 `immutable`），失败即降级：损坏的 adapter 在 `atb doctor` 和页面中显示为 "adapter error"，绝不会弄垮整个页面。
 - 存储格式会变化。每个 adapter 都声明它测试过的版本，并配有取自真实脱敏样本的 fixture 测试。
 
@@ -108,6 +108,6 @@ Status: accepted (2026-11-19). English version: `console.md`.
 ## 阶段
 
 1. `atb serve`，基于已有的任务模型（状态、就绪情况、CI、diffstat、历史）。泳道来自任务历史。JSON API v1。
-2. Adapter 框架，加上四个内置 adapter 和会话→任务对应。纯观察模式。
+2. Adapter 框架，加上五个内置 adapter 和会话→任务对应。纯观察模式。
 3. `atb note`、事件与时间线、按任务计成本。
 4. 预算、派发提示、操作、工作区与多仓库；最后是自行开启的 `command` 派发。

@@ -51,11 +51,13 @@ class ObserveModeTests(unittest.TestCase):
         cls.claude_home = _claude_session_store(cls.base)
         cls._env_guard = {
             key: os.environ.get(key)
-            for key in ("ATB_CLAUDE_HOME", "ATB_CODEX_HOME", "ATB_GEMINI_HOME",
+            for key in ("ATB_ANTIGRAVITY_DIR", "ATB_CLAUDE_HOME",
+                        "ATB_CODEX_HOME", "ATB_GEMINI_HOME",
                         "ATB_OPENCODE_HOME")
         }
         os.environ["ATB_CLAUDE_HOME"] = str(cls.claude_home)
-        for key in ("ATB_CODEX_HOME", "ATB_GEMINI_HOME", "ATB_OPENCODE_HOME"):
+        for key in ("ATB_ANTIGRAVITY_DIR", "ATB_CODEX_HOME",
+                    "ATB_GEMINI_HOME", "ATB_OPENCODE_HOME"):
             os.environ[key] = str(cls.base / f"empty-{key}")
         cls.server = serve.build_server(None, host="127.0.0.1", port=0, poll=0.2,
                                         observe=True)

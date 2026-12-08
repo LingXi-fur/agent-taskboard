@@ -384,7 +384,7 @@ Notes:
 | `atb done ID [--merge] [--clean] [--force] [--push \| --no-push]` | Verify and finish; `--merge` refuses not-ready tasks (same blockers as `review --json`) unless `--force` or `require_ready_for_done = false`; optional cleanup and non-forced push. |
 | `atb sync ID [--rebase \| --merge] [--dry-run]` | Bring the target up to date inside the task worktree (default `--rebase`; refuses dirty worktrees, aborts conflicts back to the original state, predicts them with `--dry-run`). |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | Per-agent throughput, rework rate, cycle times and test health. |
-| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only view of local Claude Code / Codex / Gemini CLI / OpenCode sessions, mapped to tasks. |
+| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only view of local Antigravity / Claude Code / Codex / Gemini CLI / OpenCode sessions, mapped to tasks. |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | Preview or safely clean up leftover worktrees and branches for `done`/`dropped` tasks. |
 | `atb doctor [--json]` | One-shot read-only environment and board health check (one line per session adapter). |
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
@@ -423,12 +423,14 @@ All commands accept `--help`.
   the conflicted files listed, and `--dry-run` to predict the outcome with
   `git merge-tree`. When the branch is on a remote the output reminds the
   agent to `git push --force-with-lease` themselves — atb never pushes it.
-- **`atb sessions`** observes every installed agent read-only (Claude Code,
-  Codex, Gemini CLI, OpenCode; other tools via the
+- **`atb sessions`** observes every installed agent read-only (Antigravity,
+  Claude Code, Codex, Gemini CLI, OpenCode; other tools via the
   `agent_taskboard.adapters` entry point). Sessions map to tasks by working
   directory or branch; the rest are free sessions. Big JSONL stores are read
-  head+tail only; OpenCode's SQLite database is opened `mode=ro` so a running
-  OpenCode is never disturbed. `--redact` hides message summaries entirely.
+  head+tail only; OpenCode's and Antigravity's SQLite databases are opened
+  `mode=ro` so a running app is never disturbed. Antigravity keeps no working
+  directory: its tool-call file paths and the task time window decide which
+  task a segment belongs to. `--redact` hides message summaries entirely.
 - **`atb serve`** serves the local console (<http://127.0.0.1:8766>): summary
   strip, per-agent swimlanes for today, task detail with evidence chips, and
   live updates over SSE — pure standard-library Python with vanilla JS/CSS,

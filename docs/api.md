@@ -117,7 +117,7 @@ history, so prefer `day`/`days` for polling).
 
 Exactly what `atb sessions --json` prints: `{"since", "since_spec",
 "adapters", "sessions", "unmapped"}`. Sessions come from the read-only
-adapters (Claude Code, Codex, Gemini CLI, OpenCode, plus plugins registered
+adapters (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, plus plugins registered
 under the `agent_taskboard.adapters` entry-point group) and map to tasks by
 worktree cwd first, branch second; unmapped sessions are free sessions. See
 `atb sessions --help` for `--since` syntax (`6h`, `3d`, a date, ISO). The UI
