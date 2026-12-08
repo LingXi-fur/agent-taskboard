@@ -21,6 +21,10 @@ All notable changes to `atb` are documented in this file.
 - Design document for the local console: `docs/design/console.md`, with a Chinese translation in `docs/design/console.zh-CN.md`. / 本地控制台设计文档：`docs/design/console.md`，中文版见 `docs/design/console.zh-CN.md`。
 - Contributor files for the open-source release: `CONTRIBUTING.zh-CN.md`, GitHub issue forms (bug report, feature request, adapter request) and a pull request template. / 面向开源发布的贡献者文件：`CONTRIBUTING.zh-CN.md`，GitHub issue 表单（问题报告、功能建议、新增 agent 适配）和 PR 模板。
 
+### Performance / 性能
+
+- `atb export` keeps a per-file parse cache (`$ATB_CACHE_DIR`, else `$XDG_CACHE_HOME/agent-taskboard`, else `~/.cache/agent-taskboard`; files are 0600). A file is re-read only when its size or mtime changes, each `.zst` file is decompressed once per run, and worktree paths are matched without recomputing them. On a real machine with 461 sessions, the output is identical and a warm export takes 0.9 s instead of 16.7 s. `ATB_NO_CACHE=1` or `atb export --no-cache` turns the cache off. (T043) / `atb export` 增加按文件的解析缓存（`$ATB_CACHE_DIR`，否则 `$XDG_CACHE_HOME/agent-taskboard`，再否则 `~/.cache/agent-taskboard`；文件权限 0600）。文件大小或 mtime 变了才重新读，每个 `.zst` 文件每次运行只解压一次，worktree 路径匹配不再重复计算。本机 461 个会话实测：输出完全相同，热缓存导出从 16.7 秒降到 0.9 秒。`ATB_NO_CACHE=1` 或 `atb export --no-cache` 可关闭缓存。（T043）
+
 ### Fixed / 修复
 
 - Codex usage no longer counts cache reads twice. Codex's `input_tokens` already include `cached_input_tokens`, but `total` was the sum of every component; it is now Codex's native `total_tokens` (or `input + output` without it) for session, per-turn and segment usage. On one machine's 248 Codex sessions the total dropped from 8.32B to 4.27B. `input` and `cache_read` keep their values. (T042) / Codex 用量不再重复计缓存读：Codex 的 `input_tokens` 本身已含 `cached_input_tokens`，原来 `total` 却把各分量直接相加；现在会话、逐轮和分段用量的 `total` 都取 Codex 原生的 `total_tokens`（没有时取 `input + output`）。本机 248 个 Codex 会话的 total 从 83.2 亿降到 42.7 亿。`input` 和 `cache_read` 的取值不变。（T042）
