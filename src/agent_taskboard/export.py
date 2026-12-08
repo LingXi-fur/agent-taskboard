@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import cache as cache_mod
 from . import config, gitops, history, sessions
 from .adapters.base import USAGE_KEYS
 from .sheet import Sheet
@@ -182,8 +183,9 @@ def build_export(
     *,
     since_ts: float | None = None,
     max_days: int | None = None,
+    use_cache: bool = True,
 ) -> dict:
-    """Build the schema-1 export payload (read-only)."""
+    """Build the schema-1 export payload (read-only over repo and stores)."""
     repo_root = Path(repo_root)
     transitions, _committed = _transitions(repo_root)
     merges = _merge_map(repo_root, cfg)
@@ -193,13 +195,20 @@ def build_export(
         from datetime import timedelta
 
         scan_since = datetime.now(timezone.utc) - timedelta(days=max_days)
-    collected, _entries = sessions.collect_sessions(scan_since, None)
-    worktrees, branches = sessions.session_task_maps(cfg, sheets)
-    windows = _windows(transitions, sheets)
-    known_ids = {sheet.id for sheet in sheets}
-    by_task = sessions.task_segments(
-        collected, worktrees, branches, windows, known_ids
-    )
+    parse_cache = cache_mod.open_cache(enabled=use_cache)
+    try:
+        collected, _entries = sessions.collect_sessions(
+            scan_since, None, cache=parse_cache
+        )
+        worktrees, branches = sessions.session_task_maps(cfg, sheets)
+        windows = _windows(transitions, sheets)
+        known_ids = {sheet.id for sheet in sheets}
+        by_task = sessions.task_segments(
+            collected, worktrees, branches, windows, known_ids
+        )
+    finally:
+        if parse_cache is not None:
+            parse_cache.finish()
 
     tasks: list[dict] = []
     for sheet in sorted(sheets, key=lambda item: item.id):

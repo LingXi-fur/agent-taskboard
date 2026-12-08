@@ -2249,7 +2249,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     if not args.json:
         raise AtbError(
             "usage: atb export --json [--since YYYY-MM-DD] [--max-days N] "
-            "(the export only prints JSON)"
+            "[--no-cache] (the export only prints JSON)"
         )
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
@@ -2259,6 +2259,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     payload = export.build_export(
         repo_root, cfg, sheets,
         since_ts=since_ts, max_days=args.max_days,
+        use_cache=not args.no_cache,
     )
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
@@ -2765,6 +2766,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-days", type=int, default=None, metavar="N",
         help="only scan sessions active in the last N days "
              "(default: all history)",
+    )
+    p_export.add_argument(
+        "--no-cache", action="store_true",
+        help="bypass the per-file parse cache (read nothing, write nothing)",
     )
     p_export.set_defaults(func=cmd_export)
 

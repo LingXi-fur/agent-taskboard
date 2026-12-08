@@ -168,6 +168,7 @@ class ExportTests(unittest.TestCase):
             "ATB_CODEX_HOME": str(base / "codex-copy"),
             "ATB_GEMINI_HOME": str(base / "gemini_cli-copy"),
             "ATB_OPENCODE_HOME": str(base / "oc-home"),
+            "ATB_CACHE_DIR": str(base / "atb-cache"),
         }
 
     # ------------------------------------------------------------------ #

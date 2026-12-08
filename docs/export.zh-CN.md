@@ -7,6 +7,7 @@
 atb export --json > export.json
 atb export --json --since 2026-11-01          # 只看该日期之后仍有活动的任务
 atb export --json --max-days 30               # 限制会话扫描范围
+atb export --json --no-cache                  # 跳过按文件的解析缓存
 ```
 
 不带 `--json` 时只打印一行用法说明、退出码 2——JSON 是唯一输出格式，stdout
@@ -68,13 +69,24 @@ atb export --json --max-days 30               # 限制会话扫描范围
 如果会话的工作目录（或分支）本来就属于某个任务，则保持为整段会话，`basis`
 为 `worktree`、`from`/`to` 等于会话起止——已有数据的含义不变。
 
-识别证据只读取工具名、路径和命令；消息正文不会出现在导出里，也不会被缓存。
+识别证据只读取工具名、路径、命令和短文本前缀；完整消息正文和工具输出不会出现在导出里，也不会写入解析缓存。
+
+## 解析缓存
+
+`atb export` 会维护按会话文件粒度的解析缓存，避免每次导出都重新解析、解压未变化的会话文件。
+
+- **缓存位置**：优先 `$ATB_CACHE_DIR`；未设置时使用 `$XDG_CACHE_HOME/agent-taskboard/`；再没有则使用 `~/.cache/agent-taskboard/`。
+- **缓存键**：文件真实路径（`os.path.realpath`）+ 文件大小 + `st_mtime_ns` + adapter 名称 + 内部常量 `CACHE_VERSION`。文件发生改动或解析逻辑升级（`CACHE_VERSION` 加一）时缓存自动失效；缓存文件读不了、损坏或版本不匹配时静默忽略并重新解析，不报错。某 adapter 完整扫描结束后，磁盘上已不再见到的文件会从缓存里删除。
+- **缓存内容**：各基于文件的 adapter（`claude-code`、`codex`、`gemini-cli`）从单个会话文件解析出的结果，包括会话元数据（`id`、`cwd`、`branch`、`started_at`、`last_active_at`、`model`、最长 120 字的 `last_message` 摘要、待回复标记、`extra`）、会话 token 用量，以及 `SessionEvent` 列表（时间戳、evidence 摘要、逐事件用量）。**注意**：evidence 摘要里可能包含文件路径、工具名、命令片段以及用于任务归属的短文本前缀（完整消息正文和工具返回内容不会被缓存）。OpenCode 直接只读查询 SQLite 数据库，不走文件缓存。
+- **写入与权限**：写入时先写同目录临时文件、再通过 `os.replace` 原子替换，文件权限为 `0600`（仅当前用户可读写）。
+- **如何关闭**：命令行加 `--no-cache`（`atb export --json --no-cache`），或设置环境变量 `ATB_NO_CACHE=1`。关闭后完全不读也不写缓存目录，行为与无缓存一致。
 
 ## Windows 与性能
 
 - 与所有 atb 命令一样，`export` 支持 Windows、macOS、Linux；载荷里的路径
   是生成导出那台机器上的绝对路径。
-- 默认扫描全部历史会话。在 Claude Code 存储很大的机器上，这是最慢的部分
-  （数秒）；`--max-days N` 可以把扫描限制为最近 N 天有活动的会话。
+- 默认扫描全部历史会话。冷缓存下会解析所有会话文件（Codex 的 `.zst` 压缩文件
+  每个只解压一次）；热缓存下未变化的文件直接命中缓存。`--max-days N` 可把扫描
+  限制为最近 N 天有活动的会话。
 - 会话元数据走 adapter 现有的头尾有界读取；usage 只对映射到任务的会话
   按需解析。
