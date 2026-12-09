@@ -163,6 +163,10 @@ def _evidence_paths(text: str):
             continue
         if os.sep == "/":
             raw = re.sub(r"^/+", "/", raw)
+        else:
+            # ``file:///C:/x`` leaves ``/C:/x`` after the scheme; on Windows
+            # the drive letter must lead for the path to resolve.
+            raw = re.sub(r"^/+(?=[A-Za-z]:[\\/])", "", raw)
         yield raw
 
 

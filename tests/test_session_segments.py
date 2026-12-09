@@ -193,7 +193,7 @@ class OffRepoEvidenceTests(unittest.TestCase):
             outside = Path(tmp, "other", "app.py")
             outside.parent.mkdir()
             outside.write_text("x\n", encoding="utf-8")
-            session = self._session(f"read_file file://{outside}")
+            session = self._session(f"read_file {outside.as_uri()}")
             self.assertEqual(
                 self._segments(session, sessions.evidence_roots([repo])), [])
 
