@@ -73,8 +73,9 @@ highest priority first:
    window matches. Overlapping windows with no other evidence stay
    unattributed — atb never guesses.
 
-Time windows only apply to sessions without a working directory (Antigravity
-and similar stores). If such a session's evidence mentions any existing
+The off-repo guard below only applies to sessions without a working directory
+(Antigravity and similar stores); sessions with one still use time windows as
+before. If a session without a working directory has evidence that mentions any existing
 absolute path outside this repository root and every task worktree, atb
 assumes it was working on another project and does not use the time window
 for that session at all; `excluded.off_repo_time_window` counts what was
