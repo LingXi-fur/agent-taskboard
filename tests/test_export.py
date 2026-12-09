@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from agent_taskboard import sheet as sheet_mod
+from tests.fixtures import antigravity as antigravity_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -238,6 +239,44 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(t2["sessions"], [])
             self.assertFalse(t2["merged"])
             self.assertIsNone(t2["merge_commit"])
+
+    def test_antigravity_session_is_exported_with_tool_path_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            worktree, _sha = self._start_and_done(base, repo)
+            env = self._fixture_env(base, worktree)
+            session_id = "a1b2c3d4-0000-4000-8000-000000000050"
+            antigravity_fixture.conversation(
+                base / "antigravity-home" / f"{session_id}.db",
+                timestamp=int(
+                    datetime(2026, 11, 20, 10, tzinfo=timezone.utc).timestamp()
+                ),
+                paths=[str(worktree.resolve() / "src" / "app.py")],
+                calls=[{
+                    "input": 900, "output": 40, "cache_read": 60,
+                    "model": "gemini-4-hydrogen", "step_index": 1,
+                    "request_id": "req-antigravity-export",
+                }],
+            )
+            env["ATB_ANTIGRAVITY_DIR"] = str(base / "antigravity-home")
+
+            result = self._atb(repo, "export", "--json", env_extra=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            task = next(item for item in payload["tasks"] if item["id"] == "T001")
+            sessions = {
+                (item["adapter"], item["id"]): item
+                for item in task["sessions"]
+            }
+            self.assertIn(("antigravity", session_id), sessions)
+            session = sessions[("antigravity", session_id)]
+            self.assertEqual(session["basis"], "worktree")
+            self.assertEqual(
+                session["usage"],
+                {"input": 900, "output": 40, "cache_read": 60, "total": 1000},
+            )
+            self.assertGreaterEqual(task["usage"]["total"], 1000)
 
     def test_since_filters_by_last_activity(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -29,9 +29,25 @@ def _free_port() -> int:
 
 
 class ServeTests(unittest.TestCase):
+    #: Keep the in-process server off this machine's real agent stores; the
+    #: sessions test points the adapters at fixtures for its own duration.
+    EMPTY_HOMES = (
+        "ATB_ANTIGRAVITY_DIR",
+        "ATB_CLAUDE_HOME",
+        "ATB_CODEX_HOME",
+        "ATB_GEMINI_HOME",
+        "ATB_OPENCODE_HOME",
+    )
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.base = Path(tempfile.mkdtemp(prefix="atb-serve-"))
+        empty = cls.base / "empty-home"
+        empty.mkdir()
+        cls._saved_homes = {}
+        for var in cls.EMPTY_HOMES:
+            cls._saved_homes[var] = os.environ.get(var)
+            os.environ[var] = str(empty)
         cls.repo = cls._setup(cls.base)
         cls.server = serve.build_server(cls.repo, host="127.0.0.1", port=0, poll=0.2)
         cls.port = cls.server.server_address[1]
@@ -42,6 +58,11 @@ class ServeTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
         cls.server.server_close()
+        for var, saved in cls._saved_homes.items():
+            if saved is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = saved
 
     # ------------------------------------------------------------------ #
     # helpers
@@ -305,8 +326,9 @@ class ServeTests(unittest.TestCase):
             ]
             self.assertGreater(len(mapped), 0)
         finally:
-            for var in list(homes) + ["ATB_OPENCODE_HOME"]:
-                os.environ.pop(var, None)
+            empty = str(self.base / "empty-home")
+            for var in list(homes) + ["ATB_OPENCODE_HOME", "ATB_ANTIGRAVITY_DIR"]:
+                os.environ[var] = empty
 
     # ------------------------------------------------------------------ #
     # live updates and host safety

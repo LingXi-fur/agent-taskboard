@@ -48,12 +48,12 @@ Most orchestrators (Vibe Kanban, Conductor, Claude Squad, Agent Deck, AgentGrid,
 - Package `agent_taskboard.adapters`. One module per tool, each implementing:
   ```python
   class Adapter(Protocol):
-      name: str                    # "claude-code", "codex", "gemini-cli", "opencode", …
+      name: str                    # "antigravity", "claude-code", "codex", "gemini-cli", "opencode", …
       def available(self) -> bool  # store exists on this machine
       def sessions(self, since: datetime) -> Iterable[Session]
   ```
 - `Session`: `adapter`, `id`, `cwd`, `started_at`, `last_active_at`, `state` (`working` / `waiting` / `idle` / `unknown`), `model`, `last_message` (summary, truncated, redactable), `usage` (input/output/cache tokens when known).
-- Built-ins: Claude Code, Codex, Gemini CLI, OpenCode. Third parties register via the `agent_taskboard.adapters` entry-point group.
+- Built-ins: Antigravity, Claude Code, Codex, Gemini CLI, OpenCode. Third parties register via the `agent_taskboard.adapters` entry-point group.
 - Adapters are read-only, never write to a store, never hold locks (SQLite opened read-only and `immutable` where safe), and fail soft: a broken adapter shows up in `atb doctor` and in the UI as "adapter error". It never breaks the page.
 - Store formats change. Each adapter declares the versions it has been tested against and has fixture tests built from real, anonymized samples.
 

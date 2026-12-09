@@ -8,15 +8,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_taskboard import sheet as sheet_mod
+from tests.fixtures import antigravity as antigravity_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 FIXTURES = ROOT / "tests" / "fixtures" / "adapters"
 
 PLACEHOLDER = "REPO_WT_PLACEHOLDER"
+ANTIGRAVITY_ID = "a1b2c3d4-0000-4000-8000-000000000044"
 
 
 def _copy_fixture(source: Path, target: Path, worktree: str) -> None:
@@ -85,6 +88,7 @@ class SessionsTests(unittest.TestCase):
         env["ATB_CODEX_HOME"] = str(base / "codex-home")
         env["ATB_GEMINI_HOME"] = str(base / "gemini-home")
         env["ATB_OPENCODE_HOME"] = str(base / "oc-home")
+        env["ATB_ANTIGRAVITY_DIR"] = str(base / "antigravity-home")
         return env
 
     def _git(self, cwd: Path, *args: str) -> None:
@@ -152,6 +156,16 @@ class SessionsTests(unittest.TestCase):
                 str(worktree),
             )
         _build_db(base / "oc-home" / "opencode.db", str(worktree).replace(os.sep, "/"))
+        antigravity_fixture.conversation(
+            base / "antigravity-home" / f"{ANTIGRAVITY_ID}.db",
+            timestamp=int(datetime(2026, 11, 19, 9, tzinfo=timezone.utc).timestamp()),
+            paths=[str(worktree / "src" / "app.py")],
+            calls=[{
+                "input": 1234, "output": 56, "cache_read": 78,
+                "model": "gemini-4-hydrogen", "step_index": 1,
+                "request_id": "req-antigravity-1",
+            }],
+        )
         return repo
 
     # ------------------------------------------------------------------ #
@@ -172,12 +186,13 @@ class SessionsTests(unittest.TestCase):
             self.assertEqual(by_adapter["codex"]["count"], 1)
             self.assertEqual(by_adapter["gemini-cli"]["count"], 1)
             self.assertEqual(by_adapter["opencode"]["count"], 1)
+            self.assertEqual(by_adapter["antigravity"]["count"], 1)
             for name, entry in by_adapter.items():
                 self.assertTrue(entry["available"], name)
                 self.assertIsNone(entry["error"], entry)
 
             rows = payload["sessions"]
-            self.assertEqual(len(rows), 5)
+            self.assertEqual(len(rows), 6)
             by_id = {row["id"]: row for row in rows}
             # cwd mapping: claude 0001, codex and opencode run in T001's worktree
             self.assertEqual(by_id["claude-demo-0001"]["task"], "T001")
@@ -187,7 +202,11 @@ class SessionsTests(unittest.TestCase):
             self.assertEqual(by_id["claude-demo-0002"]["task"], "T002")
             # gemini's cwd is nowhere near a worktree: a free session
             self.assertIsNone(by_id["gemini-demo-0001"]["task"])
-            self.assertEqual(payload["unmapped"], 1)
+            # Antigravity has no cwd; its tool paths only matter for export
+            # segmentation, so the sessions list reports it as a free session.
+            self.assertEqual(by_id[ANTIGRAVITY_ID]["adapter"], "antigravity")
+            self.assertIsNone(by_id[ANTIGRAVITY_ID]["task"])
+            self.assertEqual(payload["unmapped"], 2)
 
             mapped = by_id["claude-demo-0001"]
             self.assertEqual(mapped["state"], "working")
@@ -241,7 +260,7 @@ class SessionsTests(unittest.TestCase):
             self.assertIn("Agent sessions", en.stdout)
             self.assertIn("free session", en.stdout)
             self.assertIn("working", en.stdout)
-            self.assertIn("unmapped: 1", en.stdout)
+            self.assertIn("unmapped: 2", en.stdout)
 
     def test_sessions_adapter_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -288,7 +307,7 @@ class SessionsTests(unittest.TestCase):
             self.assertEqual(by_adapter["claude-code"]["count"], 2)
             self.assertEqual(by_adapter["codex"]["count"], 1)
             self.assertEqual(by_adapter["opencode"]["count"], 1)
-            self.assertEqual(len(payload["sessions"]), 4)
+            self.assertEqual(len(payload["sessions"]), 5)
 
             text = self._atb(repo, "sessions", "--since", "2026-01-01")
             self.assertEqual(text.returncode, 0, text.stderr)
@@ -310,7 +329,7 @@ class SessionsTests(unittest.TestCase):
             }
             self.assertFalse(by_adapter["claude-code"]["available"])
             self.assertFalse(by_adapter["gemini-cli"]["available"])
-            self.assertEqual(len(payload["sessions"]), 2)
+            self.assertEqual(len(payload["sessions"]), 3)
 
             text = self._atb(repo, "sessions", "--since", "2026-01-01")
             self.assertIn("未检测到存储", text.stdout)
@@ -333,8 +352,9 @@ class SessionsTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = json.loads(result.stdout)
             by_name = {item["name"]: item for item in payload["checks"]}
-            for name in ("adapter:claude-code", "adapter:codex",
-                         "adapter:gemini-cli", "adapter:opencode"):
+            for name in ("adapter:antigravity", "adapter:claude-code",
+                         "adapter:codex", "adapter:gemini-cli",
+                         "adapter:opencode"):
                 self.assertIn(name, by_name)
                 self.assertEqual(by_name[name]["status"], "OK", by_name[name])
             self.assertEqual(payload["status"], "OK")
