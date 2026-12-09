@@ -290,6 +290,21 @@ removed 1, skipped 0, failed 0
 - **默认只预览**：不加 `--apply` 绝不删文件或分支，每个候选都会给出 `remove`、`skip: dirty`、`skip: unmerged` 或 `skip: missing`。
 - **永不强删分支**：`atb gc --apply` 只用 `git worktree remove`（有未提交改动就拒绝）和 `git branch -d`（绝不用 `-D`）。`dropped` 任务若有未合并提交，即使加 `--include-unmerged` 也只删除干净的 worktree，分支继续保留由人工确认。
 
+#### 非 atb 创建的 worktree（`atb gc --foreign`）
+
+agent 和子代理也会自己建 worktree，这些 worktree 没有任务单管理。`--foreign` 检查仓库里的所有 worktree，也支持没有 `.taskboard/` 的仓库：
+
+```bash
+atb gc --foreign --repo /path/to/repo --target main
+atb gc --foreign --repo /path/to/repo --ignore-untracked 'ui/world/node_modules' --apply
+```
+
+- `--repo` 默认为当前仓库；`--target` 默认为仓库的默认分支（先看远端 HEAD，再看 `main`/`master`，最后看主 worktree 的分支）。
+- 每个 worktree 给出固定分类：`merged`、`unmerged`、`tracked_dirty`、`untracked`、`locked`、`detached`、`prunable`、`main` 或 `current`。
+- 只有同时满足以下条件才可删除：分支已合并进目标、没有已跟踪改动、所有未跟踪路径都命中 `--ignore-untracked`（可重复的 glob 或目录前缀）、没有锁。主 worktree 和当前所在 worktree 永远不动。
+- 默认只预览；`--apply` 只用 `git worktree remove`（绝不加 `--force`）和 `git branch -d`（绝不用 `-D`）。未合并分支一律不删。由于 `git worktree remove` 会拒绝任何未跟踪文件，apply 会先删除命中忽略模式的未跟踪路径；已跟踪文件绝不触碰。
+- `--json` 输出 `mode`、`repo`、`target`、`ignore_untracked`、`worktrees`（分类、动作、理由、已跟踪/未跟踪计数、锁/detached/prunable 标记）和 `summary`（总数、可删数、各分类计数）。该模式不接受任务 ID，也不接受 `--include-unmerged`。
+
 ### 9. 一次性只读环境体检（`atb doctor`）
 
 ```bash

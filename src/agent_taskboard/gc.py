@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from fnmatch import fnmatch
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -260,4 +263,341 @@ def render_gc(result: dict[str, Any]) -> str:
         )
     else:
         lines.append("dry-run only; re-run with --apply to remove eligible items")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# foreign worktrees (not managed by an atb task)
+# --------------------------------------------------------------------------- #
+
+FOREIGN_CLASSES = (
+    "main", "current", "merged", "unmerged", "tracked_dirty", "untracked",
+    "locked", "detached", "prunable",
+)
+
+
+def _git_text(args: list[str], cwd: str | Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        env=gitops.git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+def detect_default_branch(repo_root: str | Path) -> str | None:
+    """Return the repository's default branch, without assuming ``main``.
+
+    Tries the remote HEAD first, then local ``main`` / ``master``, then the
+    first branch checked out by ``git worktree list``. Returns ``None`` when
+    the repository has no commits or no branch at all.
+    """
+    proc = _git_text(
+        ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+        repo_root,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        remote = proc.stdout.strip()
+        local = remote.split("/", 1)[1] if "/" in remote else remote
+        if gitops.branch_exists(local, cwd=repo_root):
+            return local
+        return remote
+    for name in ("main", "master"):
+        if gitops.branch_exists(name, cwd=repo_root):
+            return name
+    for entry in gitops.worktree_list(cwd=repo_root):
+        if entry.get("branch"):
+            return entry["branch"]
+    return None
+
+
+def _ignored_untracked(path: str, patterns: list[str]) -> bool:
+    for pattern in patterns:
+        directory = pattern.rstrip("/")
+        if fnmatch(path, pattern) or path == directory or path.startswith(
+                directory + "/"):
+            return True
+    return False
+
+
+def _foreign_entry(
+    entry: dict[str, str],
+    *,
+    repo_root: Path,
+    target: str,
+    main_path: Path,
+    current_path: Path,
+    ignore_untracked: list[str],
+) -> dict[str, Any]:
+    path = Path(entry["path"])
+    branch = entry.get("branch")
+    detached = entry.get("detached") == "true"
+    locked = entry.get("locked") == "true"
+    prunable = entry.get("prunable") == "true" or not path.exists()
+
+    tracked_dirty = 0
+    untracked: list[str] = []
+    ignored: list[str] = []
+    if not prunable:
+        try:
+            entries = gitops.uncommitted_entries(path)
+        except gitops.GitError as exc:
+            prunable = True
+            entries = []
+            status_error = str(exc)
+        else:
+            status_error = None
+        for status, paths in entries:
+            if status.startswith("??"):
+                untracked.extend(paths)
+            else:
+                tracked_dirty += len(paths)
+    else:
+        status_error = None
+
+    unignored = [item for item in untracked
+                 if not _ignored_untracked(item, ignore_untracked)]
+    ignored = [item for item in untracked
+               if _ignored_untracked(item, ignore_untracked)]
+
+    merged = bool(branch and is_branch_merged(branch, target, repo_root))
+
+    if path == main_path:
+        classification = "main"
+        action = "skip: main"
+        reason = "main worktree is never removed"
+    elif path == current_path or path in current_path.parents:
+        classification = "current"
+        action = "skip: current"
+        reason = "current worktree is never removed"
+    elif prunable:
+        classification = "prunable"
+        action = "skip: prunable"
+        reason = "worktree directory is missing (prunable)"
+    elif locked:
+        classification = "locked"
+        action = "skip: locked"
+        reason = "worktree is locked"
+    elif detached:
+        classification = "detached"
+        action = "skip: detached"
+        reason = "detached HEAD has no branch to verify"
+    elif tracked_dirty:
+        classification = "tracked_dirty"
+        action = "skip: dirty"
+        reason = f"{tracked_dirty} tracked change(s) are uncommitted"
+    elif unignored:
+        classification = "untracked"
+        action = "skip: untracked"
+        sample = ", ".join(unignored[:3])
+        more = "" if len(unignored) <= 3 else " …"
+        reason = (
+            f"{len(unignored)} untracked file(s) are not ignored "
+            f"(e.g. {sample}{more})"
+        )
+    elif not merged:
+        classification = "unmerged"
+        action = "skip: unmerged"
+        reason = f"branch {branch!r} is not merged into {target!r}"
+    else:
+        classification = "merged"
+        action = "remove"
+        reason = "branch is merged, clean, and only ignored untracked files remain"
+
+    item: dict[str, Any] = {
+        "path": str(path),
+        "branch": branch,
+        "head": entry.get("head"),
+        "classification": classification,
+        "action": action,
+        "reason": reason,
+        "locked": locked,
+        "detached": detached,
+        "prunable": prunable,
+        "tracked_dirty": tracked_dirty,
+        "untracked_count": len(untracked),
+        "untracked": untracked[:5],
+        "ignored_untracked_count": len(ignored),
+        "merged": merged,
+    }
+    if status_error:
+        item["status_error"] = status_error
+    return item
+
+
+def collect_foreign_worktrees(
+    repo_root: str | Path,
+    target: str,
+    *,
+    ignore_untracked: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect every worktree, including ones no task sheet manages."""
+    repo_root = Path(repo_root).resolve()
+    entries = gitops.worktree_list(cwd=repo_root)
+    if not entries:
+        return []
+    main_path = Path(entries[0]["path"]).resolve()
+    current_path = Path(os.getcwd()).resolve()
+    patterns = list(ignore_untracked or [])
+    return [
+        _foreign_entry(
+            entry,
+            repo_root=repo_root,
+            target=target,
+            main_path=main_path,
+            current_path=current_path,
+            ignore_untracked=patterns,
+        )
+        for entry in entries
+    ]
+
+
+def _discard_ignored_untracked(
+    path: str | Path, ignore_untracked: list[str]
+) -> str | None:
+    """Delete only the untracked paths the caller explicitly allowed.
+
+    ``git worktree remove`` (without ``--force``) refuses any untracked file,
+    so these paths must go first. Tracked files are never touched here.
+    """
+    if not ignore_untracked:
+        return None
+    root = Path(path)
+    try:
+        entries = gitops.uncommitted_entries(root)
+    except gitops.GitError:
+        return None
+    for status, paths in entries:
+        if not status.startswith("??"):
+            continue
+        for relative in paths:
+            if not _ignored_untracked(relative, ignore_untracked):
+                continue
+            target = root / relative
+            try:
+                if target.is_symlink() or not target.is_dir():
+                    target.unlink()
+                else:
+                    shutil.rmtree(target)
+            except OSError as exc:
+                return f"cannot delete ignored untracked {relative!r}: {exc}"
+    return None
+
+
+def apply_foreign_worktree(
+    item: dict[str, Any],
+    repo_root: str | Path,
+    *,
+    ignore_untracked: list[str] | None = None,
+) -> str | None:
+    """Remove one eligible foreign worktree and its merged branch."""
+    if item["action"] != "remove":
+        return None
+    path = item["path"]
+    patterns = list(ignore_untracked or [])
+    err = _discard_ignored_untracked(path, patterns)
+    if err is not None:
+        return err
+    try:
+        gitops.worktree_remove(path, cwd=repo_root)
+    except gitops.GitError as exc:
+        return f"worktree_remove failed: {exc}"
+    branch = item.get("branch")
+    if branch:
+        try:
+            gitops.branch_delete(branch, cwd=repo_root)
+        except gitops.GitError as exc:
+            return f"branch_delete failed: {exc}"
+    return None
+
+
+def run_foreign_gc(
+    repo_root: str | Path,
+    target: str,
+    *,
+    ignore_untracked: list[str] | None = None,
+    apply: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Evaluate (and optionally apply) foreign-worktree cleanup."""
+    items = collect_foreign_worktrees(
+        repo_root, target, ignore_untracked=ignore_untracked)
+    errors: list[dict[str, str]] = []
+    if apply:
+        for item in items:
+            if item["action"] != "remove":
+                item["result"] = "skipped"
+                continue
+            err = apply_foreign_worktree(
+                item, repo_root, ignore_untracked=ignore_untracked)
+            if err is not None:
+                errors.append({"path": item["path"], "error": err})
+                item["error"] = err
+                item["result"] = "failed"
+            else:
+                item["result"] = "removed"
+
+    by_classification = {name: 0 for name in FOREIGN_CLASSES}
+    for item in items:
+        by_classification[item["classification"]] += 1
+    summary: dict[str, Any] = {
+        "total": len(items),
+        "removable": sum(1 for item in items if item["action"] == "remove"),
+        "by_classification": by_classification,
+    }
+    if apply:
+        summary["removed"] = sum(
+            1 for item in items if item.get("result") == "removed")
+        summary["failed"] = sum(
+            1 for item in items if item.get("result") == "failed")
+    return {
+        "mode": "foreign",
+        "repo": str(repo_root),
+        "target": target,
+        "ignore_untracked": list(ignore_untracked or []),
+        "apply": apply,
+        "worktrees": items,
+        "errors": errors,
+        "summary": summary,
+    }, (1 if errors else 0)
+
+
+def render_foreign_gc(result: dict[str, Any]) -> str:
+    """Render a human-readable foreign-worktree table and summary."""
+    items = result["worktrees"]
+    lines = [
+        f"foreign worktrees (repo={result['repo']}, target={result['target']})",
+        "path\tbranch\tclass\taction",
+    ]
+    for item in items:
+        outcome = item.get("result")
+        action = item["action"]
+        if outcome == "removed":
+            action = "removed"
+        elif outcome == "failed":
+            action = "FAILED"
+        lines.append(
+            f"{item['path']}\t{item['branch'] or '-'}\t"
+            f"{item['classification']}\t{action}"
+        )
+        if action.startswith("skip") or action == "FAILED":
+            lines.append(f"  reason: {item['reason']}")
+        if item.get("error"):
+            lines.append(f"  error: {item['error']}")
+    summary = result["summary"]
+    counts = ", ".join(
+        f"{name}={count}"
+        for name, count in summary["by_classification"].items()
+    )
+    lines.append(
+        f"total {summary['total']}; removable {summary['removable']}; {counts}"
+    )
+    if result["apply"]:
+        lines.append(
+            f"removed {summary.get('removed', 0)}, failed {summary.get('failed', 0)}"
+        )
     return "\n".join(lines)

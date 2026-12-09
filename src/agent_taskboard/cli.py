@@ -1837,6 +1837,54 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_gc(args: argparse.Namespace) -> int:
+    if args.foreign:
+        if args.ids:
+            print("error: gc --foreign does not accept task ids", file=sys.stderr)
+            return 2
+        if args.include_unmerged:
+            print(
+                "error: --include-unmerged is for task gc; foreign gc never "
+                "deletes unmerged branches",
+                file=sys.stderr,
+            )
+            return 2
+        repo_root = (
+            Path(args.repo).expanduser().resolve()
+            if args.repo
+            else config.find_repo_root()
+        )
+        try:
+            entries = gitops.worktree_list(cwd=repo_root)
+        except (gitops.GitError, OSError) as exc:
+            print(f"error: not a git repository: {exc}", file=sys.stderr)
+            return 2
+        if not entries:
+            print("error: repository has no worktrees", file=sys.stderr)
+            return 2
+        target = args.target or gc.detect_default_branch(repo_root)
+        if not target:
+            print(
+                "error: cannot determine the default branch; pass --target",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            gitops.rev_parse(target, cwd=repo_root)
+        except gitops.GitError as exc:
+            print(f"error: unknown target branch {target!r}: {exc}", file=sys.stderr)
+            return 2
+        result, exit_code = gc.run_foreign_gc(
+            repo_root,
+            target,
+            ignore_untracked=args.ignore_untracked,
+            apply=args.apply,
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(gc.render_foreign_gc(result))
+        return exit_code
+
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
@@ -2705,6 +2753,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("ids", nargs="*", help="optional task ids to inspect/clean (e.g. T001 T003)")
     p_gc.add_argument("--apply", action="store_true", help="actually remove eligible worktrees/branches")
     p_gc.add_argument("--include-unmerged", action="store_true", help="remove clean worktrees for unmerged branches (branches are still kept)")
+    p_gc.add_argument("--foreign", action="store_true", help="inspect worktrees atb did not create (task ids are not accepted)")
+    p_gc.add_argument("--repo", help="repository path for --foreign (default: current repository)")
+    p_gc.add_argument("--target", help="target branch for merge checks (default: repository default branch)")
+    p_gc.add_argument("--ignore-untracked", action="append", default=[], metavar="PATTERN", help="glob/prefix of untracked paths allowed in a clean foreign worktree (repeatable)")
     p_gc.add_argument("--json", action="store_true")
     p_gc.set_defaults(func=cmd_gc)
 
