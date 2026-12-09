@@ -49,10 +49,10 @@ checklists.
 
 CI runs Python 3.11–3.13 on Ubuntu plus Python 3.13 on `macos-15` and
 `windows-latest` (`timeout-minutes: 30`, with `concurrency` cancelling older
-runs on the same branch/PR). When a run turns red, inspect its jobs before
+runs of the same pull request; pushes to `main` are never cancelled). When a run turns red, inspect its jobs before
 rerunning:
 CI 在 Ubuntu 上跑 Python 3.11–3.13，并在 `macos-15` 和 `windows-latest` 上各跑一个
-Python 3.13 job（单 job 超时 30 分钟；同一分支/PR 有新提交时自动取消旧运行）。CI 变红时，先检查各 job 状态再决定是否重跑：
+Python 3.13 job（单 job 超时 30 分钟；同一个 PR 有新提交时自动取消旧运行，推送到 `main` 的运行从不取消）。CI 变红时，先检查各 job 状态再决定是否重跑：
 
 ```bash
 gh run view <run-id> --json jobs
