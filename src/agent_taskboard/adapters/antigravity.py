@@ -34,6 +34,7 @@ import os
 import sqlite3
 from collections import Counter
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -132,16 +133,6 @@ def _decode(raw: bytes) -> str | None:
     return text or None
 
 
-def _step_timestamp(metadata: bytes) -> int | None:
-    """Step time from ``metadata.1.1`` (Unix seconds)."""
-    for field, wire, value in _iter_fields(metadata):
-        if field == 1 and wire == _WIRE_BYTES:
-            for inner, inner_wire, inner_value in _iter_fields(value):
-                if inner == 1 and inner_wire == _WIRE_VARINT and inner_value > 0:
-                    return inner_value
-    return None
-
-
 def _clean_text(value: str) -> str:
     """URL-decode one path/command and remove documentation placeholders.
 
@@ -154,35 +145,51 @@ def _clean_text(value: str) -> str:
     return text.strip()
 
 
-def _tool_evidence(metadata: bytes) -> str:
-    """Body-free evidence: tool names plus their path/command arguments."""
+def _tool_parts(value: bytes) -> list[str]:
+    """Tool name plus its path/command arguments from one field-4 message."""
+    tool = ""
+    args = None
+    for inner, inner_wire, inner_value in _iter_fields(value):
+        if inner == 2 and inner_wire == _WIRE_BYTES:
+            tool = _decode(inner_value) or ""
+        elif inner == 3 and inner_wire == _WIRE_BYTES:
+            try:
+                parsed = json.loads(inner_value.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                args = parsed
+    parts: list[str] = []
+    if tool:
+        parts.append(tool[:80])
+    if args is not None:
+        for key in _EVIDENCE_KEYS:
+            value = args.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            cleaned = _clean_text(value)
+            if cleaned:
+                parts.append(cleaned[:300])
+    return parts
+
+
+def _step_info(metadata: bytes) -> tuple[int | None, str]:
+    """Read a step once: time from ``metadata.1.1`` and tool evidence.
+
+    Parsing both fields in one pass matters on a large conversation store:
+    the blobs add up to tens of megabytes.
+    """
+    seconds = None
     parts: list[str] = []
     for field, wire, value in _iter_fields(metadata):
-        if field != 4 or wire != _WIRE_BYTES:
-            continue
-        tool = ""
-        args = None
-        for inner, inner_wire, inner_value in _iter_fields(value):
-            if inner == 2 and inner_wire == _WIRE_BYTES:
-                tool = _decode(inner_value) or ""
-            elif inner == 3 and inner_wire == _WIRE_BYTES:
-                try:
-                    parsed = json.loads(inner_value.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    parsed = None
-                if isinstance(parsed, dict):
-                    args = parsed
-        if tool:
-            parts.append(tool[:80])
-        if args is not None:
-            for key in _EVIDENCE_KEYS:
-                value = args.get(key)
-                if not isinstance(value, str) or not value:
-                    continue
-                cleaned = _clean_text(value)
-                if cleaned:
-                    parts.append(cleaned[:300])
-    return " ".join(parts)
+        if field == 1 and wire == _WIRE_BYTES and seconds is None:
+            for inner, inner_wire, inner_value in _iter_fields(value):
+                if inner == 1 and inner_wire == _WIRE_VARINT and inner_value > 0:
+                    seconds = inner_value
+                    break
+        elif field == 4 and wire == _WIRE_BYTES:
+            parts.extend(_tool_parts(value))
+    return seconds, " ".join(parts)
 
 
 def _usage_parts(usage: bytes) -> tuple[int, int, int]:
@@ -360,7 +367,9 @@ class AntigravityAdapter:
         since_aware = (
             since if since.tzinfo is not None else since.replace(tzinfo=timezone.utc)
         )
-        now = utcnow()
+        since_ts = since_aware.timestamp()
+
+        candidates: list[tuple[Path, _Stamp]] = []
         for path in self._databases():
             try:
                 stamp = _stamp(path)
@@ -370,36 +379,48 @@ class AntigravityAdapter:
                 cache.mark_seen(NAME, path)
             # A file whose every byte is older than the cutoff cannot hold a
             # newer step; skip the SQLite open entirely.
-            if stamp.st_mtime_ns / 1_000_000_000 < since_aware.timestamp():
+            if stamp.st_mtime_ns / 1_000_000_000 < since_ts:
                 continue
+            candidates.append((path, stamp))
 
+        cached: dict[Path, object] = {}
+        misses: list[Path] = []
+        for path, stamp in candidates:
             record = cache.get(NAME, path, stamp) if cache is not None else None
+            if record is not None:
+                cached[path] = record
+            else:
+                misses.append(path)
+
+        # Each conversation is an independent SQLite file; reading and
+        # protobuf-decoding several at once keeps a cold store (hundreds of
+        # conversations) from serialising all the I/O and parsing.
+        parsed = self._parse_many(misses)
+
+        now = utcnow()
+        for path, stamp in candidates:
+            record = cached.get(path)
             if record is not None:
                 meta = record.meta
                 usage = dict(record.usage) if record.usage is not None else None
-                events_loader = (
-                    _cached_events_loader(cache, record, path, self)
-                )
+                events_loader = _cached_events_loader(cache, record, path, self)
             else:
-                try:
-                    parsed = self._parse(path)
-                except (sqlite3.Error, OSError, _BadProtobuf):
+                result = parsed.get(path)
+                if result is None:
                     continue  # locked/corrupt session: skip, keep the rest
-                if parsed is None:
-                    continue
                 meta = {
-                    "id": parsed.id,
+                    "id": result.id,
                     "cwd": "",
                     "branch": "",
-                    "started_at": parsed.started_at,
-                    "last_active_at": parsed.last_active_at,
+                    "started_at": result.started_at,
+                    "last_active_at": result.last_active_at,
                     "pending_user_turn": False,
-                    "model": parsed.model,
+                    "model": result.model,
                     "last_message": "",
                     "extra": {},
                 }
-                usage = parsed.usage
-                events = parsed.events
+                usage = result.usage
+                events = result.events
                 events_loader = lambda events=events: events
                 if cache is not None:
                     record = cache.put(
@@ -433,6 +454,23 @@ class AntigravityAdapter:
                 events_loader=events_loader,
             )
 
+    def _parse_many(self, paths: list[Path]) -> dict[Path, _Parsed | None]:
+        """Parse uncached conversations concurrently; order is preserved."""
+        if not paths:
+            return {}
+        workers = min(8, len(paths), os.cpu_count() or 1)
+        if workers <= 1:
+            return {path: self._parse_safe(path) for path in paths}
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(self._parse_safe, paths))
+        return dict(zip(paths, results))
+
+    def _parse_safe(self, path: Path) -> _Parsed | None:
+        try:
+            return self._parse(path)
+        except (sqlite3.Error, OSError, _BadProtobuf, ValueError, TypeError):
+            return None
+
     def _parse(self, path: Path) -> _Parsed | None:
         """Read one conversation database; returns None when it has no steps."""
         connection = _connect_ro(path)
@@ -453,8 +491,7 @@ class AntigravityAdapter:
                 continue
             blob = bytes(metadata)
             try:
-                seconds = _step_timestamp(blob)
-                tool = _tool_evidence(blob)
+                seconds, tool = _step_info(blob)
             except _BadProtobuf:
                 continue
             if seconds is not None:

@@ -558,6 +558,27 @@ class AntigravityAdapterTests(unittest.TestCase):
             self.assertTrue(adapter.available())
             self.assertEqual([], list(adapter.sessions(SINCE)))
 
+    def test_many_conversations_keep_their_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index in range(6):
+                antigravity_fixture.conversation(
+                    root / f"session-{index}.db",
+                    timestamp=self.START + index * 100,
+                    calls=[{"input": index + 1, "output": 0, "cache_read": 0,
+                            "model": "gemini-4-hydrogen", "step_index": 0,
+                            "request_id": f"req-{index}"}],
+                )
+            sessions = list(AntigravityAdapter(root=root).sessions(SINCE))
+            self.assertEqual(
+                [f"session-{index}" for index in range(6)],
+                [session.id for session in sessions],
+            )
+            self.assertEqual(
+                [index + 1 for index in range(6)],
+                [session.usage["input"] for session in sessions],
+            )
+
     def test_env_override_and_missing_store(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "antigravity"
