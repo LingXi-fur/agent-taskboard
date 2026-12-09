@@ -23,6 +23,8 @@ from pathlib import Path
 from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage
 from .sessions import (
     collect_sessions as _collect_sessions,
+    evidence_roots as _evidence_roots,
+    has_off_repo_evidence as _has_off_repo_evidence,
     map_session_to_task as _map_session_to_task,
     session_task_maps as _session_task_maps,
 )
@@ -2330,6 +2332,7 @@ _SESSION_TEXTS = {
         "summary": "摘要",
         "free": "自由会话",
         "unmapped": "未对应任务：{count} 个（自由会话）",
+        "offrepo": "因证据指向其他项目，时间窗口归属已排除：{count} 个会话",
         "adapter_error": "adapter {name} 报错：{error}",
         "adapter_missing": "adapter {name} 未检测到存储（跳过）",
         "states": {
@@ -2346,6 +2349,7 @@ _SESSION_TEXTS = {
         "summary": "summary",
         "free": "free session",
         "unmapped": "unmapped: {count} free session(s)",
+        "offrepo": "time-window attribution excluded (evidence points elsewhere): {count} session(s)",
         "adapter_error": "adapter {name} error: {error}",
         "adapter_missing": "adapter {name} store not found (skipped)",
         "states": {
@@ -2434,6 +2438,9 @@ def _render_sessions(
         unmapped = sum(1 for row in rows if not row["mapped"])
         if unmapped:
             lines.append(texts["unmapped"].format(count=unmapped))
+        offrepo = sum(1 for row in rows if row.get("off_repo_evidence"))
+        if offrepo:
+            lines.append(texts["offrepo"].format(count=offrepo))
     for entry in adapter_entries:
         if entry["error"]:
             lines.append(
@@ -2456,17 +2463,25 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     sheets = _load_tasks(repo_root)
     worktrees, branches = _session_task_maps(cfg, sheets)
 
-    rows = [
-        _session_to_row(
+    allowed_roots = _evidence_roots(
+        [repo_root, gitops.main_worktree_root(repo_root)]
+        + [path for path, _id in worktrees]
+    )
+    path_cache: dict[str, bool | None] = {}
+    rows = []
+    for session in sorted(
+        sessions,
+        key=lambda item: item.last_active_at or item.started_at or _EPOCH,
+        reverse=True,
+    ):
+        row = _session_to_row(
             session, _map_session_to_task(session, worktrees, branches),
             args.redact,
         )
-        for session in sorted(
-            sessions,
-            key=lambda item: item.last_active_at or item.started_at or _EPOCH,
-            reverse=True,
+        row["off_repo_evidence"] = _has_off_repo_evidence(
+            session, allowed_roots, path_cache
         )
-    ]
+        rows.append(row)
 
     if args.json:
         payload = {
@@ -2476,6 +2491,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             "adapters": adapter_entries,
             "sessions": rows,
             "unmapped": sum(1 for row in rows if not row["mapped"]),
+            "off_repo_evidence": sum(
+                1 for row in rows if row["off_repo_evidence"]),
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:

@@ -224,6 +224,38 @@ class SessionsTests(unittest.TestCase):
                 },
             )
 
+    def test_sessions_marks_off_repo_antigravity_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            outside = base / "tokens-project" / "app.py"
+            outside.parent.mkdir()
+            outside.write_text("x\n", encoding="utf-8")
+            off_id = "a1b2c3d4-0000-4000-8000-000000000045"
+            antigravity_fixture.conversation(
+                base / "antigravity-home" / f"{off_id}.db",
+                timestamp=int(datetime(2026, 11, 19, 10, tzinfo=timezone.utc).timestamp()),
+                paths=[str(outside)],
+                calls=[{
+                    "input": 100, "output": 10, "cache_read": 5,
+                    "model": "gemini-4-hydrogen", "step_index": 1,
+                    "request_id": "req-antigravity-off",
+                }],
+            )
+
+            result = self._atb(repo, "sessions", "--since", "2026-01-01", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            by_id = {row["id"]: row for row in payload["sessions"]}
+            self.assertTrue(by_id[off_id]["off_repo_evidence"])
+            self.assertFalse(by_id[ANTIGRAVITY_ID]["off_repo_evidence"])
+            self.assertEqual(payload["off_repo_evidence"], 1)
+
+            text = self._atb(
+                repo, "sessions", "--since", "2026-01-01", "--lang", "en")
+            self.assertEqual(text.returncode, 0, text.stderr)
+            self.assertIn("time-window attribution excluded", text.stdout)
+
     def test_sessions_redact_hides_summaries(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

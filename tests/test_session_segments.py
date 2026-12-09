@@ -146,6 +146,134 @@ class SegmentUnitTests(unittest.TestCase):
         self.assertEqual(self._segments(_session(events), {}), [])
 
 
+class OffRepoEvidenceTests(unittest.TestCase):
+    """T045: no-cwd sessions with off-repo evidence skip time windows."""
+
+    def setUp(self):
+        self.window = {
+            "T001": (T0.timestamp(), (T0 + timedelta(hours=1)).timestamp())
+        }
+
+    def _session(self, evidence, *, cwd="", usage=None):
+        event = SessionEvent(
+            T0 + timedelta(minutes=5), evidence,
+            usage or {"input": 10, "output": 2, "total": 12},
+        )
+        return Session(
+            adapter="antigravity", id="ag-session", cwd=cwd,
+            started_at=T0, last_active_at=T0 + timedelta(minutes=30),
+            events=[event],
+        )
+
+    def _segments(self, session, roots):
+        return sessions.segment_session(
+            session, [], {}, self.window, {"T001"}, allowed_roots=roots,
+        )
+
+    def test_off_repo_path_blocks_time_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            repo.mkdir()
+            outside = Path(tmp, "tokens-project", "app.py")
+            outside.parent.mkdir()
+            outside.write_text("x\n", encoding="utf-8")
+            session = self._session(f"read_file {outside}")
+            self.assertEqual(
+                [s.basis for s in sessions.segment_session(
+                    session, [], {}, self.window, {"T001"})],
+                ["time_window"],
+            )
+            roots = sessions.evidence_roots([repo])
+            self.assertEqual(self._segments(session, roots), [])
+
+    def test_off_repo_file_url_blocks_time_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            repo.mkdir()
+            outside = Path(tmp, "other", "app.py")
+            outside.parent.mkdir()
+            outside.write_text("x\n", encoding="utf-8")
+            session = self._session(f"read_file file://{outside}")
+            self.assertEqual(
+                self._segments(session, sessions.evidence_roots([repo])), [])
+
+    def test_in_repo_path_keeps_time_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            target = repo / "src" / "app.py"
+            target.parent.mkdir(parents=True)
+            target.write_text("x\n", encoding="utf-8")
+            session = self._session(f"read_file {target}")
+            segments = self._segments(session, sessions.evidence_roots([repo]))
+            self.assertEqual([(s.task_id, s.basis) for s in segments],
+                             [("T001", "time_window")])
+
+    def test_task_worktree_path_still_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            repo.mkdir()
+            worktree = Path(tmp, "wts", "T001")
+            target = worktree / "src" / "app.py"
+            target.parent.mkdir(parents=True)
+            target.write_text("x\n", encoding="utf-8")
+            outside = Path(tmp, "other", "app.py")
+            outside.parent.mkdir()
+            outside.write_text("x\n", encoding="utf-8")
+            session = self._session(f"read_file {target} ; {outside}")
+            roots = sessions.evidence_roots([repo, worktree])
+            segments = sessions.segment_session(
+                session, [(worktree, "T001")], {}, self.window, {"T001"},
+                allowed_roots=roots,
+            )
+            self.assertEqual([(s.task_id, s.basis) for s in segments],
+                             [("T001", "worktree")])
+
+    def test_no_path_keeps_time_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            repo.mkdir()
+            session = self._session("read_file")
+            segments = self._segments(session, sessions.evidence_roots([repo]))
+            self.assertEqual([s.basis for s in segments], ["time_window"])
+
+    def test_missing_off_repo_path_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            repo.mkdir()
+            session = self._session(
+                f"read_file {Path(tmp, 'missing', 'app.py')}")
+            segments = self._segments(session, sessions.evidence_roots([repo]))
+            self.assertEqual([s.basis for s in segments], ["time_window"])
+
+    def test_session_with_cwd_is_unaffected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            repo.mkdir()
+            outside = Path(tmp, "other", "app.py")
+            outside.parent.mkdir()
+            outside.write_text("x\n", encoding="utf-8")
+            session = self._session(f"read_file {outside}", cwd=str(tmp))
+            segments = self._segments(session, sessions.evidence_roots([repo]))
+            self.assertEqual([s.basis for s in segments], ["time_window"])
+
+    def test_exclusion_summary_counts_segments_and_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp, "repo")
+            repo.mkdir()
+            outside = Path(tmp, "other", "app.py")
+            outside.parent.mkdir()
+            outside.write_text("x\n", encoding="utf-8")
+            session = self._session(f"read_file {outside}")
+            roots = sessions.evidence_roots([repo])
+            summary = sessions.off_repo_time_window_exclusions(
+                [session], [], self.window, {"T001"}, roots,
+            )
+            self.assertEqual(summary["sessions"], 1)
+            self.assertEqual(summary["segments"], 1)
+            self.assertEqual(summary["usage"],
+                             {"input": 10, "output": 2, "total": 12})
+
+
 class ExportSegmentsTests(unittest.TestCase):
     """End-to-end: a long OpenCode session split across three tasks."""
 

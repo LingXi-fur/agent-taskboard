@@ -149,6 +149,82 @@ ATB_COMMAND_RE = re.compile(
     r"\batb\s+(?:start|check|review|sync|done|prompt|note)\s+(?P<id>[A-Za-z]+\d+)\b"
 )
 
+#: Absolute paths in tool evidence (POSIX or Windows drive letters).
+_EVIDENCE_PATH_RE = re.compile(
+    r"(?<![\w:])(?:[A-Za-z]:[\\/][^\s\"'<>|;*?]+|/[^\s\"'<>|;*?]+)"
+)
+
+
+def _evidence_paths(text: str):
+    """Yield plausible absolute paths from one evidence string."""
+    for match in _EVIDENCE_PATH_RE.finditer(text):
+        raw = match.group(0).split("#", 1)[0].rstrip(".,;:")
+        if not raw:
+            continue
+        if os.sep == "/":
+            raw = re.sub(r"^/+", "/", raw)
+        yield raw
+
+
+def evidence_roots(paths) -> list[Path]:
+    """Resolve and de-duplicate the roots that count as "this repository".
+
+    The caller passes the repository root, its main worktree and every task
+    worktree. Resolution keeps path comparisons stable across symlinks.
+    """
+    roots: list[Path] = []
+    for path in paths:
+        try:
+            root = Path(path).resolve()
+        except (OSError, ValueError):
+            continue
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
+def _within(path: str, roots: list[Path]) -> bool:
+    key = os.path.normcase(path)
+    for root in roots:
+        root_key = os.path.normcase(str(root))
+        try:
+            if os.path.commonpath([key, root_key]) == root_key:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def has_off_repo_evidence(session, roots, path_cache=None) -> bool:
+    """True when a session without cwd references a real path outside ``roots``.
+
+    Antigravity records no working directory, so the time-window fallback can
+    attribute work done in another project to whichever task happened to be
+    open. Only existing paths count (placeholders and absent paths are
+    ignored). The cache is tri-state: True = inside, False = outside,
+    None = missing or invalid.
+    """
+    if session.cwd:
+        return False
+    cache = path_cache if path_cache is not None else {}
+    for event in session.resolved_events():
+        if not event.evidence:
+            continue
+        for raw in _evidence_paths(event.evidence):
+            if raw in cache:
+                membership = cache[raw]
+            else:
+                membership = None
+                try:
+                    if os.path.exists(raw):
+                        membership = _within(os.path.realpath(raw), roots)
+                except (OSError, ValueError):
+                    membership = None
+                cache[raw] = membership
+            if membership is False:
+                return True
+    return False
+
 
 @dataclass
 class SessionSegment:
@@ -220,38 +296,19 @@ def _segment_usage(totals: dict[str, int], present: set[str]):
     return result
 
 
-def segment_session(
-    session: Session,
-    worktrees: list[tuple[Path, str]],
-    branches: dict[str, str],
+def _segment_session(
+    session,
+    matchers: _WorktreeMatchers,
     windows: dict[str, tuple[float, float | None]],
     known_ids: set[str],
     *,
-    worktree_matchers: _WorktreeMatchers | None = None,
-) -> list[SessionSegment]:
-    """Split one session into per-task segments using evidence.
-
-    Priority: tool-call/message paths inside a task worktree, then
-    ``atb <cmd> T0xx`` mentions, then the task's start→review/done time
-    window when exactly one task matches. Evidence-free stretches before any
-    attribution stay unattributed — nothing is guessed.
-    """
-    mapped = map_session_to_task(session, worktrees, branches)
-    if mapped is not None:
-        return [SessionSegment(
-            session, mapped, session.started_at, session.last_active_at,
-            BASIS_WORKTREE, session.resolved_usage(),
-        )]
-
+    blocked_time_window: bool,
+) -> list["SessionSegment"]:
+    """Apply the evidence rules to one already-mapped session."""
     events = session.resolved_events()
     if not events:
         return []
 
-    matchers = (
-        worktree_matchers
-        if worktree_matchers is not None
-        else _prepare_worktrees(worktrees)
-    )
     segments: list[SessionSegment] = []
     current: dict | None = None
 
@@ -289,8 +346,9 @@ def segment_session(
                 if start <= moment and (end is None or moment < end)
             ]
             if current is None:
-                # nothing assigned yet: a unique window may claim this event
-                if len(candidates) == 1:
+                # nothing assigned yet: a unique window may claim this event,
+                # unless the session's evidence points at another project.
+                if len(candidates) == 1 and not blocked_time_window:
                     task_id = candidates[0]
                     basis = BASIS_TIME_WINDOW
             else:
@@ -304,8 +362,8 @@ def segment_session(
                 )
                 if not inside:
                     # the current task's window ended: only switch when a
-                    # single window matches, otherwise stop guessing
-                    if len(candidates) == 1:
+                    # single window matches and time windows are allowed
+                    if len(candidates) == 1 and not blocked_time_window:
                         task_id = candidates[0]
                         basis = BASIS_TIME_WINDOW
                     else:
@@ -335,15 +393,131 @@ def segment_session(
     return segments
 
 
+def segment_session(
+    session: Session,
+    worktrees: list[tuple[Path, str]],
+    branches: dict[str, str],
+    windows: dict[str, tuple[float, float | None]],
+    known_ids: set[str],
+    *,
+    worktree_matchers: _WorktreeMatchers | None = None,
+    allowed_roots: list[Path] | None = None,
+    path_cache: dict[str, bool | None] | None = None,
+) -> list[SessionSegment]:
+    """Split one session into per-task segments using evidence.
+
+    Priority: tool-call/message paths inside a task worktree, then
+    ``atb <cmd> T0xx`` mentions, then the task's start→review/done time
+    window when exactly one task matches. Time windows never attribute a
+    session without ``cwd`` when its evidence references a real path outside
+    ``allowed_roots`` (the repository and its task worktrees). Evidence-free
+    stretches before any attribution stay unattributed — nothing is guessed.
+    """
+    mapped = map_session_to_task(session, worktrees, branches)
+    if mapped is not None:
+        return [SessionSegment(
+            session, mapped, session.started_at, session.last_active_at,
+            BASIS_WORKTREE, session.resolved_usage(),
+        )]
+
+    events = session.resolved_events()
+    if not events:
+        return []
+
+    matchers = (
+        worktree_matchers
+        if worktree_matchers is not None
+        else _prepare_worktrees(worktrees)
+    )
+    blocked = bool(
+        allowed_roots is not None
+        and not session.cwd
+        and has_off_repo_evidence(session, allowed_roots, path_cache)
+    )
+    return _segment_session(
+        session, matchers, windows, known_ids,
+        blocked_time_window=blocked,
+    )
+
+
+def off_repo_time_window_exclusions(
+    collected: list,
+    worktrees: list[tuple[Path, str]],
+    windows: dict[str, tuple[float, float | None]],
+    known_ids: set[str],
+    allowed_roots: list[Path],
+    *,
+    path_cache: dict[str, bool | None] | None = None,
+) -> dict:
+    """Summarize time-window segments the off-repo guard removed.
+
+    Runs the old (unguarded) rules for each no-cwd session whose evidence
+    points outside this repository, then counts what would have been
+    attributed by time window and how many tokens that would have been.
+    """
+    matchers = _prepare_worktrees(worktrees)
+    cache = path_cache if path_cache is not None else {}
+    excluded_sessions = 0
+    excluded_segments = 0
+    totals: dict[str, int] = {}
+    present: set[str] = set()
+    for session in collected:
+        if session.cwd:
+            continue
+        if not session.resolved_events():
+            continue
+        if not has_off_repo_evidence(session, allowed_roots, cache):
+            continue
+        potential = _segment_session(
+            session, matchers, windows, known_ids,
+            blocked_time_window=False,
+        )
+        time_segments = [s for s in potential if s.basis == BASIS_TIME_WINDOW]
+        if not time_segments:
+            continue
+        excluded_sessions += 1
+        excluded_segments += len(time_segments)
+        for segment in time_segments:
+            if not segment.usage:
+                continue
+            for key in USAGE_KEYS:
+                value = segment.usage.get(key)
+                if value is None:
+                    continue
+                totals[key] = totals.get(key, 0) + int(value)
+                present.add(key)
+    usage = {key: totals[key] for key in USAGE_KEYS if key in present}
+    if usage and "total" not in usage:
+        usage["total"] = sum(usage.values())
+    return {
+        "sessions": excluded_sessions,
+        "segments": excluded_segments,
+        "usage": usage or None,
+    }
+
+
 def task_segments(
     collected: list,
     worktrees: list[tuple[Path, str]],
     branches: dict[str, str],
     windows: dict[str, tuple[float, float | None]],
     known_ids: set[str],
+    *,
+    allowed_roots: list[Path] | None = None,
+    path_cache: dict[str, bool | None] | None = None,
 ) -> dict[str, list[SessionSegment]]:
-    """Segment every session and group the pieces by task id."""
+    """Segment every session and group the pieces by task id.
+
+    ``allowed_roots`` enables the off-repo guard for sessions without cwd
+    (the repository root and its task worktrees); ``None`` keeps the old
+    behaviour for callers that have not resolved the roots.
+    """
     matchers = _prepare_worktrees(worktrees)
+    cache = (
+        path_cache
+        if path_cache is not None
+        else ({} if allowed_roots is not None else None)
+    )
     grouped: dict[str, list[SessionSegment]] = {}
     for session in collected:
         for segment in segment_session(
@@ -353,6 +527,8 @@ def task_segments(
             windows,
             known_ids,
             worktree_matchers=matchers,
+            allowed_roots=allowed_roots,
+            path_cache=cache,
         ):
             grouped.setdefault(segment.task_id, []).append(segment)
     return grouped

@@ -50,6 +50,11 @@ atb export --json --no-cache                  # 跳过按文件的解析缓存
 | `tasks[].sessions[].basis` | 字符串 | 这一段靠哪种证据归属：`worktree`、`command`、`time_window`。 |
 | `tasks[].sessions[].usage` | 对象 \| null | **这一段**的 token 合计（`input`、`output`、`cache_read`、`cache_write`、`total`）；没有记录时为 `null`。`total` 按各工具自己的口径：Codex 的 `input` 已含 `cache_read`，`total` 取 Codex 的 `total_tokens`（没有时为 `input + output`），不重复计缓存读。 |
 | `tasks[].usage` | 对象 \| null | 该任务各段用量之和；没有任何段记录用量时为 `null`。只统计 token，atb 没有价格表。 |
+| `excluded` | 对象 | 明确未归属的证据诊断（#45 新增，读取方可以忽略）。 |
+| `excluded.off_repo_time_window` | 对象 | 因无 cwd 会话引用了本仓库及其任务 worktree 之外的真实文件而被跳过的按时间窗口归属。 |
+| `excluded.off_repo_time_window.sessions` | 整数 | 这类会话数。 |
+| `excluded.off_repo_time_window.segments` | 整数 | 按旧规则本会产生的时间窗口段数。 |
+| `excluded.off_repo_time_window.usage` | 对象 \| null | 这些段本会贡献的 token 合计（`input`、`output`、`cache_read`、`cache_write`、`total`）；无记录时为 `null`。 |
 
 ## 会话分段
 
@@ -63,6 +68,12 @@ atb export --json --no-cache                  # 跳过按文件的解析缓存
    之间，且**只有一个**任务的时间段匹配。多个任务重叠又没有其他证据时，这一段
    不归属——atb 不做猜测。
 
+下面这条拦截规则只作用于没有工作目录的会话（Antigravity 等）；有工作目录的会话照旧可以按时间窗口归属。如果无工作目录的会话的证据里出现
+任何本机真实存在、但不在本仓库根目录或任何任务 worktree 之下的绝对路径，atb
+认为它在做别的项目，整个会话都不再按时间窗口归属；
+`excluded.off_repo_time_window` 记录被排除的会话、段数和 token。工具调用里的
+`worktree`、`command` 证据仍然生效；有工作目录的会话完全不受影响。
+
 归属会一直延续到下一次证据切换任务；相邻且同任务的段会合并。同一个原生会话 ID
 可以出现在多个任务下，各自带自己的 `from`/`to`/`basis`/`usage`。
 
@@ -70,8 +81,9 @@ atb export --json --no-cache                  # 跳过按文件的解析缓存
 为 `worktree`、`from`/`to` 等于会话起止——已有数据的含义不变。
 
 Antigravity 会话没有工作目录（临时项目模式的会话只有 `outside-*` id），
-因此只能靠工具调用里的文件绝对路径（从 `file://` URL 解码）和任务时间窗口
-归到任务。
+靠工具调用里的文件绝对路径（从 `file://` URL 解码）和任务时间窗口归属。
+若工具调用指向其他项目，该会话不再使用时间窗口，而是计入
+`excluded.off_repo_time_window`，不会被算到当时碰巧开着的任务上。
 
 识别证据只读取工具名、路径、命令和短文本前缀；完整消息正文和工具输出不会出现在导出里，也不会写入解析缓存。
 

@@ -52,6 +52,11 @@ JSON is the only output format, and stdout contains nothing else.
 | `tasks[].sessions[].basis` | string | How the segment was attributed: `worktree`, `command` or `time_window`. |
 | `tasks[].sessions[].usage` | object \| null | Token totals of **this segment** (`input`, `output`, `cache_read`, `cache_write`, `total`); `null` when the store recorded nothing for it. `total` follows each tool's own count: for Codex, `input` already includes `cache_read`, so `total` is Codex's `total_tokens` (or `input + output`) and does not add cache reads again. |
 | `tasks[].usage` | object \| null | Sum of the task's segment usages, `null` when no segment recorded tokens. Tokens only — atb has no price table. |
+| `excluded` | object | Diagnostics for evidence that was deliberately not attributed (added for #45; consumers can ignore it). |
+| `excluded.off_repo_time_window` | object | Time-window segments skipped because the no-cwd session referenced an existing file outside this repository and its task worktrees. |
+| `excluded.off_repo_time_window.sessions` | int | Number of such sessions. |
+| `excluded.off_repo_time_window.segments` | int | Number of `time_window` segments that would have been produced under the old rule. |
+| `excluded.off_repo_time_window.usage` | object \| null | Token totals those segments would have contributed (`input`, `output`, `cache_read`, `cache_write`, `total`); `null` when none recorded. |
 
 ## Session segmentation
 
@@ -68,6 +73,15 @@ highest priority first:
    window matches. Overlapping windows with no other evidence stay
    unattributed — atb never guesses.
 
+The off-repo guard below only applies to sessions without a working directory
+(Antigravity and similar stores); sessions with one still use time windows as
+before. If a session without a working directory has evidence that mentions any existing
+absolute path outside this repository root and every task worktree, atb
+assumes it was working on another project and does not use the time window
+for that session at all; `excluded.off_repo_time_window` counts what was
+removed. Tool-call `worktree` and `command` evidence still apply, and
+sessions with a working directory are unaffected.
+
 Attribution carries forward until the next evidence switches it. Adjacent
 segments of the same task are merged. The same native session id may appear
 under several tasks, each with its own `from`/`to`/`basis`/`usage`.
@@ -77,9 +91,11 @@ stays a single whole-session segment with `basis: "worktree"`, `from`/`to`
 equal to the session bounds — existing data keeps its meaning.
 
 Antigravity sessions have no working directory (its temporary-project
-conversations only carry `outside-*` ids), so they are attributed only by the
+conversations only carry `outside-*` ids), so they are attributed by the
 absolute file paths in their tool calls (decoded from `file://` URLs) and by
-the task time window.
+the task time window. A tool call in another project suppresses the time
+window for that session; it is counted under `excluded.off_repo_time_window`
+instead of being charged to whichever task happened to be open.
 
 Only tool names, paths, commands, and short text prefixes are read for
 evidence; full message bodies and tool outputs are never stored in the

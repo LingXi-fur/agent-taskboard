@@ -278,6 +278,61 @@ class ExportTests(unittest.TestCase):
             )
             self.assertGreaterEqual(task["usage"]["total"], 1000)
 
+    def test_off_repo_time_window_segment_is_excluded_and_counted(self):
+        from unittest import mock
+
+        from agent_taskboard import config as atb_config
+        from agent_taskboard import export as atb_export
+        from agent_taskboard import sessions as atb_sessions
+        from agent_taskboard.adapters.base import Session, SessionEvent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._start_and_done(base, repo)
+            outside = base / "tokens-project" / "app.py"
+            outside.parent.mkdir()
+            outside.write_text("x\n", encoding="utf-8")
+            t0 = datetime(2026, 11, 20, 10, tzinfo=timezone.utc)
+            session = Session(
+                adapter="antigravity",
+                id="ag-off-repo",
+                cwd="",
+                started_at=t0,
+                last_active_at=t0 + timedelta(minutes=30),
+                events=[SessionEvent(
+                    t0 + timedelta(minutes=5),
+                    f"read_file {outside}",
+                    {"input": 10, "output": 2, "total": 12},
+                )],
+            )
+            cfg = atb_config.load_config(repo)
+            sheet_path = repo / ".taskboard" / "tasks" / "T001.md"
+            sheets = [sheet_mod.parse(sheet_path.read_text(encoding="utf-8"))]
+
+            with mock.patch.object(
+                atb_sessions, "collect_sessions", return_value=([session], [])
+            ), mock.patch.object(
+                atb_export, "_windows",
+                return_value={"T001": (
+                    t0.timestamp(), (t0 + timedelta(hours=1)).timestamp())},
+            ):
+                payload = atb_export.build_export(
+                    repo, cfg, sheets, use_cache=False)
+
+            self.assertEqual(payload["schema"], 1)
+            self.assertEqual(
+                payload["excluded"]["off_repo_time_window"],
+                {
+                    "sessions": 1,
+                    "segments": 1,
+                    "usage": {"input": 10, "output": 2, "total": 12},
+                },
+            )
+            task = next(item for item in payload["tasks"] if item["id"] == "T001")
+            self.assertEqual(task["sessions"], [])
+            self.assertIsNone(task["usage"])
+
     def test_since_filters_by_last_activity(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
