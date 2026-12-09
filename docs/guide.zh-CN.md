@@ -61,7 +61,9 @@ task sheet updated (/tmp/.../demo-repo/.taskboard/tasks/T002.md); commit it your
 
 ```bash
 atb prompt T001 --lang zh
+atb prompt T001 --copy
 atb dispatch
+atb dispatch --copy
 ```
 
 `atb dispatch` 真实输出：
@@ -83,6 +85,8 @@ atb dispatch
 ```
 
 `atb prompt` 会生成含绝对 worktree 路径、分支、`allow`/`deny` 范围、“不要 push / 不要合并”规则、测试命令、回报格式与任务单正文的完整交接文本（有 `## 返工` 小节时会自动置顶）。`atb dispatch --lang zh|en` 按窗口生成活跃任务转发清单。
+
+两个命令都支持 `--copy`：直接把原本要打印的文本复制到剪贴板，终端只输出一行确认（macOS 用 `pbcopy`，Windows 用 UTF-16LE 的 `clip.exe` 或 PowerShell `Set-Clipboard`，Linux 依次尝试 `wl-copy` → `xclip` → `xsel`，交互式 SSH 会话支持 OSC 52）。没有可用剪贴板工具时退出码仍为 0，照常把全文打印出来并在 stderr 提示。`atb prompt ID --copy` 复制成功后还会在任务备注/历史里记一条带时间的“提示词已复制”，方便通过 `atb log ID` 回溯派活时间。
 
 ### 4. 盯进度（`atb watch`、`atb status`、`atb board`）
 
@@ -373,8 +377,8 @@ stateDiagram-v2
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | 不用手改 TOML 直接编辑任务单（增删选项可重复）。 |
 | `atb list [--status S]` / `atb show ID` | 查看任务单。 |
 | `atb start ID [--base REV] [--force]` | 创建/复用 worktree，状态改为 `doing`。 |
-| `atb prompt ID [--lang zh\|en]` | 输出完整交接文本（分支落后目标时加"开工前先运行 atb sync ID"）。 |
-| `atb dispatch [--json] [--lang zh\|en]` | 按窗口生成活跃任务转发清单。 |
+| `atb prompt ID [--lang zh\|en] [--copy] [--json]` | 输出完整交接文本（分支落后目标时加"开工前先运行 atb sync ID"）；`--copy` 复制到剪贴板并在任务历史里记录一条备注。 |
+| `atb dispatch [--json] [--lang zh\|en] [--copy]` | 按窗口生成活跃任务转发清单（`--copy` 复制到剪贴板）。 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | 阻塞等待状态/提交/新增任务变化，或 stall/activity 告警。 |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | 范围检查；可选在隔离的临时 `HOME` 运行测试。 |
 | `atb status [--json]` | 看板指标、`DIRTY`、`IDLE`、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议。 |

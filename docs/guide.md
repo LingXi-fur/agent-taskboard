@@ -61,7 +61,9 @@ task sheet updated (/tmp/.../demo-repo/.taskboard/tasks/T002.md); commit it your
 
 ```bash
 atb prompt T001 --lang en
+atb prompt T001 --copy
 atb dispatch
+atb dispatch --copy
 ```
 
 Real `atb dispatch` output:
@@ -83,6 +85,8 @@ Real `atb dispatch` output:
 ```
 
 `atb prompt` includes the absolute worktree path, branch, `allow`/`deny` scope, “do not push / do not merge” rules, test command, report format, and task body (hoisting `## 返工` / rework notes to the very top when present). `atb dispatch --lang zh|en` builds a per-window forwarding table for active tasks.
+
+Pass `--copy` to either command to copy the exact output straight to your clipboard and print a one-line confirmation instead (macOS `pbcopy`, Windows `clip.exe` in UTF-16LE / PowerShell `Set-Clipboard`, Linux `wl-copy` → `xclip` → `xsel`, and OSC 52 in interactive SSH sessions). When no clipboard tool is available, `atb` still exits 0, prints the full text as usual, and notifies you on stderr. A successful `atb prompt ID --copy` also appends a timestamped note to the task's notes/history (`atb log ID`).
 
 ### 4. Watch progress (`atb watch`, `atb status`, `atb board`)
 
@@ -373,8 +377,8 @@ Notes:
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | Edit a sheet without hand-editing TOML (repeatable add/remove options). |
 | `atb list [--status S]` / `atb show ID` | Inspect sheets. |
 | `atb start ID [--base REV] [--force]` | Open/reuse the worktree and set `doing`. |
-| `atb prompt ID [--lang zh\|en]` | Print the complete handoff (with a "run atb sync first" line when the branch is behind). |
-| `atb dispatch [--json] [--lang zh\|en]` | Print a per-window forwarding checklist. |
+| `atb prompt ID [--lang zh\|en] [--copy] [--json]` | Print the complete handoff (with a "run atb sync first" line when the branch is behind); `--copy` copies it to the clipboard and records a note in task history. |
+| `atb dispatch [--json] [--lang zh\|en] [--copy]` | Print a per-window forwarding checklist (`--copy` copies it to the clipboard). |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | Block until status/commits/new-task changes, stalls, or activity changes. |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | Scope check; optionally run tests (isolated `HOME` option). |
 | `atb status [--json]` | Board metrics, `DIRTY`, `IDLE`, last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target. |
