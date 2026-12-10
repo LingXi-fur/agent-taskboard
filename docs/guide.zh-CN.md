@@ -331,6 +331,37 @@ T002 Localize greeting [done]
 
 加 `--verbose` 可附带每次测试输出的最后 5 行，加 `--json` 可输出结构化事件列表。
 
+### 11. 看 CI 是不是真红（`atb ci`）
+
+收到 GitHub "CI failed" 邮件时，很多时候并不是代码坏了，而是 hosted runner（尤其是 macOS）没分配到被取消，或者被同分支更新的运行取代。`atb ci` 完全只读，调用本机 `gh` 查询当前仓库（或 `--repo OWNER/NAME`）默认分支最近的 CI 运行，自动把每次运行分为 `ok`、`real-failure`、`runner-capacity`、`superseded`、`running`、`unknown`。
+
+```bash
+atb ci --limit 10
+atb ci --repo LingXi-fur/tokens --limit 10 --json
+```
+
+真实输出：
+
+```text
+main 当前：绿
+时间              工作流                      分支  触发          结论     分类
+2026-12-10 06:08  CI Retry (Runner Capacity)  main  workflow_run  skipped  ok
+2026-12-10 05:54  CI                          main  push          success  ok
+2026-12-09 20:33  CI Retry (Runner Capacity)  main  workflow_run  skipped  ok
+2026-12-09 20:26  CI Retry (Runner Capacity)  main  workflow_run  success  ok
+2026-12-09 20:11  CI                          main  push          success  ok (rerun ×1, first: runner-capacity)
+2026-12-09 20:03  CI Retry (Runner Capacity)  main  workflow_run  success  ok
+2026-12-09 19:55  CI                          main  push          failure  real-failure [test (windows-latest, 3.13) / Run unit tests (TZ=UTC)]
+2026-12-09 19:12  CI                          main  push          failure  runner-capacity
+2026-12-09 18:54  CI                          main  push          failure  runner-capacity
+2026-12-09 18:15  CI                          main  push          success  ok
+```
+
+- **顶部结论行**：按各 workflow 的最新一次运行汇总当前状态（`main 当前：绿` / `main 当前：红（真失败）` / `main 当前：红（仅 runner 容量）`）。
+- **重跑标注**：同一次运行有多个 attempt 时显示最终分类，并标注 `(rerun ×N, first: <首次分类>)`，一眼看出之前的失败邮件能不能忽略。
+- **混合失败判定**：只要有任何 job/step 真失败，即使同次运行里混有 runner 容量取消，也一律判为 `real-failure`，并列出最多 3 个失败的 `job / step`。
+- **只读与出错提示**：绝不触发 rerun 或 cancel；未安装 `gh`、未登录、断网或不在 git 仓库且未给 `--repo` 时，给出清晰提示并以退出码 2 退出，不抛堆栈。
+
 ---
 
 ## 状态机
@@ -390,6 +421,7 @@ stateDiagram-v2
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | 启动本地只读控制台和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话，可在任意目录启动。 |
+| `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 
 所有命令均支持 `--help`。
 

@@ -20,7 +20,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage
+from . import adapters, budgets, checks, ci, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage
 from .sessions import (
     collect_sessions as _collect_sessions,
     evidence_roots as _evidence_roots,
@@ -2837,6 +2837,31 @@ def build_parser() -> argparse.ArgumentParser:
              "(no git repository or .taskboard/ needed)",
     )
     p_serve.set_defaults(func=cmd_serve)
+
+    p_ci = sub.add_parser(
+        "ci",
+        help="show recent CI runs and distinguish real failures from runner-capacity cancellations (read-only)",
+    )
+    p_ci.add_argument(
+        "--repo",
+        metavar="OWNER/NAME",
+        help="GitHub repository to query (default: current git repository)",
+    )
+    p_ci.add_argument(
+        "--branch",
+        metavar="NAME",
+        help="branch to inspect (default: repository default branch)",
+    )
+    p_ci.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        metavar="N",
+        help="number of recent runs to inspect (default: 10)",
+    )
+    p_ci.add_argument("--json", action="store_true")
+    p_ci.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
+    p_ci.set_defaults(func=ci.cmd_ci)
 
     return parser
 
