@@ -171,6 +171,16 @@ test: exit 0 in 0.061s
 
 Add `--isolate-home` to `atb check --test` to run tests with a throwaway `HOME` and detect files written to `$HOME`.
 
+#### Report skeleton (`atb report`)
+
+```bash
+atb report T001
+atb report T001 --json
+atb report T001 --output out/T001-report.md
+```
+
+`atb report` prints a Markdown skeleton with the task id/title, branch, commits and diffstat, the same allow/deny scope result as `atb check`, the last `check --test` record (command, time, exit status; missing runs say **未运行**, never "passed"), and every acceptance item extracted from the sheet. Each item gets `- [ ] text` with blank `结果：____` / `证据：____` lines, followed by an empty "需要协调者决定的事" section. Extraction rules: any `- [ ]` / `- [x]` checkbox, plus list bullets under a heading containing `验收` or `acceptance`; duplicates keep their first occurrence. With no items it prints a hint instead of inventing any. `--json` returns the same data; `--output FILE` writes it to a file.
+
 ### 6. Review and read the "Activity and history" section (`atb review`)
 
 ```bash
@@ -377,6 +387,7 @@ Notes:
 | `atb dispatch [--json] [--lang zh\|en]` | Print a per-window forwarding checklist. |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | Block until status/commits/new-task changes, stalls, or activity changes. |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | Scope check; optionally run tests (isolated `HOME` option). |
+| `atb report ID [--json] [--output FILE]` | Fill-in Markdown report skeleton from the sheet, check scope and last test record. |
 | `atb status [--json]` | Board metrics, `DIRTY`, `IDLE`, last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target. |
 | `atb conflicts [--json]` | File overlap, merge-tree conflicts, and drift. |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` | Build an enriched review sheet or structured JSON (`ready`/`blockers`); flips `doing`/`rework` to `review`. |

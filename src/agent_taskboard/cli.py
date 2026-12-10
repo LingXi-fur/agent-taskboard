@@ -20,7 +20,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage
+from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, report, scope, serve, stats, usage
 from .sessions import (
     collect_sessions as _collect_sessions,
     evidence_roots as _evidence_roots,
@@ -750,6 +750,25 @@ def _append_run(repo_root: Path, task_id: str, command: str, result: dict) -> No
     path = runs_dir / f"{task_id}.jsonl"
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    sheet = _load_task(repo_root, args.id)
+    data = report.build_report(repo_root, cfg, sheet)
+    if args.json:
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+    else:
+        text = report.render_markdown(data)
+    if args.output:
+        path = Path(args.output).expanduser()
+        report.write_output(path, text + ("" if text.endswith("\n") else "\n"))
+        print(f"report written to {path}")
+    else:
+        print(text)
+    return 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -2717,6 +2736,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_dispatch.add_argument("--json", action="store_true")
     p_dispatch.add_argument("--lang", choices=["zh", "en"], default="zh", help="checklist language")
     p_dispatch.set_defaults(func=cmd_dispatch)
+
+    p_report = sub.add_parser("report", help="generate a fill-in Markdown report skeleton")
+    p_report.add_argument("id", help="task id, e.g. T001")
+    p_report.add_argument("--json", action="store_true")
+    p_report.add_argument("--output", metavar="FILE", help="write the skeleton to FILE")
+    p_report.set_defaults(func=cmd_report)
 
     p_gc = sub.add_parser("gc", help="clean up leftover worktrees and branches for done/dropped tasks")
     p_gc.add_argument("ids", nargs="*", help="optional task ids to inspect/clean (e.g. T001 T003)")
