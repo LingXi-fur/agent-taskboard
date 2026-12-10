@@ -33,6 +33,15 @@ Real output:
 
 `--allow` and `--deny` are repeatable globs (`deny` always wins over `allow`; an empty `allow` list imposes no allow restriction, though `deny` still applies). Fill in the `## 验收` / acceptance checkboxes in `.taskboard/tasks/TNNN.md` before starting.
 
+To reuse an existing sheet's setup, pass `--like T046`:
+
+```bash
+atb new "Next cleanup" --like T046 --dry-run
+atb new "Next cleanup" --like T046 --add-allow "docs/**"
+```
+
+`--like` inherits the sample's `agent`, `allow`, `deny` and `test`, plus the body before its first `## ` heading (the preamble), with the sample id replaced by the new id as a whole word. Explicit `--agent`, `--allow` and `--deny` replace the inherited values; `--add-allow` / `--add-deny` append. Status, base, branch, created and depends are never inherited — a new sheet is always `todo` and only takes `--depends` from the command line. `--body` replaces the default `## 背景` / `## 要做的事` / `## 验收` skeleton placed after the preamble. `--dry-run` prints the complete sheet without writing a file or consuming the next id (it still shows the id); `--json` adds a `like` field.
+
 ### 2. Start isolated worktrees (`atb start`)
 
 ```bash
