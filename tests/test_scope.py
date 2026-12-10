@@ -49,6 +49,19 @@ class MatchTests(unittest.TestCase):
         ("路径 空格/文件 名.py", "路径 空格/**", True),
         ("中文/目录/文件.py", "中文/**", True),
         ("中文/目录/文件.py", "**/文件.py", True),
+        # trailing ``/`` directory shorthand (equivalent to ``<dir>/**``)
+        ("docs/a.md", "docs/", True),
+        ("docs/x/y.md", "docs/", True),
+        ("docsx/a.md", "docs/", False),
+        ("a/docs/b.md", "docs/", False),
+        (".github/workflows/ci.yml", ".github/workflows/", True),
+        (".github/workflows/sub/ci.yml", ".github/workflows/", True),
+        ("docs/a.md", "/docs/", True),
+        ("中文/目录/文件.py", "中文/", True),
+        # without trailing ``/``, exact directory name behavior is unchanged
+        ("docs", "docs", True),
+        ("docs/a.md", "docs", False),
+        ("docs/x/y.md", "docs", False),
     ]
 
     def test_match_table(self):
@@ -93,6 +106,46 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(
             scope.classify(["x.py"], ["src/**"], []),
             {"x.py": "outside"},
+        )
+
+    def test_dir_pattern_in_allow_and_deny(self):
+        self.assertEqual(
+            scope.classify(
+                [
+                    "docs/guide.md",
+                    "docs/design/console.md",
+                    "docsx/notes.md",
+                    ".github/workflows/ci.yml",
+                    "docs/secrets/token.txt",
+                    "secrets/api.key",
+                    "README.md",
+                ],
+                allow=["docs/", ".github/workflows/"],
+                deny=["secrets/", "docs/secrets/"],
+            ),
+            {
+                "docs/guide.md": "ok",
+                "docs/design/console.md": "ok",
+                "docsx/notes.md": "outside",
+                ".github/workflows/ci.yml": "ok",
+                "docs/secrets/token.txt": "denied",
+                "secrets/api.key": "denied",
+                "README.md": "outside",
+            },
+        )
+
+    def test_deny_dir_pattern_with_empty_allow(self):
+        self.assertEqual(
+            scope.classify(
+                ["secrets/a.txt", "secrets/sub/b.txt", "secrets_public/c.txt"],
+                allow=[],
+                deny=["secrets/"],
+            ),
+            {
+                "secrets/a.txt": "denied",
+                "secrets/sub/b.txt": "denied",
+                "secrets_public/c.txt": "ok",
+            },
         )
 
 

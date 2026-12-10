@@ -31,7 +31,7 @@ atb new "Localize greeting" --agent opencode --allow "src/app.py" --allow "tests
 /tmp/.../demo-repo/.taskboard/tasks/T002.md
 ```
 
-`--allow` 和 `--deny` 均可重复传入通配符（`deny` 永远优先于 `allow`；`allow` 为空表示不限允许范围，但 `deny` 仍生效）。开工前把 `.taskboard/tasks/TNNN.md` 里的 `## 验收` 清单补充完整。
+`--allow` 和 `--deny` 均可重复传入通配符（`deny` 永远优先于 `allow`；`allow` 为空表示不限允许范围，但 `deny` 仍生效）。以 `/` 结尾的模式（如 `docs/`、`.github/workflows/`）等价于 `<dir>/**`，匹配该目录下任意深度的文件，`allow` 和 `deny` 均适用。开工前把 `.taskboard/tasks/TNNN.md` 里的 `## 验收` 清单补充完整。
 
 ### 2. 开工建 worktree（`atb start`）
 
