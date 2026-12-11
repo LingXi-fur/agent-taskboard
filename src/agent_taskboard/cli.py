@@ -20,7 +20,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage
+from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, peer_review, prompts, render, scope, serve, stats, usage
 from .sessions import (
     collect_sessions as _collect_sessions,
     evidence_roots as _evidence_roots,
@@ -1433,14 +1433,61 @@ def cmd_review(args: argparse.Namespace) -> int:
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
-    sheet = _load_task(repo_root, args.id)
+
+    if args.peer:
+        if args.json:
+            raise AtbError("--json is not supported with --peer")
+        if args.all_review and args.ids:
+            raise AtbError("cannot combine task ids with --all-review")
+        if not args.all_review and not args.ids:
+            raise AtbError("--peer requires at least one task id or --all-review")
+
+        rows_by_id: dict[str, dict] | None = None
+        if args.all_review:
+            all_sheets = _load_tasks(repo_root)
+            rows, _ = _build_board_rows(all_sheets, cfg, repo_root, lang=args.lang)
+            rows_by_id = {row["id"]: row for row in rows}
+            wanted = set(peer_review.select_reviewable_ids(rows))
+            sheets = [s for s in all_sheets if s.id in wanted]
+        else:
+            unique_ids = list(dict.fromkeys(args.ids))
+            sheets = [_load_task(repo_root, task_id) for task_id in unique_ids]
+
+        output_text = peer_review.build_peer_review(
+            sheets,
+            cfg,
+            repo_root,
+            spec=args.spec,
+            result=args.result,
+            lang=args.lang,
+            rows_by_id=rows_by_id,
+        )
+        if args.out:
+            try:
+                Path(args.out).write_text(output_text + "\n", encoding="utf-8")
+            except OSError as exc:
+                raise AtbError(f"cannot write {args.out}: {exc}") from exc
+            print(f"review written to {args.out}")
+        else:
+            print(output_text)
+        return 0
+
+    if args.all_review or args.spec or args.result:
+        raise AtbError("--all-review, --spec and --result require --peer")
+    if not args.ids:
+        raise AtbError("review requires a task id (or use --peer)")
+    if len(args.ids) > 1:
+        raise AtbError("multiple task ids require --peer")
+
+    task_id = args.ids[0]
+    sheet = _load_task(repo_root, task_id)
     if sheet.status not in ("doing", "review", "rework"):
         raise AtbError(
-            f"task {args.id} has status {sheet.status!r}; "
+            f"task {task_id} has status {sheet.status!r}; "
             "only 'doing', 'review' or 'rework' can be reviewed"
         )
     if not sheet.base or not sheet.branch:
-        raise AtbError(f"task {args.id} not started (no base/branch); run 'atb start' first")
+        raise AtbError(f"task {task_id} not started (no base/branch); run 'atb start' first")
 
     # Build the review first so a failure leaves the status untouched; flip the
     # in-memory status so the sheet header shows the post-review state.
@@ -2675,8 +2722,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_conflicts.add_argument("--json", action="store_true")
     p_conflicts.set_defaults(func=cmd_conflicts)
 
-    p_review = sub.add_parser("review", help="generate a review sheet for a task")
-    p_review.add_argument("id", help="task id, e.g. T001")
+    p_review = sub.add_parser("review", help="generate a review sheet for a task (or --peer for several)")
+    p_review.add_argument("ids", nargs="*", metavar="ID", help="task id(s), e.g. T001 (multiple with --peer)")
+    p_review.add_argument(
+        "--peer",
+        action="store_true",
+        help="bundle several tasks into one self-contained cross-review sheet (read-only)",
+    )
+    p_review.add_argument(
+        "--all-review",
+        action="store_true",
+        help="with --peer, select all committed tasks awaiting review",
+    )
+    p_review.add_argument(
+        "--spec",
+        metavar="FILE",
+        help="with --peer, review rules file the reviewer should read first",
+    )
+    p_review.add_argument(
+        "--result",
+        metavar="FILE",
+        help="with --peer, file path where the reviewer should write conclusions",
+    )
     p_review.add_argument("--out", help="write the review to FILE instead of stdout")
     p_review.add_argument("--lang", choices=["zh", "en"], default="zh", help="review language")
     p_review.add_argument("--json", action="store_true", help="print a structured JSON review with ready/blockers")
