@@ -20,7 +20,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage
+from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, next_cmd, notes, prompts, render, scope, serve, stats, usage
 from .sessions import (
     collect_sessions as _collect_sessions,
     evidence_roots as _evidence_roots,
@@ -2670,6 +2670,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="show the task board")
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
+
+    p_next = sub.add_parser(
+        "next",
+        help="show what awaits review, what is in progress, and what can be dispatched",
+    )
+    p_next.add_argument("--agent", help="only show tasks for this agent")
+    p_next.add_argument("--json", action="store_true")
+    p_next.set_defaults(func=next_cmd.cmd_next)
 
     p_conflicts = sub.add_parser("conflicts", help="detect cross-task conflicts and drift")
     p_conflicts.add_argument("--json", action="store_true")

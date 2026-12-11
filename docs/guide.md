@@ -124,6 +124,37 @@ todo: 0  doing: 0  review: 2  rework: 0  done: 0  dropped: 0
 - In `atb board --html`, the `Ready` / `可合并` column uses the same logic and shows the full `blockers` list on hover in the selected `--lang`.
 - `atb status --json` adds `ready` (`true` / `false` / `null`) and `blockers` to each item under `tasks` without changing top-level keys (`tasks`, `summary`).
 
+#### Quick triage (`atb next`)
+
+Once a repository accumulates dozens of `done` tasks, `atb status` becomes long to scan. Use `atb next` (read-only, skips git queries for `done` tasks) to answer the three coordinator questions at a glance:
+
+```bash
+atb next
+atb next --agent opencode
+atb next --json
+```
+
+Example output:
+
+```text
+待审：
+  T049  gemini    prompt/dispatch --copy …  1 提交  1d 前   0 违规
+  T047  opencode  gc: preview and clean m…  2 提交  17m 前  0 违规
+
+在做：
+  T057  gemini    lint: catch broken task…  未提交 5  空闲 15h
+  T050  opencode  status: flag doing task…  0 提交    空闲 38m
+
+可派：
+  gemini: 5 在做 · opencode: 5 在做 · zcode: 0 在做
+  T048  gemini  Release prep for 0.2.0 …
+```
+
+- **待审 (Awaiting review)**: `doing` or `review` tasks that have commits ahead of the target/base and a clean worktree, ordered oldest last-commit first, showing commit count, wait time, and scope violations.
+- **在做 (In progress)**: `doing` tasks with no commits yet, or active tasks with uncommitted worktree changes, showing the same idle time as `atb status`'s `IDLE` column.
+- **可派 (Dispatchable)**: `todo` tasks whose `depends` are all `done` (sorted by task ID), along with each agent's current `doing` count so you know which window has capacity.
+- Each section prints at most 10 rows (or `无` when empty). Pass `--agent NAME` to focus on one agent and `--json` for structured output (`awaiting_review`, `in_progress`, `dispatchable`, `agent_doing`, `counts`).
+
 ### 5. Agent reports back: check scope and tests (`atb check` & `atb conflicts`)
 
 ```bash
