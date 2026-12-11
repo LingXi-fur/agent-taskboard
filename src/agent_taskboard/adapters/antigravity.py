@@ -331,12 +331,19 @@ def data_dir() -> Path:
     ``AntigravityAdapter.store()`` reads ``<data_dir>/conversations`` unless
     ``ATB_ANTIGRAVITY_DIR`` points directly at an override directory; when that
     override ends in ``conversations``, return its parent so sibling data
-    directories (such as ``brain/``) are covered too.
+    directories (such as ``brain/``) are covered too -- unless that parent is
+    the home directory or a filesystem root, which would make the off-repo
+    check ignore every path under it.
     """
     override = os.environ.get("ATB_ANTIGRAVITY_DIR")
     if override:
         path = Path(override)
-        return path.parent if path.name == "conversations" else path
+        if path.name != "conversations":
+            return path
+        parent = path.parent
+        if parent == parent.parent or parent.expanduser() == home():
+            return path
+        return parent
     return home() / ".gemini" / "antigravity"
 
 

@@ -335,6 +335,23 @@ class OffRepoEvidenceTests(unittest.TestCase):
                 )
                 self.assertEqual(self._segments(with_outside, roots), [])
 
+    def test_shallow_conversations_override_does_not_widen_to_home_or_root(self):
+        # ATB_ANTIGRAVITY_DIR=~/conversations must not make all of HOME an
+        # ignored "Antigravity data directory"; only the override itself is.
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            override = fake_home / "conversations"
+            with mock.patch.dict(os.environ, {"ATB_ANTIGRAVITY_DIR": str(override)}), \
+                    mock.patch.object(antigravity_adapter, "home", return_value=fake_home):
+                self.assertEqual(antigravity_adapter.data_dir(), override)
+            root_override = Path(fake_home.anchor) / "conversations"
+            with mock.patch.dict(os.environ, {"ATB_ANTIGRAVITY_DIR": str(root_override)}):
+                self.assertEqual(antigravity_adapter.data_dir(), root_override)
+            nested = fake_home / "ag" / "conversations"
+            with mock.patch.dict(os.environ, {"ATB_ANTIGRAVITY_DIR": str(nested)}), \
+                    mock.patch.object(antigravity_adapter, "home", return_value=fake_home):
+                self.assertEqual(antigravity_adapter.data_dir(), fake_home / "ag")
+
     def test_temp_dir_only_keeps_time_window(self):
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp) / "scratch.txt"
