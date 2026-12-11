@@ -390,6 +390,7 @@ Notes:
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | Serve the local read-only console and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only and works in any directory. |
+| `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
 All commands accept `--help`.
 
@@ -435,3 +436,57 @@ All commands accept `--help`.
   strip, per-agent swimlanes for today, task detail with evidence chips, and
   live updates over SSE — pure standard-library Python with vanilla JS/CSS,
   fully offline. See `docs/api.md` for the JSON API v1 contract.
+
+## Shell completion
+
+`atb completion zsh|bash|fish` generates completion scripts directly from the live CLI parser, so newly added subcommands and flags are always included automatically.
+
+Task-ID arguments (such as `T047`) are completed live from `.taskboard/tasks/` by reading only task-sheet headers (no git calls, no session scans):
+
+- `atb start <Tab>` completes `todo` tasks only.
+- `atb review <Tab>` and `atb done <Tab>` prioritize `review` and `doing` tasks (falling back to all tasks when none match).
+- `atb show <Tab>` and `atb log <Tab>` complete all tasks.
+- In **zsh** and **fish**, each task ID is shown alongside its title as a description.
+
+### zsh
+
+Either evaluate dynamically in `~/.zshrc` (after `compinit`):
+
+```zsh
+autoload -Uz compinit && compinit
+eval "$(atb completion zsh)"
+```
+
+Or save as `_atb` in a directory on your `$fpath` (re-generate after upgrading `atb`):
+
+```zsh
+mkdir -p ~/.zsh/completions
+atb completion zsh > ~/.zsh/completions/_atb
+# Ensure ~/.zsh/completions is in fpath before compinit in ~/.zshrc:
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
+```
+
+### bash
+
+Add to `~/.bashrc` (or `~/.bash_profile` on macOS):
+
+```bash
+eval "$(atb completion bash)"
+```
+
+Or install into the user `bash-completion` directory:
+
+```bash
+mkdir -p ~/.local/share/bash-completion/completions
+atb completion bash > ~/.local/share/bash-completion/completions/atb
+```
+
+### fish
+
+Write directly to Fish's completions directory (loaded automatically in new shells):
+
+```fish
+mkdir -p ~/.config/fish/completions
+atb completion fish > ~/.config/fish/completions/atb.fish
+```

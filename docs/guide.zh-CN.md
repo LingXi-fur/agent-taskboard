@@ -390,6 +390,7 @@ stateDiagram-v2
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | 启动本地只读控制台和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话，可在任意目录启动。 |
+| `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
 所有命令均支持 `--help`。
 
@@ -425,3 +426,57 @@ stateDiagram-v2
 - **`atb serve`** 启动本地控制台（<http://127.0.0.1:8766>）：汇总条、按
   agent 的今日泳道、带证据标签的任务详情，SSE 实时刷新——纯标准库 Python
   加原生 JS/CSS，完全离线。JSON API v1 契约见 `docs/api.md`。
+
+## 命令补全
+
+`atb completion zsh|bash|fish` 直接从当前 CLI 解析器动态生成补全脚本，新增子命令和选项会自动同步，无需手工维护。
+
+任务号参数（例如 `T047`）会实时读取 `.taskboard/tasks/` 下任务单的头部元数据（不跑 git、不扫描会话），并按子命令过滤：
+
+- `atb start <Tab>` 只补全 `todo` 状态的任务；
+- `atb review <Tab>`、`atb done <Tab>` 优先补全 `review` 和 `doing` 状态的任务（没有时回退到全部任务）；
+- `atb show <Tab>`、`atb log <Tab>` 补全全部任务；
+- 在 **zsh** 和 **fish** 中，每个任务号旁边会带上任务标题作为说明。
+
+### zsh
+
+方式一：在 `~/.zshrc`（`compinit` 之后）动态加载：
+
+```zsh
+autoload -Uz compinit && compinit
+eval "$(atb completion zsh)"
+```
+
+方式二：保存为 `$fpath` 目录中的 `_atb` 文件（升级 `atb` 后重新生成即可）：
+
+```zsh
+mkdir -p ~/.zsh/completions
+atb completion zsh > ~/.zsh/completions/_atb
+# 在 ~/.zshrc 的 compinit 之前确保该目录位于 fpath 中：
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
+```
+
+### bash
+
+方式一：加入 `~/.bashrc`（macOS 登录 shell 可加入 `~/.bash_profile`）：
+
+```bash
+eval "$(atb completion bash)"
+```
+
+方式二：写入用户级 `bash-completion` 目录：
+
+```bash
+mkdir -p ~/.local/share/bash-completion/completions
+atb completion bash > ~/.local/share/bash-completion/completions/atb
+```
+
+### fish
+
+写入 Fish 的补全目录（新打开的终端自动生效）：
+
+```fish
+mkdir -p ~/.config/fish/completions
+atb completion fish > ~/.config/fish/completions/atb.fish
+```
