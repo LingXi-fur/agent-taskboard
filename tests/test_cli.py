@@ -154,12 +154,14 @@ class CliTests(unittest.TestCase):
         body = (
             "\n## 背景\n\nx\n\n"
             "## 验收\n\n- [ ] first item\n- [x] second item\n"
+            "```bash\n# comment inside fence\n- not an item\n- [ ] also not an item\n```\n"
+            "- after fence\n"
             "\n## 验收（通用）\n\n1. third item\n- outer\n  - nested\n"
             "\n## Other\n\n- not acceptance\n"
         )
         self.assertEqual(
             report_mod.extract_acceptance(body),
-            ["first item", "second item", "third item", "outer", "nested"],
+            ["first item", "second item", "after fence", "third item", "outer", "nested"],
         )
         self.assertEqual(report_mod.extract_acceptance("\n## 背景\n\nno list\n"), [])
 
@@ -215,8 +217,7 @@ class CliTests(unittest.TestCase):
             self.assertIn("通过（exit 0）", markdown)
             self.assertIn("2026-12-10T00:00:00+00:00", markdown)
 
-            out = tmp / "out" / "report.md"
-            out.parent.mkdir()
+            out = tmp / "nested" / "out" / "report.md"
             written = self._atb(
                 tmp, "report", task_id, "--output", str(out))
             self.assertEqual(written.returncode, 0, written.stderr)

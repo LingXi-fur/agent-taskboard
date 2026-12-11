@@ -14,13 +14,14 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gitops, scope
+from . import checks, config, gitops
 from .sheet import Sheet
 
 #: ``- [ ] item`` / ``- [x] item`` anywhere in the sheet.
 _CHECKLIST_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s*(.+?)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s*(.+?)\s*$")
 _LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 #: A heading that starts an acceptance section (English or Chinese).
 _ACCEPTANCE_HEADING_RE = re.compile(r"验收|acceptance", re.IGNORECASE)
 
@@ -30,6 +31,8 @@ def extract_acceptance(body: str) -> list[str]:
 
     Rules (kept here so the behaviour is testable and documented):
 
+    * fenced code blocks (`` ``` `` / ``~~~``) are skipped so code comments or
+      shell flags are never misread as headings or list items;
     * every ``- [ ]`` / ``- [x]`` checkbox line is an item;
     * inside a heading whose text contains ``验收`` or ``acceptance``,
       every list bullet (``-``, ``*``, ``+`` or ``1.``) is an item until
@@ -40,6 +43,7 @@ def extract_acceptance(body: str) -> list[str]:
     seen: set[str] = set()
     in_acceptance = False
     acceptance_level = 0
+    fence_marker: str | None = None
 
     def add(text: str) -> None:
         text = text.strip()
@@ -48,6 +52,16 @@ def extract_acceptance(body: str) -> list[str]:
             items.append(text)
 
     for line in body.splitlines():
+        fence = _FENCE_RE.match(line)
+        if fence:
+            marker = fence.group(1)
+            if fence_marker is None:
+                fence_marker = marker
+            elif marker[0] == fence_marker[0] and len(marker) >= len(fence_marker):
+                fence_marker = None
+            continue
+        if fence_marker is not None:
+            continue
         heading = _HEADING_RE.match(line)
         if heading:
             level = len(heading.group(1))
@@ -126,9 +140,7 @@ def build_report(repo_root: Path, cfg: config.Config, sheet: Sheet) -> dict[str,
         gitops.uncommitted_files(worktree) if worktree.exists() else []
     )
     paths = list(dict.fromkeys(committed + uncommitted))
-    classification = scope.classify(paths, sheet.allow, sheet.deny)
-    denied = [path for path in paths if classification[path] == "denied"]
-    outside = [path for path in paths if classification[path] == "outside"]
+    denied, outside = checks.classify_violations(paths, sheet.allow, sheet.deny)
 
     acceptance = extract_acceptance(sheet.body)
     return {
@@ -225,4 +237,5 @@ def render_markdown(data: dict[str, Any]) -> str:
 
 
 def write_output(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
