@@ -491,6 +491,64 @@ class ForeignGcTests(unittest.TestCase):
                 "--include-unmerged")
             self.assertEqual(bad.returncode, 2)
 
+    def test_foreign_skips_atb_managed_worktrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            self.assertEqual(self._atb(repo, "init").returncode, 0)
+            self._git(repo, "add", ".taskboard")
+            self._git(repo, "commit", "-qm", "init taskboard")
+
+            # Active doing task with zero commits ahead of main (so its branch
+            # is an ancestor of main): foreign gc must exclude it completely.
+            new_res = self._atb(repo, "new", "Active task", "--agent", "gemini", "--json")
+            self.assertEqual(new_res.returncode, 0, new_res.stderr)
+            tid = json.loads(new_res.stdout)["id"]
+            start_res = self._atb(repo, "start", tid, "--json")
+            self.assertEqual(start_res.returncode, 0, start_res.stderr)
+            task_info = json.loads(start_res.stdout)
+            task_wt = Path(task_info["worktree"])
+            task_br = task_info["branch"]
+
+            # Real foreign merged worktree should still be cleaned.
+            foreign_wt = self._worktree(repo, "wt-foreign", "feat-foreign")
+            self._commit_and_merge(repo, foreign_wt, "feat-foreign")
+
+            preview = self._foreign(repo)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            data = json.loads(preview.stdout)
+            paths = {item["path"] for item in data["worktrees"]}
+            self.assertNotIn(str(task_wt.resolve()), paths)
+            self.assertIn(str(foreign_wt.resolve()), paths)
+
+            applied = self._foreign(repo, "--apply")
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertFalse(foreign_wt.exists())
+            self.assertFalse(self._branch_exists(repo, "feat-foreign"))
+            self.assertTrue(task_wt.exists())
+            self.assertTrue(self._branch_exists(repo, task_br))
+
+    def test_untracked_symlink_unlinked_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = self._repo(tmp_path)
+            target_dir = tmp_path / "shared_node_modules"
+            target_dir.mkdir()
+            sentinel = target_dir / "keep.txt"
+            sentinel.write_text("keep\n", encoding="utf-8")
+
+            wt = self._worktree(repo, "wt-symlink", "feat-symlink")
+            self._commit_and_merge(repo, wt, "feat-symlink")
+            (wt / "ui" / "world").mkdir(parents=True)
+            os.symlink(target_dir, wt / "ui" / "world" / "node_modules")
+
+            applied = self._foreign(
+                repo, "--ignore-untracked", "ui/world/node_modules", "--apply")
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertFalse(wt.exists())
+            self.assertFalse(self._branch_exists(repo, "feat-symlink"))
+            self.assertTrue(sentinel.exists())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
+
 
 if __name__ == "__main__":
     unittest.main()

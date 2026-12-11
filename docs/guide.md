@@ -292,7 +292,7 @@ removed 1, skipped 0, failed 0
 
 #### Foreign worktrees (`atb gc --foreign`)
 
-Agents and sub-agents also create worktrees that no task sheet manages. `--foreign` inspects every worktree in a repository, including repositories without `.taskboard/`:
+Agents and sub-agents also create worktrees that no task sheet manages. `--foreign` inspects every worktree not managed by `.taskboard/` task sheets, including repositories without `.taskboard/`:
 
 ```bash
 atb gc --foreign --repo /path/to/repo --target main

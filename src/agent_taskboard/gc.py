@@ -9,7 +9,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gitops
+from . import checks, config, gitops, sheet as sheet_mod
+from .errors import ConfigError, SheetError
 from .sheet import Sheet
 
 GC_STATUSES = ("done", "dropped")
@@ -334,7 +335,7 @@ def _foreign_entry(
     current_path: Path,
     ignore_untracked: list[str],
 ) -> dict[str, Any]:
-    path = Path(entry["path"])
+    path = Path(entry["path"]).resolve()
     branch = entry.get("branch")
     detached = entry.get("detached") == "true"
     locked = entry.get("locked") == "true"
@@ -430,31 +431,64 @@ def _foreign_entry(
     return item
 
 
+def _atb_managed_worktrees(main_path: Path) -> tuple[set[Path], set[str]]:
+    """Return ``(paths, branches)`` managed by ``.taskboard`` sheets, if any."""
+    taskboard = main_path / ".taskboard"
+    tasks_dir = taskboard / "tasks"
+    if not (taskboard / "config.toml").is_file() or not tasks_dir.is_dir():
+        return set(), set()
+    try:
+        cfg = config.load_config(main_path)
+    except (ConfigError, OSError):
+        return set(), set()
+    managed_paths: set[Path] = set()
+    managed_branches: set[str] = set()
+    for sheet_path in sorted(tasks_dir.glob("*.md")):
+        try:
+            task = sheet_mod.parse(sheet_path.read_text(encoding="utf-8"))
+        except (SheetError, OSError):
+            continue
+        managed_paths.add(checks.resolve_worktree(cfg, task).resolve())
+        if task.branch:
+            managed_branches.add(task.branch)
+    return managed_paths, managed_branches
+
+
 def collect_foreign_worktrees(
     repo_root: str | Path,
     target: str,
     *,
     ignore_untracked: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Inspect every worktree, including ones no task sheet manages."""
+    """Inspect worktrees not managed by an atb task sheet."""
     repo_root = Path(repo_root).resolve()
     entries = gitops.worktree_list(cwd=repo_root)
     if not entries:
         return []
     main_path = Path(entries[0]["path"]).resolve()
     current_path = Path(os.getcwd()).resolve()
+    managed_paths, managed_branches = _atb_managed_worktrees(main_path)
     patterns = list(ignore_untracked or [])
-    return [
-        _foreign_entry(
-            entry,
-            repo_root=repo_root,
-            target=target,
-            main_path=main_path,
-            current_path=current_path,
-            ignore_untracked=patterns,
+    items: list[dict[str, Any]] = []
+    for entry in entries:
+        entry_path = Path(entry["path"]).resolve()
+        branch = entry.get("branch")
+        if entry_path != main_path and (
+            entry_path in managed_paths
+            or (branch and branch in managed_branches)
+        ):
+            continue
+        items.append(
+            _foreign_entry(
+                entry,
+                repo_root=repo_root,
+                target=target,
+                main_path=main_path,
+                current_path=current_path,
+                ignore_untracked=patterns,
+            )
         )
-        for entry in entries
-    ]
+    return items
 
 
 def _discard_ignored_untracked(

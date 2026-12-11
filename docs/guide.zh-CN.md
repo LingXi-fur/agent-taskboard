@@ -292,7 +292,7 @@ removed 1, skipped 0, failed 0
 
 #### 非 atb 创建的 worktree（`atb gc --foreign`）
 
-agent 和子代理也会自己建 worktree，这些 worktree 没有任务单管理。`--foreign` 检查仓库里的所有 worktree，也支持没有 `.taskboard/` 的仓库：
+agent 和子代理也会自己建 worktree，这些 worktree 没有任务单管理。`--foreign` 检查仓库里所有不归 `.taskboard/` 任务单管理的 worktree，也支持没有 `.taskboard/` 的仓库：
 
 ```bash
 atb gc --foreign --repo /path/to/repo --target main
