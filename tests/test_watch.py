@@ -1,5 +1,6 @@
 """Tests for ``atb watch`` (status change, new commit, new sheet, timeout)."""
 
+import io
 import json
 import os
 import subprocess
@@ -7,10 +8,13 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
-from agent_taskboard import sheet as sheet_mod
+from agent_taskboard import cli, sheet as sheet_mod, watch as watch_mod
 from agent_taskboard.cli import _watch_changes
+from agent_taskboard.errors import AtbError
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -335,6 +339,395 @@ class WatchTests(unittest.TestCase):
                 )
             kinds = {c["kind"] for c in data["changes"]}
             self.assertIn("status", kinds)
+
+
+class WatchNotifyTests(unittest.TestCase):
+    def _env(self, base: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_SYSTEM"] = os.devnull
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["HOME"] = str(base)
+        env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+        return env
+
+    def _git(self, cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args], cwd=str(cwd), env=self._env(cwd),
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True,
+        )
+        return proc.stdout.strip()
+
+    def _atb(self, repo: Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, "-m", "agent_taskboard", *args],
+            cwd=str(repo), env=self._env(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+
+    def _setup(self, base: Path) -> Path:
+        repo = base / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q", "-b", "main")
+        self._git(repo, "config", "user.name", "t")
+        self._git(repo, "config", "user.email", "t@t")
+        (repo / "src").mkdir()
+        (repo / "src" / "app.py").write_text("line1\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-qm", "base")
+        (repo / ".taskboard" / "tasks").mkdir(parents=True)
+        (repo / ".taskboard" / "config.toml").write_text(
+            'worktree_root = "../wts"\n', encoding="utf-8"
+        )
+        return repo
+
+    def _write_sheet(self, repo: Path, tid: str, title: str) -> None:
+        sheet = sheet_mod.Sheet(
+            id=tid, title=title, agent="opencode", status="todo",
+            allow=["src/**"], body="\n## 验收\n\n- [ ] item\n",
+        )
+        (repo / ".taskboard" / "tasks" / f"{tid}.md").write_text(
+            sheet_mod.dump(sheet), encoding="utf-8"
+        )
+
+    def _commit_in_wt(self, wt: Path, filename: str, content: str, message: str) -> str:
+        (wt / "src" / filename).write_text(content, encoding="utf-8")
+        self._git(wt, "add", "-A")
+        self._git(wt, "commit", "-qm", message)
+        return self._git(wt, "rev-parse", "HEAD")
+
+    def test_ready_triggered_once_per_commit_when_clean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._write_sheet(repo, "T001", "Implement feature")
+            self.assertEqual(self._atb(repo, "start", "T001").returncode, 0)
+            wt = base / "wts" / "T001"
+
+            tip0 = self._git(wt, "rev-parse", "HEAD")
+            tip1 = self._commit_in_wt(wt, "app.py", "v1\n", "feat: first step\n\nbody line")
+
+            reported_ready: set[tuple[str, str]] = set()
+            pending_ready: dict[str, str] = {}
+            prev = {"T001": {"status": "doing", "title": "Implement feature", "tip": tip0, "dirty": 0, "idle": 5}}
+            cur = {"T001": {"status": "doing", "title": "Implement feature", "tip": tip1, "dirty": 0, "idle": 1}}
+
+            changes = _watch_changes(
+                prev, cur, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            ready = [c for c in changes if c["kind"] == "ready"]
+            self.assertEqual(len(ready), 1)
+            self.assertEqual(set(ready[0]), {"id", "kind", "from", "to", "text"})
+            self.assertEqual(ready[0]["to"], tip1)
+            self.assertIn("T001 可审", ready[0]["text"])
+            self.assertIn("feat: first step", ready[0]["text"])
+
+            # Same commit must not trigger ready again (even if re-checked or dirty toggles).
+            again = _watch_changes(
+                cur, cur, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            self.assertEqual([c for c in again if c["kind"] == "ready"], [])
+
+            replayed = _watch_changes(
+                prev, cur, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            self.assertEqual([c for c in replayed if c["kind"] == "ready"], [])
+
+            # A subsequent new commit on rework status triggers ready once more.
+            tip2 = self._commit_in_wt(wt, "app.py", "v2\n", "fix: address review")
+            cur2 = {"T001": {"status": "rework", "title": "Implement feature", "tip": tip2, "dirty": 0, "idle": 1}}
+            changes2 = _watch_changes(
+                cur, cur2, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            ready2 = [c for c in changes2 if c["kind"] == "ready"]
+            self.assertEqual(len(ready2), 1)
+            self.assertEqual(ready2[0]["to"], tip2)
+
+            # Non-doing/rework status (e.g. review) must NOT trigger ready.
+            tip3 = self._commit_in_wt(wt, "app.py", "v3\n", "chore: extra")
+            cur3 = {"T001": {"status": "review", "title": "Implement feature", "tip": tip3, "dirty": 0, "idle": 1}}
+            changes3 = _watch_changes(
+                cur2, cur3, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            self.assertEqual([c for c in changes3 if c["kind"] == "ready"], [])
+
+    def test_ready_not_triggered_when_dirty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._write_sheet(repo, "T001", "Task")
+            self.assertEqual(self._atb(repo, "start", "T001").returncode, 0)
+            wt = base / "wts" / "T001"
+
+            tip0 = self._git(wt, "rev-parse", "HEAD")
+            tip1 = self._commit_in_wt(wt, "app.py", "v1\n", "wip commit")
+
+            reported_ready: set[tuple[str, str]] = set()
+            pending_ready: dict[str, str] = {}
+            prev = {"T001": {"status": "doing", "title": "Task", "tip": tip0, "dirty": 1, "idle": 5}}
+            cur_dirty = {"T001": {"status": "doing", "title": "Task", "tip": tip1, "dirty": 1, "idle": 1}}
+
+            changes = _watch_changes(
+                prev, cur_dirty, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            self.assertEqual([c["kind"] for c in changes], ["commits"])
+
+            # Missing worktree (dirty=None) also must not trigger ready.
+            cur_none = {"T001": {"status": "doing", "title": "Task", "tip": tip1, "dirty": None, "idle": None}}
+            changes_none = _watch_changes(
+                cur_dirty, cur_none, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            self.assertEqual([c for c in changes_none if c["kind"] == "ready"], [])
+
+            # Once cleaned, ready fires once for tip1, and never again for tip1.
+            cur_clean = {"T001": {"status": "doing", "title": "Task", "tip": tip1, "dirty": 0, "idle": 1}}
+            changes_clean = _watch_changes(
+                cur_dirty, cur_clean, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            self.assertEqual([c["kind"] for c in changes_clean], ["ready"])
+
+            changes_again = _watch_changes(
+                cur_dirty, cur_clean, repo, stall_seconds=None, activity=False,
+                reported_stall=set(), reported_ready=reported_ready, pending_ready=pending_ready,
+            )
+            self.assertEqual([c for c in changes_again if c["kind"] == "ready"], [])
+
+    def test_notify_on_parsing_and_filtering(self):
+        self.assertEqual(watch_mod.parse_notify_on(None), {"ready"})
+        self.assertEqual(watch_mod.parse_notify_on("ready,stall"), {"ready", "stall"})
+        self.assertEqual(watch_mod.parse_notify_on(" activity , STALL "), {"activity", "stall"})
+        with self.assertRaises(AtbError):
+            watch_mod.parse_notify_on("")
+        with self.assertRaises(AtbError):
+            watch_mod.parse_notify_on("ready,unknown")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._write_sheet(repo, "T055", "Add notify support")
+            self.assertEqual(self._atb(repo, "start", "T055").returncode, 0)
+            wt = base / "wts" / "T055"
+            tip1 = self._commit_in_wt(wt, "app.py", "done\n", "feat: ship watch notify\n\nextra")
+
+            snapshot = {
+                "T055": {"status": "doing", "title": "Add notify support", "tip": tip1, "dirty": 0, "idle": 0},
+            }
+            changes = [
+                {"id": "T055", "kind": "commits", "from": "0" * 40, "to": tip1, "text": "T055 新提交 1 个"},
+                {"id": "T055", "kind": "ready", "from": "0" * 40, "to": tip1, "text": "T055 可审"},
+                {"id": "T055", "kind": "stall", "from": None, "to": 1800, "text": "T055 已 30m 无活动"},
+                {"id": "T055", "kind": "activity", "from": 0, "to": 1, "text": "T055 未提交改动 0 → 1"},
+                {"id": "T055", "kind": "status", "from": "doing", "to": "review", "text": "T055 doing → review"},
+            ]
+
+            # Default: only ready
+            sent_default: list[list[str]] = []
+            count = watch_mod.notify_changes(
+                changes, snapshot=snapshot, repo_root=repo,
+                notify_on=None, platform="darwin",
+                runner=lambda cmd: (sent_default.append(cmd), True)[1],
+            )
+            self.assertEqual(count, 1)
+            self.assertEqual(len(sent_default), 1)
+            self.assertEqual(sent_default[0][-2], "atb · T055 可审")
+            self.assertEqual(sent_default[0][-1], "Add notify support\nfeat: ship watch notify")
+
+            # Filter: stall + activity only
+            sent_filtered: list[list[str]] = []
+            count2 = watch_mod.notify_changes(
+                changes, snapshot=snapshot, repo_root=repo,
+                notify_on={"stall", "activity"}, platform="darwin",
+                runner=lambda cmd: (sent_filtered.append(cmd), True)[1],
+            )
+            self.assertEqual(count2, 2)
+            self.assertEqual(
+                [cmd[-2] for cmd in sent_filtered],
+                ["atb · T055 停滞", "atb · T055 改动"],
+            )
+
+    def test_platform_branches(self):
+        # macOS (darwin)
+        mac_calls: list[list[str]] = []
+        ok_mac = watch_mod.send_notification(
+            "atb · T055 可审", "Title\nCommit",
+            platform="darwin",
+            runner=lambda cmd: (mac_calls.append(cmd), True)[1],
+        )
+        self.assertTrue(ok_mac)
+        self.assertEqual(len(mac_calls), 1)
+        self.assertEqual(mac_calls[0][0], "osascript")
+        self.assertEqual(mac_calls[0][1], "-e")
+        self.assertIn("display notification", mac_calls[0][2])
+        self.assertEqual(mac_calls[0][3:], ["--", "atb · T055 可审", "Title\nCommit"])
+
+        # Linux with notify-send available
+        linux_calls: list[list[str]] = []
+        ok_linux = watch_mod.send_notification(
+            "atb · T055 可审", "Title\nCommit",
+            platform="linux",
+            which=lambda name: "/usr/bin/notify-send" if name == "notify-send" else None,
+            runner=lambda cmd: (linux_calls.append(cmd), True)[1],
+        )
+        self.assertTrue(ok_linux)
+        self.assertEqual(linux_calls, [["notify-send", "--", "atb · T055 可审", "Title\nCommit"]])
+
+        # Linux without notify-send -> skip silently
+        linux_missing_calls: list[list[str]] = []
+        ok_missing = watch_mod.send_notification(
+            "atb · T055 可审", "Title\nCommit",
+            platform="linux",
+            which=lambda _name: None,
+            runner=lambda cmd: (linux_missing_calls.append(cmd), True)[1],
+        )
+        self.assertFalse(ok_missing)
+        self.assertEqual(linux_missing_calls, [])
+
+        # Windows -> print only, no subprocess
+        win_calls: list[list[str]] = []
+        ok_win = watch_mod.send_notification(
+            "atb · T055 可审", "Title\nCommit",
+            platform="win32",
+            runner=lambda cmd: (win_calls.append(cmd), True)[1],
+        )
+        self.assertFalse(ok_win)
+        self.assertEqual(win_calls, [])
+
+    def test_osascript_argument_safety_with_quotes_and_backslashes(self):
+        tricky_title = (
+            '-e Fix \'single\' "double" \\slash\\ '
+            '" & do shell script "echo pwned" & "$(id)`uname`\x00'
+        )
+        tricky_commit = 'feat: handle \'a\', "b", and C:\\path\\to\\file'
+        change = {"id": "T059", "kind": "ready", "from": "a" * 40, "to": "b" * 40, "text": "T059 可审"}
+        ntitle, nbody = watch_mod.format_notification(
+            change, task_title=tricky_title, commit_first_line=tricky_commit
+        )
+        cmd = watch_mod.build_notify_command(ntitle, nbody, platform="darwin")
+        assert cmd is not None
+
+        # Script is completely static; user text is NEVER interpolated into -e script.
+        self.assertEqual(cmd[0], "osascript")
+        self.assertEqual(cmd[1], "-e")
+        script_arg = cmd[2]
+        self.assertIn("on run argv", script_arg)
+        self.assertIn("display notification (item 2 of argv) with title (item 1 of argv)", script_arg)
+        self.assertNotIn("do shell script", script_arg)
+        self.assertNotIn("single", script_arg)
+        self.assertNotIn("double", script_arg)
+        self.assertNotIn("C:\\path", script_arg)
+
+        # "--" terminates osascript option parsing before untrusted argv entries.
+        self.assertEqual(cmd[3], "--")
+        self.assertEqual(cmd[4], "atb · T059 可审")
+        self.assertNotIn("\x00", cmd[5])
+        self.assertIn("'single'", cmd[5])
+        self.assertIn('"double"', cmd[5])
+        self.assertIn("\\slash\\", cmd[5])
+        self.assertIn(tricky_commit, cmd[5])
+
+    def test_cmd_watch_notify_cli_wiring_mocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            tricky_title = 'Task with \'single\' "double" \\slash'
+            self._write_sheet(repo, "T001", tricky_title)
+            self.assertEqual(self._atb(repo, "start", "T001").returncode, 0)
+            wt = base / "wts" / "T001"
+
+            # Make task appear already stalled so watch exits immediately on stall.
+            old = time.time() - 7200
+            env = self._env(repo)
+            env["GIT_AUTHOR_DATE"] = f"@{int(old)}"
+            env["GIT_COMMITTER_DATE"] = f"@{int(old)}"
+            subprocess.run(
+                ["git", "commit", "--amend", "--allow-empty", "--no-edit"],
+                cwd=str(wt), env=env, capture_output=True, text=True, check=True,
+            )
+            os.utime(wt / ".git", (old, old))
+
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+
+                # 1. Invalid --notify-on fails fast without popping notifications.
+                err_buf = io.StringIO()
+                with mock.patch("agent_taskboard.watch.run_notify_command") as mock_run:
+                    with redirect_stderr(err_buf):
+                        rc = cli.main(["watch", "--notify", "--notify-on", "bogus"])
+                self.assertNotEqual(rc, 0)
+                mock_run.assert_not_called()
+
+                # 2. --notify with default --notify-on=ready skips stall notification.
+                out_buf = io.StringIO()
+                with mock.patch("agent_taskboard.watch.run_notify_command") as mock_run:
+                    with redirect_stdout(out_buf):
+                        rc = cli.main(["watch", "--stall", "30", "--notify", "--timeout", "2"])
+                self.assertEqual(rc, 0, out_buf.getvalue())
+                self.assertIn("无活动", out_buf.getvalue())
+                mock_run.assert_not_called()
+
+                # 3. --notify --notify-on stall invokes centralized runner (mocked).
+                captured: list[list[str]] = []
+                out_buf2 = io.StringIO()
+                with mock.patch("agent_taskboard.watch.sys.platform", "darwin"):
+                    with mock.patch(
+                        "agent_taskboard.watch.run_notify_command",
+                        side_effect=lambda cmd: (captured.append(cmd), True)[1],
+                    ):
+                        with redirect_stdout(out_buf2):
+                            rc = cli.main([
+                                "watch", "--stall", "30", "--notify",
+                                "--notify-on", "stall", "--timeout", "2",
+                            ])
+                self.assertEqual(rc, 0, out_buf2.getvalue())
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0][0], "osascript")
+                self.assertEqual(captured[0][4], "atb · T001 停滞")
+                self.assertIn(tricky_title, captured[0][5])
+
+                # 4. New clean commit triggers ready + notification with --notify --json.
+                captured_ready: list[list[str]] = []
+                out_buf3 = io.StringIO()
+                original_scan = cli._watch_scan
+                scan_calls = {"n": 0}
+
+                def fake_scan(repo_root, cfg, *, use_snapshot=True):
+                    scan_calls["n"] += 1
+                    if scan_calls["n"] == 2:
+                        self._commit_in_wt(wt, "app.py", "updated\n", "feat: ready commit")
+                    return original_scan(repo_root, cfg, use_snapshot=use_snapshot)
+
+                with mock.patch("agent_taskboard.watch.sys.platform", "darwin"):
+                    with mock.patch(
+                        "agent_taskboard.watch.run_notify_command",
+                        side_effect=lambda cmd: (captured_ready.append(cmd), True)[1],
+                    ):
+                        with mock.patch("agent_taskboard.cli._watch_scan", side_effect=fake_scan):
+                            with mock.patch("agent_taskboard.cli.time.sleep", return_value=None):
+                                with redirect_stdout(out_buf3):
+                                    rc = cli.main(["watch", "--notify", "--json", "--timeout", "5"])
+                self.assertEqual(rc, 0, out_buf3.getvalue())
+                payload = json.loads(out_buf3.getvalue())
+                self.assertTrue(payload["changed"])
+                kinds = [c["kind"] for c in payload["changes"]]
+                self.assertIn("ready", kinds)
+                for change in payload["changes"]:
+                    self.assertEqual(set(change), {"id", "kind", "from", "to", "text"})
+                self.assertEqual(len(captured_ready), 1)
+                self.assertEqual(captured_ready[0][4], "atb · T001 可审")
+                self.assertEqual(
+                    captured_ready[0][5],
+                    f"{tricky_title}\nfeat: ready commit",
+                )
+            finally:
+                os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":

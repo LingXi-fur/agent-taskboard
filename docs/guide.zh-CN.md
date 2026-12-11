@@ -89,7 +89,7 @@ atb dispatch
 窗口干活期间，推荐在主会话终端运行 `atb watch`，既能抓到 Agent 刚开始改文件，也能第一时间抓住悄悄停住的窗口：
 
 ```bash
-atb watch --stall 30 --activity --timeout 3600
+atb watch --stall 30 --activity --notify --timeout 3600
 ```
 
 在临时仓库中真实触发 `--activity`（未提交改动变化）和 `--stall`（无活动超阈值）时的输出：
@@ -99,6 +99,9 @@ T001 未提交改动 0 → 2
 T001 已 45m 无活动（阈值 30 分钟，未提交 2 个文件）
 ```
 
+- **可审（`ready`）事件**：当 `doing`/`rework` 任务分支出现新提交且工作区干净时，额外触发一次 `ready`（`可审`）事件，同一个提交只提醒一次。
+- `--notify`：除终端打印外同时发送系统通知（macOS 用 `osascript` 并将标题与正文作为参数传入而非拼接进脚本；Linux 用 `notify-send`，未安装时自动跳过；Windows 仅打印）。通知标题例如 `atb · T055 可审`，正文为任务标题与提交第一行。
+- `--notify-on`：指定哪些事件发系统通知，逗号分隔，可选 `ready`、`stall`、`activity`，默认只发 `ready`。
 - `--activity`：工作区未提交文件数变化时立即报出，代表 Agent 已经开工。
 - `--stall 30`：`doing`/`rework` 任务连续 30 分钟无新提交且无新文件 mtime 时报出（启动时已超阈值的任务会立刻报出，同一次运行内每个任务只报一次）。
 - `atb watch` 发生变动或告警时返回退出码 0，超时（`--timeout 3600`）返回 3。
@@ -375,7 +378,7 @@ stateDiagram-v2
 | `atb start ID [--base REV] [--force]` | 创建/复用 worktree，状态改为 `doing`。 |
 | `atb prompt ID [--lang zh\|en]` | 输出完整交接文本（分支落后目标时加"开工前先运行 atb sync ID"）。 |
 | `atb dispatch [--json] [--lang zh\|en]` | 按窗口生成活跃任务转发清单。 |
-| `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | 阻塞等待状态/提交/新增任务变化，或 stall/activity 告警。 |
+| `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--notify] [--notify-on LIST] [--json]` | 阻塞等待状态/提交/可审/新增任务变化，或 stall/activity 告警；支持系统通知（`--notify-on` 可选 `ready`/`stall`/`activity`，默认 `ready`）。 |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | 范围检查；可选在隔离的临时 `HOME` 运行测试。 |
 | `atb status [--json]` | 看板指标、`DIRTY`、`IDLE`、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议。 |
 | `atb conflicts [--json]` | 文件重叠、merge-tree 冲突和基线漂移。 |

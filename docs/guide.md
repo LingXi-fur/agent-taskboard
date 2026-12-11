@@ -89,7 +89,7 @@ Real `atb dispatch` output:
 While agent windows are working, run the recommended coordinator watcher so you catch both newly started edits and quiet stalls:
 
 ```bash
-atb watch --stall 30 --activity --timeout 3600
+atb watch --stall 30 --activity --notify --timeout 3600
 ```
 
 Real outputs captured in a temporary repository when uncommitted edits start (`--activity`) and when an active task goes silent past the threshold (`--stall`):
@@ -99,6 +99,9 @@ T001 未提交改动 0 → 2
 T001 已 45m 无活动（阈值 30 分钟，未提交 2 个文件）
 ```
 
+- When a `doing`/`rework` task receives a new commit and its worktree is clean, `atb watch` also emits a `ready` (`可审`) event (once per commit).
+- `--notify` sends a desktop notification in addition to printing (macOS uses `osascript` with title/body passed as `argv` parameters rather than string interpolation; Linux uses `notify-send` and skips if unavailable; Windows prints only). Notification title is e.g. `atb · T055 可审`, with the task title and commit first line in the body.
+- `--notify-on` selects which events send desktop notifications (comma-separated from `ready`, `stall`, `activity`; default: `ready`).
 - `--activity` fires when uncommitted file counts change so you know an agent started editing.
 - `--stall 30` fires as soon as a `doing`/`rework` task reaches 30 minutes without a new commit or recent uncommitted-file mtime (tasks already past the threshold at start time are reported immediately, once per run).
 - `atb watch` exits 0 on change/alert and 3 on timeout (`--timeout 3600`).
@@ -375,7 +378,7 @@ Notes:
 | `atb start ID [--base REV] [--force]` | Open/reuse the worktree and set `doing`. |
 | `atb prompt ID [--lang zh\|en]` | Print the complete handoff (with a "run atb sync first" line when the branch is behind). |
 | `atb dispatch [--json] [--lang zh\|en]` | Print a per-window forwarding checklist. |
-| `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | Block until status/commits/new-task changes, stalls, or activity changes. |
+| `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--notify] [--notify-on LIST] [--json]` | Block until status/commits/ready/new-task changes, stalls, or activity changes; optional desktop notifications (`--notify-on`: `ready`, `stall`, `activity`; default `ready`). |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | Scope check; optionally run tests (isolated `HOME` option). |
 | `atb status [--json]` | Board metrics, `DIRTY`, `IDLE`, last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target. |
 | `atb conflicts [--json]` | File overlap, merge-tree conflicts, and drift. |
