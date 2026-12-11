@@ -9,9 +9,11 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from agent_taskboard import sessions
 from agent_taskboard import sheet as sheet_mod
+from agent_taskboard.adapters import antigravity as antigravity_adapter
 from agent_taskboard.adapters.base import Session, SessionEvent
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -272,6 +274,118 @@ class OffRepoEvidenceTests(unittest.TestCase):
             self.assertEqual(summary["segments"], 1)
             self.assertEqual(summary["usage"],
                              {"input": 10, "output": 2, "total": 12})
+
+    def test_antigravity_data_dir_and_repo_keep_time_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            in_repo = repo / "src" / "app.py"
+            in_repo.parent.mkdir(parents=True)
+            in_repo.write_text("x\n", encoding="utf-8")
+
+            fake_home = base / "home"
+            brain = fake_home / ".gemini" / "antigravity" / "brain" / "conv-1" / "plan.md"
+            brain.parent.mkdir(parents=True)
+            brain.write_text("# plan\n", encoding="utf-8")
+
+            session = self._session(f"read_file {in_repo} ; write_file {brain}")
+            roots = sessions.evidence_roots([repo])
+            cache: dict[str, bool | None] = {}
+            env = {"HOME": str(fake_home), "ATB_ANTIGRAVITY_DIR": ""}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(
+                    antigravity_adapter.AntigravityAdapter().store(),
+                    antigravity_adapter.data_dir() / "conversations",
+                )
+                self.assertFalse(
+                    sessions.has_off_repo_evidence(session, roots, cache)
+                )
+                # Ignored path is neither inside (True) nor outside (False).
+                self.assertIsNone(cache[str(brain)])
+                self.assertTrue(cache[str(in_repo)])
+                segments = self._segments(session, roots)
+            self.assertEqual(
+                [(s.task_id, s.basis) for s in segments],
+                [("T001", "time_window")],
+            )
+
+    def test_antigravity_data_dir_override_with_off_repo_still_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            ag_root = base / "custom-ag"
+            brain = ag_root / "brain" / "conv-2" / "notes.md"
+            brain.parent.mkdir(parents=True)
+            brain.write_text("notes\n", encoding="utf-8")
+            outside = base / "other-project" / "main.py"
+            outside.parent.mkdir(parents=True)
+            outside.write_text("x\n", encoding="utf-8")
+
+            roots = sessions.evidence_roots([repo])
+            ag_only = self._session(f"write_file {brain}")
+            with_outside = self._session(
+                f"write_file {brain} ; read_file {outside}"
+            )
+            env = {"ATB_ANTIGRAVITY_DIR": str(ag_root / "conversations")}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(
+                    [(s.task_id, s.basis) for s in self._segments(ag_only, roots)],
+                    [("T001", "time_window")],
+                )
+                self.assertEqual(self._segments(with_outside, roots), [])
+
+    def test_temp_dir_only_keeps_time_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp) / "scratch.txt"
+            scratch.write_text("temp\n", encoding="utf-8")
+
+            # Use a repository root outside the system temporary directory so
+            # tempfile.gettempdir() (and macOS /private/var/folders) stay active.
+            fake_repo = Path.home() / "__atb_nonexistent_test_repo__"
+            roots = sessions.evidence_roots([fake_repo])
+            cache: dict[str, bool | None] = {}
+            session = self._session(f"read_file {scratch}")
+            self.assertFalse(
+                sessions.has_off_repo_evidence(session, roots, cache)
+            )
+            self.assertIsNone(cache[str(scratch)])
+            self.assertEqual(
+                [(s.task_id, s.basis) for s in self._segments(session, roots)],
+                [("T001", "time_window")],
+            )
+
+    def test_configured_tempdir_is_ignored_while_real_off_repo_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            repo.mkdir()
+            sys_tmp = base / "sys-tmp"
+            scratch = sys_tmp / "ephemeral.log"
+            scratch.parent.mkdir()
+            scratch.write_text("log\n", encoding="utf-8")
+            outside = base / "other-project" / "app.py"
+            outside.parent.mkdir()
+            outside.write_text("x\n", encoding="utf-8")
+
+            roots = sessions.evidence_roots([repo])
+            temp_only = self._session(f"read_file {scratch}")
+            with_outside = self._session(
+                f"read_file {scratch} ; read_file {outside}"
+            )
+            with mock.patch.object(
+                sessions.tempfile, "gettempdir", return_value=str(sys_tmp)
+            ):
+                cache: dict[str, bool | None] = {}
+                self.assertFalse(
+                    sessions.has_off_repo_evidence(temp_only, roots, cache)
+                )
+                self.assertIsNone(cache[str(scratch)])
+                self.assertEqual(
+                    [(s.task_id, s.basis) for s in self._segments(temp_only, roots)],
+                    [("T001", "time_window")],
+                )
+                self.assertEqual(self._segments(with_outside, roots), [])
 
 
 class ExportSegmentsTests(unittest.TestCase):

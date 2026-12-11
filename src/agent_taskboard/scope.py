@@ -2,7 +2,9 @@
 
 Paths are always repo-relative and use ``/`` as the separator.  Patterns use
 gitignore-style globs where ``*`` never crosses a ``/``, ``**`` matches zero or
-more directory levels, and ``?`` matches a single character.
+more directory levels, ``?`` matches a single character, and a trailing ``/``
+(e.g. ``docs/``) is shorthand for ``<dir>/**`` matching every file under that
+directory.
 """
 
 from __future__ import annotations
@@ -44,11 +46,19 @@ def _match_parts(path_parts: list[str], pattern_parts: list[str]) -> bool:
 
 
 def match(path: str, pattern: str) -> bool:
-    """Return whether repo-relative ``path`` matches glob ``pattern``."""
+    """Return whether repo-relative ``path`` matches glob ``pattern``.
+
+    A pattern ending with ``/`` (such as ``docs/`` or ``.github/workflows/``)
+    is treated as ``<dir>/**`` so it matches files at any depth under that
+    directory.
+    """
+    is_dir_pattern = pattern.endswith("/")
     path = path.strip("/")
     pattern = pattern.strip("/")
     path_parts = path.split("/") if path else []
     pattern_parts = pattern.split("/") if pattern else []
+    if is_dir_pattern and pattern_parts and pattern_parts[-1] != "**":
+        pattern_parts.append("**")
     return _match_parts(path_parts, pattern_parts)
 
 

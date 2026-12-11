@@ -31,7 +31,7 @@ Real output:
 /tmp/.../demo-repo/.taskboard/tasks/T002.md
 ```
 
-`--allow` and `--deny` are repeatable globs (`deny` always wins over `allow`; an empty `allow` list imposes no allow restriction, though `deny` still applies). Fill in the `## 验收` / acceptance checkboxes in `.taskboard/tasks/TNNN.md` before starting.
+`--allow` and `--deny` are repeatable globs (`deny` always wins over `allow`; an empty `allow` list imposes no allow restriction, though `deny` still applies). A pattern ending with `/` (such as `docs/` or `.github/workflows/`) is equivalent to `<dir>/**` and matches files at any depth under that directory, for both `allow` and `deny`. Fill in the `## 验收` / acceptance checkboxes in `.taskboard/tasks/TNNN.md` before starting.
 
 ### 2. Start isolated worktrees (`atb start`)
 

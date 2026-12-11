@@ -71,8 +71,11 @@ atb export --json --no-cache                  # 跳过按文件的解析缓存
 下面这条拦截规则只作用于没有工作目录的会话（Antigravity 等）；有工作目录的会话照旧可以按时间窗口归属。如果无工作目录的会话的证据里出现
 任何本机真实存在、但不在本仓库根目录或任何任务 worktree 之下的绝对路径，atb
 认为它在做别的项目，整个会话都不再按时间窗口归属；
-`excluded.off_repo_time_window` 记录被排除的会话、段数和 token。工具调用里的
-`worktree`、`command` 证据仍然生效；有工作目录的会话完全不受影响。
+`excluded.off_repo_time_window` 记录被排除的会话、段数和 token。判断时会忽略
+Antigravity 自身的数据目录（`~/.gemini/antigravity` 或由 `ATB_ANTIGRAVITY_DIR`
+推导的目录）以及系统临时目录（`tempfile.gettempdir()`，以及 macOS 的
+`/private/var/folders`、`/private/tmp`），这些路径既不算本仓库内，也不算仓库外。
+工具调用里的 `worktree`、`command` 证据仍然生效；有工作目录的会话完全不受影响。
 
 归属会一直延续到下一次证据切换任务；相邻且同任务的段会合并。同一个原生会话 ID
 可以出现在多个任务下，各自带自己的 `from`/`to`/`basis`/`usage`。
