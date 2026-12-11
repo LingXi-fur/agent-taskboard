@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_taskboard import sheet as sheet_mod
@@ -187,6 +188,7 @@ class NewLikeTests(unittest.TestCase):
         sheet.base = "abc123"
         sheet.branch = "gemini/template"
         sheet.depends = ["T000"]
+        sheet.created = datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
         path.write_text(sheet_mod.dump(sheet), encoding="utf-8")
         self._git(repo, "add", ".taskboard")
         self._git(repo, "commit", "-qm", "template")
@@ -220,6 +222,10 @@ class NewLikeTests(unittest.TestCase):
             self.assertEqual(sheet.base, "")
             self.assertEqual(sheet.branch, "")
             self.assertEqual(sheet.depends, [])
+            self.assertNotEqual(
+                sheet.created,
+                datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+            )
             self.assertIn("Intro T002 and T0010 stay; T002 too.", sheet.body)
             self.assertNotIn("template background", sheet.body)
             self.assertIn("## 背景", sheet.body)
@@ -242,6 +248,21 @@ class NewLikeTests(unittest.TestCase):
             self.assertEqual(sheet.deny, ["d/**", "e/**"])
             self.assertIn("custom", sheet.body)
             self.assertIn("Intro T002", sheet.body)
+
+    def test_add_allow_and_add_deny_append_to_inherited_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            template = self._template(
+                repo, body="Intro T001\n## 背景\n\nold\n")
+            result = self._atb(
+                repo, "new", "Derived", "--like", template,
+                "--add-allow", "docs/**", "--add-deny", "tmp/**",
+                "--depends", template, "--dry-run", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sheet = self._sheet(json.loads(result.stdout))
+            self.assertEqual(sheet.allow, ["src/**", "docs/**"])
+            self.assertEqual(sheet.deny, ["secret/**", "tmp/**"])
+            self.assertEqual(sheet.depends, [template])
 
     def test_body_without_heading_is_all_preamble(self):
         with tempfile.TemporaryDirectory() as tmp:

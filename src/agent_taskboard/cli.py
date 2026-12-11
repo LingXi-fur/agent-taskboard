@@ -346,7 +346,6 @@ def cmd_new(args: argparse.Namespace) -> int:
     # The new id is computed before the body because a like-template body
     # embeds it; next_id only inspects existing files, so --dry-run is safe.
     copy_dir = None if args.dry_run else _copy_directory(args.copy_to)
-    tasks_dir.mkdir(parents=True, exist_ok=True)
 
     for dep in args.depends:
         if not (tasks_dir / f"{dep}.md").exists():
@@ -392,6 +391,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             print(text, end="" if text.endswith("\n") else "\n")
         return 0
 
+    tasks_dir.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     copy_path = _copy_sheet(path, copy_dir, task_id)
 
