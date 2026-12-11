@@ -279,37 +279,120 @@ def _copy_sheet(path: Path, copy_dir: Path | None, task_id: str) -> Path | None:
     return destination
 
 
+def _preamble_before_first_heading(body: str) -> str:
+    """Return the sheet body before its first level-2 ``## `` heading."""
+    lines: list[str] = []
+    for line in body.splitlines(keepends=True):
+        if re.match(r"^##\s+", line):
+            break
+        lines.append(line)
+    return "".join(lines)
+
+
+def _unique_globs(existing: list[str], added: list[str], flag: str) -> list[str]:
+    result = list(existing)
+    for glob in added:
+        if not glob:
+            raise AtbError(f"{flag} values must not be empty")
+        if glob not in result:
+            result.append(glob)
+    return result
+
+
+def _like_body(template: Sheet, task_id: str, body_arg: str | None) -> str:
+    """Build a new body from the template's preamble plus the requested body.
+
+    Only the text before the template's first ``## `` heading is copied; the
+    template id there is replaced with the new id using a whole-word match so
+    ``T046`` never replaces part of ``T0460``.
+    """
+    preamble = _preamble_before_first_heading(template.body)
+    preamble = re.sub(
+        rf"\b{re.escape(template.id)}\b", task_id, preamble
+    )
+    if body_arg is not None:
+        rest = _read_body_argument(body_arg)
+    else:
+        rest = TEMPLATE_BODY
+    preamble = preamble.rstrip()
+    rest = rest.lstrip("\n")
+    if preamble and rest:
+        return normalize_body(preamble + "\n\n" + rest)
+    return normalize_body(preamble or rest)
+
+
 def cmd_new(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     tasks_dir = _tasks_dir(repo_root)
 
-    body = TEMPLATE_BODY
-    if args.body is not None:
-        body = normalize_body(_read_body_argument(args.body))
-    copy_dir = _copy_directory(args.copy_to)
+    template = _load_task(repo_root, args.like) if args.like else None
+    agent = args.agent or (template.agent if template else "")
+    if not agent:
+        raise AtbError("atb new requires --agent unless --like supplies one")
 
-    tasks_dir.mkdir(parents=True, exist_ok=True)
+    if args.allow:
+        allow = list(args.allow)
+    else:
+        allow = list(template.allow) if template else []
+    if args.deny:
+        deny = list(args.deny)
+    else:
+        deny = list(template.deny) if template else []
+    allow = _unique_globs(allow, args.add_allow, "--add-allow")
+    deny = _unique_globs(deny, args.add_deny, "--add-deny")
+
+    # The new id is computed before the body because a like-template body
+    # embeds it; next_id only inspects existing files, so --dry-run is safe.
+    copy_dir = None if args.dry_run else _copy_directory(args.copy_to)
 
     for dep in args.depends:
         if not (tasks_dir / f"{dep}.md").exists():
             raise AtbError(f"dependency {dep!r} does not exist under {tasks_dir}")
 
     task_id = next_id(tasks_dir, cfg.id_prefix)
+    if template is not None:
+        body = _like_body(template, task_id, args.body)
+    else:
+        body = (
+            normalize_body(_read_body_argument(args.body))
+            if args.body is not None else TEMPLATE_BODY
+        )
+
     sheet = Sheet(
         id=task_id,
         title=args.title,
-        agent=args.agent,
+        agent=agent,
         status="todo",
-        allow=list(args.allow),
-        deny=list(args.deny),
+        allow=allow,
+        deny=deny,
+        test=template.test if template is not None else "",
         depends=list(args.depends),
         created=datetime.now(timezone.utc).replace(microsecond=0),
         body=body,
     )
     path = tasks_dir / f"{task_id}.md"
-    path.write_text(_dump_checked(sheet), encoding="utf-8")
+    text = _dump_checked(sheet)
+
+    if args.dry_run:
+        if args.json:
+            payload = {
+                "id": task_id,
+                "path": str(path),
+                "title": args.title,
+                "dry_run": True,
+                "sheet": text,
+            }
+            if template is not None:
+                payload["like"] = template.id
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(text, end="" if text.endswith("\n") else "\n")
+        return 0
+
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
     copy_path = _copy_sheet(path, copy_dir, task_id)
 
     if args.json:
@@ -318,6 +401,8 @@ def cmd_new(args: argparse.Namespace) -> int:
             "path": str(path),
             "title": args.title,
         }
+        if template is not None:
+            payload["like"] = template.id
         if copy_path is not None:
             payload["copy_path"] = str(copy_path)
         print(json.dumps(payload, ensure_ascii=False))
@@ -2563,10 +2648,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_new = sub.add_parser("new", help="create a task sheet")
     p_new.add_argument("title", help="task title")
-    p_new.add_argument("--agent", required=True, help="agent name (opencode/claude/...)")
-    p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable)")
-    p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable)")
+    p_new.add_argument("--agent", help="agent name (opencode/claude/...); required unless --like supplies one")
+    p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable; replaces --like values)")
+    p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable; replaces --like values)")
+    p_new.add_argument("--add-allow", action="append", default=[], metavar="GLOB", help="add an allowed glob on top of --like (repeatable)")
+    p_new.add_argument("--add-deny", action="append", default=[], metavar="GLOB", help="add a denied glob on top of --like (repeatable)")
     p_new.add_argument("--depends", action="append", default=[], help="dependency task id (repeatable)")
+    p_new.add_argument("--like", metavar="ID", help="copy agent/allow/deny/test and the preamble from an existing sheet")
+    p_new.add_argument("--dry-run", action="store_true", help="print the complete sheet without writing it")
     p_new.add_argument(
         "--body",
         metavar="@FILE|-",

@@ -33,6 +33,15 @@ atb new "Localize greeting" --agent opencode --allow "src/app.py" --allow "tests
 
 `--allow` 和 `--deny` 均可重复传入通配符（`deny` 永远优先于 `allow`；`allow` 为空表示不限允许范围，但 `deny` 仍生效）。以 `/` 结尾的模式（如 `docs/`、`.github/workflows/`）等价于 `<dir>/**`，匹配该目录下任意深度的文件，`allow` 和 `deny` 均适用。开工前把 `.taskboard/tasks/TNNN.md` 里的 `## 验收` 清单补充完整。
 
+要以已有任务单为样板新建，用 `--like T046`：
+
+```bash
+atb new "下一轮清理" --like T046 --dry-run
+atb new "下一轮清理" --like T046 --add-allow "docs/**"
+```
+
+`--like` 继承样板的 `agent`、`allow`、`deny`、`test`，以及样板 body 中第一个 `## ` 标题之前的前言，并把前言里的样板编号按完整单词替换成新编号。显式 `--agent`、`--allow`、`--deny` 会整体替换继承值；`--add-allow` / `--add-deny` 追加。status、base、branch、created、depends 不继承——新单永远是 `todo`，只接受命令行 `--depends`。`--body` 替换前言后的默认 `## 背景` / `## 要做的事` / `## 验收` 骨架。`--dry-run` 打印完整任务单，不写文件也不占用编号（仍显示将使用的编号）；`--json` 输出会带 `like` 字段。
+
 ### 2. 开工建 worktree（`atb start`）
 
 ```bash
