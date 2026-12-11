@@ -64,7 +64,10 @@ def find_tasks_dir(start: str | os.PathLike[str] | None = None) -> str | None:
     ``.taskboard/tasks`` directory so an unrelated nested repository never
     inherits a parent directory's board.
     """
-    current = os.path.abspath(os.fspath(start)) if start is not None else os.getcwd()
+    try:
+        current = os.path.abspath(os.fspath(start)) if start is not None else os.getcwd()
+    except OSError:
+        return None
     if os.path.isfile(current):
         current = os.path.dirname(current)
     while True:
@@ -666,7 +669,7 @@ def _render_zsh(spec: _CliSpec) -> str:
         "",
         f"{ids_fn}() {{",
         "  local -a _items",
-        "  local _id _title _escaped_id _output",
+        "  local _id _title _escaped_id _escaped_title _output",
         f'  local _cmd="${{_atb_bin:-{prog}}}"',
         '  _output="$("$_cmd" __complete-ids "$@" 2>/dev/null)" || return 0',
         '  [[ -z "$_output" ]] && return 0',
@@ -674,7 +677,8 @@ def _render_zsh(spec: _CliSpec) -> str:
         '    [[ -z "$_id" ]] && continue',
         '    _escaped_id="${_id//:/\\\\:}"',
         '    if [[ -n "$_title" ]]; then',
-        '      _items+=("${_escaped_id}:${_title}")',
+        '      _escaped_title="${_title//\\\\/\\\\\\\\}"',
+        '      _items+=("${_escaped_id}:${_escaped_title}")',
         "    else",
         '      _items+=("${_escaped_id}")',
         "    fi",
@@ -735,7 +739,7 @@ def _render_zsh(spec: _CliSpec) -> str:
             "",
             f'if [ "$funcstack[1]" = "{fn}" ]; then',
             f'  {fn} "$@"',
-            "else",
+            "elif (( $+functions[compdef] )); then",
             f"  compdef {fn} {prog}",
             "fi",
             "",

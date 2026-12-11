@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -360,6 +362,79 @@ class CompleteIdsTests(unittest.TestCase):
                 set(lines["show"].split()), {"T001", "T002", "T003", "T004"}
             )
             self.assertEqual(set(lines["comp"].split()), {"zsh", "bash", "fish"})
+
+    def test_complete_ids_silent_on_getcwd_oserror(self):
+        buf = io.StringIO()
+        with mock.patch("agent_taskboard.completion.os.getcwd", side_effect=OSError("deleted cwd")):
+            rc = completion.main_complete_ids([], stdout=buf)
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_special_characters_in_titles_safe_in_zsh_and_bash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / ".taskboard" / "tasks"
+            tasks.mkdir(parents=True)
+            nasty_title = (
+                'a:b [x] (y) \'sq\' "dq" `id` $(touch PWNED) \\back\\slash %s $HOME'
+            )
+            _write_sheet(tasks, "T001", "todo", nasty_title)
+            _write_sheet(tasks, "T002", "review", "中文：冒号\\反斜杠")
+
+            atb_bin = root / "atb"
+            atb_bin.write_text(
+                "#!/bin/sh\n"
+                f'PYTHONPATH="{SRC}" exec "{sys.executable}" -m agent_taskboard "$@"\n',
+                encoding="utf-8",
+            )
+            atb_bin.chmod(0o755)
+            env = self._env()
+            env["PATH"] = f"{root}{os.pathsep}{env.get('PATH', '')}"
+
+            zsh = shutil.which("zsh")
+            if zsh is not None:
+                # Must load cleanly even when compinit has not been run.
+                zsh_script = (
+                    'eval "$(atb completion zsh)"\n'
+                    "_describe() {\n"
+                    '  local arr_name="${@[-1]}"\n'
+                    '  for x in "${(@P)arr_name}"; do print -r -- "$x"; done\n'
+                    "}\n"
+                    "_atb_complete_ids --status todo\n"
+                )
+                proc = subprocess.run(
+                    [zsh, "-c", zsh_script],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                # Backslashes in title must be escaped for zsh _describe.
+                self.assertIn("\\\\back\\\\slash", proc.stdout)
+                self.assertIn("$(touch PWNED)", proc.stdout)
+                self.assertFalse((root / "PWNED").exists())
+
+            bash = shutil.which("bash")
+            if bash is not None:
+                bash_script = (
+                    'eval "$(atb completion bash)"\n'
+                    'COMP_WORDS=(atb start ""); COMP_CWORD=2; _atb_completions; echo "${COMPREPLY[*]}"\n'
+                )
+                proc = subprocess.run(
+                    [bash, "-c", bash_script],
+                    cwd=str(root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "T001")
+                self.assertFalse((root / "PWNED").exists())
 
 
 if __name__ == "__main__":
