@@ -20,14 +20,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, next_cmd, notes, prompts, render, scope, serve, stats, usage
-from .sessions import (
-    collect_sessions as _collect_sessions,
-    evidence_roots as _evidence_roots,
-    has_off_repo_evidence as _has_off_repo_evidence,
-    map_session_to_task as _map_session_to_task,
-    session_task_maps as _session_task_maps,
-)
+from . import completion, config, gitops
 from .errors import AtbError, CheckError, ConfigError, SheetError
 from .sheet import (
     STATUSES,
@@ -42,6 +35,73 @@ from .sheet import (
     slugify,
     to_dict,
 )
+
+
+class _LazyModule:
+    """Defer heavy submodule imports until first attribute access."""
+
+    def __init__(self, name: str, *, global_name: str | None = None) -> None:
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_global_name", global_name or name)
+
+    def _load(self):
+        import importlib
+
+        name = object.__getattribute__(self, "_name")
+        global_name = object.__getattribute__(self, "_global_name")
+        mod = importlib.import_module(f".{name}", __package__)
+        globals()[global_name] = mod
+        return mod
+
+    def __getattr__(self, item: str):
+        return getattr(self._load(), item)
+
+    def __setattr__(self, item: str, value) -> None:
+        setattr(self._load(), item, value)
+
+    def __delattr__(self, item: str) -> None:
+        delattr(self._load(), item)
+
+    def __dir__(self):
+        return dir(self._load())
+
+
+adapters = _LazyModule("adapters")
+budgets = _LazyModule("budgets")
+checks = _LazyModule("checks")
+doctor = _LazyModule("doctor")
+export = _LazyModule("export")
+gc = _LazyModule("gc")
+history = _LazyModule("history")
+next_cmd = _LazyModule("next_cmd")
+notes = _LazyModule("notes")
+prompts = _LazyModule("prompts")
+render = _LazyModule("render")
+scope = _LazyModule("scope")
+serve = _LazyModule("serve")
+stats = _LazyModule("stats")
+usage = _LazyModule("usage")
+_sessions = _LazyModule("sessions", global_name="_sessions")
+
+
+def _collect_sessions(*args, **kwargs):
+    return _sessions.collect_sessions(*args, **kwargs)
+
+
+def _evidence_roots(*args, **kwargs):
+    return _sessions.evidence_roots(*args, **kwargs)
+
+
+def _has_off_repo_evidence(*args, **kwargs):
+    return _sessions.has_off_repo_evidence(*args, **kwargs)
+
+
+def _map_session_to_task(*args, **kwargs):
+    return _sessions.map_session_to_task(*args, **kwargs)
+
+
+def _session_task_maps(*args, **kwargs):
+    return _sessions.session_task_maps(*args, **kwargs)
 
 
 def get_version() -> str:
@@ -2628,6 +2688,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_completion(args: argparse.Namespace) -> int:
+    sys.stdout.write(completion.generate_completion(args.shell, build_parser()))
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
@@ -2766,7 +2831,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_next.add_argument("--agent", help="only show tasks for this agent")
     p_next.add_argument("--json", action="store_true")
-    p_next.set_defaults(func=next_cmd.cmd_next)
+    p_next.set_defaults(func=lambda args: next_cmd.cmd_next(args))
 
     p_conflicts = sub.add_parser("conflicts", help="detect cross-task conflicts and drift")
     p_conflicts.add_argument("--json", action="store_true")
@@ -2935,6 +3000,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.set_defaults(func=cmd_serve)
 
+    p_completion = sub.add_parser(
+        "completion",
+        help="print shell completion script (zsh, bash, fish)",
+    )
+    p_completion.add_argument(
+        "shell",
+        choices=list(completion.SUPPORTED_SHELLS),
+        help="target shell",
+    )
+    p_completion.set_defaults(func=cmd_completion)
+
     return parser
 
 
@@ -2953,8 +3029,11 @@ def _force_utf8_stdio() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] == "__complete-ids":
+        return completion.main_complete_ids(raw_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     try:
         return args.func(args)
     except AtbError as exc:
