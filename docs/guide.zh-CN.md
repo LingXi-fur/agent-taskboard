@@ -124,6 +124,37 @@ todo: 0  doing: 0  review: 2  rework: 0  done: 0  dropped: 0
 - 在 `atb board --html` 中，`可合并` / `Ready` 列复用同一套判断，鼠标悬停可查看完整 `blockers` 列表（语言随 `--lang` 切换）。
 - `atb status --json` 会在 `tasks` 的每一行增加 `ready`（`true` / `false` / `null`）和 `blockers` 字段，顶层键（`tasks`、`summary`）保持不变。
 
+#### 快速分诊（`atb next`）
+
+当仓库里攒了几十个 `done` 任务后，`atb status` 需要逐行扫一遍。运行 `atb next`（只读，不对 `done` 任务做 git 查询）可以直接回答协调者的三个问题：
+
+```bash
+atb next
+atb next --agent opencode
+atb next --json
+```
+
+示例输出：
+
+```text
+待审：
+  T049  gemini    prompt/dispatch --copy …  1 提交  1d 前   0 违规
+  T047  opencode  gc: preview and clean m…  2 提交  17m 前  0 违规
+
+在做：
+  T057  gemini    lint: catch broken task…  未提交 5  空闲 15h
+  T050  opencode  status: flag doing task…  0 提交    空闲 38m
+
+可派：
+  gemini: 5 在做 · opencode: 5 在做 · zcode: 0 在做
+  T048  gemini  Release prep for 0.2.0 …
+```
+
+- **待审**：状态为 `doing` 或 `review`、分支已有提交且工作区干净的任务，按最后提交时间从早到晚排序（等得最久的排最前），显示提交数、距今等待时长和范围违规数。
+- **在做**：`doing` 且尚无提交，或工作区存在未提交改动的任务，显示与 `atb status` `IDLE` 列一致的空闲时长。
+- **可派**：状态为 `todo` 且 `depends` 全部为 `done` 的任务（按编号排序），同时汇总各 agent 当前 `doing` 数，方便决定往哪个窗口排队。
+- 每段最多显示 10 行，空段显示“无”。支持 `--agent NAME` 只看单个 agent，以及 `--json` 输出结构化数据（`awaiting_review`、`in_progress`、`dispatchable`、`agent_doing`、`counts`）。
+
 ### 5. 窗口回报后检查范围与冲突（`atb check` 与 `atb conflicts`）
 
 ```bash
