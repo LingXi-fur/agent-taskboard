@@ -31,7 +31,16 @@ Real output:
 /tmp/.../demo-repo/.taskboard/tasks/T002.md
 ```
 
-`--allow` and `--deny` are repeatable globs (`deny` always wins over `allow`; an empty `allow` list imposes no allow restriction, though `deny` still applies). Fill in the `## 验收` / acceptance checkboxes in `.taskboard/tasks/TNNN.md` before starting.
+`--allow` and `--deny` are repeatable globs (`deny` always wins over `allow`; an empty `allow` list imposes no allow restriction, though `deny` still applies). A pattern ending with `/` (such as `docs/` or `.github/workflows/`) is equivalent to `<dir>/**` and matches files at any depth under that directory, for both `allow` and `deny`. Fill in the `## 验收` / acceptance checkboxes in `.taskboard/tasks/TNNN.md` before starting.
+
+To reuse an existing sheet's setup, pass `--like T046`:
+
+```bash
+atb new "Next cleanup" --like T046 --dry-run
+atb new "Next cleanup" --like T046 --add-allow "docs/**"
+```
+
+`--like` inherits the sample's `agent`, `allow`, `deny` and `test`, plus the body before its first `## ` heading (the preamble), with the sample id replaced by the new id as a whole word. Explicit `--agent`, `--allow` and `--deny` replace the inherited values; `--add-allow` / `--add-deny` append. Status, base, branch, created and depends are never inherited — a new sheet is always `todo` and only takes `--depends` from the command line. `--body` replaces the default `## 背景` / `## 要做的事` / `## 验收` skeleton placed after the preamble. `--dry-run` prints the complete sheet without writing a file or consuming the next id (it still shows the id); `--json` adds a `like` field.
 
 ### 2. Start isolated worktrees (`atb start`)
 
@@ -123,6 +132,37 @@ todo: 0  doing: 0  review: 2  rework: 0  done: 0  dropped: 0
 - `READY` is computed for `review` tasks (including `merge-tree` conflict checks against `target` and active-task conflicts): `✓` when merge-ready, `✗ <code>` showing the first blocker otherwise. Non-`review` tasks (`todo`, `doing`, `rework`, `done`, `dropped`) show `—` (`ready: null`).
 - In `atb board --html`, the `Ready` / `可合并` column uses the same logic and shows the full `blockers` list on hover in the selected `--lang`.
 - `atb status --json` adds `ready` (`true` / `false` / `null`) and `blockers` to each item under `tasks` without changing top-level keys (`tasks`, `summary`).
+
+#### Quick triage (`atb next`)
+
+Once a repository accumulates dozens of `done` tasks, `atb status` becomes long to scan. Use `atb next` (read-only, skips git queries for `done` tasks) to answer the three coordinator questions at a glance:
+
+```bash
+atb next
+atb next --agent opencode
+atb next --json
+```
+
+Example output:
+
+```text
+待审：
+  T049  gemini    prompt/dispatch --copy …  1 提交  1d 前   0 违规
+  T047  opencode  gc: preview and clean m…  2 提交  17m 前  0 违规
+
+在做：
+  T057  gemini    lint: catch broken task…  未提交 5  空闲 15h
+  T050  opencode  status: flag doing task…  0 提交    空闲 38m
+
+可派：
+  gemini: 5 在做 · opencode: 5 在做 · zcode: 0 在做
+  T048  gemini  Release prep for 0.2.0 …
+```
+
+- **待审 (Awaiting review)**: `doing` or `review` tasks that have commits ahead of the target/base and a clean worktree, ordered oldest last-commit first, showing commit count, wait time, and scope violations.
+- **在做 (In progress)**: `doing` tasks with no commits yet, or active tasks with uncommitted worktree changes, showing the same idle time as `atb status`'s `IDLE` column.
+- **可派 (Dispatchable)**: `todo` tasks whose `depends` are all `done` (sorted by task ID), along with each agent's current `doing` count so you know which window has capacity.
+- Each section prints at most 10 rows (or `无` when empty). Pass `--agent NAME` to focus on one agent and `--json` for structured output (`awaiting_review`, `in_progress`, `dispatchable`, `agent_doing`, `counts`).
 
 ### 5. Agent reports back: check scope and tests (`atb check` & `atb conflicts`)
 
@@ -401,6 +441,7 @@ Notes:
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | Serve the local read-only console and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only and works in any directory. |
+| `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
 All commands accept `--help`.
 
@@ -446,3 +487,57 @@ All commands accept `--help`.
   strip, per-agent swimlanes for today, task detail with evidence chips, and
   live updates over SSE — pure standard-library Python with vanilla JS/CSS,
   fully offline. See `docs/api.md` for the JSON API v1 contract.
+
+## Shell completion
+
+`atb completion zsh|bash|fish` generates completion scripts directly from the live CLI parser, so newly added subcommands and flags are always included automatically.
+
+Task-ID arguments (such as `T047`) are completed live from `.taskboard/tasks/` by reading only task-sheet headers (no git calls, no session scans):
+
+- `atb start <Tab>` completes `todo` tasks only.
+- `atb review <Tab>` and `atb done <Tab>` prioritize `review` and `doing` tasks (falling back to all tasks when none match).
+- `atb show <Tab>` and `atb log <Tab>` complete all tasks.
+- In **zsh** and **fish**, each task ID is shown alongside its title as a description.
+
+### zsh
+
+Either evaluate dynamically in `~/.zshrc` (after `compinit`):
+
+```zsh
+autoload -Uz compinit && compinit
+eval "$(atb completion zsh)"
+```
+
+Or save as `_atb` in a directory on your `$fpath` (re-generate after upgrading `atb`):
+
+```zsh
+mkdir -p ~/.zsh/completions
+atb completion zsh > ~/.zsh/completions/_atb
+# Ensure ~/.zsh/completions is in fpath before compinit in ~/.zshrc:
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
+```
+
+### bash
+
+Add to `~/.bashrc` (or `~/.bash_profile` on macOS):
+
+```bash
+eval "$(atb completion bash)"
+```
+
+Or install into the user `bash-completion` directory:
+
+```bash
+mkdir -p ~/.local/share/bash-completion/completions
+atb completion bash > ~/.local/share/bash-completion/completions/atb
+```
+
+### fish
+
+Write directly to Fish's completions directory (loaded automatically in new shells):
+
+```fish
+mkdir -p ~/.config/fish/completions
+atb completion fish > ~/.config/fish/completions/atb.fish
+```
