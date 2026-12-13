@@ -287,7 +287,9 @@ def main_complete_ids(
     if stdout is None:
         reconfigure = getattr(out, "reconfigure", None)
         if reconfigure is not None:
-            reconfigure(encoding="utf-8", errors="replace")
+            # newline="\n": shells read this through $(...); on Windows a text
+            # stdout would emit \r\n and Git Bash would keep the \r in each ID.
+            reconfigure(encoding="utf-8", errors="replace", newline="\n")
 
     status_raw: str | None = None
     fallback = False
