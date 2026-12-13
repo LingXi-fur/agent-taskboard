@@ -6,7 +6,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+
+from agent_taskboard import sheet as sheet_mod
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -130,6 +133,194 @@ class CliTests(unittest.TestCase):
             self._atb(tmp, "init")
             result = self._atb(tmp, "show", "T999")
             self.assertEqual(result.returncode, 2)
+
+
+
+
+class NewLikeTests(unittest.TestCase):
+    """T054: atb new --like inherits a sheet template."""
+
+    def _env(self, home: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_SYSTEM"] = os.devnull
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["HOME"] = str(home)
+        env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+        return env
+
+    def _git(self, cwd: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", *args], cwd=str(cwd), env=self._env(cwd),
+            check=True, capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+        )
+
+    def _atb(self, cwd: Path, *args: str):
+        return subprocess.run(
+            [sys.executable, "-m", "agent_taskboard", *args],
+            cwd=str(cwd), env=self._env(cwd), capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+
+    def _repo(self, tmp: Path) -> Path:
+        tmp.mkdir(parents=True, exist_ok=True)
+        self._git(tmp, "init", "-q", "-b", "main")
+        self._git(tmp, "config", "user.name", "t")
+        self._git(tmp, "config", "user.email", "t@t")
+        (tmp / "README.md").write_text("base\n", encoding="utf-8")
+        self._git(tmp, "add", "-A")
+        self._git(tmp, "commit", "-qm", "base")
+        self.assertEqual(self._atb(tmp, "init").returncode, 0)
+        return tmp
+
+    def _template(self, repo: Path, *, body: str, test: str = "") -> str:
+        created = self._atb(
+            repo, "new", "Template", "--agent", "gemini",
+            "--allow", "src/**", "--deny", "secret/**",
+            "--body", body, "--json")
+        self.assertEqual(created.returncode, 0, created.stderr)
+        task_id = json.loads(created.stdout)["id"]
+        path = repo / ".taskboard" / "tasks" / f"{task_id}.md"
+        sheet = sheet_mod.parse(path.read_text(encoding="utf-8"))
+        sheet.test = test
+        sheet.status = "doing"
+        sheet.base = "abc123"
+        sheet.branch = "gemini/template"
+        sheet.depends = ["T000"]
+        sheet.created = datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        path.write_text(sheet_mod.dump(sheet), encoding="utf-8")
+        self._git(repo, "add", ".taskboard")
+        self._git(repo, "commit", "-qm", "template")
+        return task_id
+
+    def _sheet(self, payload: dict) -> object:
+        return sheet_mod.parse(payload["sheet"])
+
+    def test_inherits_fields_and_replaces_preamble_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            template = self._template(
+                repo,
+                body=("Intro T001 and T0010 stay; T001 too.\n"
+                      "## 背景\n\ntemplate background\n"),
+                test="python3 -c 'pass'",
+            )
+            result = self._atb(
+                repo, "new", "Derived", "--like", template,
+                "--dry-run", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["like"], template)
+            self.assertEqual(payload["id"], "T002")
+            sheet = self._sheet(payload)
+            self.assertEqual(sheet.agent, "gemini")
+            self.assertEqual(sheet.allow, ["src/**"])
+            self.assertEqual(sheet.deny, ["secret/**"])
+            self.assertEqual(sheet.test, "python3 -c 'pass'")
+            self.assertEqual(sheet.status, "todo")
+            self.assertEqual(sheet.base, "")
+            self.assertEqual(sheet.branch, "")
+            self.assertEqual(sheet.depends, [])
+            self.assertNotEqual(
+                sheet.created,
+                datetime(2020, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertIn("Intro T002 and T0010 stay; T002 too.", sheet.body)
+            self.assertNotIn("template background", sheet.body)
+            self.assertIn("## 背景", sheet.body)
+
+    def test_explicit_overrides_and_add_globs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            template = self._template(
+                repo, body="Intro T001\n## 背景\n\nold\n")
+            result = self._atb(
+                repo, "new", "Derived", "--like", template,
+                "--agent", "claude", "--allow", "a/**",
+                "--add-allow", "b/**", "--deny", "d/**",
+                "--add-deny", "e/**", "--body", "## 背景\n\ncustom\n",
+                "--dry-run", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sheet = self._sheet(json.loads(result.stdout))
+            self.assertEqual(sheet.agent, "claude")
+            self.assertEqual(sheet.allow, ["a/**", "b/**"])
+            self.assertEqual(sheet.deny, ["d/**", "e/**"])
+            self.assertIn("custom", sheet.body)
+            self.assertIn("Intro T002", sheet.body)
+
+    def test_add_allow_and_add_deny_append_to_inherited_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            template = self._template(
+                repo, body="Intro T001\n## 背景\n\nold\n")
+            result = self._atb(
+                repo, "new", "Derived", "--like", template,
+                "--add-allow", "docs/**", "--add-deny", "tmp/**",
+                "--depends", template, "--dry-run", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sheet = self._sheet(json.loads(result.stdout))
+            self.assertEqual(sheet.allow, ["src/**", "docs/**"])
+            self.assertEqual(sheet.deny, ["secret/**", "tmp/**"])
+            self.assertEqual(sheet.depends, [template])
+
+    def test_body_without_heading_is_all_preamble(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            template = self._template(
+                repo, body="All preamble for T001\n")
+            result = self._atb(
+                repo, "new", "Derived", "--like", template,
+                "--dry-run", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            sheet = self._sheet(json.loads(result.stdout))
+            self.assertIn("All preamble for T002", sheet.body)
+            self.assertIn("## 验收", sheet.body)
+
+    def test_missing_template_fails_without_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            result = self._atb(
+                repo, "new", "Derived", "--like", "T999", "--json")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("T999", result.stderr)
+            self.assertFalse((repo / ".taskboard" / "tasks" / "T001.md").exists())
+
+    def test_dry_run_writes_nothing_and_does_not_consume_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            template = self._template(
+                repo, body="Intro T001\n## 背景\n\nold\n")
+            first = self._atb(
+                repo, "new", "Derived", "--like", template, "--dry-run", "--json")
+            second = self._atb(
+                repo, "new", "Derived", "--like", template, "--dry-run", "--json")
+            self.assertEqual(json.loads(first.stdout)["id"], "T002")
+            self.assertEqual(json.loads(second.stdout)["id"], "T002")
+            self.assertFalse((repo / ".taskboard" / "tasks" / "T002.md").exists())
+
+            real = self._atb(repo, "new", "Derived", "--like", template, "--json")
+            self.assertEqual(real.returncode, 0, real.stderr)
+            self.assertEqual(json.loads(real.stdout)["id"], "T002")
+            self.assertEqual(json.loads(real.stdout)["like"], template)
+            self.assertTrue((repo / ".taskboard" / "tasks" / "T002.md").exists())
+
+    def test_dry_run_without_like_prints_complete_sheet(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            result = self._atb(
+                repo, "new", "Plain", "--agent", "gemini", "--dry-run")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('id = "T001"', result.stdout)
+            self.assertIn("## 验收", result.stdout)
+            self.assertFalse((repo / ".taskboard" / "tasks" / "T001.md").exists())
+
+    def test_agent_required_without_like(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            result = self._atb(repo, "new", "Plain")
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--agent", result.stderr)
 
 
 if __name__ == "__main__":

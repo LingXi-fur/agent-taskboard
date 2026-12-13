@@ -10,12 +10,14 @@ from __future__ import annotations
 import inspect
 import os
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import adapters, config
+from .adapters import antigravity
 from .adapters.base import USAGE_KEYS
 from .sheet import Sheet
 
@@ -199,18 +201,69 @@ def _within(path: str, roots: list[Path]) -> bool:
     return False
 
 
-def has_off_repo_evidence(session, roots, path_cache=None) -> bool:
+#: macOS system temporary directories that may differ from
+#: ``tempfile.gettempdir()`` (``/tmp`` resolves to ``/private/tmp`` and
+#: per-user temp trees live under ``/private/var/folders``).
+_MACOS_TEMP_PREFIXES = ("/private/var/folders", "/private/tmp")
+
+
+def ignored_evidence_roots(allowed_roots: list[Path] = ()) -> list[Path]:
+    """Resolve prefixes ignored by off-repo evidence checks.
+
+    Paths under these roots count neither as inside this repository nor as
+    evidence of another project:
+
+    - Antigravity's own data directory (reused from :func:`antigravity.data_dir`,
+      default ``~/.gemini/antigravity``): Antigravity writes brain artifacts,
+      plans, and scratch files there during any session regardless of project.
+    - System temporary directories (``tempfile.gettempdir()``, plus macOS
+      ``/private/var/folders`` and ``/private/tmp``): ephemeral temp files
+      touched by tools or editors do not mean the session belongs to another
+      repository.
+
+    A temporary-directory prefix that encloses one of ``allowed_roots`` (for
+    example a test fixture or scratch checkout created inside ``/tmp`` or
+    ``/var/folders``) is skipped so sibling directories next to that
+    repository are still recognized as outside it.
+    """
+    roots = evidence_roots([antigravity.data_dir()])
+    temp_candidates = [tempfile.gettempdir()]
+    if os.name != "nt":
+        temp_candidates.extend(_MACOS_TEMP_PREFIXES)
+    for root in evidence_roots(temp_candidates):
+        if any(_within(str(allowed), [root]) for allowed in allowed_roots):
+            continue
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
+def has_off_repo_evidence(
+    session,
+    roots,
+    path_cache=None,
+    *,
+    ignored_roots: list[Path] | None = None,
+) -> bool:
     """True when a session without cwd references a real path outside ``roots``.
 
     Antigravity records no working directory, so the time-window fallback can
     attribute work done in another project to whichever task happened to be
     open. Only existing paths count (placeholders and absent paths are
-    ignored). The cache is tri-state: True = inside, False = outside,
-    None = missing or invalid.
+    ignored). Paths under ``ignored_roots`` (by default Antigravity's own data
+    directory and system temporary directories) are ignored as well — they
+    count neither as inside this repository nor as outside. The cache is
+    tri-state: True = inside, False = outside, None = missing, invalid, or
+    ignored.
     """
     if session.cwd:
         return False
     cache = path_cache if path_cache is not None else {}
+    ignored = (
+        ignored_roots
+        if ignored_roots is not None
+        else ignored_evidence_roots(roots)
+    )
     for event in session.resolved_events():
         if not event.evidence:
             continue
@@ -221,7 +274,9 @@ def has_off_repo_evidence(session, roots, path_cache=None) -> bool:
                 membership = None
                 try:
                     if os.path.exists(raw):
-                        membership = _within(os.path.realpath(raw), roots)
+                        resolved = os.path.realpath(raw)
+                        if not _within(resolved, ignored):
+                            membership = _within(resolved, roots)
                 except (OSError, ValueError):
                     membership = None
                 cache[raw] = membership
@@ -407,6 +462,7 @@ def segment_session(
     worktree_matchers: _WorktreeMatchers | None = None,
     allowed_roots: list[Path] | None = None,
     path_cache: dict[str, bool | None] | None = None,
+    ignored_roots: list[Path] | None = None,
 ) -> list[SessionSegment]:
     """Split one session into per-task segments using evidence.
 
@@ -436,7 +492,9 @@ def segment_session(
     blocked = bool(
         allowed_roots is not None
         and not session.cwd
-        and has_off_repo_evidence(session, allowed_roots, path_cache)
+        and has_off_repo_evidence(
+            session, allowed_roots, path_cache, ignored_roots=ignored_roots
+        )
     )
     return _segment_session(
         session, matchers, windows, known_ids,
@@ -461,6 +519,7 @@ def off_repo_time_window_exclusions(
     """
     matchers = _prepare_worktrees(worktrees)
     cache = path_cache if path_cache is not None else {}
+    ignored = ignored_evidence_roots(allowed_roots)
     excluded_sessions = 0
     excluded_segments = 0
     totals: dict[str, int] = {}
@@ -470,7 +529,9 @@ def off_repo_time_window_exclusions(
             continue
         if not session.resolved_events():
             continue
-        if not has_off_repo_evidence(session, allowed_roots, cache):
+        if not has_off_repo_evidence(
+            session, allowed_roots, cache, ignored_roots=ignored
+        ):
             continue
         potential = _segment_session(
             session, matchers, windows, known_ids,
@@ -522,6 +583,11 @@ def task_segments(
         if path_cache is not None
         else ({} if allowed_roots is not None else None)
     )
+    ignored = (
+        ignored_evidence_roots(allowed_roots)
+        if allowed_roots is not None
+        else None
+    )
     grouped: dict[str, list[SessionSegment]] = {}
     for session in collected:
         for segment in segment_session(
@@ -533,6 +599,7 @@ def task_segments(
             worktree_matchers=matchers,
             allowed_roots=allowed_roots,
             path_cache=cache,
+            ignored_roots=ignored,
         ):
             grouped.setdefault(segment.task_id, []).append(segment)
     return grouped

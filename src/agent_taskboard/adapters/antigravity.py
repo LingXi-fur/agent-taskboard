@@ -325,6 +325,28 @@ class _Parsed:
     events: list[SessionEvent]
 
 
+def data_dir() -> Path:
+    """Antigravity's data directory (default ``~/.gemini/antigravity``).
+
+    ``AntigravityAdapter.store()`` reads ``<data_dir>/conversations`` unless
+    ``ATB_ANTIGRAVITY_DIR`` points directly at an override directory; when that
+    override ends in ``conversations``, return its parent so sibling data
+    directories (such as ``brain/``) are covered too -- unless that parent is
+    the home directory or a filesystem root, which would make the off-repo
+    check ignore every path under it.
+    """
+    override = os.environ.get("ATB_ANTIGRAVITY_DIR")
+    if override:
+        path = Path(override)
+        if path.name != "conversations":
+            return path
+        parent = path.parent
+        if parent == parent.parent or parent.expanduser() == home():
+            return path
+        return parent
+    return home() / ".gemini" / "antigravity"
+
+
 class AntigravityAdapter:
     name = NAME
 
@@ -337,7 +359,7 @@ class AntigravityAdapter:
             self._root = (
                 Path(override)
                 if override
-                else home() / ".gemini" / "antigravity" / "conversations"
+                else data_dir() / "conversations"
             )
         return Path(self._root)
 

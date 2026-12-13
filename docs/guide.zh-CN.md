@@ -31,7 +31,16 @@ atb new "Localize greeting" --agent opencode --allow "src/app.py" --allow "tests
 /tmp/.../demo-repo/.taskboard/tasks/T002.md
 ```
 
-`--allow` 和 `--deny` 均可重复传入通配符（`deny` 永远优先于 `allow`；`allow` 为空表示不限允许范围，但 `deny` 仍生效）。开工前把 `.taskboard/tasks/TNNN.md` 里的 `## 验收` 清单补充完整。
+`--allow` 和 `--deny` 均可重复传入通配符（`deny` 永远优先于 `allow`；`allow` 为空表示不限允许范围，但 `deny` 仍生效）。以 `/` 结尾的模式（如 `docs/`、`.github/workflows/`）等价于 `<dir>/**`，匹配该目录下任意深度的文件，`allow` 和 `deny` 均适用。开工前把 `.taskboard/tasks/TNNN.md` 里的 `## 验收` 清单补充完整。
+
+要以已有任务单为样板新建，用 `--like T046`：
+
+```bash
+atb new "下一轮清理" --like T046 --dry-run
+atb new "下一轮清理" --like T046 --add-allow "docs/**"
+```
+
+`--like` 继承样板的 `agent`、`allow`、`deny`、`test`，以及样板 body 中第一个 `## ` 标题之前的前言，并把前言里的样板编号按完整单词替换成新编号。显式 `--agent`、`--allow`、`--deny` 会整体替换继承值；`--add-allow` / `--add-deny` 追加。status、base、branch、created、depends 不继承——新单永远是 `todo`，只接受命令行 `--depends`。`--body` 替换前言后的默认 `## 背景` / `## 要做的事` / `## 验收` 骨架。`--dry-run` 打印完整任务单，不写文件也不占用编号（仍显示将使用的编号）；`--json` 输出会带 `like` 字段。
 
 ### 2. 开工建 worktree（`atb start`）
 
@@ -123,6 +132,37 @@ todo: 0  doing: 0  review: 2  rework: 0  done: 0  dropped: 0
 - `READY` 列仅针对 `review` 状态任务计算（含对目标分支的 `merge-tree` 冲突检测及与其他活跃任务的冲突检测）：可合并显示 `✓`，否则显示 `✗ <第一个 blocker 代码>`；其余状态（`todo`、`doing`、`rework`、`done`、`dropped`）一律显示 `—`（`ready` 为 `null`）。
 - 在 `atb board --html` 中，`可合并` / `Ready` 列复用同一套判断，鼠标悬停可查看完整 `blockers` 列表（语言随 `--lang` 切换）。
 - `atb status --json` 会在 `tasks` 的每一行增加 `ready`（`true` / `false` / `null`）和 `blockers` 字段，顶层键（`tasks`、`summary`）保持不变。
+
+#### 快速分诊（`atb next`）
+
+当仓库里攒了几十个 `done` 任务后，`atb status` 需要逐行扫一遍。运行 `atb next`（只读，不对 `done` 任务做 git 查询）可以直接回答协调者的三个问题：
+
+```bash
+atb next
+atb next --agent opencode
+atb next --json
+```
+
+示例输出：
+
+```text
+待审：
+  T049  gemini    prompt/dispatch --copy …  1 提交  1d 前   0 违规
+  T047  opencode  gc: preview and clean m…  2 提交  17m 前  0 违规
+
+在做：
+  T057  gemini    lint: catch broken task…  未提交 5  空闲 15h
+  T050  opencode  status: flag doing task…  0 提交    空闲 38m
+
+可派：
+  gemini: 5 在做 · opencode: 5 在做 · zcode: 0 在做
+  T048  gemini  Release prep for 0.2.0 …
+```
+
+- **待审**：状态为 `doing` 或 `review`、分支已有提交且工作区干净的任务，按最后提交时间从早到晚排序（等得最久的排最前），显示提交数、距今等待时长和范围违规数。
+- **在做**：`doing` 且尚无提交，或工作区存在未提交改动的任务，显示与 `atb status` `IDLE` 列一致的空闲时长。
+- **可派**：状态为 `todo` 且 `depends` 全部为 `done` 的任务（按编号排序），同时汇总各 agent 当前 `doing` 数，方便决定往哪个窗口排队。
+- 每段最多显示 10 行，空段显示“无”。支持 `--agent NAME` 只看单个 agent，以及 `--json` 输出结构化数据（`awaiting_review`、`in_progress`、`dispatchable`、`agent_doing`、`counts`）。
 
 ### 5. 窗口回报后检查范围与冲突（`atb check` 与 `atb conflicts`）
 
@@ -422,6 +462,7 @@ stateDiagram-v2
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | 启动本地只读控制台和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话，可在任意目录启动。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
+| `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
 所有命令均支持 `--help`。
 
@@ -457,3 +498,57 @@ stateDiagram-v2
 - **`atb serve`** 启动本地控制台（<http://127.0.0.1:8766>）：汇总条、按
   agent 的今日泳道、带证据标签的任务详情，SSE 实时刷新——纯标准库 Python
   加原生 JS/CSS，完全离线。JSON API v1 契约见 `docs/api.md`。
+
+## 命令补全
+
+`atb completion zsh|bash|fish` 直接从当前 CLI 解析器动态生成补全脚本，新增子命令和选项会自动同步，无需手工维护。
+
+任务号参数（例如 `T047`）会实时读取 `.taskboard/tasks/` 下任务单的头部元数据（不跑 git、不扫描会话），并按子命令过滤：
+
+- `atb start <Tab>` 只补全 `todo` 状态的任务；
+- `atb review <Tab>`、`atb done <Tab>` 优先补全 `review` 和 `doing` 状态的任务（没有时回退到全部任务）；
+- `atb show <Tab>`、`atb log <Tab>` 补全全部任务；
+- 在 **zsh** 和 **fish** 中，每个任务号旁边会带上任务标题作为说明。
+
+### zsh
+
+方式一：在 `~/.zshrc`（`compinit` 之后）动态加载：
+
+```zsh
+autoload -Uz compinit && compinit
+eval "$(atb completion zsh)"
+```
+
+方式二：保存为 `$fpath` 目录中的 `_atb` 文件（升级 `atb` 后重新生成即可）：
+
+```zsh
+mkdir -p ~/.zsh/completions
+atb completion zsh > ~/.zsh/completions/_atb
+# 在 ~/.zshrc 的 compinit 之前确保该目录位于 fpath 中：
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
+```
+
+### bash
+
+方式一：加入 `~/.bashrc`（macOS 登录 shell 可加入 `~/.bash_profile`）：
+
+```bash
+eval "$(atb completion bash)"
+```
+
+方式二：写入用户级 `bash-completion` 目录：
+
+```bash
+mkdir -p ~/.local/share/bash-completion/completions
+atb completion bash > ~/.local/share/bash-completion/completions/atb
+```
+
+### fish
+
+写入 Fish 的补全目录（新打开的终端自动生效）：
+
+```fish
+mkdir -p ~/.config/fish/completions
+atb completion fish > ~/.config/fish/completions/atb.fish
+```
