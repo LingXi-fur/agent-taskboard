@@ -77,6 +77,7 @@ next_cmd = _LazyModule("next_cmd")
 notes = _LazyModule("notes")
 prompts = _LazyModule("prompts")
 render = _LazyModule("render")
+review_verdict = _LazyModule("review_verdict")
 scope = _LazyModule("scope")
 serve = _LazyModule("serve")
 stats = _LazyModule("stats")
@@ -1723,18 +1724,50 @@ def _report_merge_blockers(
 
 
 def cmd_done(args: argparse.Namespace) -> int:
+    if args.reviewed is not None and args.force:
+        raise AtbError(
+            "--reviewed and --force cannot be used together "
+            "(conflicting semantics: --reviewed enforces all checks while --force skips them)"
+        )
+    if args.reviewed is not None and not args.reviewed.strip():
+        raise AtbError("--reviewed requires a verdict file path")
+    if args.clean and not args.merge:
+        raise AtbError("--clean can only be used together with --merge")
+    if args.push and not args.merge:
+        raise AtbError("--push can only be used together with --merge")
+
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
     sheet = _load_task(repo_root, args.id)
 
-    if args.clean and not args.merge:
-        raise AtbError("--clean can only be used together with --merge")
-    if args.push and not args.merge:
-        raise AtbError("--push can only be used together with --merge")
-
-    if sheet.status == "review":
+    reviewed_ref: str | None = None
+    if args.reviewed is not None:
+        if sheet.status not in ("doing", "review"):
+            raise AtbError(
+                f"task {args.id} has status {sheet.status!r}; "
+                "only 'doing' or 'review' can be finished with --reviewed"
+            )
+        verdict = review_verdict.parse_verdict_file(args.reviewed, sheet.id)
+        if not verdict.found:
+            raise CheckError(
+                f"task {sheet.id} not found in verdict file {args.reviewed}"
+            )
+        if not verdict.verdict_line:
+            raise CheckError(
+                f"no verdict line found for {sheet.id} in {args.reviewed}\n"
+                f"  found heading: {verdict.heading_line}"
+            )
+        if not verdict.mergeable:
+            raise CheckError(
+                f"verdict for {sheet.id} in {args.reviewed} is not mergeable:\n"
+                f"  {verdict.verdict_line}"
+            )
+        reviewed_ref = review_verdict.format_reviewed_ref(
+            args.reviewed, verdict.post_commit
+        )
+    elif sheet.status == "review":
         pass
     elif sheet.status == "doing" and args.force:
         print(
@@ -1757,6 +1790,8 @@ def cmd_done(args: argparse.Namespace) -> int:
         blockers = _done_blockers(sheet, cfg, repo_root)
         if blockers:
             raise CheckError("cannot mark done: " + "; ".join(blockers))
+        if reviewed_ref is not None:
+            sheet.reviewed = reviewed_ref
         _write_status(repo_root, sheet, "done")
         print(f"marked {sheet.id} done; merge branch {sheet.branch!r} yourself (never pushed)")
         print(f"task sheet updated; commit it yourself (not auto-committed)")
@@ -1775,7 +1810,7 @@ def cmd_done(args: argparse.Namespace) -> int:
                 repo_root, sheet, merge_blockers,
                 header="已忽略的 blocker（--force）：",
             )
-        elif cfg.require_ready_for_done:
+        elif cfg.require_ready_for_done or reviewed_ref is not None:
             lines = "\n".join(
                 f"  - {line}" for line in _format_blockers(merge_blockers)
             )
@@ -1852,6 +1887,8 @@ def cmd_done(args: argparse.Namespace) -> int:
         gitops.worktree_remove(worktree, cwd=repo_root)  # refuses when dirty
         gitops.branch_delete(sheet.branch, cwd=repo_root)  # -d only
 
+    if reviewed_ref is not None:
+        sheet.reviewed = reviewed_ref
     _write_status(repo_root, sheet, "done")
     print(f"merged {sheet.branch!r} into {cfg.target} with --no-ff")
     if pushed:
@@ -2857,6 +2894,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--force", action="store_true",
         help="allow finishing a 'doing' task; with --merge also ignore not-ready "
              "blockers (they are listed; plain 'done' still never skips scope checks)",
+    )
+    p_done.add_argument(
+        "--reviewed",
+        metavar="FILE",
+        default=None,
+        help="peer-review verdict Markdown file; allows 'doing' or 'review' when "
+             "verdict is mergeable while keeping all other blockers enforced "
+             "(conflicts with --force)",
     )
     push_group = p_done.add_mutually_exclusive_group()
     push_group.add_argument("--push", action="store_true", help="push the target branch after merging (needs --merge)")
