@@ -182,25 +182,50 @@ def _require_commits(repo_root: Path) -> None:
         )
 
 
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _load_task(repo_root: Path, task_id: str) -> Sheet:
-    path = _tasks_dir(repo_root) / f"{task_id}.md"
-    if not path.exists():
+    if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+        raise AtbError("invalid task id")
+    tasks_dir = _tasks_dir(repo_root)
+    if tasks_dir.is_symlink():
+        raise AtbError(f"task {task_id!r} not found")
+    path = tasks_dir / f"{task_id}.md"
+    if path.is_symlink():
+        raise AtbError(f"task {task_id!r} not found")
+    try:
+        resolved_root = tasks_dir.resolve()
+        resolved_path = path.resolve()
+    except OSError as exc:
+        raise SheetError(f"{path.name}: cannot read task sheet") from exc
+    if not resolved_path.is_relative_to(resolved_root):
+        raise AtbError(f"task {task_id!r} not found")
+    if not path.is_file():
         raise AtbError(f"task {task_id!r} not found")
     try:
         return parse(path.read_text(encoding="utf-8"))
     except SheetError as exc:
         raise SheetError(f"{path.name}: {exc}") from exc
     except (UnicodeDecodeError, OSError) as exc:
-        raise SheetError(f"{path.name}: cannot read task sheet ({exc})") from exc
+        raise SheetError(f"{path.name}: cannot read task sheet") from exc
 
 
 def _load_tasks(repo_root: Path, status: str | None = None) -> list[Sheet]:
     tasks_dir = _tasks_dir(repo_root)
     sheets: list[Sheet] = []
-    if not tasks_dir.is_dir():
+    if not tasks_dir.is_dir() or tasks_dir.is_symlink():
+        return sheets
+    try:
+        resolved_root = tasks_dir.resolve()
+    except OSError:
         return sheets
     for path in sorted(tasks_dir.glob("*.md")):
+        if path.is_symlink() or not path.is_file():
+            continue
         try:
+            if not path.resolve().is_relative_to(resolved_root):
+                continue
             sheet = parse(path.read_text(encoding="utf-8"))
         except (AtbError, UnicodeDecodeError, OSError):
             continue  # skip sheets that cannot be read or do not parse
