@@ -187,6 +187,7 @@ def build_export(
 ) -> dict:
     """Build the schema-1 export payload (read-only over repo and stores)."""
     repo_root = Path(repo_root)
+    main_root = gitops.main_worktree_root(repo_root)
     transitions, _committed = _transitions(repo_root)
     merges = _merge_map(repo_root, cfg)
 
@@ -203,8 +204,18 @@ def build_export(
         worktrees, branches = sessions.session_task_maps(cfg, sheets)
         windows = _windows(transitions, sheets)
         known_ids = {sheet.id for sheet in sheets}
+        allowed_roots = sessions.evidence_roots(
+            [repo_root, main_root] + [path for path, _id in worktrees]
+        )
+        evidence_cache: dict[str, bool | None] = {}
         by_task = sessions.task_segments(
-            collected, worktrees, branches, windows, known_ids
+            collected, worktrees, branches, windows, known_ids,
+            allowed_roots=allowed_roots,
+            path_cache=evidence_cache,
+        )
+        excluded = sessions.off_repo_time_window_exclusions(
+            collected, worktrees, windows, known_ids, allowed_roots,
+            path_cache=evidence_cache,
         )
     finally:
         if parse_cache is not None:
@@ -270,9 +281,10 @@ def build_export(
     return {
         "schema": SCHEMA_VERSION,
         "generated": _iso(datetime.now(timezone.utc)),
-        "repo": str(gitops.main_worktree_root(repo_root)),
+        "repo": str(main_root),
         "target": cfg.target,
         "tasks": tasks,
+        "excluded": {"off_repo_time_window": excluded},
     }
 
 
