@@ -70,6 +70,7 @@ adapters = _LazyModule("adapters")
 budgets = _LazyModule("budgets")
 checks = _LazyModule("checks")
 clipboard = _LazyModule("clipboard")
+ci = _LazyModule("ci")
 doctor = _LazyModule("doctor")
 export = _LazyModule("export")
 gc = _LazyModule("gc")
@@ -2827,6 +2828,10 @@ def cmd_completion(args: argparse.Namespace) -> int:
 # Entry point
 # --------------------------------------------------------------------------- #
 
+def cmd_ci(args: argparse.Namespace) -> int:
+    return ci.cmd_ci(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atb",
@@ -3147,6 +3152,31 @@ def build_parser() -> argparse.ArgumentParser:
              "(no git repository or .taskboard/ needed)",
     )
     p_serve.set_defaults(func=cmd_serve)
+
+    p_ci = sub.add_parser(
+        "ci",
+        help="show recent CI runs and distinguish real failures from runner-capacity cancellations (read-only)",
+    )
+    p_ci.add_argument(
+        "--repo",
+        metavar="OWNER/NAME",
+        help="GitHub repository to query (default: current git repository)",
+    )
+    p_ci.add_argument(
+        "--branch",
+        metavar="NAME",
+        help="branch to inspect (default: repository default branch)",
+    )
+    p_ci.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        metavar="N",
+        help="number of recent runs to inspect (default: 10)",
+    )
+    p_ci.add_argument("--json", action="store_true")
+    p_ci.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
+    p_ci.set_defaults(func=cmd_ci)
 
     p_completion = sub.add_parser(
         "completion",

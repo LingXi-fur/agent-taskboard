@@ -400,6 +400,37 @@ T002 Localize greeting [done]
 
 Pass `--verbose` to also print the last 5 lines of each recorded test run output, or `--json` for structured history events.
 
+### 11. Check whether CI is really red (`atb ci`)
+
+GitHub Actions "CI failed" emails are often noise from hosted runner capacity shortages (for example, macOS jobs cancelled before acquiring a runner) or superseded runs rather than real regressions. `atb ci` is strictly read-only: it queries recent runs on the default branch via the local `gh` CLI (or another repository with `--repo OWNER/NAME`) and classifies each run into `ok`, `real-failure`, `runner-capacity`, `superseded`, `running`, or `unknown`.
+
+```bash
+atb ci --limit 10 --lang en
+atb ci --repo LingXi-fur/tokens --limit 10 --json
+```
+
+Real output:
+
+```text
+main: green
+TIME              WORKFLOW                    BRANCH  EVENT         CONCLUSION  CLASS
+2026-12-10 06:08  CI Retry (Runner Capacity)  main    workflow_run  skipped     ok
+2026-12-10 05:54  CI                          main    push          success     ok
+2026-12-09 20:33  CI Retry (Runner Capacity)  main    workflow_run  skipped     ok
+2026-12-09 20:26  CI Retry (Runner Capacity)  main    workflow_run  success     ok
+2026-12-09 20:11  CI                          main    push          success     ok (rerun ×1, first: runner-capacity)
+2026-12-09 20:03  CI Retry (Runner Capacity)  main    workflow_run  success     ok
+2026-12-09 19:55  CI                          main    push          failure     real-failure [test (windows-latest, 3.13) / Run unit tests (TZ=UTC)]
+2026-12-09 19:12  CI                          main    push          failure     runner-capacity
+2026-12-09 18:54  CI                          main    push          failure     runner-capacity
+2026-12-09 18:15  CI                          main    push          success     ok
+```
+
+- **Top summary line**: summarizes the default branch (`main: green`, `main: red (real failure)`, or `main: red (runner capacity only)`) from the latest run of each workflow.
+- **Reruns**: runs with multiple attempts show the final classification plus `(rerun ×N, first: <category>)` so you can immediately tell whether an earlier failure email was just runner capacity.
+- **Mixed failures**: if any job/step genuinely failed alongside runner-capacity cancellations, the run is always classified as `real-failure` and lists up to 3 failing `job / step` pairs.
+- **Error handling**: missing `gh`, unauthenticated `gh`, offline network, or running outside a git repo without `--repo` exits 2 with a concise message and no traceback.
+
 ---
 
 ## State machine
@@ -460,6 +491,7 @@ Notes:
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | Serve the local read-only console and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only and works in any directory. |
+| `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
 | `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
 All commands accept `--help`.
