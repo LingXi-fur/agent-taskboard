@@ -215,6 +215,16 @@ test: exit 0 in 0.061s
 
 给 `atb check --test` 加上 `--isolate-home` 可以用一次性的临时 `HOME` 跑测试，避免污染本机配置，并标记测试向 `$HOME` 写入的文件。
 
+#### 回报骨架（`atb report`）
+
+```bash
+atb report T001
+atb report T001 --json
+atb report T001 --output out/T001-report.md
+```
+
+`atb report` 输出一份 Markdown 回报骨架：任务号/标题、分支、提交与 diffstat；范围检查复用 `atb check` 的 allow/deny 结果；测试段读取最近一次 `check --test` 的命令、时间和退出状态，没跑过写 **未运行**，绝不写"通过"；最后按任务单提取验收项，每条给出 `- [ ] 原文` 和空白的 `结果：____` / `证据：____`，并附一个空的"需要协调者决定的事"段落。提取规则：所有 `- [ ]` / `- [x]` 复选框，以及"验收"/`acceptance` 标题下的列表项；重复项保留第一次出现。提取不到就给出提示，不编造。`--json` 输出同样数据；`--output FILE` 写入文件。
+
 ### 6. 审查并解读“活动与历史”段（`atb review`）
 
 ```bash
@@ -436,6 +446,7 @@ stateDiagram-v2
 | `atb dispatch [--json] [--lang zh\|en] [--copy]` | 按窗口生成活跃任务转发清单（`--copy` 复制到剪贴板）。 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | 阻塞等待状态/提交/新增任务变化，或 stall/activity 告警。 |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | 范围检查；可选在隔离的临时 `HOME` 运行测试。 |
+| `atb report ID [--json] [--output FILE]` | 从任务单生成可填写的 Markdown 回报骨架，含范围检查与最近测试记录。 |
 | `atb status [--json]` | 看板指标、`DIRTY`、`IDLE`、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议。 |
 | `atb conflicts [--json]` | 文件重叠、merge-tree 冲突和基线漂移。 |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` | 生成增强审查表或结构化 JSON（含 `ready`/`blockers`）；会把 `doing`/`rework` 变为 `review`。 |
