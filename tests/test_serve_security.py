@@ -281,7 +281,7 @@ class ServeSecurityTests(unittest.TestCase):
         self.assertNotIn(str(self.repo), str(ctx_bad.exception))
 
     def test_fix1_500_exception_hides_paths_and_exception_text(self):
-        secret_path = "/Users/secret/private/boom.py"
+        secret_path = "/srv/secret/private/boom.py"
         with mock.patch.object(
             serve,
             "_payload_overview",
@@ -612,6 +612,141 @@ class ServeSecurityTests(unittest.TestCase):
             self.assertEqual(server._sse_sem._value, server.max_sse_connections)
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------ #
+    # Review hardening: encoded/backslash traversal, symlinked dirs,
+    # duplicate headers, oversized URI, default loopback binding
+    # ------------------------------------------------------------------ #
+
+    def _raw_tcp_request(self, raw_request: bytes) -> tuple[int, dict[str, str], str]:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(raw_request)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        raw = b"".join(chunks).decode("utf-8", errors="replace")
+        head, _, body = raw.partition("\r\n\r\n")
+        lines = head.split("\r\n")
+        status = int(lines[0].split()[1])
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip()] = v.strip()
+        return status, headers, body
+
+    def test_review_double_encoding_raw_backslash_null_and_static_traversal(self):
+        api_paths = (
+            "/api/v1/tasks/%2e%2e%2f%2e%2e%2f%2e%2e%2foutside_sheet",
+            "/api/v1/tasks/%252e%252e%252f%252e%252e%252foutside_sheet",
+            "/api/v1/tasks/%252e%252e%252foutside_sheet/prompt",
+            r"/api/v1/tasks/..\..\..\outside_sheet",
+            r"/api/v1/tasks/..\outside_sheet/prompt",
+            "/api/v1/tasks/T001%00",
+            "/api/v1/tasks/;../outside_sheet",
+        )
+        for path in api_paths:
+            raw = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n"
+            status, headers, body = self._raw_tcp_request(raw.encode("latin-1"))
+            self.assertEqual(status, 400, f"{path}: {body}")
+            self.assertNotIn(self.outside_secret, body, path)
+            self.assertNotIn(str(self.base), body, path)
+            self._assert_security_headers(headers, path)
+
+        for static_path in (
+            "/../etc/passwd",
+            "/%2e%2e/etc/passwd",
+            "/locales/%252e%252e/%252e%252e/etc/passwd",
+        ):
+            raw = f"GET {static_path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n"
+            status, headers, body = self._raw_tcp_request(raw.encode("latin-1"))
+            self.assertEqual(status, 404, f"{static_path}: {body}")
+            self._assert_security_headers(headers, static_path)
+
+    def test_review_symlinked_taskboard_and_tasks_dirs_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside_board = root / "outside_board"
+            (outside_board / "tasks").mkdir(parents=True)
+            (outside_board / "tasks" / "T777.md").write_text(
+                '+++\nid = "T777"\ntitle = "ext"\nstatus = "doing"\n+++\nSECRET\n',
+                encoding="utf-8",
+            )
+
+            # Case 1: .taskboard itself is a symlink outside repo
+            repo_symlink_board = root / "repo_board"
+            repo_symlink_board.mkdir()
+            os.symlink(outside_board, repo_symlink_board / ".taskboard")
+            with self.assertRaises(errors.AtbError):
+                cli._load_task(repo_symlink_board, "T777")
+            self.assertEqual(cli._load_tasks(repo_symlink_board), [])
+
+            # Case 2: .taskboard/tasks is a symlink outside repo
+            repo_symlink_tasks = root / "repo_tasks"
+            (repo_symlink_tasks / ".taskboard").mkdir(parents=True)
+            os.symlink(
+                outside_board / "tasks",
+                repo_symlink_tasks / ".taskboard" / "tasks",
+            )
+            with self.assertRaises(errors.AtbError):
+                cli._load_task(repo_symlink_tasks, "T777")
+            self.assertEqual(cli._load_tasks(repo_symlink_tasks), [])
+
+    def test_review_duplicate_headers_and_origin_delimiters_rejected(self):
+        raw_cases = (
+            (
+                "dual Host",
+                f"GET /api/v1/overview HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Host: evil.example\r\n\r\n",
+            ),
+            (
+                "dual Origin",
+                f"GET /api/v1/overview HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Origin: https://evil.example\r\n\r\n",
+            ),
+            (
+                "dual Sec-Fetch-Site",
+                f"GET /api/v1/overview HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Sec-Fetch-Site: same-origin\r\n"
+                f"Sec-Fetch-Site: cross-site\r\n\r\n",
+            ),
+            (
+                "Origin trailing ?",
+                f"GET /api/v1/overview HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}?\r\n\r\n",
+            ),
+            (
+                "Origin trailing #",
+                f"GET /api/v1/overview HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}#\r\n\r\n",
+            ),
+        )
+        for label, req in raw_cases:
+            status, headers, _ = self._raw_tcp_request(req.encode("latin-1"))
+            self.assertEqual(status, 403, f"{label} must be 403")
+            self._assert_security_headers(headers, label)
+
+    def test_review_oversized_uri_414_and_default_loopback_host(self):
+        raw = f"GET /api/v1/{'a' * 70000} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n"
+        status, headers, body = self._raw_tcp_request(raw.encode("latin-1"))
+        self.assertEqual(status, 414, body)
+        self.assertNotIn("Traceback", body)
+        self._assert_security_headers(headers, "414 URI too long")
+
+        parser = cli.build_parser()
+        parsed = parser.parse_args(["serve"])
+        self.assertEqual(parsed.host, "127.0.0.1")
+        self.assertIsNone(serve.nonlocal_host_warning("127.0.0.1"))
+        self.assertIsNotNone(serve.nonlocal_host_warning("0.0.0.0"))
 
 
 if __name__ == "__main__":
