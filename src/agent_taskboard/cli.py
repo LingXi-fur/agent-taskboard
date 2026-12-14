@@ -69,6 +69,7 @@ class _LazyModule:
 adapters = _LazyModule("adapters")
 budgets = _LazyModule("budgets")
 checks = _LazyModule("checks")
+clipboard = _LazyModule("clipboard")
 doctor = _LazyModule("doctor")
 export = _LazyModule("export")
 gc = _LazyModule("gc")
@@ -650,6 +651,29 @@ def cmd_start(args: argparse.Namespace) -> int:
 # prompt
 # --------------------------------------------------------------------------- #
 
+def _copy_or_print(
+    text: str,
+    *,
+    confirm_msg: str,
+    lang: str,
+    on_copied=None,
+) -> None:
+    """Copy ``text`` to clipboard, or fall back to printing with a hint."""
+    result = clipboard.copy_text(text)
+    if result.ok:
+        if on_copied is not None:
+            on_copied()
+        print(confirm_msg)
+    else:
+        print(text)
+        hint = (
+            "No clipboard tool found; printed instead."
+            if lang == "en"
+            else "没有找到剪贴板工具，已打印"
+        )
+        print(hint, file=sys.stderr)
+
+
 def cmd_prompt(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
@@ -683,13 +707,41 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     )
 
     if args.json:
-        print(json.dumps({
+        output = json.dumps({
             "text": text,
             "worktree": str(worktree),
             "branch": sheet.branch,
-        }, ensure_ascii=False))
+        }, ensure_ascii=False)
     else:
-        print(text)
+        output = text
+
+    if getattr(args, "copy", False):
+        confirm = (
+            f"Copied prompt for {sheet.id} ({len(output):,} chars)"
+            if args.lang == "en"
+            else f"已复制 {sheet.id} 的提示词（{len(output):,} 字）"
+        )
+
+        def _record_copy_note() -> None:
+            when = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+            note_text = (
+                f"Prompt copied ({when})"
+                if args.lang == "en"
+                else f"提示词已复制（{when}）"
+            )
+            try:
+                notes.append_note(repo_root, sheet.id, note_text, by="atb")
+            except (AtbError, OSError):
+                pass
+
+        _copy_or_print(
+            output,
+            confirm_msg=confirm,
+            lang=args.lang,
+            on_copied=_record_copy_note,
+        )
+    else:
+        print(output)
     return 0
 
 
@@ -1971,11 +2023,21 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     project = repo_root.name
 
     if args.json:
-        print(json.dumps(
+        output = json.dumps(
             {"project": project, "groups": groups}, ensure_ascii=False, indent=2
-        ))
+        )
     else:
-        print(render.render_dispatch(project, groups, lang=args.lang))
+        output = render.render_dispatch(project, groups, lang=args.lang)
+
+    if getattr(args, "copy", False):
+        confirm = (
+            f"Copied dispatch checklist ({len(output):,} chars)"
+            if args.lang == "en"
+            else f"已复制派活清单（{len(output):,} 字）"
+        )
+        _copy_or_print(output, confirm_msg=confirm, lang=args.lang)
+    else:
+        print(output)
     return 0
 
 
@@ -2834,6 +2896,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_prompt = sub.add_parser("prompt", help="print the agent handoff prompt")
     p_prompt.add_argument("id", help="task id, e.g. T001")
     p_prompt.add_argument("--lang", choices=["zh", "en"], default="zh", help="prompt language")
+    p_prompt.add_argument(
+        "--copy", action="store_true",
+        help="copy the prompt to the clipboard instead of printing",
+    )
     p_prompt.add_argument("--json", action="store_true")
     p_prompt.set_defaults(func=cmd_prompt)
 
@@ -2926,6 +2992,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dispatch = sub.add_parser("dispatch", help="print a per-window dispatch checklist")
     p_dispatch.add_argument("--json", action="store_true")
     p_dispatch.add_argument("--lang", choices=["zh", "en"], default="zh", help="checklist language")
+    p_dispatch.add_argument(
+        "--copy", action="store_true",
+        help="copy the checklist to the clipboard instead of printing",
+    )
     p_dispatch.set_defaults(func=cmd_dispatch)
 
     p_gc = sub.add_parser("gc", help="clean up leftover worktrees and branches for done/dropped tasks")
