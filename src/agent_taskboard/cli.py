@@ -188,18 +188,20 @@ _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 def _load_task(repo_root: Path, task_id: str) -> Sheet:
     if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
         raise AtbError("invalid task id")
+    board_dir = repo_root / ".taskboard"
     tasks_dir = _tasks_dir(repo_root)
-    if tasks_dir.is_symlink():
+    if board_dir.is_symlink() or tasks_dir.is_symlink():
         raise AtbError(f"task {task_id!r} not found")
     path = tasks_dir / f"{task_id}.md"
     if path.is_symlink():
         raise AtbError(f"task {task_id!r} not found")
     try:
+        resolved_repo = repo_root.resolve()
         resolved_root = tasks_dir.resolve()
         resolved_path = path.resolve()
     except OSError as exc:
         raise SheetError(f"{path.name}: cannot read task sheet") from exc
-    if not resolved_path.is_relative_to(resolved_root):
+    if not resolved_root.is_relative_to(resolved_repo) or not resolved_path.is_relative_to(resolved_root):
         raise AtbError(f"task {task_id!r} not found")
     if not path.is_file():
         raise AtbError(f"task {task_id!r} not found")
@@ -212,13 +214,17 @@ def _load_task(repo_root: Path, task_id: str) -> Sheet:
 
 
 def _load_tasks(repo_root: Path, status: str | None = None) -> list[Sheet]:
+    board_dir = repo_root / ".taskboard"
     tasks_dir = _tasks_dir(repo_root)
     sheets: list[Sheet] = []
-    if not tasks_dir.is_dir() or tasks_dir.is_symlink():
+    if board_dir.is_symlink() or not tasks_dir.is_dir() or tasks_dir.is_symlink():
         return sheets
     try:
+        resolved_repo = repo_root.resolve()
         resolved_root = tasks_dir.resolve()
     except OSError:
+        return sheets
+    if not resolved_root.is_relative_to(resolved_repo):
         return sheets
     for path in sorted(tasks_dir.glob("*.md")):
         if path.is_symlink() or not path.is_file():

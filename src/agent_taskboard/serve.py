@@ -473,13 +473,19 @@ class _RequestHandler(BaseHTTPRequestHandler):
         and Host headers agree; only an explicit allow-list of local host
         names defeats that.
         """
-        host = (self.headers.get("Host") or "").strip().lower()
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1:
+            return False
+        host = (hosts[0] or "").strip().lower()
         return host in self.server.allowed_hosts
 
     def _origin_allowed(self) -> bool:
-        if "Origin" not in self.headers:
+        origins = self.headers.get_all("Origin") or []
+        if not origins:
             return True  # curl, tests, EventSource on same origin all fine
-        origin = (self.headers.get("Origin") or "").strip()
+        if len(origins) != 1:
+            return False
+        origin = (origins[0] or "").strip()
         parsed = urllib.parse.urlparse(origin)
         if parsed.scheme.lower() != "http":
             return False
@@ -487,11 +493,13 @@ class _RequestHandler(BaseHTTPRequestHandler):
             return False
         if parsed.username is not None or parsed.password is not None:
             return False
+        if origin.lower() != f"http://{parsed.netloc.lower()}":
+            return False
         return parsed.netloc.lower() in self.server.allowed_hosts
 
     def _fetch_site_allowed(self) -> bool:
-        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        return site != "cross-site"
+        sites = self.headers.get_all("Sec-Fetch-Site") or []
+        return all((site or "").strip().lower() != "cross-site" for site in sites)
 
     def _headers_too_large(self) -> bool:
         total = 0
@@ -709,7 +717,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             if not readable:
                 return False
             return self.connection.recv(1, socket.MSG_PEEK) == b""
-        except OSError:
+        except (OSError, ValueError):
             return True
 
     def _serve_stream(self) -> None:
