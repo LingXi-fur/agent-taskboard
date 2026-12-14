@@ -149,6 +149,8 @@ def worktree_list(cwd: str | Path | None = None) -> list[dict[str, str]]:
             current["detached"] = "true"
         elif key == "locked":
             current["locked"] = "true"
+        elif key == "prunable":
+            current["prunable"] = "true"
     if current:
         result.append(current)
     return result

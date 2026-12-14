@@ -330,6 +330,21 @@ removed 1, skipped 0, failed 0
 - **Dry-run by default**: `atb gc` only prints planned actions (`remove`, `skip: dirty`, `skip: unmerged`, `skip: missing`).
 - **Never force-deletes branches**: `atb gc --apply` calls `git worktree remove` (refuses dirty worktrees) and `git branch -d` (never `-D`). For `dropped` tasks with unmerged commits, `--include-unmerged` still keeps the branch and only removes a clean worktree so unmerged work cannot be lost silently.
 
+#### Foreign worktrees (`atb gc --foreign`)
+
+Agents and sub-agents also create worktrees that no task sheet manages. `--foreign` inspects every worktree not managed by `.taskboard/` task sheets, including repositories without `.taskboard/`:
+
+```bash
+atb gc --foreign --repo /path/to/repo --target main
+atb gc --foreign --repo /path/to/repo --ignore-untracked 'ui/world/node_modules' --apply
+```
+
+- `--repo` defaults to the current repository; `--target` defaults to the repository's default branch (remote HEAD, then `main`/`master`, then the main worktree's branch).
+- Each worktree gets one fixed classification: `merged`, `unmerged`, `tracked_dirty`, `untracked`, `locked`, `detached`, `prunable`, `main`, or `current`.
+- A worktree is removable only when its branch is an ancestor of the target, no tracked file is modified, every untracked path matches an `--ignore-untracked` pattern (repeatable glob or directory prefix), and it is not locked. The main worktree and the worktree you run from are never removed.
+- Default is preview only; `--apply` uses `git worktree remove` (never `--force`) and `git branch -d` (never `-D`). Unmerged branches are never deleted. Ignored untracked paths are deleted first because `git worktree remove` refuses any untracked file; tracked files are never touched.
+- `--json` reports `mode`, `repo`, `target`, `ignore_untracked`, `worktrees` (classification, action, reason, tracked/untracked counts, lock/detached/prunable flags) and `summary` (total, removable, per-classification counts). `--include-unmerged` and task ids are rejected in this mode.
+
 ### 9. One-shot environment health check (`atb doctor`)
 
 ```bash
