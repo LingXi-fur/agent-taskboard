@@ -7,6 +7,10 @@ All notable changes to `atb` are documented in this file.
 
 ### Added / 新增
 
+- Added `atb gc --foreign` to preview (and with `--apply`, clean) merged worktrees and branches that atb did not create, with `--repo`, `--target`, and `--ignore-untracked` (T047). / 新增 `atb gc --foreign`：预览（加 `--apply` 时清理）非 atb 创建、且已合并的 worktree 与分支，支持 `--repo`、`--target`、`--ignore-untracked`（T047）。
+- Added `--copy` to `atb prompt`/`dispatch` to put the prompt on the clipboard instead of printing it (T049). / `atb prompt`/`dispatch` 新增 `--copy`，把提示词复制到剪贴板而不是打印（T049）。
+- Added `atb report ID` to generate a fill-in report skeleton from the task sheet (`--output FILE`, `--json`) (T051). / 新增 `atb report ID`，按任务单生成待填写的报告骨架（支持 `--output FILE`、`--json`）（T051）。
+- Added read-only `atb ci` that summarizes recent GitHub Actions runs and tells real failures from runner-capacity cancellations (`--repo`, `--branch`, `--limit`, `--json`) (T055). / 新增只读命令 `atb ci`，汇总最近的 GitHub Actions 运行，区分真实失败与 runner 容量不足导致的取消（支持 `--repo`、`--branch`、`--limit`、`--json`）（T055）。
 - Added dynamic shell completion (`atb completion zsh|bash|fish`) with fast live task-ID lookup (`__complete-ids`) and per-subcommand status filtering; heavy submodules in `cli.py` now load lazily (T052). / 新增动态 shell 命令补全（`atb completion zsh|bash|fish`），快速实时补全任务编号（`__complete-ids`）并按子命令过滤状态；`cli.py` 的重模块改为懒加载（T052）。
 - Added `atb new --like ID` (with `--add-allow`/`--add-deny`) to scaffold a task sheet from an existing sheet's settings and preamble, plus `--dry-run` preview (T054). / 新增 `atb new --like ID`（及 `--add-allow`/`--add-deny`），以已有任务单的设置和前言为样板新建，并支持 `--dry-run` 预览（T054）。
 - Added read-only `atb next` (with `--agent` and `--json`) listing tasks awaiting review, in progress, and ready to dispatch, without running git on finished tasks (T056). / 新增只读 `atb next`（支持 `--agent` 与 `--json`），列出待审、在做与可派任务，不对已完成任务执行 git 查询（T056）。
