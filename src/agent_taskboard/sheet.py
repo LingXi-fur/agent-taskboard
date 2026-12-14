@@ -70,6 +70,8 @@ TEMPLATE_BODY = (
     "\n"
     "- [ ] \n"
     "- [ ] \n"
+    "\n"
+    "做完运行 `atb report <ID>`，按骨架填写回报。\n"
 )
 
 

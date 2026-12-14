@@ -70,7 +70,9 @@ task sheet updated (/tmp/.../demo-repo/.taskboard/tasks/T002.md); commit it your
 
 ```bash
 atb prompt T001 --lang zh
+atb prompt T001 --copy
 atb dispatch
+atb dispatch --copy
 ```
 
 `atb dispatch` 真实输出：
@@ -92,6 +94,8 @@ atb dispatch
 ```
 
 `atb prompt` 会生成含绝对 worktree 路径、分支、`allow`/`deny` 范围、“不要 push / 不要合并”规则、测试命令、回报格式与任务单正文的完整交接文本（有 `## 返工` 小节时会自动置顶）。`atb dispatch --lang zh|en` 按窗口生成活跃任务转发清单。
+
+两个命令都支持 `--copy`：直接把原本要打印的文本复制到剪贴板，终端只输出一行确认（macOS 用 `pbcopy`，Windows 用 UTF-16LE 的 `clip.exe` 或 PowerShell `Set-Clipboard`，Linux 依次尝试 `wl-copy` → `xclip` → `xsel`，交互式 SSH 会话支持 OSC 52）。没有可用剪贴板工具时退出码仍为 0，照常把全文打印出来并在 stderr 提示。`atb prompt ID --copy` 复制成功后还会在任务备注/历史里记一条带时间的“提示词已复制”，方便通过 `atb log ID` 回溯派活时间。
 
 ### 4. 盯进度（`atb watch`、`atb status`、`atb board`）
 
@@ -210,6 +214,16 @@ test: exit 0 in 0.061s
 ```
 
 给 `atb check --test` 加上 `--isolate-home` 可以用一次性的临时 `HOME` 跑测试，避免污染本机配置，并标记测试向 `$HOME` 写入的文件。
+
+#### 回报骨架（`atb report`）
+
+```bash
+atb report T001
+atb report T001 --json
+atb report T001 --output out/T001-report.md
+```
+
+`atb report` 输出一份 Markdown 回报骨架：任务号/标题、分支、提交与 diffstat；范围检查复用 `atb check` 的 allow/deny 结果；测试段读取最近一次 `check --test` 的命令、时间和退出状态，没跑过写 **未运行**，绝不写"通过"；最后按任务单提取验收项，每条给出 `- [ ] 原文` 和空白的 `结果：____` / `证据：____`，并附一个空的"需要协调者决定的事"段落。提取规则：所有 `- [ ]` / `- [x]` 复选框，以及"验收"/`acceptance` 标题下的列表项；重复项保留第一次出现。提取不到就给出提示，不编造。`--json` 输出同样数据；`--output FILE` 写入文件。
 
 ### 6. 审查并解读“活动与历史”段（`atb review`）
 
@@ -330,6 +344,21 @@ removed 1, skipped 0, failed 0
 - **默认只预览**：不加 `--apply` 绝不删文件或分支，每个候选都会给出 `remove`、`skip: dirty`、`skip: unmerged` 或 `skip: missing`。
 - **永不强删分支**：`atb gc --apply` 只用 `git worktree remove`（有未提交改动就拒绝）和 `git branch -d`（绝不用 `-D`）。`dropped` 任务若有未合并提交，即使加 `--include-unmerged` 也只删除干净的 worktree，分支继续保留由人工确认。
 
+#### 非 atb 创建的 worktree（`atb gc --foreign`）
+
+agent 和子代理也会自己建 worktree，这些 worktree 没有任务单管理。`--foreign` 检查仓库里所有不归 `.taskboard/` 任务单管理的 worktree，也支持没有 `.taskboard/` 的仓库：
+
+```bash
+atb gc --foreign --repo /path/to/repo --target main
+atb gc --foreign --repo /path/to/repo --ignore-untracked 'ui/world/node_modules' --apply
+```
+
+- `--repo` 默认为当前仓库；`--target` 默认为仓库的默认分支（先看远端 HEAD，再看 `main`/`master`，最后看主 worktree 的分支）。
+- 每个 worktree 给出固定分类：`merged`、`unmerged`、`tracked_dirty`、`untracked`、`locked`、`detached`、`prunable`、`main` 或 `current`。
+- 只有同时满足以下条件才可删除：分支已合并进目标、没有已跟踪改动、所有未跟踪路径都命中 `--ignore-untracked`（可重复的 glob 或目录前缀）、没有锁。主 worktree 和当前所在 worktree 永远不动。
+- 默认只预览；`--apply` 只用 `git worktree remove`（绝不加 `--force`）和 `git branch -d`（绝不用 `-D`）。未合并分支一律不删。由于 `git worktree remove` 会拒绝任何未跟踪文件，apply 会先删除命中忽略模式的未跟踪路径；已跟踪文件绝不触碰。
+- `--json` 输出 `mode`、`repo`、`target`、`ignore_untracked`、`worktrees`（分类、动作、理由、已跟踪/未跟踪计数、锁/detached/prunable 标记）和 `summary`（总数、可删数、各分类计数）。该模式不接受任务 ID，也不接受 `--include-unmerged`。
+
 ### 9. 一次性只读环境体检（`atb doctor`）
 
 ```bash
@@ -370,6 +399,37 @@ T002 Localize greeting [done]
 ```
 
 加 `--verbose` 可附带每次测试输出的最后 5 行，加 `--json` 可输出结构化事件列表。
+
+### 11. 看 CI 是不是真红（`atb ci`）
+
+收到 GitHub "CI failed" 邮件时，很多时候并不是代码坏了，而是 hosted runner（尤其是 macOS）没分配到被取消，或者被同分支更新的运行取代。`atb ci` 完全只读，调用本机 `gh` 查询当前仓库（或 `--repo OWNER/NAME`）默认分支最近的 CI 运行，自动把每次运行分为 `ok`、`real-failure`、`runner-capacity`、`superseded`、`running`、`unknown`。
+
+```bash
+atb ci --limit 10
+atb ci --repo LingXi-fur/tokens --limit 10 --json
+```
+
+真实输出：
+
+```text
+main 当前：绿
+时间              工作流                      分支  触发          结论     分类
+2026-12-10 06:08  CI Retry (Runner Capacity)  main  workflow_run  skipped  ok
+2026-12-10 05:54  CI                          main  push          success  ok
+2026-12-09 20:33  CI Retry (Runner Capacity)  main  workflow_run  skipped  ok
+2026-12-09 20:26  CI Retry (Runner Capacity)  main  workflow_run  success  ok
+2026-12-09 20:11  CI                          main  push          success  ok (rerun ×1, first: runner-capacity)
+2026-12-09 20:03  CI Retry (Runner Capacity)  main  workflow_run  success  ok
+2026-12-09 19:55  CI                          main  push          failure  real-failure [test (windows-latest, 3.13) / Run unit tests (TZ=UTC)]
+2026-12-09 19:12  CI                          main  push          failure  runner-capacity
+2026-12-09 18:54  CI                          main  push          failure  runner-capacity
+2026-12-09 18:15  CI                          main  push          success  ok
+```
+
+- **顶部结论行**：按各 workflow 的最新一次运行汇总当前状态（`main 当前：绿` / `main 当前：红（真失败）` / `main 当前：红（仅 runner 容量）`）。
+- **重跑标注**：同一次运行有多个 attempt 时显示最终分类，并标注 `(rerun ×N, first: <首次分类>)`，一眼看出之前的失败邮件能不能忽略。
+- **混合失败判定**：只要有任何 job/step 真失败，即使同次运行里混有 runner 容量取消，也一律判为 `real-failure`，并列出最多 3 个失败的 `job / step`。
+- **只读与出错提示**：绝不触发 rerun 或 cancel；未安装 `gh`、未登录、断网或不在 git 仓库且未给 `--repo` 时，给出清晰提示并以退出码 2 退出，不抛堆栈。
 
 ---
 
@@ -413,10 +473,11 @@ stateDiagram-v2
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | 不用手改 TOML 直接编辑任务单（增删选项可重复）。 |
 | `atb list [--status S]` / `atb show ID` | 查看任务单。 |
 | `atb start ID [--base REV] [--force]` | 创建/复用 worktree，状态改为 `doing`。 |
-| `atb prompt ID [--lang zh\|en]` | 输出完整交接文本（分支落后目标时加"开工前先运行 atb sync ID"）。 |
-| `atb dispatch [--json] [--lang zh\|en]` | 按窗口生成活跃任务转发清单。 |
+| `atb prompt ID [--lang zh\|en] [--copy] [--json]` | 输出完整交接文本（分支落后目标时加"开工前先运行 atb sync ID"）；`--copy` 复制到剪贴板并在任务历史里记录一条备注。 |
+| `atb dispatch [--json] [--lang zh\|en] [--copy]` | 按窗口生成活跃任务转发清单（`--copy` 复制到剪贴板）。 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | 阻塞等待状态/提交/新增任务变化，或 stall/activity 告警。 |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | 范围检查；可选在隔离的临时 `HOME` 运行测试。 |
+| `atb report ID [--json] [--output FILE]` | 从任务单生成可填写的 Markdown 回报骨架，含范围检查与最近测试记录。 |
 | `atb status [--json]` | 看板指标、`DIRTY`、`IDLE`、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议。 |
 | `atb conflicts [--json]` | 文件重叠、merge-tree 冲突和基线漂移。 |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` | 生成增强审查表或结构化 JSON（含 `ready`/`blockers`）；会把 `doing`/`rework` 变为 `review`。 |
@@ -430,6 +491,7 @@ stateDiagram-v2
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | 启动本地只读控制台和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话，可在任意目录启动。 |
+| `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 | `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
 所有命令均支持 `--help`。

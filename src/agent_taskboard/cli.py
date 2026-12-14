@@ -69,6 +69,8 @@ class _LazyModule:
 adapters = _LazyModule("adapters")
 budgets = _LazyModule("budgets")
 checks = _LazyModule("checks")
+clipboard = _LazyModule("clipboard")
+ci = _LazyModule("ci")
 doctor = _LazyModule("doctor")
 export = _LazyModule("export")
 gc = _LazyModule("gc")
@@ -77,6 +79,7 @@ next_cmd = _LazyModule("next_cmd")
 notes = _LazyModule("notes")
 prompts = _LazyModule("prompts")
 render = _LazyModule("render")
+report = _LazyModule("report")
 review_verdict = _LazyModule("review_verdict")
 scope = _LazyModule("scope")
 serve = _LazyModule("serve")
@@ -651,6 +654,29 @@ def cmd_start(args: argparse.Namespace) -> int:
 # prompt
 # --------------------------------------------------------------------------- #
 
+def _copy_or_print(
+    text: str,
+    *,
+    confirm_msg: str,
+    lang: str,
+    on_copied=None,
+) -> None:
+    """Copy ``text`` to clipboard, or fall back to printing with a hint."""
+    result = clipboard.copy_text(text)
+    if result.ok:
+        if on_copied is not None:
+            on_copied()
+        print(confirm_msg)
+    else:
+        print(text)
+        hint = (
+            "No clipboard tool found; printed instead."
+            if lang == "en"
+            else "没有找到剪贴板工具，已打印"
+        )
+        print(hint, file=sys.stderr)
+
+
 def cmd_prompt(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
@@ -684,13 +710,41 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     )
 
     if args.json:
-        print(json.dumps({
+        output = json.dumps({
             "text": text,
             "worktree": str(worktree),
             "branch": sheet.branch,
-        }, ensure_ascii=False))
+        }, ensure_ascii=False)
     else:
-        print(text)
+        output = text
+
+    if getattr(args, "copy", False):
+        confirm = (
+            f"Copied prompt for {sheet.id} ({len(output):,} chars)"
+            if args.lang == "en"
+            else f"已复制 {sheet.id} 的提示词（{len(output):,} 字）"
+        )
+
+        def _record_copy_note() -> None:
+            when = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+            note_text = (
+                f"Prompt copied ({when})"
+                if args.lang == "en"
+                else f"提示词已复制（{when}）"
+            )
+            try:
+                notes.append_note(repo_root, sheet.id, note_text, by="atb")
+            except (AtbError, OSError):
+                pass
+
+        _copy_or_print(
+            output,
+            confirm_msg=confirm,
+            lang=args.lang,
+            on_copied=_record_copy_note,
+        )
+    else:
+        print(output)
     return 0
 
 
@@ -896,6 +950,25 @@ def _append_run(repo_root: Path, task_id: str, command: str, result: dict) -> No
     path = runs_dir / f"{task_id}.jsonl"
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    sheet = _load_task(repo_root, args.id)
+    data = report.build_report(repo_root, cfg, sheet)
+    if args.json:
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+    else:
+        text = report.render_markdown(data)
+    if args.output:
+        path = Path(args.output).expanduser()
+        report.write_output(path, text + ("" if text.endswith("\n") else "\n"))
+        print(f"report written to {path}")
+    else:
+        print(text)
+    return 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -2008,11 +2081,21 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     project = repo_root.name
 
     if args.json:
-        print(json.dumps(
+        output = json.dumps(
             {"project": project, "groups": groups}, ensure_ascii=False, indent=2
-        ))
+        )
     else:
-        print(render.render_dispatch(project, groups, lang=args.lang))
+        output = render.render_dispatch(project, groups, lang=args.lang)
+
+    if getattr(args, "copy", False):
+        confirm = (
+            f"Copied dispatch checklist ({len(output):,} chars)"
+            if args.lang == "en"
+            else f"已复制派活清单（{len(output):,} 字）"
+        )
+        _copy_or_print(output, confirm_msg=confirm, lang=args.lang)
+    else:
+        print(output)
     return 0
 
 
@@ -2021,6 +2104,54 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_gc(args: argparse.Namespace) -> int:
+    if args.foreign:
+        if args.ids:
+            print("error: gc --foreign does not accept task ids", file=sys.stderr)
+            return 2
+        if args.include_unmerged:
+            print(
+                "error: --include-unmerged is for task gc; foreign gc never "
+                "deletes unmerged branches",
+                file=sys.stderr,
+            )
+            return 2
+        repo_root = (
+            Path(args.repo).expanduser().resolve()
+            if args.repo
+            else config.find_repo_root()
+        )
+        try:
+            entries = gitops.worktree_list(cwd=repo_root)
+        except (gitops.GitError, OSError) as exc:
+            print(f"error: not a git repository: {exc}", file=sys.stderr)
+            return 2
+        if not entries:
+            print("error: repository has no worktrees", file=sys.stderr)
+            return 2
+        target = args.target or gc.detect_default_branch(repo_root)
+        if not target:
+            print(
+                "error: cannot determine the default branch; pass --target",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            gitops.rev_parse(target, cwd=repo_root)
+        except gitops.GitError as exc:
+            print(f"error: unknown target branch {target!r}: {exc}", file=sys.stderr)
+            return 2
+        result, exit_code = gc.run_foreign_gc(
+            repo_root,
+            target,
+            ignore_untracked=args.ignore_untracked,
+            apply=args.apply,
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(gc.render_foreign_gc(result))
+        return exit_code
+
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
@@ -2734,6 +2865,10 @@ def cmd_completion(args: argparse.Namespace) -> int:
 # Entry point
 # --------------------------------------------------------------------------- #
 
+def cmd_ci(args: argparse.Namespace) -> int:
+    return ci.cmd_ci(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atb",
@@ -2823,6 +2958,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_prompt = sub.add_parser("prompt", help="print the agent handoff prompt")
     p_prompt.add_argument("id", help="task id, e.g. T001")
     p_prompt.add_argument("--lang", choices=["zh", "en"], default="zh", help="prompt language")
+    p_prompt.add_argument(
+        "--copy", action="store_true",
+        help="copy the prompt to the clipboard instead of printing",
+    )
     p_prompt.add_argument("--json", action="store_true")
     p_prompt.set_defaults(func=cmd_prompt)
 
@@ -2923,12 +3062,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_dispatch = sub.add_parser("dispatch", help="print a per-window dispatch checklist")
     p_dispatch.add_argument("--json", action="store_true")
     p_dispatch.add_argument("--lang", choices=["zh", "en"], default="zh", help="checklist language")
+    p_dispatch.add_argument(
+        "--copy", action="store_true",
+        help="copy the checklist to the clipboard instead of printing",
+    )
     p_dispatch.set_defaults(func=cmd_dispatch)
+
+    p_report = sub.add_parser("report", help="generate a fill-in Markdown report skeleton")
+    p_report.add_argument("id", help="task id, e.g. T001")
+    p_report.add_argument("--json", action="store_true")
+    p_report.add_argument("--output", metavar="FILE", help="write the skeleton to FILE")
+    p_report.set_defaults(func=cmd_report)
 
     p_gc = sub.add_parser("gc", help="clean up leftover worktrees and branches for done/dropped tasks")
     p_gc.add_argument("ids", nargs="*", help="optional task ids to inspect/clean (e.g. T001 T003)")
     p_gc.add_argument("--apply", action="store_true", help="actually remove eligible worktrees/branches")
     p_gc.add_argument("--include-unmerged", action="store_true", help="remove clean worktrees for unmerged branches (branches are still kept)")
+    p_gc.add_argument("--foreign", action="store_true", help="inspect worktrees atb did not create (task ids are not accepted)")
+    p_gc.add_argument("--repo", help="repository path for --foreign (default: current repository)")
+    p_gc.add_argument("--target", help="target branch for merge checks (default: repository default branch)")
+    p_gc.add_argument("--ignore-untracked", action="append", default=[], metavar="PATTERN", help="glob/prefix of untracked paths allowed in a clean foreign worktree (repeatable)")
     p_gc.add_argument("--json", action="store_true")
     p_gc.set_defaults(func=cmd_gc)
 
@@ -3044,6 +3197,31 @@ def build_parser() -> argparse.ArgumentParser:
              "(no git repository or .taskboard/ needed)",
     )
     p_serve.set_defaults(func=cmd_serve)
+
+    p_ci = sub.add_parser(
+        "ci",
+        help="show recent CI runs and distinguish real failures from runner-capacity cancellations (read-only)",
+    )
+    p_ci.add_argument(
+        "--repo",
+        metavar="OWNER/NAME",
+        help="GitHub repository to query (default: current git repository)",
+    )
+    p_ci.add_argument(
+        "--branch",
+        metavar="NAME",
+        help="branch to inspect (default: repository default branch)",
+    )
+    p_ci.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        metavar="N",
+        help="number of recent runs to inspect (default: 10)",
+    )
+    p_ci.add_argument("--json", action="store_true")
+    p_ci.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
+    p_ci.set_defaults(func=cmd_ci)
 
     p_completion = sub.add_parser(
         "completion",

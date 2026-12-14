@@ -57,7 +57,9 @@ def _write_sheet(
     if bom:
         text = "\ufeff" + text
     path = tasks_dir / f"{task_id}.md"
-    path.write_text(text, encoding="utf-8")
+    # Bytes, not write_text: text mode on Windows would turn the \r\n above
+    # into \r\r\n and test a file no editor ever writes.
+    path.write_bytes(text.encode("utf-8"))
     return path
 
 
@@ -269,6 +271,24 @@ class CompleteIdsTests(unittest.TestCase):
             self.assertEqual(
                 fb_ids, ["T001", "T002", "T003", "T004", "T005", "T010"]
             )
+
+    def test_complete_ids_stdout_uses_lf_even_on_crlf_platforms(self):
+        # Simulate Windows: a text stdout that would translate \n to \r\n.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / ".taskboard" / "tasks"
+            tasks.mkdir(parents=True)
+            _write_sheet(tasks, "T001", "todo", "first")
+            _write_sheet(tasks, "T002", "todo", "second")
+            raw = io.BytesIO()
+            fake = io.TextIOWrapper(raw, encoding="cp1252", newline="\r\n")
+            with mock.patch.object(sys, "stdout", fake):
+                code = completion.main_complete_ids([], start=root)
+                fake.flush()
+            self.assertEqual(0, code)
+            data = raw.getvalue()
+            self.assertIn(b"T001", data)
+            self.assertNotIn(b"\r", data)
 
     def test_cli_complete_ids_formats_and_resilience(self):
         with tempfile.TemporaryDirectory() as tmp:

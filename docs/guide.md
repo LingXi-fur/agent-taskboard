@@ -70,7 +70,9 @@ task sheet updated (/tmp/.../demo-repo/.taskboard/tasks/T002.md); commit it your
 
 ```bash
 atb prompt T001 --lang en
+atb prompt T001 --copy
 atb dispatch
+atb dispatch --copy
 ```
 
 Real `atb dispatch` output:
@@ -92,6 +94,8 @@ Real `atb dispatch` output:
 ```
 
 `atb prompt` includes the absolute worktree path, branch, `allow`/`deny` scope, “do not push / do not merge” rules, test command, report format, and task body (hoisting `## 返工` / rework notes to the very top when present). `atb dispatch --lang zh|en` builds a per-window forwarding table for active tasks.
+
+Pass `--copy` to either command to copy the exact output straight to your clipboard and print a one-line confirmation instead (macOS `pbcopy`, Windows `clip.exe` in UTF-16LE / PowerShell `Set-Clipboard`, Linux `wl-copy` → `xclip` → `xsel`, and OSC 52 in interactive SSH sessions). When no clipboard tool is available, `atb` still exits 0, prints the full text as usual, and notifies you on stderr. A successful `atb prompt ID --copy` also appends a timestamped note to the task's notes/history (`atb log ID`).
 
 ### 4. Watch progress (`atb watch`, `atb status`, `atb board`)
 
@@ -210,6 +214,16 @@ test: exit 0 in 0.061s
 ```
 
 Add `--isolate-home` to `atb check --test` to run tests with a throwaway `HOME` and detect files written to `$HOME`.
+
+#### Report skeleton (`atb report`)
+
+```bash
+atb report T001
+atb report T001 --json
+atb report T001 --output out/T001-report.md
+```
+
+`atb report` prints a Markdown skeleton with the task id/title, branch, commits and diffstat, the same allow/deny scope result as `atb check`, the last `check --test` record (command, time, exit status; missing runs say **未运行**, never "passed"), and every acceptance item extracted from the sheet. Each item gets `- [ ] text` with blank `结果：____` / `证据：____` lines, followed by an empty "需要协调者决定的事" section. Extraction rules: any `- [ ]` / `- [x]` checkbox, plus list bullets under a heading containing `验收` or `acceptance`; duplicates keep their first occurrence. With no items it prints a hint instead of inventing any. `--json` returns the same data; `--output FILE` writes it to a file.
 
 ### 6. Review and read the "Activity and history" section (`atb review`)
 
@@ -330,6 +344,21 @@ removed 1, skipped 0, failed 0
 - **Dry-run by default**: `atb gc` only prints planned actions (`remove`, `skip: dirty`, `skip: unmerged`, `skip: missing`).
 - **Never force-deletes branches**: `atb gc --apply` calls `git worktree remove` (refuses dirty worktrees) and `git branch -d` (never `-D`). For `dropped` tasks with unmerged commits, `--include-unmerged` still keeps the branch and only removes a clean worktree so unmerged work cannot be lost silently.
 
+#### Foreign worktrees (`atb gc --foreign`)
+
+Agents and sub-agents also create worktrees that no task sheet manages. `--foreign` inspects every worktree not managed by `.taskboard/` task sheets, including repositories without `.taskboard/`:
+
+```bash
+atb gc --foreign --repo /path/to/repo --target main
+atb gc --foreign --repo /path/to/repo --ignore-untracked 'ui/world/node_modules' --apply
+```
+
+- `--repo` defaults to the current repository; `--target` defaults to the repository's default branch (remote HEAD, then `main`/`master`, then the main worktree's branch).
+- Each worktree gets one fixed classification: `merged`, `unmerged`, `tracked_dirty`, `untracked`, `locked`, `detached`, `prunable`, `main`, or `current`.
+- A worktree is removable only when its branch is an ancestor of the target, no tracked file is modified, every untracked path matches an `--ignore-untracked` pattern (repeatable glob or directory prefix), and it is not locked. The main worktree and the worktree you run from are never removed.
+- Default is preview only; `--apply` uses `git worktree remove` (never `--force`) and `git branch -d` (never `-D`). Unmerged branches are never deleted. Ignored untracked paths are deleted first because `git worktree remove` refuses any untracked file; tracked files are never touched.
+- `--json` reports `mode`, `repo`, `target`, `ignore_untracked`, `worktrees` (classification, action, reason, tracked/untracked counts, lock/detached/prunable flags) and `summary` (total, removable, per-classification counts). `--include-unmerged` and task ids are rejected in this mode.
+
 ### 9. One-shot environment health check (`atb doctor`)
 
 ```bash
@@ -370,6 +399,37 @@ T002 Localize greeting [done]
 ```
 
 Pass `--verbose` to also print the last 5 lines of each recorded test run output, or `--json` for structured history events.
+
+### 11. Check whether CI is really red (`atb ci`)
+
+GitHub Actions "CI failed" emails are often noise from hosted runner capacity shortages (for example, macOS jobs cancelled before acquiring a runner) or superseded runs rather than real regressions. `atb ci` is strictly read-only: it queries recent runs on the default branch via the local `gh` CLI (or another repository with `--repo OWNER/NAME`) and classifies each run into `ok`, `real-failure`, `runner-capacity`, `superseded`, `running`, or `unknown`.
+
+```bash
+atb ci --limit 10 --lang en
+atb ci --repo LingXi-fur/tokens --limit 10 --json
+```
+
+Real output:
+
+```text
+main: green
+TIME              WORKFLOW                    BRANCH  EVENT         CONCLUSION  CLASS
+2026-12-10 06:08  CI Retry (Runner Capacity)  main    workflow_run  skipped     ok
+2026-12-10 05:54  CI                          main    push          success     ok
+2026-12-09 20:33  CI Retry (Runner Capacity)  main    workflow_run  skipped     ok
+2026-12-09 20:26  CI Retry (Runner Capacity)  main    workflow_run  success     ok
+2026-12-09 20:11  CI                          main    push          success     ok (rerun ×1, first: runner-capacity)
+2026-12-09 20:03  CI Retry (Runner Capacity)  main    workflow_run  success     ok
+2026-12-09 19:55  CI                          main    push          failure     real-failure [test (windows-latest, 3.13) / Run unit tests (TZ=UTC)]
+2026-12-09 19:12  CI                          main    push          failure     runner-capacity
+2026-12-09 18:54  CI                          main    push          failure     runner-capacity
+2026-12-09 18:15  CI                          main    push          success     ok
+```
+
+- **Top summary line**: summarizes the default branch (`main: green`, `main: red (real failure)`, or `main: red (runner capacity only)`) from the latest run of each workflow.
+- **Reruns**: runs with multiple attempts show the final classification plus `(rerun ×N, first: <category>)` so you can immediately tell whether an earlier failure email was just runner capacity.
+- **Mixed failures**: if any job/step genuinely failed alongside runner-capacity cancellations, the run is always classified as `real-failure` and lists up to 3 failing `job / step` pairs.
+- **Error handling**: missing `gh`, unauthenticated `gh`, offline network, or running outside a git repo without `--repo` exits 2 with a concise message and no traceback.
 
 ---
 
@@ -413,10 +473,11 @@ Notes:
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | Edit a sheet without hand-editing TOML (repeatable add/remove options). |
 | `atb list [--status S]` / `atb show ID` | Inspect sheets. |
 | `atb start ID [--base REV] [--force]` | Open/reuse the worktree and set `doing`. |
-| `atb prompt ID [--lang zh\|en]` | Print the complete handoff (with a "run atb sync first" line when the branch is behind). |
-| `atb dispatch [--json] [--lang zh\|en]` | Print a per-window forwarding checklist. |
+| `atb prompt ID [--lang zh\|en] [--copy] [--json]` | Print the complete handoff (with a "run atb sync first" line when the branch is behind); `--copy` copies it to the clipboard and records a note in task history. |
+| `atb dispatch [--json] [--lang zh\|en] [--copy]` | Print a per-window forwarding checklist (`--copy` copies it to the clipboard). |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | Block until status/commits/new-task changes, stalls, or activity changes. |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | Scope check; optionally run tests (isolated `HOME` option). |
+| `atb report ID [--json] [--output FILE]` | Fill-in Markdown report skeleton from the sheet, check scope and last test record. |
 | `atb status [--json]` | Board metrics, `DIRTY`, `IDLE`, last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target. |
 | `atb conflicts [--json]` | File overlap, merge-tree conflicts, and drift. |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` | Build an enriched review sheet or structured JSON (`ready`/`blockers`); flips `doing`/`rework` to `review`. |
@@ -430,6 +491,7 @@ Notes:
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | Serve the local read-only console and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only and works in any directory. |
+| `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
 | `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
 All commands accept `--help`.
