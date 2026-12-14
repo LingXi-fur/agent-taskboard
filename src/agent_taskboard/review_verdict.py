@@ -41,7 +41,7 @@ _POST_COMMIT_RE = re.compile(
     r"\s*(?:\*\*|__)?\s*[：:=]?\s*(?:\*\*|__)?\s*"
     r"[`'\"]?"
     r"([0-9a-fA-F]{7,40})"
-    r"(?![0-9a-fA-F])",
+    r"(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
 
@@ -266,6 +266,10 @@ def parse_verdict_file(path: str | Path, task_id: str) -> VerdictResult:
         raise AtbError(f"verdict path is not a file: {path}")
     try:
         text = resolved.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise AtbError(
+            f"verdict file {path} is not valid UTF-8: {exc}"
+        ) from exc
     except OSError as exc:
         raise AtbError(f"cannot read verdict file {path}: {exc}") from exc
     return parse_verdict(text, task_id)

@@ -142,6 +142,56 @@ class VerdictParserTests(unittest.TestCase):
             "verdicts/r9.md#a1b2c3d4",
         )
 
+    def test_post_commit_ignores_non_hex_identifier_suffix(self):
+        text = (
+            "## T021：边界测试\n"
+            "- **分支**：`agent/b`（审后提交 abcdef123xyz）\n"
+            "- **结论**：可合并\n"
+        )
+        res = review_verdict.parse_verdict(text, "T021")
+        self.assertTrue(res.found)
+        self.assertTrue(res.mergeable)
+        self.assertIsNone(res.post_commit)
+
+    def test_multi_task_file_isolates_verdicts_and_missing_verdict_line(self):
+        text = (
+            "# 审查结论 R13\n\n"
+            "## T063：任务一\n"
+            "- **结论**：已小修可合并\n"
+            "- 审后提交 `1234abc`\n\n"
+            "## T064：任务二\n"
+            "- **结论**：需返工\n"
+            "- 审后提交 `9876def`\n\n"
+            "## T065：无结论行\n"
+            "- 仅写了验收项，漏写结论\n"
+        )
+        r63 = review_verdict.parse_verdict(text, "T063")
+        self.assertTrue(r63.found and r63.mergeable)
+        self.assertEqual(r63.post_commit, "1234abc")
+
+        r64 = review_verdict.parse_verdict(text, "T064")
+        self.assertTrue(r64.found)
+        self.assertFalse(r64.mergeable)
+        self.assertEqual(r64.post_commit, "9876def")
+
+        r65 = review_verdict.parse_verdict(text, "T065")
+        self.assertTrue(r65.found)
+        self.assertFalse(r65.mergeable)
+        self.assertEqual(r65.verdict_line, "")
+
+    def test_parse_verdict_file_rejects_invalid_utf8_and_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bad_utf8 = base / "gbk.md"
+            bad_utf8.write_bytes(b"## T001\n\xff\xfe\x80\x81\n")
+            with self.assertRaises(review_verdict.AtbError) as ctx:
+                review_verdict.parse_verdict_file(bad_utf8, "T001")
+            self.assertIn("UTF-8", str(ctx.exception))
+
+            with self.assertRaises(review_verdict.AtbError) as ctx_dir:
+                review_verdict.parse_verdict_file(base, "T001")
+            self.assertIn("not a file", str(ctx_dir.exception))
+
 
 class DoneReviewedCliTests(unittest.TestCase):
     """End-to-end tests for ``atb done --merge --reviewed`` in temp repos."""
@@ -484,6 +534,34 @@ class DoneReviewedCliTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 2, result.stdout)
             self.assertIn("not found", result.stderr)
+
+    def test_verdict_file_invalid_utf8_returns_clean_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._write_sheet(repo, "T001")
+            self._start_and_commit(base, repo, "T001")
+            before = self._head(repo)
+
+            bad_file = base / "bad-encoding.md"
+            bad_file.write_bytes(b"## T001\n- \xbd\xe1\xc2\xdb\xa3\xba\xbf\xc9\xba\xcf\xb2\xa2\n")
+
+            result = self._atb(
+                repo, "done", "T001", "--merge", "--reviewed", str(bad_file)
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("UTF-8", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(self._head(repo), before)
+            self.assertEqual(self._read_sheet(repo, "T001").status, "doing")
+
+    def test_done_help_mentions_reviewed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            result = self._atb(repo, "done", "--help")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--reviewed", result.stdout)
 
     def test_review_verdict_module_is_lazy_loaded_in_cli(self):
         proc = subprocess.run(
