@@ -519,31 +519,35 @@ def build_review_json(info: dict, *, lang: str = "zh") -> dict:
 # HTML board
 # --------------------------------------------------------------------------- #
 
-#: Inline, dark-first stylesheet.  No external fonts, images or URLs anywhere.
+#: Inline, dark-first Apple-style stylesheet.  No external fonts, images or URLs anywhere.
 _BOARD_CSS = """
 :root {
   color-scheme: dark light;
-  --bg: #0e1116;
-  --panel: #161b22;
-  --border: #30363d;
-  --fg: #e6edf3;
-  --muted: #8b949e;
-  --accent: #58a6ff;
-  --ok: #3fb950;
-  --bad: #f85149;
-  --warn: #d29922;
+  --bg: #000000;
+  --panel: #1C1C1E;
+  --panel-2: #2C2C2E;
+  --border: rgba(84, 84, 88, 0.60);
+  --fg: #F5F5F7;
+  --muted: #98989D;
+  --faint: #6E6E73;
+  --accent: #0A84FF;
+  --ok: #30D158;
+  --warn: #FF9F0A;
+  --bad: #FF453A;
 }
 @media (prefers-color-scheme: light) {
   :root {
-    --bg: #f6f8fa;
-    --panel: #ffffff;
-    --border: #d0d7de;
-    --fg: #1f2328;
-    --muted: #57606a;
-    --accent: #0969da;
-    --ok: #1a7f37;
-    --bad: #cf222e;
-    --warn: #9a6700;
+    --bg: #F5F5F7;
+    --panel: #FFFFFF;
+    --panel-2: #F5F5F7;
+    --border: rgba(60, 60, 67, 0.29);
+    --fg: #1D1D1F;
+    --muted: #6E6E73;
+    --faint: #86868B;
+    --accent: #0071E3;
+    --ok: #248A3D;
+    --warn: #B25000;
+    --bad: #D70015;
   }
 }
 * { box-sizing: border-box; }
@@ -552,64 +556,140 @@ body {
   padding: 2rem;
   background: var(--bg);
   color: var(--fg);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
   line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }
-h1 { font-size: 1.5rem; margin: 0 0 1rem; }
-h2 { font-size: 1.1rem; margin: 2rem 0 0.5rem; }
+h1 {
+  font-size: 1.5rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 0 0 0.75rem;
+}
+h2 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin: 2rem 0 0.5rem;
+}
 table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
 }
 th, td {
-  padding: 0.5rem 0.75rem;
+  padding: 0.65rem 0.85rem;
   text-align: left;
   border-bottom: 1px solid var(--border);
-  font-size: 0.9rem;
-  vertical-align: top;
+  font-size: 0.875rem;
+  vertical-align: middle;
 }
-th { background: var(--panel); color: var(--muted); font-weight: 600; }
-tr:last-child td { border-bottom: none; }
+th {
+  background: var(--panel-2);
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+tbody tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: color-mix(in srgb, var(--panel-2) 45%, transparent); }
+td:nth-child(1),
+td:nth-child(6),
+td:nth-child(7),
+td:nth-child(8),
+td:nth-child(9),
+td:nth-child(10),
+.board-meta,
+.summary {
+  font-variant-numeric: tabular-nums;
+}
+td:nth-child(1),
+td:nth-child(2),
+td:nth-child(6),
+td:nth-child(7),
+td:nth-child(8),
+td:nth-child(9),
+td:nth-child(10),
+td:nth-child(11) {
+  white-space: nowrap;
+}
 .badge {
   display: inline-block;
-  padding: 0.05rem 0.5rem;
-  border-radius: 999px;
-  border: 1px solid var(--border);
+  padding: 0.125rem 0.5rem;
+  border-radius: 6px;
+  border: none;
   font-size: 0.8rem;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
 }
-.badge.todo { color: var(--muted); }
-.badge.doing { color: var(--accent); border-color: var(--accent); }
-.badge.review { color: var(--warn); border-color: var(--warn); }
-.badge.rework { color: var(--warn); border-color: var(--warn); }
-.badge.done { color: var(--ok); border-color: var(--ok); }
-.badge.dropped { color: var(--muted); text-decoration: line-through; }
+.badge.todo {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 15%, transparent);
+}
+.badge.doing {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+.badge.review,
+.badge.rework {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 15%, transparent);
+}
+.badge.done {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 15%, transparent);
+}
+.badge.dropped {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 12%, transparent);
+  text-decoration: line-through;
+  text-decoration-color: var(--faint);
+}
 .missing { color: var(--bad); }
-.violations-bad { color: var(--bad); font-weight: 700; }
-.ready-ok { color: var(--ok); font-weight: 700; }
-.ready-bad { color: var(--bad); font-weight: 700; }
+.violations-bad { color: var(--bad); font-weight: 600; }
+.ready-ok { color: var(--ok); font-weight: 600; }
+.ready-bad { color: var(--bad); font-weight: 600; }
 .muted { color: var(--muted); }
-.summary { margin-top: 1rem; color: var(--muted); }
-.board-meta { margin: 0 0 1rem; color: var(--muted); font-size: 0.9rem; }
-.board-upstream { margin: 0 0 0.5rem; color: var(--accent); font-size: 0.95rem; }
-.board-meta .stall-count-alert { color: var(--bad); font-weight: 700; }
-tr.stall-row { background: rgba(207, 34, 46, 0.08); }
-tr.stall-row td:first-child { box-shadow: inset 3px 0 0 var(--bad); }
+.summary { margin-top: 1rem; color: var(--muted); font-size: 0.875rem; }
+.board-meta { margin: 0 0 1.25rem; color: var(--muted); font-size: 0.875rem; }
+.board-upstream { margin: 0 0 0.5rem; color: var(--accent); font-size: 0.9rem; font-weight: 500; }
+.board-meta .stall-count-alert { color: var(--bad); font-weight: 600; }
+tr.stall-row td:first-child { position: relative; }
+tr.stall-row td:first-child::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--bad);
+}
 .stall-tag {
   display: inline-block;
-  margin-left: 0.35rem;
-  padding: 0.05rem 0.4rem;
-  border-radius: 999px;
-  border: 1px solid var(--bad);
+  margin-left: 0.4rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 6px;
+  border: none;
+  background: color-mix(in srgb, var(--bad) 15%, transparent);
   color: var(--bad);
   font-size: 0.75rem;
-  font-weight: 700;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
 }
-ul { padding-left: 1.25rem; }
+ul { padding-left: 1.25rem; margin: 0.35rem 0 0; }
+li { margin: 0.2rem 0; font-size: 0.9rem; }
+li::marker { color: var(--faint); }
 .conflict-bad { color: var(--bad); }
+@media (prefers-color-scheme: light) {
+  table { border: 1px solid var(--border); }
+  .board-upstream { color: color-mix(in srgb, var(--accent) 92%, #000000); }
+  .ready-ok { color: color-mix(in srgb, var(--ok) 95%, #000000); }
+}
 """
 
 
