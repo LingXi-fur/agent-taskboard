@@ -11,6 +11,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -99,9 +100,20 @@ class StatusStaleTests(unittest.TestCase):
 
             # Console payload (/api/v1/tasks) carries the same additive stale fields.
             from agent_taskboard import cli, config, serve
-            cfg = config.load_config(repo)
-            sheets = cli._load_tasks(repo)
-            tasks_payload = serve._payload_tasks(repo, cfg, sheets)
+            empty_stores = base / "empty-stores"
+            empty_stores.mkdir()
+            store_env = {
+                "ATB_ANTIGRAVITY_DIR": str(empty_stores),
+                "ATB_CLAUDE_HOME": str(empty_stores),
+                "ATB_CODEX_HOME": str(empty_stores),
+                "ATB_GEMINI_HOME": str(empty_stores),
+                "ATB_OPENCODE_HOME": str(empty_stores),
+                "ATB_CACHE_DIR": str(empty_stores),
+            }
+            with mock.patch.dict(os.environ, store_env):
+                cfg = config.load_config(repo)
+                sheets = cli._load_tasks(repo)
+                tasks_payload = serve._payload_tasks(repo, cfg, sheets)
             by_id = {item["id"]: item for item in tasks_payload["tasks"]}
             self.assertTrue(by_id[old_id]["stale"])
             self.assertEqual(
