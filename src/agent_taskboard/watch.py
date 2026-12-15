@@ -1,0 +1,210 @@
+"""Watch event helpers and cross-platform desktop notifications."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+from . import gitops
+from .errors import AtbError
+
+NOTIFY_EVENTS: tuple[str, ...] = ("ready", "stall", "activity")
+DEFAULT_NOTIFY_ON = "ready"
+WATCH_ACTIVE_STATUSES: tuple[str, ...] = ("doing", "rework")
+
+# Static AppleScript body: untrusted title/body text is NEVER interpolated
+# into the script string; it is passed after ``--`` as ``argv`` items.
+_OSASCRIPT_NOTIFY = (
+    "on run argv\n"
+    "  display notification (item 2 of argv) with title (item 1 of argv)\n"
+    "end run"
+)
+
+
+def parse_notify_on(spec: str | None) -> set[str]:
+    """Parse a comma-separated ``--notify-on`` event list."""
+    raw = DEFAULT_NOTIFY_ON if spec is None else spec
+    tokens = [part.strip().lower() for part in raw.split(",") if part.strip()]
+    if not tokens:
+        allowed = ", ".join(NOTIFY_EVENTS)
+        raise AtbError(f"--notify-on requires at least one event ({allowed})")
+    invalid = [tok for tok in tokens if tok not in NOTIFY_EVENTS]
+    if invalid:
+        allowed = ", ".join(NOTIFY_EVENTS)
+        bad = ", ".join(invalid)
+        raise AtbError(f"invalid --notify-on event: {bad} (allowed: {allowed})")
+    return set(tokens)
+
+
+def commit_subject(rev: str, cwd: Path) -> str:
+    """Return the first line of ``rev``'s commit message, or ``""`` on error."""
+    if not rev:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "log", "-1", "--format=%s", rev],
+            cwd=str(cwd),
+            env=gitops.git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except OSError:
+        return ""
+    if proc.returncode != 0:
+        return ""
+    lines = proc.stdout.splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def sanitize_notification_text(text: str, *, single_line: bool = False) -> str:
+    """Strip NUL bytes and normalize line breaks for notification arguments.
+
+    Quotes and backslashes are intentionally kept intact because notification
+    strings are passed as literal ``argv`` entries, never interpolated into
+    AppleScript or a shell command.
+    """
+    cleaned = text.replace("\x00", "")
+    if single_line:
+        return " ".join(cleaned.splitlines()).strip()
+    return cleaned.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def format_notification(
+    change: dict,
+    *,
+    task_title: str = "",
+    commit_first_line: str = "",
+) -> tuple[str, str]:
+    """Build ``(title, body)`` for a watch change notification."""
+    task_id = str(change.get("id", ""))
+    kind = change.get("kind", "")
+    clean_title = sanitize_notification_text(task_title, single_line=True)
+    clean_subject = sanitize_notification_text(commit_first_line, single_line=True)
+    clean_detail = sanitize_notification_text(
+        str(change.get("text", "")), single_line=True
+    )
+
+    if kind == "ready":
+        title = f"atb · {task_id} 可审"
+        body_lines = [line for line in (clean_title, clean_subject) if line]
+        body = "\n".join(body_lines) if body_lines else clean_detail
+    elif kind == "stall":
+        title = f"atb · {task_id} 停滞"
+        body = f"{clean_title}\n{clean_detail}" if clean_title else clean_detail
+    elif kind == "activity":
+        title = f"atb · {task_id} 改动"
+        body = f"{clean_title}\n{clean_detail}" if clean_title else clean_detail
+    else:
+        title = f"atb · {task_id}" if task_id else "atb"
+        body = clean_detail
+
+    return (
+        sanitize_notification_text(title, single_line=True),
+        sanitize_notification_text(body),
+    )
+
+
+def build_notify_command(
+    title: str,
+    body: str,
+    *,
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+) -> list[str] | None:
+    """Build the platform-specific notification argv, or ``None`` if unsupported.
+
+    - macOS (``darwin``): ``osascript -e <static script> -- <title> <body>``
+    - Linux (``linux*``): ``notify-send -- <title> <body>`` when available
+    - Windows (``win*`` / ``cygwin`` / ``msys``): print only (returns ``None``)
+    """
+    plat = (sys.platform if platform is None else platform).lower()
+    clean_title = sanitize_notification_text(title, single_line=True)
+    clean_body = sanitize_notification_text(body)
+
+    if plat == "darwin":
+        return ["osascript", "-e", _OSASCRIPT_NOTIFY, "--", clean_title, clean_body]
+    if plat.startswith("linux"):
+        finder = shutil.which if which is None else which
+        if not finder("notify-send"):
+            return None
+        return ["notify-send", "--", clean_title, clean_body]
+    if plat.startswith("win") or plat in ("cygwin", "msys"):
+        return None
+    return None
+
+
+def run_notify_command(cmd: list[str]) -> bool:
+    """Run a notification command without invoking a shell.
+
+    Kept as a single choke point so tests can replace it and never trigger
+    real desktop notifications.
+    """
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def send_notification(
+    title: str,
+    body: str,
+    *,
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+    runner: Callable[[list[str]], bool] | None = None,
+) -> bool:
+    """Send a single desktop notification if the current platform supports it."""
+    cmd = build_notify_command(title, body, platform=platform, which=which)
+    if cmd is None:
+        return False
+    exec_fn = run_notify_command if runner is None else runner
+    return bool(exec_fn(cmd))
+
+
+def notify_changes(
+    changes: list[dict],
+    *,
+    snapshot: dict[str, dict] | None = None,
+    repo_root: Path | None = None,
+    notify_on: set[str] | None = None,
+    platform: str | None = None,
+    which: Callable[[str], str | None] | None = None,
+    runner: Callable[[list[str]], bool] | None = None,
+) -> int:
+    """Send notifications for all ``changes`` matching ``notify_on``."""
+    allowed = {DEFAULT_NOTIFY_ON} if notify_on is None else notify_on
+    sent = 0
+    for change in changes:
+        kind = change.get("kind")
+        if kind not in allowed:
+            continue
+        task_id = str(change.get("id", ""))
+        task_title = ""
+        if snapshot and task_id in snapshot:
+            task_title = str(snapshot[task_id].get("title", "") or "")
+        subject = ""
+        if kind == "ready" and repo_root is not None and change.get("to"):
+            subject = commit_subject(str(change["to"]), repo_root)
+        title, body = format_notification(
+            change, task_title=task_title, commit_first_line=subject
+        )
+        if send_notification(
+            title, body, platform=platform, which=which, runner=runner
+        ):
+            sent += 1
+    return sent

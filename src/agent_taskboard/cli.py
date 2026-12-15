@@ -85,6 +85,7 @@ scope = _LazyModule("scope")
 serve = _LazyModule("serve")
 stats = _LazyModule("stats")
 usage = _LazyModule("usage")
+watch = _LazyModule("watch")
 _sessions = _LazyModule("sessions", global_name="_sessions")
 
 
@@ -2267,6 +2268,7 @@ def _watch_scan(
         dirty, idle = _watch_activity(cfg, sheet, repo_root, tip, commit_ts=commit_ts)
         snapshot[task_id] = {
             "status": sheet.status,
+            "title": sheet.title,
             "tip": tip,
             "dirty": dirty,
             "idle": idle,
@@ -2306,6 +2308,8 @@ def _watch_changes(
     old: dict, new: dict, repo_root: Path, *,
     stall_seconds, activity: bool, reported_stall: set[str],
     known_ids: set[str] | None = None,
+    reported_ready: set[tuple[str, str]] | None = None,
+    pending_ready: dict[str, str] | None = None,
 ) -> list[dict]:
     changes: list[dict] = []
     for task_id in sorted(set(new) - set(old) - (known_ids or set())):
@@ -2321,6 +2325,7 @@ def _watch_changes(
                 f"{task_id} {before['status']} → {after['status']}",
                 source=before["status"], target=after["status"],
             ))
+        has_new_commit = False
         if before["tip"] and after["tip"] and before["tip"] != after["tip"]:
             try:
                 fast_forward = (
@@ -2337,22 +2342,52 @@ def _watch_changes(
                 except gitops.GitError:
                     count = 0
                 if count > 0:
+                    has_new_commit = True
                     changes.append(_change(
                         task_id, "commits",
                         f"{task_id} 新提交 {count} 个（{after['tip'][:7]}）",
                         source=before["tip"], target=after["tip"],
                     ))
+                    if pending_ready is not None:
+                        pending_ready[task_id] = after["tip"]
             else:
                 changes.append(_change(
                     task_id, "branch_rewritten",
                     f"{task_id} 分支被改写（{before['tip'][:7]} → {after['tip'][:7]}）",
                     source=before["tip"], target=after["tip"],
                 ))
+                if pending_ready is not None:
+                    pending_ready.pop(task_id, None)
         elif before["tip"] and not after["tip"]:
             changes.append(_change(
                 task_id, "branch_deleted", f"{task_id} 分支已删除",
                 source=before["tip"],
             ))
+            if pending_ready is not None:
+                pending_ready.pop(task_id, None)
+        has_pending_commit = (
+            pending_ready is not None and pending_ready.get(task_id) == after["tip"]
+        )
+        if (
+            (has_new_commit or has_pending_commit)
+            and after["status"] in WATCH_STALL_STATUSES
+            and after["tip"]
+            and after["dirty"] == 0
+            and (reported_ready is None or (task_id, after["tip"]) not in reported_ready)
+        ):
+            subject = watch.commit_subject(after["tip"], repo_root)
+            ready_detail = (
+                f"{after['tip'][:7]}：{subject}" if subject else after["tip"][:7]
+            )
+            changes.append(_change(
+                task_id, "ready",
+                f"{task_id} 可审（{ready_detail}）",
+                source=before["tip"], target=after["tip"],
+            ))
+            if reported_ready is not None:
+                reported_ready.add((task_id, after["tip"]))
+            if pending_ready is not None:
+                pending_ready.pop(task_id, None)
         if (
             activity
             and before["dirty"] is not None
@@ -2368,7 +2403,14 @@ def _watch_changes(
     return changes
 
 
-def _watch_report(args: argparse.Namespace, changes: list[dict]) -> int:
+def _watch_report(
+    args: argparse.Namespace,
+    changes: list[dict],
+    *,
+    snapshot: dict[str, dict] | None = None,
+    repo_root: Path | None = None,
+    notify_on: set[str] | None = None,
+) -> int:
     if args.json:
         print(json.dumps(
             {"changed": True, "changes": changes, "timeout": False},
@@ -2377,6 +2419,13 @@ def _watch_report(args: argparse.Namespace, changes: list[dict]) -> int:
     else:
         for change in changes:
             print(change["text"])
+    if getattr(args, "notify", False):
+        watch.notify_changes(
+            changes,
+            snapshot=snapshot,
+            repo_root=repo_root,
+            notify_on=notify_on,
+        )
     return 0
 
 
@@ -2395,6 +2444,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    notify_on = watch.parse_notify_on(getattr(args, "notify_on", watch.DEFAULT_NOTIFY_ON))
     interval = args.interval
     stall_seconds = args.stall * 60 if args.stall is not None else None
     deadline = time.monotonic() + args.timeout if args.timeout is not None else None
@@ -2402,6 +2452,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     baseline, failed = _watch_scan(repo_root, cfg)
     failure_counts = {task_id: 1 for task_id in failed}
     reported_stall: set[str] = set()
+    reported_ready: set[tuple[str, str]] = set()
+    pending_ready: dict[str, str] = {}
     reported_error: set[str] = set()
     # Sheets that exist at start (even if unparsable then) are not "new" later.
     known_ids: set[str] = set(baseline) | set(failed)
@@ -2409,7 +2461,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
     # Report tasks that are already stalled when the watch starts (immediately).
     immediate = _stall_changes(baseline, stall_seconds, reported_stall)
     if immediate:
-        return _watch_report(args, immediate)
+        return _watch_report(
+            args, immediate,
+            snapshot=baseline, repo_root=repo_root, notify_on=notify_on,
+        )
 
     previous = baseline
     while True:
@@ -2440,6 +2495,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
             activity=args.activity,
             reported_stall=reported_stall,
             known_ids=known_ids,
+            reported_ready=reported_ready,
+            pending_ready=pending_ready,
         )
         known_ids.update(current)
         for task_id in sorted(failed):
@@ -2450,7 +2507,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 reported_error.add(task_id)
 
         if changes:
-            return _watch_report(args, changes)
+            return _watch_report(
+                args, changes,
+                snapshot=current, repo_root=repo_root, notify_on=notify_on,
+            )
         previous = current
         if deadline is not None and time.monotonic() >= deadline:
             return _watch_timeout(args)
@@ -3122,6 +3182,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--timeout", type=float, default=None, help="give up after SECONDS (exit 3)")
     p_watch.add_argument("--stall", type=float, default=None, help="alert when a doing/rework task has been idle for MINUTES")
     p_watch.add_argument("--activity", action="store_true", help="alert when a task's uncommitted file count changes")
+    p_watch.add_argument("--notify", action="store_true", help="send a system notification in addition to printing")
+    p_watch.add_argument(
+        "--notify-on", default="ready",
+        help="comma-separated events to notify on: ready, stall, activity (default: ready)",
+    )
     p_watch.add_argument("--json", action="store_true")
     p_watch.set_defaults(func=cmd_watch)
 
