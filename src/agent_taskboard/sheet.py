@@ -51,6 +51,7 @@ HEADER_FIELDS = (
     "depends",
     "test",
     "created",
+    "reviewed",
 )
 
 #: Body used by ``atb new``.  Must contain the three sections; the ``## 验收``
@@ -69,6 +70,8 @@ TEMPLATE_BODY = (
     "\n"
     "- [ ] \n"
     "- [ ] \n"
+    "\n"
+    "做完运行 `atb report <ID>`，按骨架填写回报。\n"
 )
 
 
@@ -88,6 +91,7 @@ class Sheet:
     depends: list[str] = field(default_factory=list)
     test: str = ""
     created: datetime | str | None = None
+    reviewed: str = ""
     body: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -138,7 +142,7 @@ def parse(text: str) -> Sheet:
     if missing:
         raise SheetError("missing required field(s): " + ", ".join(missing))
 
-    for key in ("id", "title", "status", "agent", "window", "base", "branch", "test"):
+    for key in ("id", "title", "status", "agent", "window", "base", "branch", "test", "reviewed"):
         if key in data and not isinstance(data[key], str):
             raise SheetError(
                 f"field {key!r} must be a string, got {type(data[key]).__name__}"
@@ -187,6 +191,7 @@ def parse(text: str) -> Sheet:
         depends=list_field("depends"),
         test=data.get("test", ""),
         created=created,
+        reviewed=data.get("reviewed", ""),
         body=body,
         extra=extra,
     )
@@ -277,8 +282,8 @@ def dump(sheet: Sheet) -> str:
         value = getattr(sheet, key)
         if value is None:
             continue
-        if key == "window" and value == "":
-            continue  # optional field: omit when unset
+        if key in ("window", "reviewed") and value == "":
+            continue  # optional fields: omit when unset
         parts.append(f"{key} = {_format_value(value)}")
     for key, value in sheet.extra.items():
         parts.append(f"{_format_key(key)} = {_format_value(value)}")
@@ -293,8 +298,8 @@ def to_dict(sheet: Sheet) -> dict[str, Any]:
         value = getattr(sheet, key)
         if value is None:
             continue
-        if key == "window" and value == "":
-            continue  # optional field: omit when unset
+        if key in ("window", "reviewed") and value == "":
+            continue  # optional fields: omit when unset
         if isinstance(value, datetime):
             value = _format_datetime(value)
         elif isinstance(value, list):

@@ -20,14 +20,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage, watch
-from .sessions import (
-    collect_sessions as _collect_sessions,
-    evidence_roots as _evidence_roots,
-    has_off_repo_evidence as _has_off_repo_evidence,
-    map_session_to_task as _map_session_to_task,
-    session_task_maps as _session_task_maps,
-)
+from . import completion, config, gitops
 from .errors import AtbError, CheckError, ConfigError, SheetError
 from .sheet import (
     STATUSES,
@@ -42,6 +35,78 @@ from .sheet import (
     slugify,
     to_dict,
 )
+
+
+class _LazyModule:
+    """Defer heavy submodule imports until first attribute access."""
+
+    def __init__(self, name: str, *, global_name: str | None = None) -> None:
+        object.__setattr__(self, "_name", name)
+        object.__setattr__(self, "_global_name", global_name or name)
+
+    def _load(self):
+        import importlib
+
+        name = object.__getattribute__(self, "_name")
+        global_name = object.__getattribute__(self, "_global_name")
+        mod = importlib.import_module(f".{name}", __package__)
+        globals()[global_name] = mod
+        return mod
+
+    def __getattr__(self, item: str):
+        return getattr(self._load(), item)
+
+    def __setattr__(self, item: str, value) -> None:
+        setattr(self._load(), item, value)
+
+    def __delattr__(self, item: str) -> None:
+        delattr(self._load(), item)
+
+    def __dir__(self):
+        return dir(self._load())
+
+
+adapters = _LazyModule("adapters")
+budgets = _LazyModule("budgets")
+checks = _LazyModule("checks")
+clipboard = _LazyModule("clipboard")
+ci = _LazyModule("ci")
+doctor = _LazyModule("doctor")
+export = _LazyModule("export")
+gc = _LazyModule("gc")
+history = _LazyModule("history")
+next_cmd = _LazyModule("next_cmd")
+notes = _LazyModule("notes")
+prompts = _LazyModule("prompts")
+render = _LazyModule("render")
+report = _LazyModule("report")
+review_verdict = _LazyModule("review_verdict")
+scope = _LazyModule("scope")
+serve = _LazyModule("serve")
+stats = _LazyModule("stats")
+usage = _LazyModule("usage")
+watch = _LazyModule("watch")
+_sessions = _LazyModule("sessions", global_name="_sessions")
+
+
+def _collect_sessions(*args, **kwargs):
+    return _sessions.collect_sessions(*args, **kwargs)
+
+
+def _evidence_roots(*args, **kwargs):
+    return _sessions.evidence_roots(*args, **kwargs)
+
+
+def _has_off_repo_evidence(*args, **kwargs):
+    return _sessions.has_off_repo_evidence(*args, **kwargs)
+
+
+def _map_session_to_task(*args, **kwargs):
+    return _sessions.map_session_to_task(*args, **kwargs)
+
+
+def _session_task_maps(*args, **kwargs):
+    return _sessions.session_task_maps(*args, **kwargs)
 
 
 def get_version() -> str:
@@ -122,25 +187,56 @@ def _require_commits(repo_root: Path) -> None:
         )
 
 
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _load_task(repo_root: Path, task_id: str) -> Sheet:
-    path = _tasks_dir(repo_root) / f"{task_id}.md"
-    if not path.exists():
+    if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+        raise AtbError("invalid task id")
+    board_dir = repo_root / ".taskboard"
+    tasks_dir = _tasks_dir(repo_root)
+    if board_dir.is_symlink() or tasks_dir.is_symlink():
+        raise AtbError(f"task {task_id!r} not found")
+    path = tasks_dir / f"{task_id}.md"
+    if path.is_symlink():
+        raise AtbError(f"task {task_id!r} not found")
+    try:
+        resolved_repo = repo_root.resolve()
+        resolved_root = tasks_dir.resolve()
+        resolved_path = path.resolve()
+    except OSError as exc:
+        raise SheetError(f"{path.name}: cannot read task sheet") from exc
+    if not resolved_root.is_relative_to(resolved_repo) or not resolved_path.is_relative_to(resolved_root):
+        raise AtbError(f"task {task_id!r} not found")
+    if not path.is_file():
         raise AtbError(f"task {task_id!r} not found")
     try:
         return parse(path.read_text(encoding="utf-8"))
     except SheetError as exc:
         raise SheetError(f"{path.name}: {exc}") from exc
     except (UnicodeDecodeError, OSError) as exc:
-        raise SheetError(f"{path.name}: cannot read task sheet ({exc})") from exc
+        raise SheetError(f"{path.name}: cannot read task sheet") from exc
 
 
 def _load_tasks(repo_root: Path, status: str | None = None) -> list[Sheet]:
+    board_dir = repo_root / ".taskboard"
     tasks_dir = _tasks_dir(repo_root)
     sheets: list[Sheet] = []
-    if not tasks_dir.is_dir():
+    if board_dir.is_symlink() or not tasks_dir.is_dir() or tasks_dir.is_symlink():
+        return sheets
+    try:
+        resolved_repo = repo_root.resolve()
+        resolved_root = tasks_dir.resolve()
+    except OSError:
+        return sheets
+    if not resolved_root.is_relative_to(resolved_repo):
         return sheets
     for path in sorted(tasks_dir.glob("*.md")):
+        if path.is_symlink() or not path.is_file():
+            continue
         try:
+            if not path.resolve().is_relative_to(resolved_root):
+                continue
             sheet = parse(path.read_text(encoding="utf-8"))
         except (AtbError, UnicodeDecodeError, OSError):
             continue  # skip sheets that cannot be read or do not parse
@@ -279,37 +375,120 @@ def _copy_sheet(path: Path, copy_dir: Path | None, task_id: str) -> Path | None:
     return destination
 
 
+def _preamble_before_first_heading(body: str) -> str:
+    """Return the sheet body before its first level-2 ``## `` heading."""
+    lines: list[str] = []
+    for line in body.splitlines(keepends=True):
+        if re.match(r"^##\s+", line):
+            break
+        lines.append(line)
+    return "".join(lines)
+
+
+def _unique_globs(existing: list[str], added: list[str], flag: str) -> list[str]:
+    result = list(existing)
+    for glob in added:
+        if not glob:
+            raise AtbError(f"{flag} values must not be empty")
+        if glob not in result:
+            result.append(glob)
+    return result
+
+
+def _like_body(template: Sheet, task_id: str, body_arg: str | None) -> str:
+    """Build a new body from the template's preamble plus the requested body.
+
+    Only the text before the template's first ``## `` heading is copied; the
+    template id there is replaced with the new id using a whole-word match so
+    ``T046`` never replaces part of ``T0460``.
+    """
+    preamble = _preamble_before_first_heading(template.body)
+    preamble = re.sub(
+        rf"\b{re.escape(template.id)}\b", task_id, preamble
+    )
+    if body_arg is not None:
+        rest = _read_body_argument(body_arg)
+    else:
+        rest = TEMPLATE_BODY
+    preamble = preamble.rstrip()
+    rest = rest.lstrip("\n")
+    if preamble and rest:
+        return normalize_body(preamble + "\n\n" + rest)
+    return normalize_body(preamble or rest)
+
+
 def cmd_new(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     tasks_dir = _tasks_dir(repo_root)
 
-    body = TEMPLATE_BODY
-    if args.body is not None:
-        body = normalize_body(_read_body_argument(args.body))
-    copy_dir = _copy_directory(args.copy_to)
+    template = _load_task(repo_root, args.like) if args.like else None
+    agent = args.agent or (template.agent if template else "")
+    if not agent:
+        raise AtbError("atb new requires --agent unless --like supplies one")
 
-    tasks_dir.mkdir(parents=True, exist_ok=True)
+    if args.allow:
+        allow = list(args.allow)
+    else:
+        allow = list(template.allow) if template else []
+    if args.deny:
+        deny = list(args.deny)
+    else:
+        deny = list(template.deny) if template else []
+    allow = _unique_globs(allow, args.add_allow, "--add-allow")
+    deny = _unique_globs(deny, args.add_deny, "--add-deny")
+
+    # The new id is computed before the body because a like-template body
+    # embeds it; next_id only inspects existing files, so --dry-run is safe.
+    copy_dir = None if args.dry_run else _copy_directory(args.copy_to)
 
     for dep in args.depends:
         if not (tasks_dir / f"{dep}.md").exists():
             raise AtbError(f"dependency {dep!r} does not exist under {tasks_dir}")
 
     task_id = next_id(tasks_dir, cfg.id_prefix)
+    if template is not None:
+        body = _like_body(template, task_id, args.body)
+    else:
+        body = (
+            normalize_body(_read_body_argument(args.body))
+            if args.body is not None else TEMPLATE_BODY
+        )
+
     sheet = Sheet(
         id=task_id,
         title=args.title,
-        agent=args.agent,
+        agent=agent,
         status="todo",
-        allow=list(args.allow),
-        deny=list(args.deny),
+        allow=allow,
+        deny=deny,
+        test=template.test if template is not None else "",
         depends=list(args.depends),
         created=datetime.now(timezone.utc).replace(microsecond=0),
         body=body,
     )
     path = tasks_dir / f"{task_id}.md"
-    path.write_text(_dump_checked(sheet), encoding="utf-8")
+    text = _dump_checked(sheet)
+
+    if args.dry_run:
+        if args.json:
+            payload = {
+                "id": task_id,
+                "path": str(path),
+                "title": args.title,
+                "dry_run": True,
+                "sheet": text,
+            }
+            if template is not None:
+                payload["like"] = template.id
+            print(json.dumps(payload, ensure_ascii=False))
+        else:
+            print(text, end="" if text.endswith("\n") else "\n")
+        return 0
+
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
     copy_path = _copy_sheet(path, copy_dir, task_id)
 
     if args.json:
@@ -318,6 +497,8 @@ def cmd_new(args: argparse.Namespace) -> int:
             "path": str(path),
             "title": args.title,
         }
+        if template is not None:
+            payload["like"] = template.id
         if copy_path is not None:
             payload["copy_path"] = str(copy_path)
         print(json.dumps(payload, ensure_ascii=False))
@@ -505,6 +686,29 @@ def cmd_start(args: argparse.Namespace) -> int:
 # prompt
 # --------------------------------------------------------------------------- #
 
+def _copy_or_print(
+    text: str,
+    *,
+    confirm_msg: str,
+    lang: str,
+    on_copied=None,
+) -> None:
+    """Copy ``text`` to clipboard, or fall back to printing with a hint."""
+    result = clipboard.copy_text(text)
+    if result.ok:
+        if on_copied is not None:
+            on_copied()
+        print(confirm_msg)
+    else:
+        print(text)
+        hint = (
+            "No clipboard tool found; printed instead."
+            if lang == "en"
+            else "没有找到剪贴板工具，已打印"
+        )
+        print(hint, file=sys.stderr)
+
+
 def cmd_prompt(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
@@ -538,13 +742,41 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     )
 
     if args.json:
-        print(json.dumps({
+        output = json.dumps({
             "text": text,
             "worktree": str(worktree),
             "branch": sheet.branch,
-        }, ensure_ascii=False))
+        }, ensure_ascii=False)
     else:
-        print(text)
+        output = text
+
+    if getattr(args, "copy", False):
+        confirm = (
+            f"Copied prompt for {sheet.id} ({len(output):,} chars)"
+            if args.lang == "en"
+            else f"已复制 {sheet.id} 的提示词（{len(output):,} 字）"
+        )
+
+        def _record_copy_note() -> None:
+            when = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+            note_text = (
+                f"Prompt copied ({when})"
+                if args.lang == "en"
+                else f"提示词已复制（{when}）"
+            )
+            try:
+                notes.append_note(repo_root, sheet.id, note_text, by="atb")
+            except (AtbError, OSError):
+                pass
+
+        _copy_or_print(
+            output,
+            confirm_msg=confirm,
+            lang=args.lang,
+            on_copied=_record_copy_note,
+        )
+    else:
+        print(output)
     return 0
 
 
@@ -750,6 +982,25 @@ def _append_run(repo_root: Path, task_id: str, command: str, result: dict) -> No
     path = runs_dir / f"{task_id}.jsonl"
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    sheet = _load_task(repo_root, args.id)
+    data = report.build_report(repo_root, cfg, sheet)
+    if args.json:
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+    else:
+        text = report.render_markdown(data)
+    if args.output:
+        path = Path(args.output).expanduser()
+        report.write_output(path, text + ("" if text.endswith("\n") else "\n"))
+        print(f"report written to {path}")
+    else:
+        print(text)
+    return 0
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -1578,18 +1829,50 @@ def _report_merge_blockers(
 
 
 def cmd_done(args: argparse.Namespace) -> int:
+    if args.reviewed is not None and args.force:
+        raise AtbError(
+            "--reviewed and --force cannot be used together "
+            "(conflicting semantics: --reviewed enforces all checks while --force skips them)"
+        )
+    if args.reviewed is not None and not args.reviewed.strip():
+        raise AtbError("--reviewed requires a verdict file path")
+    if args.clean and not args.merge:
+        raise AtbError("--clean can only be used together with --merge")
+    if args.push and not args.merge:
+        raise AtbError("--push can only be used together with --merge")
+
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
     sheet = _load_task(repo_root, args.id)
 
-    if args.clean and not args.merge:
-        raise AtbError("--clean can only be used together with --merge")
-    if args.push and not args.merge:
-        raise AtbError("--push can only be used together with --merge")
-
-    if sheet.status == "review":
+    reviewed_ref: str | None = None
+    if args.reviewed is not None:
+        if sheet.status not in ("doing", "review"):
+            raise AtbError(
+                f"task {args.id} has status {sheet.status!r}; "
+                "only 'doing' or 'review' can be finished with --reviewed"
+            )
+        verdict = review_verdict.parse_verdict_file(args.reviewed, sheet.id)
+        if not verdict.found:
+            raise CheckError(
+                f"task {sheet.id} not found in verdict file {args.reviewed}"
+            )
+        if not verdict.verdict_line:
+            raise CheckError(
+                f"no verdict line found for {sheet.id} in {args.reviewed}\n"
+                f"  found heading: {verdict.heading_line}"
+            )
+        if not verdict.mergeable:
+            raise CheckError(
+                f"verdict for {sheet.id} in {args.reviewed} is not mergeable:\n"
+                f"  {verdict.verdict_line}"
+            )
+        reviewed_ref = review_verdict.format_reviewed_ref(
+            args.reviewed, verdict.post_commit
+        )
+    elif sheet.status == "review":
         pass
     elif sheet.status == "doing" and args.force:
         print(
@@ -1612,6 +1895,8 @@ def cmd_done(args: argparse.Namespace) -> int:
         blockers = _done_blockers(sheet, cfg, repo_root)
         if blockers:
             raise CheckError("cannot mark done: " + "; ".join(blockers))
+        if reviewed_ref is not None:
+            sheet.reviewed = reviewed_ref
         _write_status(repo_root, sheet, "done")
         print(f"marked {sheet.id} done; merge branch {sheet.branch!r} yourself (never pushed)")
         print(f"task sheet updated; commit it yourself (not auto-committed)")
@@ -1630,7 +1915,7 @@ def cmd_done(args: argparse.Namespace) -> int:
                 repo_root, sheet, merge_blockers,
                 header="已忽略的 blocker（--force）：",
             )
-        elif cfg.require_ready_for_done:
+        elif cfg.require_ready_for_done or reviewed_ref is not None:
             lines = "\n".join(
                 f"  - {line}" for line in _format_blockers(merge_blockers)
             )
@@ -1707,6 +1992,8 @@ def cmd_done(args: argparse.Namespace) -> int:
         gitops.worktree_remove(worktree, cwd=repo_root)  # refuses when dirty
         gitops.branch_delete(sheet.branch, cwd=repo_root)  # -d only
 
+    if reviewed_ref is not None:
+        sheet.reviewed = reviewed_ref
     _write_status(repo_root, sheet, "done")
     print(f"merged {sheet.branch!r} into {cfg.target} with --no-ff")
     if pushed:
@@ -1826,11 +2113,21 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     project = repo_root.name
 
     if args.json:
-        print(json.dumps(
+        output = json.dumps(
             {"project": project, "groups": groups}, ensure_ascii=False, indent=2
-        ))
+        )
     else:
-        print(render.render_dispatch(project, groups, lang=args.lang))
+        output = render.render_dispatch(project, groups, lang=args.lang)
+
+    if getattr(args, "copy", False):
+        confirm = (
+            f"Copied dispatch checklist ({len(output):,} chars)"
+            if args.lang == "en"
+            else f"已复制派活清单（{len(output):,} 字）"
+        )
+        _copy_or_print(output, confirm_msg=confirm, lang=args.lang)
+    else:
+        print(output)
     return 0
 
 
@@ -1839,6 +2136,54 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_gc(args: argparse.Namespace) -> int:
+    if args.foreign:
+        if args.ids:
+            print("error: gc --foreign does not accept task ids", file=sys.stderr)
+            return 2
+        if args.include_unmerged:
+            print(
+                "error: --include-unmerged is for task gc; foreign gc never "
+                "deletes unmerged branches",
+                file=sys.stderr,
+            )
+            return 2
+        repo_root = (
+            Path(args.repo).expanduser().resolve()
+            if args.repo
+            else config.find_repo_root()
+        )
+        try:
+            entries = gitops.worktree_list(cwd=repo_root)
+        except (gitops.GitError, OSError) as exc:
+            print(f"error: not a git repository: {exc}", file=sys.stderr)
+            return 2
+        if not entries:
+            print("error: repository has no worktrees", file=sys.stderr)
+            return 2
+        target = args.target or gc.detect_default_branch(repo_root)
+        if not target:
+            print(
+                "error: cannot determine the default branch; pass --target",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            gitops.rev_parse(target, cwd=repo_root)
+        except gitops.GitError as exc:
+            print(f"error: unknown target branch {target!r}: {exc}", file=sys.stderr)
+            return 2
+        result, exit_code = gc.run_foreign_gc(
+            repo_root,
+            target,
+            ignore_untracked=args.ignore_untracked,
+            apply=args.apply,
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(gc.render_foreign_gc(result))
+        return exit_code
+
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
@@ -2602,9 +2947,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
     )
 
 
+def cmd_completion(args: argparse.Namespace) -> int:
+    sys.stdout.write(completion.generate_completion(args.shell, build_parser()))
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
+
+def cmd_ci(args: argparse.Namespace) -> int:
+    return ci.cmd_ci(args)
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -2622,10 +2976,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_new = sub.add_parser("new", help="create a task sheet")
     p_new.add_argument("title", help="task title")
-    p_new.add_argument("--agent", required=True, help="agent name (opencode/claude/...)")
-    p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable)")
-    p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable)")
+    p_new.add_argument("--agent", help="agent name (opencode/claude/...); required unless --like supplies one")
+    p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable; replaces --like values)")
+    p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable; replaces --like values)")
+    p_new.add_argument("--add-allow", action="append", default=[], metavar="GLOB", help="add an allowed glob on top of --like (repeatable)")
+    p_new.add_argument("--add-deny", action="append", default=[], metavar="GLOB", help="add a denied glob on top of --like (repeatable)")
     p_new.add_argument("--depends", action="append", default=[], help="dependency task id (repeatable)")
+    p_new.add_argument("--like", metavar="ID", help="copy agent/allow/deny/test and the preamble from an existing sheet")
+    p_new.add_argument("--dry-run", action="store_true", help="print the complete sheet without writing it")
     p_new.add_argument(
         "--body",
         metavar="@FILE|-",
@@ -2691,6 +3049,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_prompt = sub.add_parser("prompt", help="print the agent handoff prompt")
     p_prompt.add_argument("id", help="task id, e.g. T001")
     p_prompt.add_argument("--lang", choices=["zh", "en"], default="zh", help="prompt language")
+    p_prompt.add_argument(
+        "--copy", action="store_true",
+        help="copy the prompt to the clipboard instead of printing",
+    )
     p_prompt.add_argument("--json", action="store_true")
     p_prompt.set_defaults(func=cmd_prompt)
 
@@ -2730,6 +3092,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
 
+    p_next = sub.add_parser(
+        "next",
+        help="show what awaits review, what is in progress, and what can be dispatched",
+    )
+    p_next.add_argument("--agent", help="only show tasks for this agent")
+    p_next.add_argument("--json", action="store_true")
+    p_next.set_defaults(func=lambda args: next_cmd.cmd_next(args))
+
     p_conflicts = sub.add_parser("conflicts", help="detect cross-task conflicts and drift")
     p_conflicts.add_argument("--json", action="store_true")
     p_conflicts.set_defaults(func=cmd_conflicts)
@@ -2755,6 +3125,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow finishing a 'doing' task; with --merge also ignore not-ready "
              "blockers (they are listed; plain 'done' still never skips scope checks)",
     )
+    p_done.add_argument(
+        "--reviewed",
+        metavar="FILE",
+        default=None,
+        help="peer-review verdict Markdown file; allows 'doing' or 'review' when "
+             "verdict is mergeable while keeping all other blockers enforced "
+             "(conflicts with --force)",
+    )
     push_group = p_done.add_mutually_exclusive_group()
     push_group.add_argument("--push", action="store_true", help="push the target branch after merging (needs --merge)")
     push_group.add_argument("--no-push", action="store_true", help="do not push even if push_after_done is enabled")
@@ -2775,12 +3153,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_dispatch = sub.add_parser("dispatch", help="print a per-window dispatch checklist")
     p_dispatch.add_argument("--json", action="store_true")
     p_dispatch.add_argument("--lang", choices=["zh", "en"], default="zh", help="checklist language")
+    p_dispatch.add_argument(
+        "--copy", action="store_true",
+        help="copy the checklist to the clipboard instead of printing",
+    )
     p_dispatch.set_defaults(func=cmd_dispatch)
+
+    p_report = sub.add_parser("report", help="generate a fill-in Markdown report skeleton")
+    p_report.add_argument("id", help="task id, e.g. T001")
+    p_report.add_argument("--json", action="store_true")
+    p_report.add_argument("--output", metavar="FILE", help="write the skeleton to FILE")
+    p_report.set_defaults(func=cmd_report)
 
     p_gc = sub.add_parser("gc", help="clean up leftover worktrees and branches for done/dropped tasks")
     p_gc.add_argument("ids", nargs="*", help="optional task ids to inspect/clean (e.g. T001 T003)")
     p_gc.add_argument("--apply", action="store_true", help="actually remove eligible worktrees/branches")
     p_gc.add_argument("--include-unmerged", action="store_true", help="remove clean worktrees for unmerged branches (branches are still kept)")
+    p_gc.add_argument("--foreign", action="store_true", help="inspect worktrees atb did not create (task ids are not accepted)")
+    p_gc.add_argument("--repo", help="repository path for --foreign (default: current repository)")
+    p_gc.add_argument("--target", help="target branch for merge checks (default: repository default branch)")
+    p_gc.add_argument("--ignore-untracked", action="append", default=[], metavar="PATTERN", help="glob/prefix of untracked paths allowed in a clean foreign worktree (repeatable)")
     p_gc.add_argument("--json", action="store_true")
     p_gc.set_defaults(func=cmd_gc)
 
@@ -2791,7 +3183,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--activity", action="store_true", help="alert when a task's uncommitted file count changes")
     p_watch.add_argument("--notify", action="store_true", help="send a system notification in addition to printing")
     p_watch.add_argument(
-        "--notify-on", default=watch.DEFAULT_NOTIFY_ON,
+        "--notify-on", default="ready",
         help="comma-separated events to notify on: ready, stall, activity (default: ready)",
     )
     p_watch.add_argument("--json", action="store_true")
@@ -2902,6 +3294,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.set_defaults(func=cmd_serve)
 
+    p_ci = sub.add_parser(
+        "ci",
+        help="show recent CI runs and distinguish real failures from runner-capacity cancellations (read-only)",
+    )
+    p_ci.add_argument(
+        "--repo",
+        metavar="OWNER/NAME",
+        help="GitHub repository to query (default: current git repository)",
+    )
+    p_ci.add_argument(
+        "--branch",
+        metavar="NAME",
+        help="branch to inspect (default: repository default branch)",
+    )
+    p_ci.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        metavar="N",
+        help="number of recent runs to inspect (default: 10)",
+    )
+    p_ci.add_argument("--json", action="store_true")
+    p_ci.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
+    p_ci.set_defaults(func=cmd_ci)
+
+    p_completion = sub.add_parser(
+        "completion",
+        help="print shell completion script (zsh, bash, fish)",
+    )
+    p_completion.add_argument(
+        "shell",
+        choices=list(completion.SUPPORTED_SHELLS),
+        help="target shell",
+    )
+    p_completion.set_defaults(func=cmd_completion)
+
     return parser
 
 
@@ -2920,8 +3348,11 @@ def _force_utf8_stdio() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv and raw_argv[0] == "__complete-ids":
+        return completion.main_complete_ids(raw_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     try:
         return args.func(args)
     except AtbError as exc:
