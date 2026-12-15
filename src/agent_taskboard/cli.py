@@ -20,7 +20,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage
+from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, lint, notes, prompts, render, scope, serve, stats, usage
 from .sessions import (
     collect_sessions as _collect_sessions,
     evidence_roots as _evidence_roots,
@@ -325,6 +325,16 @@ def cmd_new(args: argparse.Namespace) -> int:
         print(str(path))
         if copy_path is not None:
             print(f"copied to {copy_path}")
+
+    if not getattr(args, "no_lint", False):
+        findings = lint.lint_sheet(
+            sheet,
+            repo_root,
+            known_ids={s.id for s in _load_tasks(repo_root)},
+            id_prefix=cfg.id_prefix,
+        )
+        if findings:
+            print(lint.render_findings(findings), file=sys.stderr)
     return 0
 
 
@@ -2127,6 +2137,32 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# lint
+# --------------------------------------------------------------------------- #
+
+def cmd_lint(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    if args.ids:
+        sheets = [_load_task(repo_root, task_id) for task_id in args.ids]
+    else:
+        sheets = _load_tasks(repo_root, status="todo")
+    all_known_ids = {s.id for s in _load_tasks(repo_root)}
+    result, exit_code = lint.run_lint(
+        repo_root,
+        sheets,
+        all_known_ids=all_known_ids,
+        id_prefix=cfg.id_prefix,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(lint.render_lint(result))
+    return exit_code
+
+
+# --------------------------------------------------------------------------- #
 # log
 # --------------------------------------------------------------------------- #
 
@@ -2577,6 +2613,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="copy the finished sheet to DIR/ATB_TASK_<ID>.md (DIR must exist)",
     )
+    p_new.add_argument(
+        "--no-lint",
+        action="store_true",
+        help="skip automatic lint check after creating the task sheet",
+    )
     p_new.add_argument("--json", action="store_true")
     p_new.set_defaults(func=cmd_new)
 
@@ -2736,6 +2777,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor = sub.add_parser("doctor", help="run a one-shot read-only health check")
     p_doctor.add_argument("--json", action="store_true")
     p_doctor.set_defaults(func=cmd_doctor)
+
+    p_lint = sub.add_parser("lint", help="check task sheets for common mistakes before dispatch")
+    p_lint.add_argument(
+        "ids", nargs="*", help="optional task ids to check (default: all todo tasks)"
+    )
+    p_lint.add_argument("--json", action="store_true")
+    p_lint.set_defaults(func=cmd_lint)
     p_log = sub.add_parser("log", help="show chronological history for a task")
     p_log.add_argument("id", help="task id, e.g. T001")
     p_log.add_argument("--json", action="store_true")
