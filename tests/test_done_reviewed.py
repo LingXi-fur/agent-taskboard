@@ -312,6 +312,72 @@ class VerdictParserTests(unittest.TestCase):
         no_heading = "T065 审查完了\n结论：可合并\n"
         self.assertFalse(review_verdict.parse_verdict(no_heading, "T065").found)
 
+    def test_r10_numbered_multi_task_format_and_passing_mention_counterexamples(self):
+        # R10-style multi-task numbered sections with bare verdict lines and an
+        # embedded fenced review sheet listing multiple task ids
+        r10_style = (
+            "# 审查结论 R10（重审：atb T059、T060、T061、T062）\n\n"
+            "## 1. T059 `watch --notify`\n"
+            "分支：`gemini/t059`（审前提交 `52e8668` → 审后提交 `77dee94`）\n"
+            "结论：已小修可合并\n\n"
+            "## 2. T060 `board --html`\n"
+            "分支：`opencode/t060`（审前提交 `396f816` → 审后提交 `4e25f0f`）\n"
+            "结论：需返工\n"
+            "```markdown\n"
+            "# 【项目：demo】互审单：T059、T060、T065\n"
+            "结论：可合并\n"
+            "```\n"
+        )
+        r59 = review_verdict.parse_verdict(r10_style, "T059")
+        self.assertTrue(r59.found and r59.mergeable)
+        self.assertEqual(r59.post_commit, "77dee94")
+        r60 = review_verdict.parse_verdict(r10_style, "T060")
+        self.assertTrue(r60.found and not r60.mergeable)
+        self.assertEqual(r60.post_commit, "4e25f0f")
+        self.assertFalse(review_verdict.parse_verdict(r10_style, "T065").found)
+
+        # Comma / ideographic-comma task list headings must count as task sections
+        for heading in ("## T066、T067：其他任务", "## T066, T067: other tasks"):
+            with self.subTest(heading=heading):
+                text = f"# 审查结论 R15：atb T065\n\n{heading}\n结论：可合并\n"
+                res = review_verdict.parse_verdict(text, "T065")
+                self.assertFalse(res.found)
+                self.assertFalse(res.mergeable)
+
+        # Non-leading other-task subheading must not lend its verdict/hash to H1 task
+        other_sub = (
+            "# 审查结论 R15：atb T065\n\n"
+            "## 审查 T066\n"
+            "分支：`gemini/t066`（审后提交 `deadbeef`）\n"
+            "结论：可合并\n"
+        )
+        r65_sub = review_verdict.parse_verdict(other_sub, "T065")
+        self.assertFalse(r65_sub.mergeable)
+        self.assertEqual(r65_sub.verdict_line, "")
+        self.assertIsNone(r65_sub.post_commit)
+
+        # Passing mention of T065 inside T066's section must be rejected for T065
+        passing_mention = (
+            "# 审查结论 R15\n\n"
+            "## T066：某任务\n"
+            "- 不削弱 T065 防护\n"
+            "- 结论：可合并\n"
+        )
+        self.assertFalse(review_verdict.parse_verdict(passing_mention, "T065").found)
+        self.assertTrue(review_verdict.parse_verdict(passing_mention, "T066").mergeable)
+
+        # Single-task H1 with its own top-level verdict followed by a reference
+        # subheading mentioning a prior task remains mergeable for the H1 task
+        ref_sub = (
+            "# 审查结论 R14：atb T065\n\n"
+            "结论：可合并\n\n"
+            "## 验收项（对照 T064 防护）\n"
+            "- 全部通过\n"
+        )
+        r65_ok = review_verdict.parse_verdict(ref_sub, "T065")
+        self.assertTrue(r65_ok.found and r65_ok.mergeable)
+        self.assertFalse(review_verdict.parse_verdict(ref_sub, "T064").found)
+
 
 class DoneReviewedCliTests(unittest.TestCase):
     """End-to-end tests for ``atb done --merge --reviewed`` in temp repos."""
@@ -756,6 +822,40 @@ class DoneReviewedCliTests(unittest.TestCase):
             self.assertIn("no verdict line", missing_res.stderr)
             self.assertEqual(self._head(repo), before)
             self.assertEqual(self._read_sheet(repo, "T065").status, "doing")
+
+    def test_done_reviewed_rejects_verdict_belonging_to_other_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._write_sheet(repo, "T065")
+            self._start_and_commit(base, repo, "T065")
+            before = self._head(repo)
+
+            for name, content in (
+                (
+                    "other_body_mention.md",
+                    "# 审查结论 R15：atb T066\n\n- 不放松 T065 防护\n结论：可合并\n",
+                ),
+                (
+                    "other_comma_section.md",
+                    "# 审查结论 R15：atb T065\n\n## T066、T067：其他任务\n结论：可合并\n",
+                ),
+                (
+                    "other_titled_subsection.md",
+                    "# 审查结论 R15：atb T065\n\n## 审查 T066\n结论：可合并\n",
+                ),
+            ):
+                with self.subTest(case=name):
+                    verdict_file = base / name
+                    verdict_file.write_text(content, encoding="utf-8")
+                    res = self._atb(
+                        repo, "done", "T065", "--merge", "--reviewed", str(verdict_file)
+                    )
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertEqual(self._head(repo), before)
+                    self.assertEqual(self._read_sheet(repo, "T065").status, "doing")
+                    self.assertEqual(self._read_sheet(repo, "T065").reviewed, "")
 
     def test_done_help_mentions_reviewed(self):
         with tempfile.TemporaryDirectory() as tmp:

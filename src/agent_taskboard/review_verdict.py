@@ -152,9 +152,34 @@ def _compile_any_task_heading_body_re(task_id: str) -> re.Pattern[str]:
         rf"{token}"
         rf"(?![A-Za-z0-9_])"
         rf"[*_`]*"
-        rf"(?:$|[\s：:（(—–\-/|])",
+        rf"(?:$|[\s：:（(—–\-/|、,，])",
         re.IGNORECASE,
     )
+
+
+def _other_task_subsection_indices(
+    lines: list[str],
+    target_key: str,
+    token_re: re.Pattern[str],
+) -> set[int]:
+    """Return line indices inside level>=2 subsections naming another task id."""
+    excluded: set[int] = set()
+    skip_level: int | None = None
+    non_fence = dict(_iter_non_fence_lines(lines))
+    for idx, line in enumerate(lines):
+        if idx in non_fence:
+            h_match = _HEADING_RE.match(line)
+            if h_match:
+                level = len(h_match.group(1))
+                if skip_level is not None and level <= skip_level:
+                    skip_level = None
+                if level >= 2 and skip_level is None:
+                    sub_ids = _find_task_ids(h_match.group(2).strip(), token_re)
+                    if any(tid.upper() != target_key for tid in sub_ids):
+                        skip_level = level
+        if skip_level is not None:
+            excluded.add(idx)
+    return excluded
 
 
 def _compile_plain_header_re(task_id: str) -> re.Pattern[str]:
@@ -257,14 +282,15 @@ def extract_task_section(text: str, task_id: str) -> tuple[str, str] | None:
                 f"heading without per-task sections; 请按任务分段（如 ## {task_id}）"
             )
         heading_line = lines[target_h1_idx].strip()
-        if target_h1_idx == 0:
-            section_lines = lines
-        else:
-            section_lines = [
-                lines[target_h1_idx],
-                *lines[:target_h1_idx],
-                *lines[target_h1_idx + 1 :],
-            ]
+        excluded = _other_task_subsection_indices(lines, target_key, token_re)
+        section_lines = [
+            lines[target_h1_idx],
+            *(
+                line
+                for idx, line in enumerate(lines)
+                if idx != target_h1_idx and idx not in excluded
+            ),
+        ]
         return heading_line, "\n".join(section_lines)
 
     end = len(lines)
