@@ -74,6 +74,32 @@ class PeerReviewExtractTests(unittest.TestCase):
         self.assertEqual(focus["rules"], ["Read-only git operations."])
         self.assertEqual(focus["acceptance"], ["All tests pass", "Zero regressions"])
 
+    def test_extract_ignores_template_report_footer(self):
+        self.assertEqual(
+            peer_review.extract_review_focus(sheet_mod.TEMPLATE_BODY),
+            {"acceptance": [], "rules": []},
+        )
+        filled = sheet_mod.TEMPLATE_BODY.replace("- [ ] \n", "- [ ] real item\n", 1)
+        self.assertEqual(
+            peer_review.extract_review_focus(filled),
+            {"acceptance": ["real item"], "rules": []},
+        )
+
+    def test_peer_review_module_stays_lazy_on_build_parser(self):
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.run(
+            [
+                sys.executable, "-c",
+                "from agent_taskboard import cli; "
+                "cli.build_parser(); "
+                "assert isinstance(cli.peer_review, cli._LazyModule), type(cli.peer_review)",
+            ],
+            env=env,
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 class PeerReviewCliTests(unittest.TestCase):
     def _env(self, home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:

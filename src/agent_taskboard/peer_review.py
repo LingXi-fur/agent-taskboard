@@ -12,13 +12,18 @@ from pathlib import Path
 from typing import Any
 
 from . import checks, config, gitops
-from .sheet import Sheet
+from .sheet import TEMPLATE_BODY, Sheet
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+(.*)$")
 _CHECKBOX_RE = re.compile(r"^\[[ xX]\](?:\s+(.*))?$")
 _HR_RE = re.compile(r"^(?:---+|\*\*\*+|___+)$")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_TEMPLATE_BOILERPLATE = frozenset(
+    line.strip()
+    for line in TEMPLATE_BODY.splitlines()
+    if line.strip() and not line.lstrip().startswith("#") and not _LIST_ITEM_RE.match(line.strip())
+)
 
 _ACCEPTANCE_HEADINGS = ("验收", "验收标准", "验收项", "acceptance", "acceptance criteria", "acceptance checklist")
 _RULES_HEADINGS = ("规则", "rules", "rule")
@@ -125,6 +130,8 @@ def _parse_section_items(lines: list[str]) -> list[str]:
         if _HR_RE.fullmatch(stripped):
             continue
         if stripped.startswith("<!--") and stripped.endswith("-->"):
+            continue
+        if stripped in _TEMPLATE_BOILERPLATE:
             continue
 
         indent = len(raw) - len(raw.lstrip(" \t"))
