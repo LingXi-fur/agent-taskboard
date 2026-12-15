@@ -472,7 +472,7 @@ stateDiagram-v2
 | 命令 | 用途 |
 |---|---|
 | `atb init` | 创建 `.taskboard/` 和默认配置。 |
-| `atb new "标题" --agent X [--allow G]... [--deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR]` | 创建 `todo` 任务单；`--body` 从 UTF-8 文件或 stdin 写入正文，`--copy-to DIR` 额外复制到 `DIR/ATB_TASK_<ID>.md`。 |
+| `atb new "标题" --agent X [--allow G]... [--deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--no-lint]` | 创建 `todo` 任务单；`--body` 从 UTF-8 文件或 stdin 写入正文，`--copy-to DIR` 额外复制到 `DIR/ATB_TASK_<ID>.md`。创建后默认自动跑一遍 `atb lint`（输出到 stderr、不阻止创建），`--no-lint` 可关闭。 |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | 不用手改 TOML 直接编辑任务单（增删选项可重复）。 |
 | `atb list [--status S]` / `atb show ID` | 查看任务单。 |
 | `atb start ID [--base REV] [--force]` | 创建/复用 worktree，状态改为 `doing`。 |
@@ -491,6 +491,7 @@ stateDiagram-v2
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Antigravity / Claude Code / Codex / Gemini CLI / OpenCode 会话并对应到任务。 |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 和分支。 |
 | `atb doctor [--json]` | 一次性只读环境体检（每个会话 adapter 一行）。 |
+| `atb lint [ID ...] [--json]` | 只读检查任务单（默认检查所有 `todo` 任务单）：编号写错、allow 路径不存在、规则段文件不在 allow 内、allow/deny 重叠、缺少验收项、依赖不存在、allow 为空。有 `error` 时退出 1，否则 0。 |
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe] [--redact]` | 启动本地只读控制台和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话，可在任意目录启动；`--redact` 完全隐藏会话消息摘要。 |
@@ -587,4 +588,37 @@ atb completion bash > ~/.local/share/bash-completion/completions/atb
 ```fish
 mkdir -p ~/.config/fish/completions
 atb completion fish > ~/.config/fish/completions/atb.fish
+```
+
+## 派单前检查任务单（`atb lint`）
+
+新开的 agent 窗口没有历史上下文，完全按任务单做事；如果前言里的编号抄错、要改的文件漏在 `allow` 外、或 `allow` 与 `deny` 互相打架，agent 只能越界或停工。`atb lint` 是只读检查命令，用于在派单前把这些错误提前拦下来：
+
+```bash
+atb lint              # 检查所有 todo 状态的任务单
+atb lint T048 T057    # 检查指定任务单（不限状态）
+atb lint --json       # 输出结构化 JSON
+```
+
+- **输出格式**：每条问题占一行，格式为 `<级别> <ID> <规则名>: <说明>`（级别为 `error` 或 `warn`）。全部通过时打印 `ok: N task(s) checked, 0 error(s), 0 warning(s)`。
+- **退出码**：存在任意 `error` 时退出码为 `1`；只有 `warn` 或全部通过时退出码为 `0`。
+- **接入 `atb new`**：`atb new` 建完任务单后会自动对新单跑一遍 lint，有发现时打印到 `stderr`，不阻止创建（退出码仍为 `0`）。传入 `--no-lint` 可关闭。
+
+### 规则一览
+
+| 规则名 | 级别 | 检查内容 | 例子 |
+|---|---|---|---|
+| `id-mismatch` | `error` | 正文里的 `atb start`、`check`、`atb prompt`、`worktree .../ID`、`cd .../ID` 等命令中出现的任务编号必须等于本单 ID。 | `T057` 的前言里误写了 `atb start T056` 或 `cd .../agent-taskboard-tasks/T056`。 |
+| `allow-missing-path` | `warn` | `allow` 里的非通配路径在 `base`（未设置 `base` 时用当前 `HEAD`）里不存在。如果正文里写了"新文件"或"新建"并提到这个路径，则不报。 | `allow = ["src/typo.py"]`，该文件在 `HEAD` 里不存在且正文未注明为新文件。 |
+| `body-path-not-allowed` | `warn` | 正文 `## 规则`（或 `## Rules`）小节及"只改以下文件"中列出的反引号路径，不被当前 `allow`/`deny` 覆盖（直接复用 `scope.classify` / `scope.match`，跳过"不改/不要改"等禁止条款）。 | `## 规则` 写了 `` `docs/release.md` ``，但 `allow` 只有 `["src/**"]`。 |
+| `allow-deny-overlap` | `error` | `allow` 中的条目被 `deny` 命中（复用 `scope.match`，或与 `deny` 相同）。用更窄的 `deny` 从更宽的 `allow` 通配符里挖洞（如 `allow = ["src/**"]`、`deny = ["src/secret.py"]`）属于 `deny` 优先的正常用法，不报错。 | `allow = ["CHANGELOG.md"]` 同时 `deny = ["CHANGELOG.md"]`，或 `allow = ["docs/guide.md"]` 同时 `deny = ["docs/**"]`。 |
+| `no-acceptance` | `warn` | 正文缺少"验收"（或 `Acceptance`）小节，或小节内没有任何非空的 `- [ ]` 复选框或列表项。 | `## 验收` 里只写了散文，或只留着空的 `- [ ] ` 占位符。 |
+| `depends-missing` | `error` | `depends` 中列出的任务编号在 `.taskboard/tasks/` 下不存在。 | `depends = ["T999"]` 但 `T999.md` 不存在。 |
+| `empty-allow` | `warn` | `allow` 为空（未限制可改路径）。 | `allow = []`。 |
+
+示例输出：
+
+```text
+error T058 id-mismatch: body references T057 instead of T058 (atb start T057)
+warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 ```
