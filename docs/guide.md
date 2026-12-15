@@ -490,7 +490,7 @@ Notes:
 | `atb doctor [--json]` | One-shot read-only environment and board health check (one line per session adapter). |
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | Serve the local read-only console and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only and works in any directory. |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe] [--redact]` | Serve the local read-only console and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only and works in any directory; `--redact` hides session message summaries. |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
 | `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
@@ -537,7 +537,11 @@ All commands accept `--help`.
 - **`atb serve`** serves the local console (<http://127.0.0.1:8766>): summary
   strip, per-agent swimlanes for today, task detail with evidence chips, and
   live updates over SSE — pure standard-library Python with vanilla JS/CSS,
-  fully offline. See `docs/api.md` for the JSON API v1 contract.
+  fully offline. Pass `--redact` to hide message summaries (`last_message`) in
+  `/api/v1/sessions` (matching `atb sessions --redact`), and when binding
+  another interface with `--host`, pass that interface's IP or hostname rather
+  than `0.0.0.0` so remote requests match the `Host` allow-list. See
+  `docs/api.md` for the JSON API v1 contract.
 
 ## Shell completion
 

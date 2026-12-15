@@ -284,9 +284,7 @@ class ServeTests(unittest.TestCase):
         status, filtered, _ = self._get("/api/v1/events?task=T999")
         self.assertEqual(status, 404)
 
-    def test_sessions_endpoint_wired_to_adapters(self):
-        # point every adapter at the anonymized fixtures: T001's worktree is
-        # the mapped cwd in the fixture stores
+    def _stage_fixture_homes(self) -> dict[str, str]:
         worktree = self.base / "wts" / "T001"
         posix = str(worktree).replace(os.sep, "/")
         homes = {
@@ -294,28 +292,39 @@ class ServeTests(unittest.TestCase):
             "ATB_CODEX_HOME": "codex",
             "ATB_GEMINI_HOME": "gemini_cli",
         }
+        for var, fixture in homes.items():
+            target = self.base / f"{fixture}-copy"
+            for path in (FIXTURES / fixture).rglob("*"):
+                if path.is_dir():
+                    continue
+                destination = target / path.relative_to(FIXTURES / fixture)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(
+                    path.read_text(encoding="utf-8").replace(PLACEHOLDER, posix),
+                    encoding="utf-8",
+                )
+            os.environ[var] = str(target)
+        empty = self.base / "empty-oc"
+        empty.mkdir(exist_ok=True)
+        os.environ["ATB_OPENCODE_HOME"] = str(empty)
+        return homes
+
+    def _restore_empty_homes(self, homes: dict[str, str]) -> None:
+        empty = str(self.base / "empty-home")
+        for var in list(homes) + ["ATB_OPENCODE_HOME", "ATB_ANTIGRAVITY_DIR"]:
+            os.environ[var] = empty
+
+    def test_sessions_endpoint_wired_to_adapters(self):
+        # point every adapter at the anonymized fixtures: T001's worktree is
+        # the mapped cwd in the fixture stores
+        homes = self._stage_fixture_homes()
         try:
-            for var, fixture in homes.items():
-                target = self.base / f"{fixture}-copy"
-                for path in (FIXTURES / fixture).rglob("*"):
-                    if path.is_dir():
-                        continue
-                    destination = target / path.relative_to(FIXTURES / fixture)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_text(
-                        path.read_text(encoding="utf-8").replace(PLACEHOLDER, posix),
-                        encoding="utf-8",
-                    )
-                os.environ[var] = str(target)
-            # keep the test off this machine's real OpenCode store
-            empty = self.base / "empty-oc"
-            empty.mkdir(exist_ok=True)
-            os.environ["ATB_OPENCODE_HOME"] = str(empty)
             # the fixture sessions are dated 2026-11-19: widen the window
             status, payload, _ = self._get(
                 "/api/v1/sessions?since=2026-01-01"
             )
             self.assertEqual(status, 200)
+            self.assertFalse(payload["redacted"])
             self.assertGreater(len(payload["sessions"]), 0)
             names = {entry["name"] for entry in payload["adapters"]}
             self.assertIn("claude-code", names)
@@ -325,10 +334,126 @@ class ServeTests(unittest.TestCase):
                 row for row in payload["sessions"] if row["task"] == "T001"
             ]
             self.assertGreater(len(mapped), 0)
+            messages = [
+                row["last_message"]
+                for row in payload["sessions"]
+                if row["last_message"]
+            ]
+            self.assertTrue(
+                any("rate limiting" in msg for msg in messages),
+                f"expected fixture summary in {messages!r}",
+            )
         finally:
-            empty = str(self.base / "empty-home")
-            for var in list(homes) + ["ATB_OPENCODE_HOME", "ATB_ANTIGRAVITY_DIR"]:
-                os.environ[var] = empty
+            self._restore_empty_homes(homes)
+
+    def test_sessions_redact_mode_hides_message_summaries(self):
+        homes = self._stage_fixture_homes()
+        redacted_server = serve.build_server(
+            self.repo, host="127.0.0.1", port=0, poll=0.2, redact=True
+        )
+        redacted_port = redacted_server.server_address[1]
+        thread = threading.Thread(
+            target=redacted_server.serve_forever, daemon=True
+        )
+        thread.start()
+        try:
+            # Default server (redact=False) still includes message summaries
+            status, plain, _ = self._get("/api/v1/sessions?since=2026-01-01")
+            self.assertEqual(status, 200)
+            self.assertFalse(plain["redacted"])
+            self.assertTrue(
+                any(
+                    row["last_message"] and "rate limiting" in row["last_message"]
+                    for row in plain["sessions"]
+                )
+            )
+
+            # Redacted server (redact=True) hides all message summaries
+            url = f"http://127.0.0.1:{redacted_port}/api/v1/sessions?since=2026-01-01"
+            with urllib.request.urlopen(url, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+                raw_body = response.read().decode("utf-8")
+            payload = json.loads(raw_body)
+            self.assertTrue(payload["redacted"])
+            self.assertEqual(len(payload["sessions"]), len(plain["sessions"]))
+            self.assertGreater(len(payload["sessions"]), 0)
+            for row in payload["sessions"]:
+                self.assertIsNone(row["last_message"])
+            self.assertNotIn("rate limiting", raw_body)
+        finally:
+            redacted_server.shutdown()
+            redacted_server.server_close()
+            self._restore_empty_homes(homes)
+
+    def test_serve_cli_help_and_redact_flag(self):
+        help_result = self._atb("serve", "--help")
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("--redact", help_result.stdout)
+        self.assertIn("hide message summaries", help_result.stdout)
+
+        canary = "CANARY_SECRET_SESSION_SUMMARY"
+        store_root = self.base / "cli-redact-claude"
+        store = store_root / "projects" / "demo"
+        store.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        line = {
+            "type": "user", "timestamp": stamp, "cwd": "/redact-demo",
+            "sessionId": "redact-1", "uuid": "u-1",
+            "message": {"role": "user", "content": canary},
+        }
+        (store / "redact-1.jsonl").write_text(
+            json.dumps(line) + "\n", encoding="utf-8"
+        )
+
+        def query_cli_server(*extra_args: str) -> tuple[dict, str]:
+            port = _free_port()
+            env = self._env(self.base)
+            env["ATB_CLAUDE_HOME"] = str(store_root)
+            for var in (
+                "ATB_ANTIGRAVITY_DIR", "ATB_CODEX_HOME",
+                "ATB_GEMINI_HOME", "ATB_OPENCODE_HOME",
+            ):
+                env[var] = str(self.base / "empty-home")
+            process = subprocess.Popen(
+                [sys.executable, "-m", "agent_taskboard", "serve",
+                 "--observe", "--port", str(port), *extra_args],
+                cwd=str(self.repo), env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", errors="replace",
+            )
+            try:
+                deadline = time.time() + 15
+                last_err = None
+                while time.time() < deadline:
+                    if process.poll() is not None:
+                        break
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/api/v1/sessions",
+                            timeout=2,
+                        ) as resp:
+                            body = resp.read().decode("utf-8")
+                            return json.loads(body), body
+                    except Exception as exc:
+                        last_err = exc
+                        time.sleep(0.1)
+                self.fail(f"atb serve did not respond: {last_err!r}")
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+                process.stdout.close()
+                process.stderr.close()
+
+        plain_payload, plain_body = query_cli_server()
+        self.assertFalse(plain_payload["redacted"])
+        self.assertIn(canary, plain_body)
+        self.assertEqual(plain_payload["sessions"][0]["last_message"], canary)
+
+        redacted_payload, redacted_body = query_cli_server("--redact")
+        self.assertTrue(redacted_payload["redacted"])
+        self.assertNotIn(canary, redacted_body)
+        self.assertEqual(len(redacted_payload["sessions"]), 1)
+        self.assertIsNone(redacted_payload["sessions"][0]["last_message"])
 
     # ------------------------------------------------------------------ #
     # live updates and host safety
@@ -454,12 +579,39 @@ class ServeTests(unittest.TestCase):
             server.server_close()
 
     def test_nonlocal_host_warning(self):
-        self.assertIsNone(serve.nonlocal_host_warning("127.0.0.1"))
-        self.assertIsNone(serve.nonlocal_host_warning("localhost"))
-        self.assertIsNone(serve.nonlocal_host_warning("::1"))
-        warning = serve.nonlocal_host_warning("0.0.0.0")
-        self.assertIn("warning", warning)
-        self.assertIn("0.0.0.0", warning)
+        for loopback in (
+            "127.0.0.1",
+            " 127.0.0.1 ",
+            "::1",
+            " ::1 ",
+            "[::1]",
+            "localhost",
+            "LOCALHOST",
+            " localhost ",
+        ):
+            self.assertIsNone(
+                serve.nonlocal_host_warning(loopback), loopback
+            )
+
+        for ip_host in ("0.0.0.0", "192.168.1.50"):
+            warning = serve.nonlocal_host_warning(ip_host)
+            self.assertIsNotNone(warning, ip_host)
+            self.assertIn("warning", warning)
+            self.assertIn(ip_host, warning)
+            self.assertNotIn("allow-list", warning)
+
+        for hostname in ("example.lan", " Example.LAN "):
+            warning = serve.nonlocal_host_warning(hostname)
+            self.assertIsNotNone(warning, hostname)
+            self.assertIn("warning", warning)
+            self.assertIn(hostname.strip(), warning)
+            self.assertIn("Host", warning)
+            self.assertIn("allow-list", warning)
+            self.assertIn("example.lan:<port>", warning)
+
+        self.assertIn(
+            "example.lan:8766", serve._allowed_hosts(" Example.LAN ", 8766)
+        )
 
     def test_serve_prints_warning_for_nonlocal_host(self):
         port = _free_port()

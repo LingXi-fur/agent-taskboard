@@ -75,7 +75,7 @@ Status: accepted (2026-11-19). English version: `console.md`.
 
 ### 5. Serve
 
-- `atb serve [--port 8766] [--workspace FILE] [--read-only] [--observe]`。只用标准库（`http.server`），原生 JS 和 CSS，无构建步骤、无 CDN，完全离线可用。
+- `atb serve [--port 8766] [--workspace FILE] [--read-only] [--observe] [--redact]`。只用标准库（`http.server`），原生 JS 和 CSS，无构建步骤、无 CDN，完全离线可用。
 - 默认绑定 `127.0.0.1`。改为其他地址需要显式 `--host`，并打印警告。
 - 带版本的 JSON API：`/api/v1/overview`、`/api/v1/tasks`、`/api/v1/tasks/{id}`、`/api/v1/sessions`、`/api/v1/events`。更新通过 Server-Sent Events 推送。该 API 有文档，是其他 UI 的扩展点。
 - 操作（rework、merge、push、复制交接文本、dispatch）是 POST 请求，受启动时打印的每次运行专用令牌保护，并经 `Origin` 校验。`--read-only` 会禁用这些操作。

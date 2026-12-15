@@ -75,7 +75,7 @@ Most orchestrators (Vibe Kanban, Conductor, Claude Squad, Agent Deck, AgentGrid,
 
 ### 5. Serve
 
-- `atb serve [--port 8766] [--workspace FILE] [--read-only] [--observe]`. Standard library only (`http.server`), vanilla JS and CSS, no build step, no CDN. Fully offline.
+- `atb serve [--port 8766] [--workspace FILE] [--read-only] [--observe] [--redact]`. Standard library only (`http.server`), vanilla JS and CSS, no build step, no CDN. Fully offline.
 - Binds to `127.0.0.1` by default. Changing it needs an explicit `--host` plus a printed warning.
 - Versioned JSON API: `/api/v1/overview`, `/api/v1/tasks`, `/api/v1/tasks/{id}`, `/api/v1/sessions`, `/api/v1/events`. Server-sent events push updates. The API is documented and is the extension point for other UIs.
 - Actions (rework, merge, push, copy handoff, dispatch) are POST requests protected by a per-run token printed at startup and checked with `Origin`. `--read-only` disables them.
