@@ -180,6 +180,7 @@ class GeminiCliAdapter:
 
             model = ""
             last_text = ""
+            last_text_role = ""
             last_role = ""
             for message in reversed(messages):
                 if not isinstance(message, dict):
@@ -192,6 +193,7 @@ class GeminiCliAdapter:
                     text = summarize(str(message.get("content") or ""))
                     if text:
                         last_text = text
+                    last_text_role = "assistant" if kind == "gemini" else ("user" if kind == "user" else "")
                 if model and last_role:
                     break  # newest message and model are all in hand
 
@@ -221,6 +223,7 @@ class GeminiCliAdapter:
                 "pending_user_turn": last_role == "user",
                 "model": model,
                 "last_message": last_text,
+                "last_message_role": last_text_role,
                 "extra": {},
             }
             if cache is not None:
@@ -279,6 +282,7 @@ class GeminiCliAdapter:
             state=state,
             model=meta["model"],
             last_message=meta["last_message"],
+            last_message_role=meta.get("last_message_role", ""),
             usage=usage,
             events_loader=events_loader,
         )

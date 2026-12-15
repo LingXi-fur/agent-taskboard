@@ -119,19 +119,23 @@ class OpenCodeAdapter:
             try:
                 cursor = connection.execute(
                     """
-                    SELECT session_id, data FROM session_message
+                    SELECT session_id, data, type FROM session_message
                     WHERE session_id IN (%s)
                     ORDER BY time_created DESC
                     """ % placeholders,
                     chunk,
                 )
-                for session_id, raw in cursor:
+                for session_id, raw, kind in cursor:
                     session = by_id.get(str(session_id))
                     if session is None or session.last_message:
                         continue
                     text = self._message_text(raw)
                     if text:
                         session.last_message = text
+                        role = str(kind or "")
+                        session.last_message_role = (
+                            "assistant" if role == "assistant" else
+                            "user" if role == "user" else "")
                     remaining.discard(str(session_id))
                     if not remaining:
                         break

@@ -52,6 +52,10 @@ JSON is the only output format, and stdout contains nothing else.
 | `tasks[].sessions[].basis` | string | How the segment was attributed: `worktree`, `command` or `time_window`. |
 | `tasks[].sessions[].usage` | object \| null | Token totals of **this segment** (`input`, `output`, `cache_read`, `cache_write`, `total`); `null` when the store recorded nothing for it. `total` follows each tool's own count: for Codex, `input` already includes `cache_read`, so `total` is Codex's `total_tokens` (or `input + output`) and does not add cache reads again. |
 | `tasks[].usage` | object \| null | Sum of the task's segment usages, `null` when no segment recorded tokens. Tokens only — atb has no price table. |
+| `tasks[].file_activity_at` | ISO-8601 string (UTC) \| null | Latest file/commit activity (branch tip commit, uncommitted file mtime, worktree creation). |
+| `tasks[].session_activity_at` | ISO-8601 string (UTC) \| null | Latest agent session segment end. |
+| `tasks[].stale` | bool | `doing` only: latest activity is strictly older than `stale_hours` (default 3) and no uncommitted change is growing. |
+| `tasks[].stale_reason` | string \| null | Reason from fixed rules only; `null` when evidence is not conclusive. |
 | `excluded` | object | Diagnostics for evidence that was deliberately not attributed (added for #45; consumers can ignore it). |
 | `excluded.off_repo_time_window` | object | Time-window segments skipped because the no-cwd session referenced an existing file outside this repository and its task worktrees. |
 | `excluded.off_repo_time_window.sessions` | int | Number of such sessions. |

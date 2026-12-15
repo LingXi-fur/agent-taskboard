@@ -20,13 +20,14 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stats, usage
+from . import adapters, budgets, checks, config, doctor, export, gc, gitops, history, notes, prompts, render, scope, serve, stale, stats, usage
 from .sessions import (
     collect_sessions as _collect_sessions,
     evidence_roots as _evidence_roots,
     has_off_repo_evidence as _has_off_repo_evidence,
     map_session_to_task as _map_session_to_task,
     session_task_maps as _session_task_maps,
+    task_session_activity as _task_session_activity,
 )
 from .errors import AtbError, CheckError, ConfigError, SheetError
 from .sheet import (
@@ -952,6 +953,24 @@ def _mark_missing_row(
     return row
 
 
+def _session_activity_by_task(cfg: config.Config, repo_root: Path, sheets: list[Sheet]) -> dict:
+    """Latest session segment per task, bounded to the last 30 days."""
+    try:
+        since = datetime.now(timezone.utc) - timedelta(days=30)
+        collected, _entries = _collect_sessions(since, None)
+        worktrees, branches = _session_task_maps(cfg, sheets)
+        transitions, _ = export._transitions(repo_root)
+        windows = export._windows(transitions, sheets)
+        known = {sheet.id for sheet in sheets}
+        roots = _evidence_roots([repo_root, *[path for path, _id in worktrees]])
+        return _task_session_activity(
+            collected, worktrees, branches, windows, known,
+            allowed_roots=roots,
+        )
+    except (gitops.GitError, OSError, ValueError):
+        return {}
+
+
 def _task_board_row(
     sheet: Sheet,
     cfg: config.Config,
@@ -959,6 +978,8 @@ def _task_board_row(
     branches: dict | None = None,
     *,
     lang: str = "zh",
+    session_info: dict | None = None,
+    now: float | None = None,
 ) -> dict:
     row: dict = {
         "id": sheet.id,
@@ -974,6 +995,10 @@ def _task_board_row(
         "test": checks.last_test_result(repo_root, sheet.id),
         "dirty": None,
         "idle_seconds": None,
+        "file_activity_at": None,
+        "session_activity_at": None,
+        "stale": False,
+        "stale_reason": None,
         "ready": None,
         "blockers": [],
         "warnings": [],
@@ -1014,7 +1039,18 @@ def _task_board_row(
         activity = _last_activity(
             worktree, sheet.branch, repo_root, uncommitted_paths, commit_ts=commit_ts
         )
-        row["idle_seconds"] = max(0, int(time.time() - activity))
+        current = time.time() if now is None else now
+        session_ts = None
+        if session_info and session_info.get("end") is not None:
+            session_ts = session_info["end"].timestamp()
+        latest = max([ts for ts in (activity, session_ts) if ts is not None])
+        row["idle_seconds"] = max(0, int(current - latest))
+        row.update(stale.stale_fields(
+            sheet, cfg, repo_root,
+            file_ts=activity, session_info=session_info,
+            ahead=ahead, test_result=row["test"], all_paths=all_paths,
+            now=current,
+        ))
         if sheet.status == "review":
             target_conflicts: list[str] = []
             target_merge_error: str | None = None
@@ -1065,8 +1101,13 @@ def _build_board_rows(
 ) -> tuple[list[dict], dict | None]:
     """Collect status/board rows and merge active-task conflicts into review readiness."""
     branches = _branch_snapshot(cfg, repo_root, ahead_behind=True)
+    activity = _session_activity_by_task(cfg, repo_root, sheets)
+    current = time.time()
     rows = [
-        _task_board_row(sheet, cfg, repo_root, branches=branches, lang=lang)
+        _task_board_row(
+            sheet, cfg, repo_root, branches=branches, lang=lang,
+            session_info=activity.get(sheet.id), now=current,
+        )
         for sheet in sheets
     ]
     has_review = any(s.status == "review" for s in sheets)
@@ -1112,6 +1153,8 @@ def _status_cells(row: dict) -> tuple[str, ...]:
     dirty = str(row["dirty"]) if row["dirty"] is not None else "—"
     violations = str(row["violations"]) if row["violations"] is not None else "—"
     idle = format_idle(row["idle_seconds"]) if row["idle_seconds"] is not None else "—"
+    if row.get("stale"):
+        idle = "⚠ " + idle
     test = {"ok": "✓", "fail": "✗"}.get(row["test"], "—")
     ready_val = row.get("ready")
     if ready_val is True:
@@ -1171,6 +1214,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     cfg = config.load_config(repo_root)
     sheets = _load_tasks(repo_root)
     rows, _ = _build_board_rows(sheets, cfg, repo_root, lang="en")
+    if getattr(args, "stale", False):
+        rows = [row for row in rows if row.get("stale")]
     upstream = gitops.upstream_status(cfg.target, cwd=repo_root)
 
     summary = {status: 0 for status in STATUSES}
@@ -2669,6 +2714,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="show the task board")
     p_status.add_argument("--json", action="store_true")
+    p_status.add_argument("--stale", action="store_true", help="only list doing tasks that look stuck")
     p_status.set_defaults(func=cmd_status)
 
     p_conflicts = sub.add_parser("conflicts", help="detect cross-task conflicts and drift")

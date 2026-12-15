@@ -603,3 +603,45 @@ def task_segments(
         ):
             grouped.setdefault(segment.task_id, []).append(segment)
     return grouped
+
+
+def task_session_activity(
+    collected: list,
+    worktrees: list[tuple[Path, str]],
+    branches: dict[str, str],
+    windows: dict[str, tuple[float, float | None]],
+    known_ids: set[str],
+    *,
+    allowed_roots: list[Path] | None = None,
+    path_cache: dict[str, bool | None] | None = None,
+) -> dict[str, dict]:
+    """Latest session segment end per task plus its last-message role/text.
+
+    Empty when no session segment maps to the task. ``end`` is the segment's
+    evidence-bounded end; ``last_message``/``role`` come from that session and
+    are only used for conservative stale reasons.
+    """
+    grouped = task_segments(
+        collected, worktrees, branches, windows, known_ids,
+        allowed_roots=allowed_roots, path_cache=path_cache,
+    )
+    result: dict[str, dict] = {}
+    for task_id, segments in grouped.items():
+        best = None
+        best_end = None
+        for segment in segments:
+            end = segment.end or segment.session.last_active_at
+            if end is not None and (best_end is None or end > best_end):
+                best, best_end = segment, end
+        if best is None:
+            # Segments without timestamps still tell us the session existed,
+            # but cannot provide a latest activity time.
+            continue
+        result[task_id] = {
+            "end": best_end,
+            "last_message": best.session.last_message or "",
+            "last_message_role": best.session.last_message_role or "",
+            "adapter": best.session.adapter,
+            "session_id": best.session.id,
+        }
+    return result

@@ -202,7 +202,8 @@ class ExportTests(unittest.TestCase):
                 set(t1),
                 {"id", "title", "agent", "status", "branch", "created",
                  "done_at", "merged", "merge_commit", "rework_count",
-                 "sessions", "usage"},
+                 "sessions", "usage", "file_activity_at",
+                 "session_activity_at", "stale", "stale_reason"},
             )
             self.assertEqual(t1["status"], "done")
             self.assertTrue(t1["merged"])
