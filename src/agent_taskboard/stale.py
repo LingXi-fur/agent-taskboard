@@ -27,6 +27,14 @@ def iso_utc(timestamp: float | None) -> str | None:
         "%Y-%m-%dT%H:%M:%SZ")
 
 
+def _dt_to_utc_timestamp(value: datetime | None) -> float | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc).timestamp()
+    return value.timestamp()
+
+
 def uncommitted_entries(sheet, cfg) -> list[tuple[str, list[str]]]:
     worktree = checks.resolve_worktree(cfg, sheet)
     if not worktree.exists():
@@ -78,7 +86,7 @@ def _latest_uncommitted_mtime(entries: list[tuple[str, list[str]]],
 
 
 def find_conflict_markers(worktree: Path, paths: list[str]) -> str | None:
-    """Return the first changed path containing git conflict markers."""
+    """Return the first changed path containing a git conflict marker block."""
     limit = 256 * 1024
     for relative in paths:
         target = worktree / relative
@@ -88,9 +96,13 @@ def find_conflict_markers(worktree: Path, paths: list[str]) -> str | None:
             data = target.read_bytes()[:limit].decode("utf-8", errors="ignore")
         except OSError:
             continue
+        stage = 0  # 0: none, 1: saw <<<<<<<, 2: saw =======
         for line in data.splitlines():
-            if (line.startswith("<<<<<<< ") or line.startswith("=======")
-                    or line.startswith(">>>>>>> ")):
+            if line.startswith("<<<<<<< "):
+                stage = 1
+            elif stage == 1 and line.rstrip("\r") == "=======":
+                stage = 2
+            elif stage == 2 and line.startswith(">>>>>>> "):
                 return relative
     return None
 
@@ -131,13 +143,14 @@ def stale_fields(
     ahead: int | None,
     test_result: str | None,
     all_paths: list[str],
+    uncommitted_paths: list[str] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Compute the additive status/export fields for one task."""
     now = time.time() if now is None else now
     session_ts = None
     if session_info and session_info.get("end") is not None:
-        session_ts = session_info["end"].timestamp()
+        session_ts = _dt_to_utc_timestamp(session_info["end"])
     candidates = [ts for ts in (file_ts, session_ts) if ts is not None]
     latest = max(candidates) if candidates else None
     idle = max(0, int(now - latest)) if latest is not None else None
@@ -149,8 +162,11 @@ def stale_fields(
             worktree = checks.resolve_worktree(cfg, sheet)
             growing = None
             if worktree.exists():
-                growing = _latest_uncommitted_mtime(
-                    uncommitted_entries(sheet, cfg), worktree)
+                if uncommitted_paths is not None:
+                    growing = gitops.latest_mtime(worktree, uncommitted_paths)
+                else:
+                    growing = _latest_uncommitted_mtime(
+                        uncommitted_entries(sheet, cfg), worktree)
             if growing is None or growing <= now - threshold:
                 stale = True
                 reason = stale_reason(

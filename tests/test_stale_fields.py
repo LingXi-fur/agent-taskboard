@@ -87,15 +87,47 @@ class StaleFieldsTests(unittest.TestCase):
         self.assertFalse(result["stale"])
 
     def test_reason_conflict_markers(self):
+        # Markdown underline / separator alone must not trigger conflict marker detection.
         (self.worktree / "app.py").write_text(
-            "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n",
+            "Title\n=======\nbody\n",
             encoding="utf-8",
         )
         old = self.now - 4 * 3600
         os.utime(self.worktree / "app.py", (old, old))
+        no_conflict = self._fields(file_ts=self.now - 4 * 3600)
+        self.assertTrue(no_conflict["stale"])
+        self.assertIsNone(no_conflict["stale_reason"])
+
+        (self.worktree / "app.py").write_text(
+            "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n",
+            encoding="utf-8",
+        )
+        os.utime(self.worktree / "app.py", (old, old))
         result = self._fields(file_ts=self.now - 4 * 3600)
         self.assertTrue(result["stale"])
         self.assertTrue(result["stale_reason"].startswith(stale.REASON_CONFLICT))
+
+    def test_naive_session_end_treated_as_utc_and_deleted_worktree_safe(self):
+        naive_end = datetime.fromtimestamp(
+            self.now - 2 * 3600, tz=timezone.utc
+        ).replace(tzinfo=None)
+        result = self._fields(
+            file_ts=self.now - 5 * 3600,
+            session_info={"end": naive_end, "last_message": "", "last_message_role": ""},
+        )
+        self.assertFalse(result["stale"])
+        self.assertEqual(
+            result["session_activity_at"],
+            stale.iso_utc(self.now - 2 * 3600),
+        )
+
+        # Deleted worktree must not crash stale_fields or file_activity_at.
+        import shutil
+        shutil.rmtree(self.worktree)
+        self.assertIsNone(stale.file_activity_at(self.sheet, self.cfg, self.base))
+        res_missing = self._fields(file_ts=None, session_info=None)
+        self.assertFalse(res_missing["stale"])
+        self.assertIsNone(res_missing["stale_reason"])
 
     def test_reason_question_requires_assistant_question(self):
         result = self._fields(

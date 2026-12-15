@@ -1211,9 +1211,13 @@ def _mark_missing_row(
 
 def _session_activity_by_task(cfg: config.Config, repo_root: Path, sheets: list[Sheet]) -> dict:
     """Latest session segment per task, bounded to the last 30 days."""
+    if not any(sheet.status in checks.ACTIVE_STATUSES for sheet in sheets):
+        return {}
     try:
         since = datetime.now(timezone.utc) - timedelta(days=30)
         collected, _entries = _collect_sessions(since, None)
+        if not collected:
+            return {}
         worktrees, branches = _session_task_maps(cfg, sheets)
         transitions, _ = export._transitions(repo_root)
         windows = export._windows(transitions, sheets)
@@ -1298,13 +1302,19 @@ def _task_board_row(
         current = time.time() if now is None else now
         session_ts = None
         if session_info and session_info.get("end") is not None:
-            session_ts = session_info["end"].timestamp()
+            end_dt = session_info["end"]
+            session_ts = (
+                end_dt.replace(tzinfo=timezone.utc).timestamp()
+                if end_dt.tzinfo is None
+                else end_dt.timestamp()
+            )
         latest = max([ts for ts in (activity, session_ts) if ts is not None])
         row["idle_seconds"] = max(0, int(current - latest))
         row.update(stale.stale_fields(
             sheet, cfg, repo_root,
             file_ts=activity, session_info=session_info,
             ahead=ahead, test_result=row["test"], all_paths=all_paths,
+            uncommitted_paths=uncommitted_paths,
             now=current,
         ))
         if sheet.status == "review":
@@ -1410,7 +1420,8 @@ def _status_cells(row: dict) -> tuple[str, ...]:
     violations = str(row["violations"]) if row["violations"] is not None else "—"
     idle = format_idle(row["idle_seconds"]) if row["idle_seconds"] is not None else "—"
     if row.get("stale"):
-        idle = "⚠ " + idle
+        reason = row.get("stale_reason")
+        idle = f"⚠ {idle} ({reason})" if reason else f"⚠ {idle}"
     test = {"ok": "✓", "fail": "✗"}.get(row["test"], "—")
     ready_val = row.get("ready")
     if ready_val is True:

@@ -281,13 +281,28 @@ def build_export(
         ]
         merged = sheet.id in merges
         session_info = _segment_session_info(segments)
-        all_paths = checks.task_changed_paths(sheet, cfg, repo_root)
-        committed = checks.task_committed(sheet, cfg, repo_root) if sheet.branch else []
+        file_ts = (
+            stale.file_activity_at(sheet, cfg, repo_root)
+            if sheet.status in checks.ACTIVE_STATUSES
+            else None
+        )
+        all_paths: list[str] = []
+        ahead: int | None = None
+        if sheet.status == "doing" and sheet.branch:
+            try:
+                if gitops.branch_exists(sheet.branch, cwd=repo_root):
+                    all_paths = checks.task_changed_paths(sheet, cfg, repo_root)
+                    ahead, _behind = checks.task_ahead_behind(
+                        sheet, cfg, repo_root
+                    )
+            except (gitops.GitError, OSError):
+                all_paths = []
+                ahead = None
         activity_fields = stale.stale_fields(
             sheet, cfg, repo_root,
-            file_ts=stale.file_activity_at(sheet, cfg, repo_root),
+            file_ts=file_ts,
             session_info=session_info,
-            ahead=len(committed) or None,
+            ahead=ahead,
             test_result=checks.last_test_result(repo_root, sheet.id),
             all_paths=all_paths,
         )
