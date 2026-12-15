@@ -729,6 +729,42 @@ class WatchNotifyTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
+    def test_run_notify_command_silent_degradation(self):
+        # Missing binary (e.g. osascript/notify-send absent) degrades silently.
+        with mock.patch(
+            "agent_taskboard.watch.subprocess.run",
+            side_effect=FileNotFoundError("osascript"),
+        ) as m_run:
+            self.assertFalse(watch_mod.run_notify_command(["osascript", "-e", "x"]))
+        self.assertIs(m_run.call_args.kwargs["shell"], False)
+
+        # Subprocess timeout degrades silently.
+        with mock.patch(
+            "agent_taskboard.watch.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(["notify-send"], 5),
+        ):
+            self.assertFalse(watch_mod.run_notify_command(["notify-send", "--", "a", "b"]))
+
+        # Non-zero exit code returns False without raising.
+        with mock.patch(
+            "agent_taskboard.watch.subprocess.run",
+            return_value=subprocess.CompletedProcess(["osascript"], 1),
+        ):
+            self.assertFalse(watch_mod.run_notify_command(["osascript", "-e", "x"]))
+
+    def test_watch_module_stays_lazy_on_build_parser(self):
+        proc = subprocess.run(
+            [
+                sys.executable, "-c",
+                "from agent_taskboard import cli; "
+                "cli.build_parser(); "
+                "assert isinstance(cli.watch, cli._LazyModule), type(cli.watch)",
+            ],
+            env=self._env(ROOT),
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
