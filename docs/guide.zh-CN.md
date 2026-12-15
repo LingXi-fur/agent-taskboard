@@ -490,7 +490,7 @@ stateDiagram-v2
 | `atb doctor [--json]` | 一次性只读环境体检（每个会话 adapter 一行）。 |
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe]` | 启动本地只读控制台和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话，可在任意目录启动。 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe] [--redact]` | 启动本地只读控制台和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话，可在任意目录启动；`--redact` 完全隐藏会话消息摘要。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 | `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
@@ -527,7 +527,10 @@ stateDiagram-v2
   `--redact` 完全隐藏消息摘要。
 - **`atb serve`** 启动本地控制台（<http://127.0.0.1:8766>）：汇总条、按
   agent 的今日泳道、带证据标签的任务详情，SSE 实时刷新——纯标准库 Python
-  加原生 JS/CSS，完全离线。JSON API v1 契约见 `docs/api.md`。
+  加原生 JS/CSS，完全离线。加 `--redact` 会在 `/api/v1/sessions` 中完全隐藏
+  会话消息摘要（与 `atb sessions --redact` 一致）；如需用 `--host` 绑定局域网
+  地址，请填写实际网卡 IP 或主机名而非 `0.0.0.0`，以便远端请求的 `Host` 头匹
+  配白名单。JSON API v1 契约见 `docs/api.md`。
 
 ## 命令补全
 

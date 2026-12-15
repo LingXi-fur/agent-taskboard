@@ -116,10 +116,34 @@ class ObserveModeTests(unittest.TestCase):
     def test_sessions_work_in_observe_mode(self):
         status, payload = self._get("/api/v1/sessions")
         self.assertEqual(status, 200)
+        self.assertFalse(payload["redacted"])
         self.assertIn("sessions", payload)
         self.assertGreaterEqual(len(payload["sessions"]), 1)
         self.assertEqual(payload["sessions"][0]["adapter"], "claude-code")
         self.assertIsNone(payload["sessions"][0]["task"])
+        self.assertEqual(payload["sessions"][0]["last_message"], "hi")
+
+    def test_sessions_redact_in_observe_mode(self):
+        server = serve.build_server(
+            None, host="127.0.0.1", port=0, poll=0.2, observe=True, redact=True
+        )
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/sessions"
+            )
+            with urllib.request.urlopen(request, timeout=10) as response:
+                self.assertEqual(response.status, 200)
+                payload = json.loads(response.read().decode("utf-8"))
+            self.assertTrue(payload["redacted"])
+            self.assertGreaterEqual(len(payload["sessions"]), 1)
+            for row in payload["sessions"]:
+                self.assertIsNone(row["last_message"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_task_endpoints_are_404_with_explanation(self):
         for path in ("/api/v1/tasks", "/api/v1/tasks/T001",

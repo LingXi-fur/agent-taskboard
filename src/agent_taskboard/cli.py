@@ -2884,6 +2884,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         poll=args.poll,
         read_only=args.read_only,
         observe=observe,
+        redact=args.redact,
     )
 
 
@@ -3226,6 +3227,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--observe", action="store_true",
         help="serve local agent sessions only; works in any directory "
              "(no git repository or .taskboard/ needed)",
+    )
+    p_serve.add_argument(
+        "--redact", action="store_true",
+        help="hide message summaries entirely",
     )
     p_serve.set_defaults(func=cmd_serve)
 

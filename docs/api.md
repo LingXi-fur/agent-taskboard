@@ -22,7 +22,11 @@ charset=utf-8`.
   carrying a non-local `Origin` header are rejected the same way. Requests
   without `Origin` (curl, tests) are fine.
 - The server binds to `127.0.0.1` unless `--host` says otherwise; any
-  non-loopback `--host` prints a warning.
+  non-loopback `--host` prints a warning (and when `--host` is a non-loopback
+  hostname rather than an IP, reminds you to match the `Host` allow-list).
+  To serve another machine on a LAN, pass the interface's actual IP or
+  hostname rather than `0.0.0.0` so remote clients' `Host` headers are in the
+  allow-list.
 
 ## Observe mode
 
@@ -116,13 +120,16 @@ history, so prefer `day`/`days` for polling).
 ## `GET /api/v1/sessions?since=SPEC&adapter=NAME`
 
 Exactly what `atb sessions --json` prints: `{"since", "since_spec",
-"adapters", "sessions", "unmapped"}`. Sessions come from the read-only
-adapters (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode, plus plugins registered
-under the `agent_taskboard.adapters` entry-point group) and map to tasks by
-worktree cwd first, branch second; unmapped sessions are free sessions. See
-`atb sessions --help` for `--since` syntax (`6h`, `3d`, a date, ISO). The UI
-shows message summaries truncated; redaction is a display choice made by the
-client, the API stays faithful to the store.
+"redacted", "adapters", "sessions", "unmapped"}`. Sessions come from the
+read-only adapters (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode,
+plus plugins registered under the `agent_taskboard.adapters` entry-point
+group) and map to tasks by worktree cwd first, branch second; unmapped
+sessions are free sessions. See `atb sessions --help` for `--since` syntax
+(`6h`, `3d`, a date, ISO). Message summaries (`last_message`) are truncated
+by the adapters; starting the server with `atb serve --redact` sets
+`"redacted": true` and replaces every session row's `last_message` with
+`null` (matching `atb sessions --redact`). Without `--redact`, `"redacted"`
+is `false` and the API returns the truncated summaries as before.
 
 ## `GET /api/v1/stream`
 

@@ -18,6 +18,7 @@ otherwise (with a printed warning), and any request carrying a non-local
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -275,6 +276,8 @@ def _parse_iso_local(value: Any) -> datetime | None:
 def _payload_sessions(
     repo_root: Path | None, cfg: config.Config | None, sheets: list[Sheet],
     since_spec: str | None, adapter: str | None,
+    *,
+    redact: bool = False,
 ) -> dict:
     """The same data ``atb sessions --json`` prints (phase 2 wired in)."""
     cli = _cli()
@@ -287,7 +290,7 @@ def _payload_sessions(
     rows = []
     for session in sessions:
         task_id = cli._map_session_to_task(session, worktrees, branches)
-        rows.append(cli._session_to_row(session, task_id, redact=False))
+        rows.append(cli._session_to_row(session, task_id, redact=redact))
     rows.sort(
         key=lambda row: row["last_active_at"] or row["started_at"] or "",
         reverse=True,
@@ -295,6 +298,7 @@ def _payload_sessions(
     return {
         "since": since.isoformat(),
         "since_spec": spec,
+        "redacted": bool(redact),
         "adapters": entries,
         "sessions": rows,
         "unmapped": sum(1 for row in rows if not row["mapped"]),
@@ -359,6 +363,7 @@ class _ServeServer(ThreadingHTTPServer):
         *,
         repo_root: Path | None,
         observe: bool = False,
+        redact: bool = False,
         poll: float,
         allowed_hosts: set[str],
         max_connections: int = _DEFAULT_MAX_CONNECTIONS,
@@ -369,6 +374,7 @@ class _ServeServer(ThreadingHTTPServer):
         super().__init__(address, handler)
         self.repo_root = repo_root
         self.observe = bool(observe) or repo_root is None
+        self.redact = bool(redact)
         self.poll = poll
         #: Host headers we answer to. Everything else — including a name that
         #: some DNS record points at 127.0.0.1 (DNS rebinding) — gets 403.
@@ -437,14 +443,15 @@ class _ServeServer(ThreadingHTTPServer):
 
 def _allowed_hosts(host: str, port: int) -> set[str]:
     """The Host headers this server answers, given its bind address."""
+    normalized = host.strip().lower()
     hosts = {
         f"127.0.0.1:{port}",
         f"localhost:{port}",
         f"[::1]:{port}",
-        f"{host.lower()}:{port}",
+        f"{normalized}:{port}",
     }
     if port in (80, 443):
-        hosts.update({"127.0.0.1", "localhost", "[::1]", host.lower()})
+        hosts.update({"127.0.0.1", "localhost", "[::1]", normalized})
     return hosts
 
 
@@ -673,6 +680,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                             None, None, [],
                             (query.get("since") or [None])[0],
                             (query.get("adapter") or [None])[0],
+                            redact=self.server.redact,
                         )
                     )
                 else:
@@ -684,6 +692,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                             sheets,
                             (query.get("since") or [None])[0],
                             (query.get("adapter") or [None])[0],
+                            redact=self.server.redact,
                         )
                     )
             elif path == "/api/v1/stream":
@@ -765,15 +774,35 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self.server._sse_sem.release()
 
 
+def _is_ip_address(host: str) -> bool:
+    candidate = (
+        host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    )
+    try:
+        ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    return True
+
+
 def nonlocal_host_warning(host: str) -> str | None:
     """The warning printed when --host is not a loopback address."""
-    if host in ("127.0.0.1", "::1", "localhost"):
+    cleaned = host.strip()
+    normalized = cleaned.lower()
+    if normalized in ("127.0.0.1", "::1", "[::1]", "localhost"):
         return None
-    return (
-        f"warning: atb serve is bound to {host!r}, which other machines can "
+    warning = (
+        f"warning: atb serve is bound to {cleaned!r}, which other machines can "
         "reach; the console shows local task data. Keep it on 127.0.0.1 "
         "unless you know why not."
     )
+    if normalized and not _is_ip_address(normalized):
+        warning += (
+            " Requests must also send a Host header matching the Host "
+            f"allow-list (including '{normalized}:<port>') or they will be "
+            "rejected with 403."
+        )
+    return warning
 
 
 def build_server(
@@ -783,6 +812,7 @@ def build_server(
     port: int = 8766,
     poll: float = 5.0,
     observe: bool = False,
+    redact: bool = False,
     max_connections: int = _DEFAULT_MAX_CONNECTIONS,
     max_sse_connections: int = _DEFAULT_MAX_SSE_CONNECTIONS,
     request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
@@ -793,6 +823,7 @@ def build_server(
         _RequestHandler,
         repo_root=repo_root,
         observe=observe or repo_root is None,
+        redact=redact,
         poll=poll,
         allowed_hosts=set(),
         max_connections=max_connections,
@@ -813,6 +844,7 @@ def run(
     poll: float = 5.0,
     read_only: bool = True,
     observe: bool = False,
+    redact: bool = False,
 ) -> int:
     """Serve the console until interrupted; returns the exit code.
 
@@ -835,7 +867,8 @@ def run(
         print(warning, file=sys.stderr)
 
     server = build_server(
-        repo_root, host=host, port=port, poll=poll, observe=observe
+        repo_root, host=host, port=port, poll=poll, observe=observe,
+        redact=redact,
     )
     address = server.server_address
     print(
