@@ -50,6 +50,10 @@ atb export --json --no-cache                  # 跳过按文件的解析缓存
 | `tasks[].sessions[].basis` | 字符串 | 这一段靠哪种证据归属：`worktree`、`command`、`time_window`。 |
 | `tasks[].sessions[].usage` | 对象 \| null | **这一段**的 token 合计（`input`、`output`、`cache_read`、`cache_write`、`total`）；没有记录时为 `null`。`total` 按各工具自己的口径：Codex 的 `input` 已含 `cache_read`，`total` 取 Codex 的 `total_tokens`（没有时为 `input + output`），不重复计缓存读。 |
 | `tasks[].usage` | 对象 \| null | 该任务各段用量之和；没有任何段记录用量时为 `null`。只统计 token，atb 没有价格表。 |
+| `tasks[].file_activity_at` | ISO-8601 字符串（UTC）\| null | 最近文件/提交活动时间（该任务分支 tip、未提交文件 mtime、worktree 创建时间）。 |
+| `tasks[].session_activity_at` | ISO-8601 字符串（UTC）\| null | 最近一次 agent 会话段结束时间。 |
+| `tasks[].stale` | 布尔 | 仅 `doing`：最近活动距今严格超过 `stale_hours`（默认 3）且未提交改动未在增长。 |
+| `tasks[].stale_reason` | 字符串 \| null | 固定规则给出的原因；无确凿依据时为 `null`。 |
 | `excluded` | 对象 | 明确未归属的证据诊断（#45 新增，读取方可以忽略）。 |
 | `excluded.off_repo_time_window` | 对象 | 因无 cwd 会话引用了本仓库及其任务 worktree 之外的真实文件而被跳过的按时间窗口归属。 |
 | `excluded.off_repo_time_window.sessions` | 整数 | 这类会话数。 |

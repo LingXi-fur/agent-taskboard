@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import cache as cache_mod
-from . import config, gitops, history, sessions
+from . import checks, config, gitops, history, sessions, stale
 from .adapters.base import USAGE_KEYS
 from .sheet import Sheet
 
@@ -159,6 +159,23 @@ def _windows(
     return windows
 
 
+def _segment_session_info(segments: list) -> dict | None:
+    best = best_end = None
+    for segment in segments:
+        end = segment.end or segment.session.last_active_at
+        if end is not None and (best_end is None or end > best_end):
+            best, best_end = segment, end
+    if best is None:
+        return None
+    return {
+        "end": best_end,
+        "last_message": best.session.last_message or "",
+        "last_message_role": best.session.last_message_role or "",
+        "adapter": best.session.adapter,
+        "session_id": best.session.id,
+    }
+
+
 def _segment_usage(segments: list) -> dict[str, int] | None:
     """Sum the usage of a task's session segments (None when none recorded)."""
     totals: dict[str, int] = {}
@@ -263,6 +280,32 @@ def build_export(
             )
         ]
         merged = sheet.id in merges
+        session_info = _segment_session_info(segments)
+        file_ts = (
+            stale.file_activity_at(sheet, cfg, repo_root)
+            if sheet.status in checks.ACTIVE_STATUSES
+            else None
+        )
+        all_paths: list[str] = []
+        ahead: int | None = None
+        if sheet.status == "doing" and sheet.branch:
+            try:
+                if gitops.branch_exists(sheet.branch, cwd=repo_root):
+                    all_paths = checks.task_changed_paths(sheet, cfg, repo_root)
+                    ahead, _behind = checks.task_ahead_behind(
+                        sheet, cfg, repo_root
+                    )
+            except (gitops.GitError, OSError):
+                all_paths = []
+                ahead = None
+        activity_fields = stale.stale_fields(
+            sheet, cfg, repo_root,
+            file_ts=file_ts,
+            session_info=session_info,
+            ahead=ahead,
+            test_result=checks.last_test_result(repo_root, sheet.id),
+            all_paths=all_paths,
+        )
         tasks.append({
             "id": sheet.id,
             "title": sheet.title,
@@ -276,6 +319,7 @@ def build_export(
             "rework_count": history.rework_count(sheet),
             "sessions": sessions_payload,
             "usage": _segment_usage(segments),
+            **activity_fields,
         })
 
     return {

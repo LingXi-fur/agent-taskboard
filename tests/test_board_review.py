@@ -258,7 +258,9 @@ class BoardReviewTests(unittest.TestCase):
                 set(data["tasks"][0]),
                 {"id", "status", "agent", "title", "branch", "missing",
                  "ahead", "behind", "changed_files", "violations", "test",
-                 "dirty", "idle_seconds", "ready", "blockers", "warnings"},
+                 "dirty", "idle_seconds", "file_activity_at",
+                 "session_activity_at", "stale", "stale_reason",
+                 "ready", "blockers", "warnings"},
             )
             self.assertIn("doing", data["summary"])
 
