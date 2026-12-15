@@ -39,14 +39,16 @@
   `excluded.off_repo_time_window` diagnostics. See the
   [export contract](export.md).
 - **Configuration additions**: `require_ready_for_done` and
-  `push_after_done` in `.taskboard/config.toml`; `atb push` is still never
-  forced. Unknown config keys are preserved.
+  `push_after_done` in `.taskboard/config.toml`; pushing via
+  `atb done --merge --push` is still never forced. Unknown config keys are
+  preserved.
 - **Caches and environment**: `ATB_NO_CACHE=1` (or `export --no-cache`)
   disables the export parse cache, `ATB_USAGE_DAYS` bounds per-task token
   scans, and the Antigravity cache key includes the `-wal` sidecar.
-- **Local console/API**: `atb serve` accepts only loopback by default and
-  validates `Host`/`Origin`; pass `--host` with an explicit allow-list when
-  binding a non-loopback address. See the [API reference](api.md) and
+- **Local console/API**: `atb serve` binds to `127.0.0.1` by default and
+  validates `Host`/`Origin` against loopback plus the `--host` value;
+  non-loopback `--host` prints a warning and requires clients to send a
+  matching `Host` header. See the [API reference](api.md) and
   [guide](guide.md).
 - No PyPI package or GitHub Release for 0.2.0 exists yet; follow the
   [release checklist](release.md) when the maintainer is ready.

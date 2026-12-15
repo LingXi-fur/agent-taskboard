@@ -29,15 +29,16 @@
 - **需要 Python 3.11 或更高版本**（`requires-python = ">=3.11"`）。
 - **`atb export --json` 仍是 schema 1**，只新增字段，已有字段含义不变；
   读取方可忽略会话新增的 `from`/`to`/`basis`/`usage` 和顶层
-  `excluded.off_repo_time_window`。详见[导出契约](export.zh-CN.md)（若存在）；
-  英文版见 [export.md](export.md)。
+  `excluded.off_repo_time_window`。详见[导出契约](export.zh-CN.md)（英文版见
+  [export.md](export.md)）。
 - **配置新增**：`.taskboard/config.toml` 中的 `require_ready_for_done` 与
-  `push_after_done`；推送仍绝不使用强制。
+  `push_after_done`；通过 `atb done --merge --push` 推送仍绝不使用强制。
 - **缓存与环境变量**：`ATB_NO_CACHE=1`（或 `export --no-cache`）可关闭导出
   解析缓存，`ATB_USAGE_DAYS` 控制按任务 token 的会话扫描窗口，Antigravity
   缓存键包含 `-wal` 文件。
-- **本地控制台/API**：`atb serve` 默认只接受本机回环并校验 Host/Origin；
-  绑定非回环地址时请配合显式 `--host` 白名单。详见 [API 参考](api.md) 与
+- **本地控制台/API**：`atb serve` 默认仅绑定 `127.0.0.1` 并按回环地址及
+  `--host` 值校验 `Host`/`Origin`；绑定非回环 `--host` 时会打印警告，且要求
+  客户端发送匹配的 `Host` 请求头。详见 [API 参考](api.md) 与
   [指南](guide.zh-CN.md)。
 - 0.2.0 目前没有 PyPI 包或 GitHub Release；维护者准备发布时请按
   [发布清单](release.zh-CN.md) 操作。
