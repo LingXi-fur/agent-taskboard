@@ -338,6 +338,51 @@ def _state_checksum(repo_root: Path | None) -> str:
 # HTTP plumbing
 # --------------------------------------------------------------------------- #
 
+def _parse_ip_address(
+    host: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def normalize_host(host: str) -> str:
+    """Normalize a ``--host`` value once for bind, Host allow-list and warnings.
+
+    Strips whitespace, lowercases, falls back to ``127.0.0.1`` when empty,
+    removes brackets around IPv6 literals, and canonicalizes IP literals via
+    ``ipaddress``.
+    """
+    normalized = (host or "").strip().lower()
+    if not normalized:
+        return _DEFAULT_HOST
+    if normalized.startswith("[") and normalized.endswith("]"):
+        inner = normalized[1:-1].strip()
+        ip = _parse_ip_address(inner)
+        if isinstance(ip, ipaddress.IPv6Address):
+            return str(ip)
+        return normalized
+    ip = _parse_ip_address(normalized)
+    if ip is not None:
+        return str(ip)
+    return normalized
+
+
+def _is_loopback_host(normalized: str) -> bool:
+    if normalized == "localhost":
+        return True
+    ip = _parse_ip_address(normalized)
+    return ip is not None and ip.is_loopback
+
+
+def _format_host_token(normalized: str) -> str:
+    ip = _parse_ip_address(normalized)
+    if isinstance(ip, ipaddress.IPv6Address):
+        return f"[{normalized}]"
+    return normalized
+
+
 class _ServeServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -371,6 +416,8 @@ class _ServeServer(ThreadingHTTPServer):
         request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
         max_header_bytes: int = _MAX_HEADER_BYTES,
     ):
+        if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
+            self.address_family = socket.AF_INET6
         super().__init__(address, handler)
         self.repo_root = repo_root
         self.observe = bool(observe) or repo_root is None
@@ -443,15 +490,16 @@ class _ServeServer(ThreadingHTTPServer):
 
 def _allowed_hosts(host: str, port: int) -> set[str]:
     """The Host headers this server answers, given its bind address."""
-    normalized = host.strip().lower()
+    normalized = normalize_host(host)
+    token = _format_host_token(normalized)
     hosts = {
         f"127.0.0.1:{port}",
         f"localhost:{port}",
         f"[::1]:{port}",
-        f"{normalized}:{port}",
+        f"{token}:{port}",
     }
     if port in (80, 443):
-        hosts.update({"127.0.0.1", "localhost", "[::1]", normalized})
+        hosts.update({"127.0.0.1", "localhost", "[::1]", token})
     return hosts
 
 
@@ -774,29 +822,17 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self.server._sse_sem.release()
 
 
-def _is_ip_address(host: str) -> bool:
-    candidate = (
-        host[1:-1] if host.startswith("[") and host.endswith("]") else host
-    )
-    try:
-        ipaddress.ip_address(candidate)
-    except ValueError:
-        return False
-    return True
-
-
 def nonlocal_host_warning(host: str) -> str | None:
     """The warning printed when --host is not a loopback address."""
-    cleaned = host.strip()
-    normalized = cleaned.lower()
-    if normalized in ("127.0.0.1", "::1", "[::1]", "localhost"):
+    normalized = normalize_host(host)
+    if _is_loopback_host(normalized):
         return None
     warning = (
-        f"warning: atb serve is bound to {cleaned!r}, which other machines can "
+        f"warning: atb serve is bound to {normalized!r}, which other machines can "
         "reach; the console shows local task data. Keep it on 127.0.0.1 "
         "unless you know why not."
     )
-    if normalized and not _is_ip_address(normalized):
+    if _parse_ip_address(normalized) is None:
         warning += (
             " Requests must also send a Host header matching the Host "
             f"allow-list (including '{normalized}:<port>') or they will be "
@@ -818,8 +854,9 @@ def build_server(
     request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
     max_header_bytes: int = _MAX_HEADER_BYTES,
 ) -> _ServeServer:
+    normalized_host = normalize_host(host)
     server = _ServeServer(
-        (host, port),
+        (normalized_host, port),
         _RequestHandler,
         repo_root=repo_root,
         observe=observe or repo_root is None,
@@ -832,7 +869,9 @@ def build_server(
         max_header_bytes=max_header_bytes,
     )
     # the real port is only known after bind (tests ask for an ephemeral one)
-    server.allowed_hosts = _allowed_hosts(host, server.server_address[1])
+    server.allowed_hosts = _allowed_hosts(
+        normalized_host, server.server_address[1]
+    )
     return server
 
 
@@ -860,19 +899,21 @@ def run(
         faulthandler.dump_traceback_later(10, exit=False, repeat=False)
     if repo_root is None:
         observe = True
-    warning = nonlocal_host_warning(host)
+    normalized_host = normalize_host(host)
+    warning = nonlocal_host_warning(normalized_host)
     if warning:
         import sys
 
         print(warning, file=sys.stderr)
 
     server = build_server(
-        repo_root, host=host, port=port, poll=poll, observe=observe,
+        repo_root, host=normalized_host, port=port, poll=poll, observe=observe,
         redact=redact,
     )
     address = server.server_address
+    bound_host = _format_host_token(address[0])
     print(
-        f"atb serve: http://{address[0]}:{address[1]} "
+        f"atb serve: http://{bound_host}:{address[1]} "
         f"(poll {poll:g}s, Ctrl-C to stop)"
     )
     if observe:
