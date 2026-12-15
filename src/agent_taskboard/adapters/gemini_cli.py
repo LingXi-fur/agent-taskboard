@@ -19,9 +19,10 @@ import os
 import re
 from collections.abc import Iterator
 from datetime import datetime
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..paths import basename_any, is_abs_any
 from .base import (
     AdapterError,
     Session,
@@ -49,15 +50,6 @@ MAX_CHAT_BYTES = 32 * 1024 * 1024
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
-def _is_abs_any(path: str) -> bool:
-    """True for POSIX or Windows absolute paths, whatever the host OS.
-
-    ``projects.json`` may come from another platform, and since Python 3.13
-    ``os.path.isabs("/x")`` is False on Windows (no drive).
-    """
-    return PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()
-
-
 def _load_projects_map(gemini_root: Path) -> dict[str, str | None]:
     """Read ``<gemini_root>/projects.json`` -> ``{abs_project_path: name}``."""
     path = gemini_root / "projects.json"
@@ -70,7 +62,7 @@ def _load_projects_map(gemini_root: Path) -> dict[str, str | None]:
         return {}
     projects: dict[str, str | None] = {}
     for project, name in entries.items():
-        if isinstance(project, str) and _is_abs_any(project):
+        if isinstance(project, str) and is_abs_any(project):
             projects[project] = name if isinstance(name, str) else None
     return projects
 
@@ -85,7 +77,7 @@ def _cwd_from_projects(folder: str, projects: dict[str, str | None]) -> str:
                 return project
         return ""
     for project, name in projects.items():
-        if folder == name or folder == os.path.basename(project):
+        if folder == name or folder == basename_any(project):
             return project
     return ""
 

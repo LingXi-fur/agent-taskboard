@@ -1,0 +1,46 @@
+"""Cross-platform helpers for paths recorded by other tools (T068).
+
+Session stores may contain paths written on another OS. Host-local filesystem
+rules (``os.path``) are still used for real local files, but recorded values
+are recognised with both POSIX and Windows rules so a Windows path is never
+mistaken for a relative POSIX path (and vice versa).
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import PurePosixPath, PureWindowsPath
+
+
+def is_abs_any(path: str) -> bool:
+    """True for POSIX or Windows absolute paths, whatever the host OS.
+
+    Since Python 3.13 ``os.path.isabs("/x")`` is False on Windows (no drive),
+    so recorded paths must be checked with both pure path flavours.
+    """
+    return PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()
+
+
+def is_host_abs(path: str) -> bool:
+    """True only when the *host* filesystem considers ``path`` absolute."""
+    return os.path.isabs(path)
+
+
+def basename_any(path: str) -> str:
+    """Basename under either POSIX or Windows rules ('' for empty input)."""
+    if not path:
+        return ""
+    windows = PureWindowsPath(path)
+    if windows.is_absolute() or "\\" in path:
+        return windows.name
+    return PurePosixPath(path).name
+
+
+def parent_any(path: str) -> str:
+    """Parent string under the path flavour that recognises the value."""
+    if not path:
+        return ""
+    windows = PureWindowsPath(path)
+    if windows.is_absolute() or "\\" in path:
+        return str(windows.parent)
+    return str(PurePosixPath(path).parent)
