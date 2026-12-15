@@ -254,5 +254,22 @@ class WindowFieldTests(unittest.TestCase):
         self.assertNotIn("window =", sheet.dump(parsed))
 
 
+class ReviewedFieldTests(unittest.TestCase):
+    def test_reviewed_defaults_empty_and_roundtrips(self):
+        parsed = sheet.parse(
+            '+++\nid="T1"\ntitle="x"\nstatus="done"\n'
+            'reviewed="reviews/R7.md#f10fb0f"\n+++\n'
+        )
+        self.assertEqual(parsed.reviewed, "reviews/R7.md#f10fb0f")
+        self.assertEqual(sheet.parse(sheet.dump(parsed)), parsed)
+        self.assertEqual(sheet.to_dict(parsed)["reviewed"], "reviews/R7.md#f10fb0f")
+
+    def test_old_sheet_without_reviewed_omits_field_on_dump(self):
+        parsed = sheet.parse('+++\nid="T1"\ntitle="x"\nstatus="todo"\n+++\n')
+        self.assertEqual(parsed.reviewed, "")
+        self.assertNotIn("reviewed =", sheet.dump(parsed))
+        self.assertNotIn("reviewed", sheet.to_dict(parsed))
+
+
 if __name__ == "__main__":
     unittest.main()

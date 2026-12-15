@@ -71,8 +71,8 @@ def classify_violations(
     return denied, outside
 
 
-def last_test_result(repo_root: Path, task_id: str) -> str | None:
-    """Return ``"ok"``, ``"fail"`` or ``None`` from the last run record."""
+def last_test_record(repo_root: Path, task_id: str) -> dict | None:
+    """Return the last ``check --test`` record, or ``None`` when absent."""
     path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
     if not path.exists():
         return None
@@ -86,6 +86,14 @@ def last_test_result(repo_root: Path, task_id: str) -> str | None:
     try:
         record = json.loads(last_line)
     except json.JSONDecodeError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def last_test_result(repo_root: Path, task_id: str) -> str | None:
+    """Return ``"ok"``, ``"fail"`` or ``None`` from the last run record."""
+    record = last_test_record(repo_root, task_id)
+    if record is None:
         return None
     return "ok" if record.get("exit_code") == 0 else "fail"
 

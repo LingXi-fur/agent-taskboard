@@ -154,7 +154,12 @@ class EnrichedReviewTests(unittest.TestCase):
             en_res = self._atb(repo, "review", tid, "--lang", "en")
             self.assertEqual(en_res.returncode, 0, en_res.stderr)
             en_out = en_res.stdout
-            self.assertIsNone(re.search(r"[\u4e00-\u9fff]", en_out), en_out)
+            # The default sheet template now tells agents to run `atb report`
+            # in Chinese; that user-authored line is not review UI text.
+            en_ui = "\n".join(
+                line for line in en_out.splitlines() if "atb report" not in line
+            )
+            self.assertIsNone(re.search(r"[\u4e00-\u9fff]", en_ui), en_out)
             self.assertIn("2 uncommitted file(s) remain in the worktree", en_out)
             self.assertIn("## Activity and history", en_out)
             self.assertIn("- DIRTY (uncommitted count): 2", en_out)
