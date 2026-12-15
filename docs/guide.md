@@ -599,8 +599,7 @@ Write directly to Fish's completions directory (loaded automatically in new shel
 ```fish
 mkdir -p ~/.config/fish/completions
 atb completion fish > ~/.config/fish/completions/atb.fish
-
-  fully offline. See `docs/api.md` for the JSON API v1 contract.
+```
 
 ## Linting task sheets before dispatch (`atb lint`)
 
@@ -633,5 +632,4 @@ Example output:
 ```text
 error T058 id-mismatch: body references T057 instead of T058 (atb start T057)
 warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
-
 ```

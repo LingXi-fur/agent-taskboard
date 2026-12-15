@@ -588,8 +588,7 @@ atb completion bash > ~/.local/share/bash-completion/completions/atb
 ```fish
 mkdir -p ~/.config/fish/completions
 atb completion fish > ~/.config/fish/completions/atb.fish
-
-  加原生 JS/CSS，完全离线。JSON API v1 契约见 `docs/api.md`。
+```
 
 ## 派单前检查任务单（`atb lint`）
 
@@ -622,5 +621,4 @@ atb lint --json       # 输出结构化 JSON
 ```text
 error T058 id-mismatch: body references T057 instead of T058 (atb start T057)
 warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
-
 ```

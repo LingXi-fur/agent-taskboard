@@ -126,6 +126,29 @@ def _sheet_prefix(sheet_id: str, fallback: str = "T") -> str:
 # Individual lint rules
 # --------------------------------------------------------------------------- #
 
+def _strip_background_sections(body: str) -> str:
+    """Drop ``## 背景`` / ``## Background`` sections (historical narrative)."""
+    kept: list[str] = []
+    skipping = False
+    for line in body.splitlines():
+        if line.startswith("## "):
+            title = line[3:].strip()
+            low = title.lower()
+            skipping = (
+                title == "背景"
+                or title.startswith("背景")
+                or low == "background"
+                or low.startswith("background ")
+                or low.startswith("background:")
+            )
+            if not skipping:
+                kept.append(line)
+            continue
+        if not skipping:
+            kept.append(line)
+    return "\n".join(kept)
+
+
 def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
     """Error when start/check/prompt/worktree commands in body name another ID."""
     prefix = re.escape(_sheet_prefix(sheet.id, id_prefix))
@@ -135,9 +158,10 @@ def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
         re.compile(rf"\bworktree\b(?:\s+add)?[:\s]+[^\s`\"']*[\\/]({prefix}\d+)\b(?!\.md\b)"),
         re.compile(rf"\bcd\s+[^\s`\"';&|]*[\\/]({prefix}\d+)\b(?!\.md\b)"),
     )
+    scan_text = _strip_background_sections(sheet.body)
     snippets_by_id: dict[str, list[str]] = {}
     for pattern in patterns:
-        for match in pattern.finditer(sheet.body):
+        for match in pattern.finditer(scan_text):
             found = match.group(1)
             if found == sheet.id:
                 continue
@@ -165,10 +189,19 @@ def _body_marks_path_new(body: str, path: str) -> bool:
     if "新文件" not in body and "新建" not in body:
         return False
     norm = path.strip("/")
-    if not norm or norm not in body:
+    if not norm:
+        return False
+    lines = body.splitlines()
+    basename = norm.rsplit("/", 1)[-1] if "/" in norm else ""
+    if norm not in body:
+        if basename and "." in basename:
+            return any(
+                basename in line and ("新文件" in line or "新建" in line)
+                for line in lines
+            )
         return False
 
-    path_lines = [line for line in body.splitlines() if norm in line]
+    path_lines = [line for line in lines if norm in line]
     if any("新文件" in line or "新建" in line for line in path_lines):
         return True
     # If every mention of the path explicitly says "modify/update" without
@@ -365,10 +398,28 @@ def _check_body_path_not_allowed(
     if not paths:
         return []
     classification = scope.classify(paths, sheet.allow, sheet.deny)
+    files, dirs = tree if tree is not None else (set(), set())
     findings: list[Finding] = []
     for path in paths:
         status = classification[path]
         if status != "ok":
+            # A bare filename shorthand like `cli.py` that does not exist at
+            # repo root may refer to a tracked file in a subdirectory (e.g.
+            # `src/agent_taskboard/cli.py`); if every tracked file with that
+            # basename is allowed by scope, do not emit a false positive.
+            if (
+                "/" not in path
+                and tree is not None
+                and path not in files
+                and path not in dirs
+            ):
+                suffix = "/" + path
+                sub_matches = [f for f in files if f.endswith(suffix)]
+                if sub_matches and all(
+                    v == "ok"
+                    for v in scope.classify(sub_matches, sheet.allow, sheet.deny).values()
+                ):
+                    continue
             findings.append(
                 Finding(
                     level="warn",

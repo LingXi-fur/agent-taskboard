@@ -497,6 +497,53 @@ class LintTests(unittest.TestCase):
             self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
             self.assertEqual(res_clean.stderr.strip(), "")
 
+    def test_real_sheet_edge_cases_avoid_false_positives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._setup(Path(tmp))
+            # 1. Background narrative mentioning a past task's start command is
+            #    not an id-mismatch, whereas a preamble mismatch still fires.
+            bg_body = (
+                "\n> Run `atb start T010`\n\n"
+                "## 背景\n\n"
+                "- Previously T006 required running `atb start T006` manually.\n\n"
+                "## 验收\n\n- [ ] pass\n"
+            )
+            self._write_sheet(repo, "T010", body=bg_body)
+            res_bg = self._atb(repo, "lint", "T010", "--json")
+            self.assertEqual(res_bg.returncode, 0, res_bg.stdout)
+            self.assertEqual(json.loads(res_bg.stdout)["findings"], [])
+
+            # 2. Bare filename shorthand (`app.py`) in ## 规则 resolves to
+            #    `src/app.py` when allowed by scope, and still warns when not.
+            shorthand_body = (
+                "\n## 规则\n\n"
+                "- 只改以下文件：`src/`、`app.py`。\n\n"
+                "## 验收\n\n- [ ] pass\n"
+            )
+            self._write_sheet(repo, "T011", allow=["src/**"], body=shorthand_body)
+            res_ok = self._atb(repo, "lint", "T011", "--json")
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
+            self.assertEqual(json.loads(res_ok.stdout)["findings"], [])
+
+            self._write_sheet(repo, "T012", allow=["tests/**"], body=shorthand_body)
+            res_warn = self._atb(repo, "lint", "T012", "--json")
+            rules = [f["rule"] for f in json.loads(res_warn.stdout)["findings"]]
+            self.assertIn("body-path-not-allowed", rules)
+
+            # 3. Basename mentioned with "新文件" suppresses allow-missing-path.
+            new_basename_body = (
+                "\n> 逻辑全部放在新文件 `gc.py`。\n\n"
+                "## 验收\n\n- [ ] pass\n"
+            )
+            self._write_sheet(
+                repo, "T013",
+                allow=["src/gc.py"],
+                body=new_basename_body,
+            )
+            res_new = self._atb(repo, "lint", "T013", "--json")
+            self.assertEqual(res_new.returncode, 0, res_new.stdout)
+            self.assertEqual(json.loads(res_new.stdout)["findings"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
