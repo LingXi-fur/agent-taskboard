@@ -13,11 +13,13 @@ Override the root with ``ATB_GEMINI_HOME``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 from collections.abc import Iterator
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
 from .base import (
@@ -44,6 +46,49 @@ NAME = "gemini-cli"
 #: Whole-parse guard: a chat file above this size is skipped, not loaded.
 MAX_CHAT_BYTES = 32 * 1024 * 1024
 
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_abs_any(path: str) -> bool:
+    """True for POSIX or Windows absolute paths, whatever the host OS.
+
+    ``projects.json`` may come from another platform, and since Python 3.13
+    ``os.path.isabs("/x")`` is False on Windows (no drive).
+    """
+    return PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()
+
+
+def _load_projects_map(gemini_root: Path) -> dict[str, str | None]:
+    """Read ``<gemini_root>/projects.json`` -> ``{abs_project_path: name}``."""
+    path = gemini_root / "projects.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return {}
+    entries = raw.get("projects") if isinstance(raw, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    projects: dict[str, str | None] = {}
+    for project, name in entries.items():
+        if isinstance(project, str) and _is_abs_any(project):
+            projects[project] = name if isinstance(name, str) else None
+    return projects
+
+
+def _cwd_from_projects(folder: str, projects: dict[str, str | None]) -> str:
+    """Resolve a ``~/.gemini/tmp/<folder>`` name via ``projects.json``."""
+    if not folder or not projects:
+        return ""
+    if _SHA256_RE.fullmatch(folder):
+        for project in projects:
+            if hashlib.sha256(project.encode("utf-8")).hexdigest() == folder:
+                return project
+        return ""
+    for project, name in projects.items():
+        if folder == name or folder == os.path.basename(project):
+            return project
+    return ""
+
 
 class GeminiCliAdapter:
     name = NAME
@@ -68,12 +113,18 @@ class GeminiCliAdapter:
             return
         now = utcnow()
         project_roots: dict[Path, str] = {}
+        projects_map = _load_projects_map(store.parent)
         for path in sorted(store.rglob("chats/session-*.json")):
             if cache is not None:
                 cache.mark_seen(NAME, path)
             try:
                 session = self._session_from_file(
-                    path, since, now, cache=cache, project_roots=project_roots
+                    path,
+                    since,
+                    now,
+                    cache=cache,
+                    project_roots=project_roots,
+                    projects_map=projects_map,
                 )
             except OSError as exc:
                 raise AdapterError(f"cannot read {path.name}: {exc}") from exc
@@ -81,7 +132,10 @@ class GeminiCliAdapter:
                 yield session
 
     def _project_root(
-        self, scratch: Path, project_roots: dict[Path, str] | None = None
+        self,
+        scratch: Path,
+        project_roots: dict[Path, str] | None = None,
+        projects_map: dict[str, str | None] | None = None,
     ) -> str:
         if project_roots is not None and scratch in project_roots:
             return project_roots[scratch]
@@ -90,6 +144,13 @@ class GeminiCliAdapter:
             root = marker.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             root = ""
+        if not root:
+            mapping = (
+                projects_map
+                if projects_map is not None
+                else _load_projects_map(self.store().parent)
+            )
+            root = _cwd_from_projects(scratch.name, mapping)
         if project_roots is not None:
             project_roots[scratch] = root
         return root
@@ -149,6 +210,7 @@ class GeminiCliAdapter:
         *,
         cache: ParseCache | None = None,
         project_roots: dict[Path, str] | None = None,
+        projects_map: dict[str, str | None] | None = None,
     ) -> Session | None:
         st = path.stat()
         if st.st_size > MAX_CHAT_BYTES:
@@ -273,7 +335,9 @@ class GeminiCliAdapter:
         return Session(
             adapter=NAME,
             id=meta["id"],
-            cwd=self._project_root(path.parent.parent, project_roots),
+            cwd=self._project_root(
+                path.parent.parent, project_roots, projects_map
+            ),
             started_at=meta["started_at"],
             last_active_at=last_active,
             state=state,

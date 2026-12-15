@@ -79,8 +79,12 @@ before. If a session without a working directory has evidence that mentions any 
 absolute path outside this repository root and every task worktree, atb
 assumes it was working on another project and does not use the time window
 for that session at all; `excluded.off_repo_time_window` counts what was
-removed. Tool-call `worktree` and `command` evidence still apply, and
-sessions with a working directory are unaffected.
+removed. Paths under Antigravity's own data directory (`~/.gemini/antigravity`,
+or the directory derived from `ATB_ANTIGRAVITY_DIR`) and system temporary
+directories (`tempfile.gettempdir()`, plus `/private/var/folders` and
+`/private/tmp` on macOS) are ignored by this check — they count neither as
+inside the repository nor as outside. Tool-call `worktree` and `command`
+evidence still apply, and sessions with a working directory are unaffected.
 
 Attribution carries forward until the next evidence switches it. Adjacent
 segments of the same task are merged. The same native session id may appear
