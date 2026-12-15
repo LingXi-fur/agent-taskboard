@@ -52,6 +52,15 @@ if TYPE_CHECKING:
 
 NAME = "codex"
 
+_TOKEN_COUNT_SIG_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "reasoning_output_tokens",
+    "total_tokens",
+)
+
 
 class CodexAdapter:
     name = NAME
@@ -59,33 +68,50 @@ class CodexAdapter:
     def __init__(self, root: Path | None = None):
         self._root = root
 
-    def store(self) -> Path:
+    def _base_root(self) -> Path:
         if self._root is None:
             base = os.environ.get("ATB_CODEX_HOME")
             self._root = Path(base) if base else home() / ".codex"
-        return self._root / "sessions"
+        return self._root
+
+    def store(self) -> Path:
+        return self._base_root() / "sessions"
+
+    def _stores(self) -> list[Path]:
+        base = self._base_root()
+        return [base / "sessions", base / "archived_sessions"]
 
     def available(self) -> bool:
-        return self.store().is_dir()
+        return any(directory.is_dir() for directory in self._stores())
 
     def sessions(
         self, since: datetime, *, cache: ParseCache | None = None
     ) -> Iterator[Session]:
-        store = self.store()
-        if not store.is_dir():
+        stores = [directory for directory in self._stores() if directory.is_dir()]
+        if not stores:
             return
         now = utcnow()
-        for path in sorted(store.rglob("rollout-*.jsonl*")):
-            if cache is not None:
-                cache.mark_seen(NAME, path)
-            try:
-                session = self._session_from_file(path, since, now, cache=cache)
-            except AdapterError:
-                raise
-            except OSError as exc:
-                raise AdapterError(f"cannot read {path.name}: {exc}") from exc
-            if session is not None:
-                yield session
+        seen_inodes: set[tuple[int, int]] = set()
+        for store in stores:
+            for path in sorted(store.rglob("rollout-*.jsonl*")):
+                try:
+                    st = path.stat()
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_inodes:
+                        continue
+                    seen_inodes.add(key)
+                except OSError as exc:
+                    raise AdapterError(f"cannot read {path.name}: {exc}") from exc
+                if cache is not None:
+                    cache.mark_seen(NAME, path)
+                try:
+                    session = self._session_from_file(path, since, now, cache=cache)
+                except AdapterError:
+                    raise
+                except OSError as exc:
+                    raise AdapterError(f"cannot read {path.name}: {exc}") from exc
+                if session is not None:
+                    yield session
 
     def _session_meta(self, head: str) -> dict:
         """Parse the ``session_meta`` line out of the head window.
@@ -142,13 +168,15 @@ class CodexAdapter:
     def _consume_event_line(
         self,
         raw: str,
-        events: list[SessionEvent],
+        tagged_events: list[tuple[str, SessionEvent]],
         seen_turns: set[str],
+        seen_token_counts: set[tuple],
     ) -> None:
         if (
             '"function_call"' not in raw
             and '"custom_tool_call"' not in raw
             and '"token_usage_record"' not in raw
+            and '"token_count"' not in raw
         ):
             return
         try:
@@ -170,10 +198,13 @@ class CodexAdapter:
                         parsed = None
                 elif isinstance(arguments, dict):
                     parsed = arguments
-                events.append(SessionEvent(
-                    stamp,
-                    evidence_text(
-                        str(payload.get("name") or ptype or ""), parsed
+                tagged_events.append((
+                    "tool",
+                    SessionEvent(
+                        stamp,
+                        evidence_text(
+                            str(payload.get("name") or ptype or ""), parsed
+                        ),
                     ),
                 ))
         elif kind == "token_usage_record":
@@ -181,19 +212,52 @@ class CodexAdapter:
             record_id = str(
                 payload.get("response_id") or payload.get("turn_id") or ""
             )
-            if isinstance(per_turn, dict) and record_id not in seen_turns:
-                seen_turns.add(record_id)
-                events.append(SessionEvent(
-                    stamp, "", self._usage_from(per_turn)
+            if isinstance(per_turn, dict) and (
+                record_id == "" or record_id not in seen_turns
+            ):
+                if record_id:
+                    seen_turns.add(record_id)
+                tagged_events.append((
+                    "tur",
+                    SessionEvent(stamp, "", self._usage_from(per_turn)),
                 ))
+        elif kind == "event_msg" and payload.get("type") == "token_count":
+            info = payload.get("info")
+            if not isinstance(info, dict):
+                return
+            last_usage = info.get("last_token_usage")
+            if not isinstance(last_usage, dict) or not last_usage:
+                return
+            cumulative = info.get("total_token_usage")
+            if isinstance(cumulative, dict) and cumulative:
+                sig = tuple(cumulative.get(k, 0) for k in _TOKEN_COUNT_SIG_KEYS)
+                if sig in seen_token_counts:
+                    return
+                seen_token_counts.add(sig)
+            usage = self._usage_from(last_usage)
+            if usage is not None:
+                tagged_events.append(("tc", SessionEvent(stamp, "", usage)))
+
+    @staticmethod
+    def _finalize_events(
+        tagged_events: list[tuple[str, SessionEvent]]
+    ) -> list[SessionEvent]:
+        """Prefer modern ``token_usage_record`` over legacy ``token_count``."""
+        has_tur = any(tag == "tur" for tag, _ in tagged_events)
+        if not has_tur:
+            return [event for _, event in tagged_events]
+        return [event for tag, event in tagged_events if tag != "tc"]
 
     def _events_for_file(self, path: Path) -> list[SessionEvent]:
         """Function-call evidence and per-turn usage from a rollout."""
-        events: list[SessionEvent] = []
+        tagged_events: list[tuple[str, SessionEvent]] = []
         seen_turns: set[str] = set()
+        seen_token_counts: set[tuple] = set()
         for raw in iter_lines_bounded(path):
-            self._consume_event_line(raw, events, seen_turns)
-        return events
+            self._consume_event_line(
+                raw, tagged_events, seen_turns, seen_token_counts
+            )
+        return self._finalize_events(tagged_events)
 
     def _session_from_file(
         self,
@@ -215,20 +279,23 @@ class CodexAdapter:
             usage = dict(record.usage) if record.usage is not None else None
         else:
             if path.suffix == ".zst":
-                zst_events: list[SessionEvent] = []
+                zst_events: list[tuple[str, SessionEvent]] = []
                 zst_seen_turns: set[str] = set()
+                zst_seen_token_counts: set[tuple] = set()
 
                 def _on_raw_line(raw_bytes: bytes) -> None:
                     if (
                         b'"function_call"' not in raw_bytes
                         and b'"custom_tool_call"' not in raw_bytes
                         and b'"token_usage_record"' not in raw_bytes
+                        and b'"token_count"' not in raw_bytes
                     ):
                         return
                     self._consume_event_line(
                         raw_bytes.decode("utf-8", errors="replace"),
                         zst_events,
                         zst_seen_turns,
+                        zst_seen_token_counts,
                     )
 
                 head, tail = scan_zstd(
@@ -238,7 +305,7 @@ class CodexAdapter:
                     line_limit=USAGE_SCAN_LIMIT,
                     on_raw_line=_on_raw_line,
                 )
-                eager_events = zst_events
+                eager_events = self._finalize_events(zst_events)
             else:
                 head = read_head(path, limit=256 * 1024)
                 tail = read_tail(path)
