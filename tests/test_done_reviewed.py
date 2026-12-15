@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 R7_FIXTURE = FIXTURES / "review_verdict_r7.md"
+R14_FIXTURE = FIXTURES / "review_verdict_r14.md"
 
 BASE_CONTENT = "line1\nline2\nline3\n"
 
@@ -191,6 +192,125 @@ class VerdictParserTests(unittest.TestCase):
             with self.assertRaises(review_verdict.AtbError) as ctx_dir:
                 review_verdict.parse_verdict_file(base, "T001")
             self.assertIn("not a file", str(ctx_dir.exception))
+
+    def test_r14_single_task_title_only_fixture_passes(self):
+        text = R14_FIXTURE.read_text(encoding="utf-8")
+
+        res = review_verdict.parse_verdict(text, "T065")
+        self.assertTrue(res.found)
+        self.assertTrue(res.mergeable)
+        self.assertEqual(res.verdict_line, "结论：可合并")
+        self.assertEqual(res.verdict_value, "可合并")
+        self.assertEqual(res.post_commit, "cd5920d")
+        self.assertTrue(res.heading_line.startswith("# 审查结论 R14"))
+        self.assertIn("T065", res.heading_line)
+
+        # Prior task referenced in the body and prefix/suffix collisions must not match
+        for other in ("T064", "T06", "T0650", "T099"):
+            with self.subTest(other=other):
+                other_res = review_verdict.parse_verdict(text, other)
+                self.assertFalse(other_res.found)
+                self.assertFalse(other_res.mergeable)
+
+    def test_single_task_title_only_rework_missing_verdict_and_non_task_subheadings(self):
+        rework_text = (
+            "# 审查结论 R14：atb T065 serve --redact\n\n"
+            "分支：`gemini/t065`（审后提交 `a1b2c3d`）\n"
+            "结论：需返工（缺少边界测试）\n"
+        )
+        rework = review_verdict.parse_verdict(rework_text, "T065")
+        self.assertTrue(rework.found)
+        self.assertFalse(rework.mergeable)
+        self.assertEqual(rework.verdict_line, "结论：需返工（缺少边界测试）")
+        self.assertEqual(rework.post_commit, "a1b2c3d")
+
+        missing_line_text = (
+            "# 审查结论 R14：atb T065 serve --redact\n\n"
+            "仅写了验收项，漏写结论行。\n"
+        )
+        missing = review_verdict.parse_verdict(missing_line_text, "T065")
+        self.assertTrue(missing.found)
+        self.assertFalse(missing.mergeable)
+        self.assertEqual(missing.verdict_line, "")
+        self.assertIn("T065", missing.heading_line)
+
+        subheadings_text = (
+            "# Review Verdict R14: T065 redact sessions\n\n"
+            "## Checks\n"
+            "- Post-review commit: `deadbeef`\n\n"
+            "## Summary\n"
+            "Verdict: Mergeable\n"
+        )
+        en_res = review_verdict.parse_verdict(subheadings_text, "t065")
+        self.assertTrue(en_res.found)
+        self.assertTrue(en_res.mergeable)
+        self.assertEqual(en_res.post_commit, "deadbeef")
+
+    def test_multi_task_level1_heading_without_sections_is_rejected(self):
+        cases = [
+            (
+                "single h1 listing two tasks",
+                "# 审查结论 R13：atb T063、T064\n\n结论：可合并\n",
+                ("T063", "T064"),
+            ),
+            (
+                "leading task id in h1 with second task",
+                "# T063 / T064：两项任务\n\n结论：可合并\n",
+                ("T063", "T064"),
+            ),
+            (
+                "two h1 headings naming different tasks without task sections",
+                "# 审查结论：atb T063\n结论：可合并\n\n# 审查结论：atb T064\n结论：需返工\n",
+                ("T063", "T064"),
+            ),
+        ]
+        for label, text, tids in cases:
+            for tid in tids:
+                with self.subTest(case=label, task_id=tid):
+                    with self.assertRaises(review_verdict.CheckError) as ctx:
+                        review_verdict.parse_verdict(text, tid)
+                    msg = str(ctx.exception)
+                    self.assertIn("请按任务分段", msg)
+                    self.assertIn("T063", msg)
+                    self.assertIn("T064", msg)
+            with self.subTest(case=label, task_id="T099"):
+                self.assertFalse(review_verdict.parse_verdict(text, "T099").found)
+
+    def test_single_task_fallback_respects_existing_task_sections_and_fences(self):
+        # Presence of another task's section heading disables single-task fallback
+        has_other_section = (
+            "# 审查结论 R14：atb T065\n\n"
+            "## T066：另一项任务\n"
+            "- 结论：可合并\n"
+        )
+        self.assertFalse(review_verdict.parse_verdict(has_other_section, "T065").found)
+        r66 = review_verdict.parse_verdict(has_other_section, "T066")
+        self.assertTrue(r66.found and r66.mergeable)
+
+        # Multi-task file that already uses ## sections keeps original behavior
+        partial_sections = (
+            "# 审查结论 R13：atb T063、T064\n\n"
+            "## T063：任务一\n"
+            "- 结论：可合并\n"
+        )
+        self.assertTrue(review_verdict.parse_verdict(partial_sections, "T063").mergeable)
+        self.assertFalse(review_verdict.parse_verdict(partial_sections, "T064").found)
+
+        # Fenced fake headings must not trigger multi-task rejection or section detection
+        fenced_text = (
+            "# 审查结论 R14：atb T065\n\n"
+            "```markdown\n"
+            "# 审查结论：T066\n"
+            "## T067：假分段\n"
+            "```\n\n"
+            "结论：可合并\n"
+        )
+        r65 = review_verdict.parse_verdict(fenced_text, "T065")
+        self.assertTrue(r65.found and r65.mergeable)
+
+        # Body mention without any heading must not match
+        no_heading = "T065 审查完了\n结论：可合并\n"
+        self.assertFalse(review_verdict.parse_verdict(no_heading, "T065").found)
 
 
 class DoneReviewedCliTests(unittest.TestCase):
@@ -554,6 +674,88 @@ class DoneReviewedCliTests(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
             self.assertEqual(self._head(repo), before)
             self.assertEqual(self._read_sheet(repo, "T001").status, "doing")
+
+    def test_done_reviewed_accepts_r14_single_task_title_only_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._write_sheet(repo, "T065")
+            self._start_and_commit(base, repo, "T065")
+
+            verdict_copy = base / "R14.md"
+            verdict_copy.write_text(
+                R14_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            before = self._head(repo)
+
+            result = self._atb(
+                repo, "done", "T065", "--merge", "--reviewed", str(verdict_copy)
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("merged", result.stdout)
+            self.assertNotEqual(self._head(repo), before)
+            sheet = self._read_sheet(repo, "T065")
+            self.assertEqual(sheet.status, "done")
+            self.assertEqual(sheet.reviewed, f"{verdict_copy}#cd5920d")
+
+    def test_done_reviewed_rejects_multi_task_h1_without_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._write_sheet(repo, "T065")
+            self._start_and_commit(base, repo, "T065")
+            before = self._head(repo)
+
+            verdict_file = base / "multi_unsplit.md"
+            verdict_file.write_text(
+                "# 审查结论 R15：atb T065、T066\n\n结论：可合并\n",
+                encoding="utf-8",
+            )
+
+            result = self._atb(
+                repo, "done", "T065", "--merge", "--reviewed", str(verdict_file)
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("请按任务分段", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(self._head(repo), before)
+            sheet = self._read_sheet(repo, "T065")
+            self.assertEqual(sheet.status, "doing")
+            self.assertEqual(sheet.reviewed, "")
+
+    def test_done_reviewed_single_task_title_only_rework_and_missing_verdict_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._setup(base)
+            self._write_sheet(repo, "T065")
+            self._start_and_commit(base, repo, "T065")
+            before = self._head(repo)
+
+            rework_file = base / "r14_rework.md"
+            rework_file.write_text(
+                "# 审查结论 R14：atb T065 改动\n\n结论：需返工\n",
+                encoding="utf-8",
+            )
+            rework_res = self._atb(
+                repo, "done", "T065", "--merge", "--reviewed", str(rework_file)
+            )
+            self.assertEqual(rework_res.returncode, 1, rework_res.stdout)
+            self.assertIn("结论：需返工", rework_res.stderr)
+            self.assertEqual(self._head(repo), before)
+            self.assertEqual(self._read_sheet(repo, "T065").status, "doing")
+
+            no_verdict_file = base / "r14_no_verdict.md"
+            no_verdict_file.write_text(
+                "# 审查结论 R14：atb T065 改动\n\n验收项全部通过。\n",
+                encoding="utf-8",
+            )
+            missing_res = self._atb(
+                repo, "done", "T065", "--merge", "--reviewed", str(no_verdict_file)
+            )
+            self.assertEqual(missing_res.returncode, 1, missing_res.stdout)
+            self.assertIn("no verdict line", missing_res.stderr)
+            self.assertEqual(self._head(repo), before)
+            self.assertEqual(self._read_sheet(repo, "T065").status, "doing")
 
     def test_done_help_mentions_reviewed(self):
         with tempfile.TemporaryDirectory() as tmp:

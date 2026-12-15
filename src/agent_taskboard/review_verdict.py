@@ -9,7 +9,10 @@ A verdict file (such as ``R7.md``) holds one section per reviewed task, e.g.::
 
 This module locates the section for a given task id, checks whether the verdict
 field says the task is mergeable (and does not call for rework), and extracts
-the post-review commit hash when present.
+the post-review commit hash when present.  Single-task verdict files that name
+only that task in a level-1 heading (with no per-task sub-sections) are also
+accepted; level-1 headings that list multiple tasks without per-task sections
+are rejected.
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .errors import AtbError
+from .errors import AtbError, CheckError
 
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
@@ -26,6 +29,7 @@ _HR_RE = re.compile(r"^(?:---+|\*\*\*+|___+)\s*$")
 _PLAIN_TASK_HEADER_RE = re.compile(
     r"^(?:\*\*|__|`)?[A-Za-z]+\d+(?:\*\*|__|`)?\s*[：:]"
 )
+_TASK_ID_SPLIT_RE = re.compile(r"^([A-Za-z]+(?:[-_][A-Za-z]+)*[-_]?)(\d+)$")
 
 _VERDICT_LINE_RE = re.compile(
     r"^\s*(?:[-*+]\s+)?"
@@ -96,6 +100,35 @@ def _iter_non_fence_lines(lines: list[str]):
                 fence_len = 0
 
 
+def _task_id_token_pattern(task_id: str) -> str:
+    """Return a regex fragment matching any task id sharing ``task_id``'s prefix."""
+    match = _TASK_ID_SPLIT_RE.match(task_id)
+    if match:
+        return rf"{re.escape(match.group(1))}\d+"
+    return re.escape(task_id)
+
+
+def _compile_task_id_token_re(task_id: str) -> re.Pattern[str]:
+    token = _task_id_token_pattern(task_id)
+    return re.compile(
+        rf"(?<![A-Za-z0-9_]){token}(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    )
+
+
+def _find_task_ids(text: str, token_re: re.Pattern[str]) -> list[str]:
+    """Return distinct task-id tokens in ``text`` in first-seen order."""
+    seen: set[str] = set()
+    found: list[str] = []
+    for match in token_re.finditer(text):
+        token = match.group(0)
+        key = token.upper()
+        if key not in seen:
+            seen.add(key)
+            found.append(token)
+    return found
+
+
 def _compile_heading_body_re(task_id: str) -> re.Pattern[str]:
     tid = re.escape(task_id)
     return re.compile(
@@ -103,6 +136,20 @@ def _compile_heading_body_re(task_id: str) -> re.Pattern[str]:
         rf"(?:(?:任务|task)\s+)?"
         rf"[*_`]*"
         rf"{tid}"
+        rf"(?![A-Za-z0-9_])"
+        rf"[*_`]*"
+        rf"(?:$|[\s：:（(—–\-/|])",
+        re.IGNORECASE,
+    )
+
+
+def _compile_any_task_heading_body_re(task_id: str) -> re.Pattern[str]:
+    token = _task_id_token_pattern(task_id)
+    return re.compile(
+        rf"^(?:\d+[.)、]\s*)?"
+        rf"(?:(?:任务|task)\s+)?"
+        rf"[*_`]*"
+        rf"{token}"
         rf"(?![A-Za-z0-9_])"
         rf"[*_`]*"
         rf"(?:$|[\s：:（(—–\-/|])",
@@ -118,44 +165,107 @@ def _compile_plain_header_re(task_id: str) -> re.Pattern[str]:
     )
 
 
+def _compile_any_plain_header_re(task_id: str) -> re.Pattern[str]:
+    token = _task_id_token_pattern(task_id)
+    return re.compile(
+        rf"^(?:\*\*|__|`)?{token}(?![A-Za-z0-9_])(?:\*\*|__|`)?\s*[：:]",
+        re.IGNORECASE,
+    )
+
+
 def extract_task_section(text: str, task_id: str) -> tuple[str, str] | None:
     """Locate the section for ``task_id`` and return ``(heading_line, section_text)``.
 
     Matches headings such as ``## T052`` / ``## T052：...`` / ``### T052: ...``
     first, then level-1 ``# T052`` headings, and finally standalone ``T052：...``
-    header lines.  Returns ``None`` when no matching section exists.
+    header lines.
+
+    When the file contains no per-task section headings at all, a single-task
+    file whose level-1 heading mentions only ``task_id`` (e.g. ``# 审查结论 R14：
+    atb T065 ...``) treats the whole file as that task's section.  If level-1
+    headings mention multiple task ids without per-task sections, raises
+    :class:`CheckError` asking the reviewer to split by task.  Returns ``None``
+    when no matching section exists.
     """
     if not task_id:
         return None
     lines = _normalize_lines(text)
     heading_body_re = _compile_heading_body_re(task_id)
     plain_header_re = _compile_plain_header_re(task_id)
+    any_task_heading_body_re = _compile_any_task_heading_body_re(task_id)
+    any_plain_header_re = _compile_any_plain_header_re(task_id)
+    token_re = _compile_task_id_token_re(task_id)
 
     sub_heading_match: tuple[int, int] | None = None
     h1_match: tuple[int, int] | None = None
     plain_match: int | None = None
+    has_task_section_heading = False
+    h1_headings: list[tuple[int, list[str]]] = []
 
     for idx, line in _iter_non_fence_lines(lines):
         h_match = _HEADING_RE.match(line)
         if h_match:
             level = len(h_match.group(1))
             title = h_match.group(2).strip()
-            if heading_body_re.match(title):
-                if level >= 2 and sub_heading_match is None:
+            if level >= 2:
+                if any_task_heading_body_re.match(title):
+                    has_task_section_heading = True
+                if sub_heading_match is None and heading_body_re.match(title):
                     sub_heading_match = (idx, level)
-                elif level == 1 and h1_match is None:
+            else:
+                ids_in_title = _find_task_ids(title, token_re)
+                h1_headings.append((idx, ids_in_title))
+                if (
+                    h1_match is None
+                    and len(ids_in_title) <= 1
+                    and heading_body_re.match(title)
+                ):
                     h1_match = (idx, level)
-        elif plain_match is None and plain_header_re.match(line):
-            plain_match = idx
+        else:
+            if any_plain_header_re.match(line):
+                has_task_section_heading = True
+            if plain_match is None and plain_header_re.match(line):
+                plain_match = idx
 
     if sub_heading_match is not None:
         start, level = sub_heading_match
-    elif h1_match is not None:
+    elif h1_match is not None and not has_task_section_heading:
         start, level = h1_match
     elif plain_match is not None:
         start, level = plain_match, 0
     else:
-        return None
+        if has_task_section_heading:
+            return None
+        target_key = task_id.upper()
+        all_h1_ids: list[str] = []
+        seen_h1_keys: set[str] = set()
+        target_h1_idx: int | None = None
+        for h1_idx, ids_in_title in h1_headings:
+            for tid in ids_in_title:
+                key = tid.upper()
+                if key not in seen_h1_keys:
+                    seen_h1_keys.add(key)
+                    all_h1_ids.append(tid)
+                if key == target_key and target_h1_idx is None:
+                    target_h1_idx = h1_idx
+        if target_h1_idx is None:
+            return None
+        if len(all_h1_ids) > 1:
+            listed = ", ".join(all_h1_ids)
+            raise CheckError(
+                f"verdict file lists multiple tasks ({listed}) in its level-1 "
+                f"heading without per-task sections; 请按任务分段（如 ## {task_id}）"
+            )
+        heading_line = lines[target_h1_idx].strip()
+        if target_h1_idx == 0:
+            section_lines = lines
+        else:
+            section_lines = [
+                lines[target_h1_idx],
+                *lines[:target_h1_idx],
+                *lines[target_h1_idx + 1 :],
+            ]
+        return heading_line, "\n".join(section_lines)
 
     end = len(lines)
     for idx, line in _iter_non_fence_lines(lines):
