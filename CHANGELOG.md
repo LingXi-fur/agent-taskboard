@@ -5,6 +5,18 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Added / 新增
+
+- Flag `doing` tasks that look stuck by combining file/commit activity with the latest agent session activity (`stale_hours`, default `3`): `atb status` prefixes `⚠` with an evidence-based reason, `atb status --stale` shows only stuck tasks, and `status --json`, `export --json`, and `atb serve` add `file_activity_at`, `session_activity_at`, `stale`, and `stale_reason` (T050). / 结合文件/提交活动与最近 agent 会话活动识别疑似卡住的 `doing` 任务（可在配置中设 `stale_hours`，默认 `3` 小时）：`atb status` 在空闲时长前加 `⚠` 并附带明确证据原因，新增 `atb status --stale` 仅列出卡住任务，`status --json`、`export --json` 与 `atb serve` 同步新增 `file_activity_at`、`session_activity_at`、`stale` 与 `stale_reason` 字段（T050）。
+
+- Add read-only `atb lint [ID ...]` (with `--json`) to catch broken task sheets before dispatch (wrong task ID, missing or out-of-scope paths, overlapping allow/deny rules, missing acceptance items or dependencies, empty allow list), and run it automatically on `atb new` unless `--no-lint` is passed (T057). / 新增只读命令 `atb lint [ID ...]`（支持 `--json`），在派单前检查任务单常见问题（任务号写错、路径缺失或越界、allow/deny 重叠、缺验收项或依赖、allow 为空），并在 `atb new` 创建后默认自动检查（传 `--no-lint` 可关闭）（T057）。
+
+### Fixed / 修复
+
+- `atb done --reviewed` now accepts single-task verdict files that name the task only in a level-1 heading (with no per-task sections), while still rejecting unsplit multi-task headings and never borrowing a verdict from another task's subsection (T066). / `atb done --reviewed` 现支持任务号仅出现在一级标题、无任务分段的单任务审查结论文件，同时仍拒绝未分段的多任务标题，且不会误取其他任务子节里的结论（T066）。
+
+- Security: `atb serve --host` is now normalized once (trimming whitespace, lowercasing, falling back empty values to `127.0.0.1` instead of `0.0.0.0`, and handling IPv6 brackets and loopback ranges) so socket binding, the Host allow-list (`[addr]:port` for IPv6), and non-loopback warnings always agree (T067). / 安全修复：`atb serve --host` 改为统一规范化一次（去首尾空白、转小写、空值回退至 `127.0.0.1` 而非全网卡、正确处理 IPv6 方括号与回环地址段），使端口绑定、Host 白名单（IPv6 统一使用 `[addr]:port`）与非本机告警三者始终一致（T067）。
+
 ## [0.2.0] - YYYY-MM-DD
 
 ### Added / 新增
