@@ -16,7 +16,8 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterator
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -46,6 +47,44 @@ if TYPE_CHECKING:
     from ..cache import ParseCache
 
 NAME = "claude-code"
+
+_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+
+
+@dataclass(frozen=True)
+class _Stamp:
+    """``stat`` subset for cache identity (main transcript plus subagents)."""
+
+    st_size: int
+    st_mtime_ns: int
+
+
+def _subagent_files(path: Path) -> list[Path]:
+    """Return sorted ``<session_id>/subagents/*.jsonl`` files for ``path``."""
+    sub_dir = path.with_suffix("") / "subagents"
+    if not sub_dir.is_dir():
+        return []
+    try:
+        entries = sorted(sub_dir.glob("*.jsonl"))
+    except OSError:
+        return []
+    return [entry for entry in entries if entry.is_file()]
+
+
+def _stamp(path: Path, subagents: list[Path]) -> _Stamp:
+    """Combine main file and subagent stats so any subagent write busts cache."""
+    st = path.stat()
+    size = st.st_size
+    mtime_ns = st.st_mtime_ns
+    for sub in subagents:
+        try:
+            sub_st = sub.stat()
+        except OSError:
+            continue
+        size += sub_st.st_size
+        if sub_st.st_mtime_ns > mtime_ns:
+            mtime_ns = sub_st.st_mtime_ns
+    return _Stamp(size, mtime_ns)
 
 
 class ClaudeCodeAdapter:
@@ -84,15 +123,13 @@ class ClaudeCodeAdapter:
             if session is not None:
                 yield session
 
-    def _usage_from_file(self, path: Path) -> dict[str, int] | None:
-        """Sum assistant ``message.usage`` across the session, streamed.
-
-        Only the first USAGE_SCAN_LIMIT bytes are read (bounded memory and
-        time for multi-hundred-MB transcripts). Streaming writes the same
-        message repeatedly; the (message.id, requestId) pair de-duplicates
-        them so a single response is counted once.
-        """
-        totals, present = usage_bucket()
+    def _scan_usage_one(
+        self,
+        path: Path,
+        totals: dict[str, int],
+        present: set[str],
+    ) -> bool:
+        """Stream one JSONL file's assistant ``message.usage`` into ``totals``."""
         seen: set[tuple[str, str]] = set()
         budget = USAGE_SCAN_LIMIT
         try:
@@ -107,8 +144,12 @@ class ClaudeCodeAdapter:
                         obj = json.loads(raw)
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         continue
+                    if not isinstance(obj, dict) or obj.get("type") != "assistant":
+                        continue
                     message = obj.get("message")
                     if not isinstance(message, dict):
+                        continue
+                    if message.get("model") == "<synthetic>":
                         continue
                     raw_usage = message.get("usage")
                     if not isinstance(raw_usage, dict):
@@ -131,11 +172,29 @@ class ClaudeCodeAdapter:
                         raw_usage.get("cache_creation_input_tokens"),
                     )
         except OSError:
+            return False
+        return True
+
+    def _usage_from_file(
+        self, path: Path, subagents: list[Path] | None = None
+    ) -> dict[str, int] | None:
+        """Sum assistant ``message.usage`` across the session and its subagents.
+
+        Streamed line-by-line within ``USAGE_SCAN_LIMIT`` bytes per file.
+        Streaming writes the same message repeatedly; the (message.id,
+        requestId) pair de-duplicates them within each file so a single
+        response is counted once.
+        """
+        totals, present = usage_bucket()
+        if not self._scan_usage_one(path, totals, present):
             return None
+        subs = _subagent_files(path) if subagents is None else subagents
+        for sub in subs:
+            self._scan_usage_one(sub, totals, present)
         return finish_usage(totals, present)
 
-    def _events_for_file(self, path: Path) -> list[SessionEvent]:
-        """Timestamped, body-free tool/text evidence from a session file."""
+    def _events_for_one(self, path: Path) -> list[SessionEvent]:
+        """Timestamped, body-free tool/text evidence from one JSONL file."""
         events: list[SessionEvent] = []
         seen_usage: set[tuple[str, str]] = set()
         for raw in iter_lines_bounded(path):
@@ -145,19 +204,26 @@ class ClaudeCodeAdapter:
                 obj = json.loads(raw)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(obj, dict):
+                continue
             stamp = parse_iso(obj.get("timestamp"))
             message = obj.get("message")
             if not isinstance(message, dict):
                 continue
             usage = None
-            identity = (
-                str(message.get("id") or ""),
-                str(obj.get("requestId") or ""),
-            )
             raw_usage = message.get("usage")
-            if isinstance(raw_usage, dict) and identity != ("", ""):
-                if identity not in seen_usage:
-                    seen_usage.add(identity)
+            if (
+                obj.get("type") == "assistant"
+                and message.get("model") != "<synthetic>"
+                and isinstance(raw_usage, dict)
+            ):
+                identity = (
+                    str(message.get("id") or ""),
+                    str(obj.get("requestId") or ""),
+                )
+                if identity == ("", "") or identity not in seen_usage:
+                    if identity != ("", ""):
+                        seen_usage.add(identity)
                     totals, present = usage_bucket()
                     add_usage(totals, present, "input", raw_usage.get("input_tokens"))
                     add_usage(totals, present, "output", raw_usage.get("output_tokens"))
@@ -189,6 +255,19 @@ class ClaudeCodeAdapter:
                 ))
         return events
 
+    def _events_for_file(
+        self, path: Path, subagents: list[Path] | None = None
+    ) -> list[SessionEvent]:
+        """Timestamped, body-free tool/text evidence for a session + subagents."""
+        events = self._events_for_one(path)
+        subs = _subagent_files(path) if subagents is None else subagents
+        if not subs:
+            return events
+        for sub in subs:
+            events.extend(self._events_for_one(sub))
+        events.sort(key=lambda ev: ev.timestamp or _MIN_UTC)
+        return events
+
     def _session_from_file(
         self,
         path: Path,
@@ -197,8 +276,9 @@ class ClaudeCodeAdapter:
         *,
         cache: ParseCache | None = None,
     ) -> Session | None:
-        st = path.stat()
-        mtime = datetime.fromtimestamp(st.st_mtime, tz=now.tzinfo)
+        subagents = _subagent_files(path)
+        st = _stamp(path, subagents)
+        mtime = datetime.fromtimestamp(st.st_mtime_ns / 1_000_000_000, tz=now.tzinfo)
         if mtime < since:
             return None
 
@@ -250,6 +330,18 @@ class ClaudeCodeAdapter:
                     last_text = text
                     last_text_role = "assistant"
 
+            for sub in subagents:
+                try:
+                    sub_tail = read_tail(sub)
+                except OSError:
+                    continue
+                for obj in json_lines(sub_tail):
+                    stamp = parse_iso(obj.get("timestamp"))
+                    if stamp is not None and (
+                        last_active is None or stamp > last_active
+                    ):
+                        last_active = stamp
+
             meta = {
                 "id": session_id,
                 "cwd": cwd,
@@ -276,31 +368,35 @@ class ClaudeCodeAdapter:
             usage = None
 
             def _load_usage(
-                path=path, record=record, cache=cache
+                path=path, subagents=subagents, record=record, cache=cache
             ) -> dict[str, int] | None:
-                result = self._usage_from_file(path)
+                result = self._usage_from_file(path, subagents)
                 cache.set_usage(record, result)
                 return result
 
             usage_loader = _load_usage
         else:
             usage = None
-            usage_loader = lambda path=path: self._usage_from_file(path)
+            usage_loader = lambda path=path, subagents=subagents: self._usage_from_file(
+                path, subagents
+            )
 
         if cache is not None and record is not None:
             def _load_events(
-                path=path, record=record, cache=cache
+                path=path, subagents=subagents, record=record, cache=cache
             ) -> list[SessionEvent]:
                 decoded = cache.decode_events(record)
                 if decoded is not None:
                     return decoded
-                events = self._events_for_file(path)
+                events = self._events_for_file(path, subagents)
                 cache.set_events(record, events)
                 return events
 
             events_loader = _load_events
         else:
-            events_loader = lambda path=path: self._events_for_file(path)
+            events_loader = lambda path=path, subagents=subagents: self._events_for_file(
+                path, subagents
+            )
 
         return Session(
             adapter=NAME,

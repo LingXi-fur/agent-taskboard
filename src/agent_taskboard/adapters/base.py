@@ -42,10 +42,11 @@ SUMMARY_LIMIT = 120
 #: store actually records — never zeros for missing data.
 USAGE_KEYS = ("input", "output", "cache_read", "cache_write", "total")
 
-#: Per-file byte budget for token-usage scanning. Usage totals are
-#: accumulated by streaming the store (bounded memory); beyond this budget
-#: the scan stops, so a monstrous transcript cannot slow review down.
-USAGE_SCAN_LIMIT = 64 * 1024 * 1024
+#: Per-file byte budget for streaming token-usage scanning. Usage totals are
+#: accumulated line-by-line (bounded O(1) memory); a 2 GiB ceiling still guards
+#: against runaway decompression bombs without truncating real long transcripts
+#: (which commonly reach 100-400 MiB uncompressed in Claude Code and Codex).
+USAGE_SCAN_LIMIT = 2 * 1024 * 1024 * 1024
 
 
 def usage_bucket() -> tuple[dict[str, int], set[str]]:

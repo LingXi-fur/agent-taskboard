@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -268,6 +269,285 @@ class GcTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn(f"{t2} [dropped] removed worktree; branch kept", res.stdout)
             self.assertTrue(self._branch_exists(repo, br2))
+
+
+
+
+class ForeignGcTests(unittest.TestCase):
+    """T047: inspect worktrees atb did not create (no .taskboard needed)."""
+
+    def _env(self, home: Path) -> dict[str, str]:
+        env = os.environ.copy()
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_SYSTEM"] = os.devnull
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["HOME"] = str(home)
+        env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
+        return env
+
+    def _git(self, cwd: Path, *args: str, check: bool = True):
+        return subprocess.run(
+            ["git", *args], cwd=str(cwd), env=self._env(cwd),
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", check=check,
+        )
+
+    def _atb(self, cwd: Path, *args: str):
+        return subprocess.run(
+            [sys.executable, "-m", "agent_taskboard", *args],
+            cwd=str(cwd), env=self._env(cwd), capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+        )
+
+    def _repo(self, tmp: Path) -> Path:
+        repo = tmp / "proj"
+        repo.mkdir()
+        self._git(repo, "init", "-q", "-b", "main")
+        self._git(repo, "config", "user.name", "t")
+        self._git(repo, "config", "user.email", "t@t")
+        (repo / "base.txt").write_text("base\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-qm", "init")
+        return repo
+
+    def _worktree(self, repo: Path, name: str, branch: str) -> Path:
+        path = repo.parent / name
+        self._git(repo, "worktree", "add", "-q", "-b", branch, str(path), "main")
+        return path
+
+    def _commit_and_merge(self, repo: Path, path: Path, branch: str) -> None:
+        (path / "work.txt").write_text("work\n", encoding="utf-8")
+        self._git(path, "add", "-A")
+        self._git(path, "commit", "-qm", "work")
+        self._git(repo, "merge", "-q", "--no-ff", branch, "-m", "merge")
+
+    def _foreign(self, repo: Path, *extra: str, cwd: Path | None = None):
+        return self._atb(
+            cwd or repo, "gc", "--foreign", "--repo", str(repo),
+            "--target", "main", "--json", *extra,
+        )
+
+    def _branch_exists(self, repo: Path, branch: str) -> bool:
+        proc = self._git(
+            repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}",
+            check=False)
+        return proc.returncode == 0
+
+    def test_merged_worktree_preview_then_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            merged = self._worktree(repo, "wt-merged", "feat-merged")
+            self._commit_and_merge(repo, merged, "feat-merged")
+
+            preview = self._foreign(repo)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            data = json.loads(preview.stdout)
+            by_path = {item["path"]: item for item in data["worktrees"]}
+            item = by_path[str(merged.resolve())]
+            self.assertEqual(item["classification"], "merged")
+            self.assertEqual(item["action"], "remove")
+            self.assertEqual(data["summary"]["removable"], 1)
+            self.assertTrue(merged.exists())
+            self.assertTrue(self._branch_exists(repo, "feat-merged"))
+
+            applied = self._foreign(repo, "--apply")
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            data = json.loads(applied.stdout)
+            self.assertEqual(data["summary"]["removed"], 1)
+            self.assertFalse(merged.exists())
+            self.assertFalse(self._branch_exists(repo, "feat-merged"))
+
+    def test_unmerged_worktree_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            wt = self._worktree(repo, "wt-unmerged", "feat-unmerged")
+            (wt / "u.txt").write_text("u\n", encoding="utf-8")
+            self._git(wt, "add", "-A")
+            self._git(wt, "commit", "-qm", "unmerged")
+            data = json.loads(self._foreign(repo).stdout)
+            item = {i["path"]: i for i in data["worktrees"]}[str(wt.resolve())]
+            self.assertEqual(item["classification"], "unmerged")
+            self.assertEqual(item["action"], "skip: unmerged")
+            json.loads(self._foreign(repo, "--apply").stdout)
+            self.assertTrue(wt.exists())
+            self.assertTrue(self._branch_exists(repo, "feat-unmerged"))
+
+    def test_tracked_change_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            wt = self._worktree(repo, "wt-dirty", "feat-dirty")
+            (wt / "base.txt").write_text("dirty\n", encoding="utf-8")
+            data = json.loads(self._foreign(repo).stdout)
+            item = {i["path"]: i for i in data["worktrees"]}[str(wt.resolve())]
+            self.assertEqual(item["classification"], "tracked_dirty")
+            self.assertEqual(item["action"], "skip: dirty")
+            self.assertEqual(item["tracked_dirty"], 1)
+
+    def test_untracked_requires_matching_ignore_pattern(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            wt = self._worktree(repo, "wt-untracked", "feat-untracked")
+            (wt / "ui" / "world").mkdir(parents=True)
+            (wt / "ui" / "world" / "node_modules").write_text("x\n", encoding="utf-8")
+
+            data = json.loads(self._foreign(repo).stdout)
+            item = {i["path"]: i for i in data["worktrees"]}[str(wt.resolve())]
+            self.assertEqual(item["classification"], "untracked")
+            self.assertEqual(item["action"], "skip: untracked")
+            self.assertEqual(item["untracked_count"], 1)
+
+            preview = self._foreign(
+                repo, "--ignore-untracked", "ui/world/node_modules")
+            data = json.loads(preview.stdout)
+            item = {i["path"]: i for i in data["worktrees"]}[str(wt.resolve())]
+            self.assertEqual(item["classification"], "merged")
+            self.assertEqual(item["action"], "remove")
+            self.assertEqual(item["ignored_untracked_count"], 1)
+            self.assertTrue(wt.exists())
+
+            applied = self._foreign(
+                repo, "--ignore-untracked", "ui/world/node_modules", "--apply")
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertFalse(wt.exists())
+            self.assertFalse(self._branch_exists(repo, "feat-untracked"))
+
+    def test_locked_worktree_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            wt = self._worktree(repo, "wt-locked", "feat-locked")
+            self._git(repo, "worktree", "lock", str(wt))
+            data = json.loads(self._foreign(repo).stdout)
+            item = {i["path"]: i for i in data["worktrees"]}[str(wt.resolve())]
+            self.assertEqual(item["classification"], "locked")
+            self.assertEqual(item["action"], "skip: locked")
+            self.assertTrue(item["locked"])
+
+    def test_detached_worktree_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            wt = repo.parent / "wt-detached"
+            self._git(repo, "worktree", "add", "-q", "--detach", str(wt), "main")
+            data = json.loads(self._foreign(repo).stdout)
+            item = {i["path"]: i for i in data["worktrees"]}[str(wt.resolve())]
+            self.assertEqual(item["classification"], "detached")
+            self.assertEqual(item["action"], "skip: detached")
+
+    def test_missing_directory_is_prunable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            wt = self._worktree(repo, "wt-prunable", "feat-prunable")
+            shutil.rmtree(wt)
+            data = json.loads(self._foreign(repo).stdout)
+            item = {i["path"]: i for i in data["worktrees"]}[str(wt.resolve())]
+            self.assertEqual(item["classification"], "prunable")
+            self.assertEqual(item["action"], "skip: prunable")
+            self.assertTrue(item["prunable"])
+
+    def test_main_and_current_worktrees_are_never_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            current = self._worktree(repo, "wt-current", "feat-current")
+            self._commit_and_merge(repo, current, "feat-current")
+
+            data = json.loads(self._foreign(repo).stdout)
+            main = {i["path"]: i for i in data["worktrees"]}[str(repo.resolve())]
+            self.assertEqual(main["classification"], "main")
+            self.assertEqual(main["action"], "skip: main")
+
+            # Run from the linked worktree: it is current even though merged.
+            data = json.loads(self._foreign(repo, cwd=current).stdout)
+            item = {i["path"]: i for i in data["worktrees"]}[str(current.resolve())]
+            self.assertEqual(item["classification"], "current")
+            self.assertEqual(item["action"], "skip: current")
+            self.assertTrue(current.exists())
+            self.assertTrue(self._branch_exists(repo, "feat-current"))
+
+    def test_default_target_and_json_shape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            merged = self._worktree(repo, "wt-merged", "feat-merged")
+            self._commit_and_merge(repo, merged, "feat-merged")
+            result = self._atb(
+                repo, "gc", "--foreign", "--repo", str(repo), "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual(data["mode"], "foreign")
+            self.assertEqual(data["target"], "main")
+            self.assertEqual(data["repo"], str(repo.resolve()))
+            self.assertEqual(data["ignore_untracked"], [])
+            self.assertIn("summary", data)
+            self.assertEqual(data["summary"]["total"], 2)
+            self.assertEqual(data["summary"]["removable"], 1)
+            self.assertIn("merged", data["summary"]["by_classification"])
+
+    def test_foreign_rejects_ids_and_include_unmerged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            bad = self._atb(
+                repo, "gc", "--foreign", "--repo", str(repo), "T001")
+            self.assertEqual(bad.returncode, 2)
+            bad = self._atb(
+                repo, "gc", "--foreign", "--repo", str(repo),
+                "--include-unmerged")
+            self.assertEqual(bad.returncode, 2)
+
+    def test_foreign_skips_atb_managed_worktrees(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp))
+            self.assertEqual(self._atb(repo, "init").returncode, 0)
+            self._git(repo, "add", ".taskboard")
+            self._git(repo, "commit", "-qm", "init taskboard")
+
+            # Active doing task with zero commits ahead of main (so its branch
+            # is an ancestor of main): foreign gc must exclude it completely.
+            new_res = self._atb(repo, "new", "Active task", "--agent", "gemini", "--json")
+            self.assertEqual(new_res.returncode, 0, new_res.stderr)
+            tid = json.loads(new_res.stdout)["id"]
+            start_res = self._atb(repo, "start", tid, "--json")
+            self.assertEqual(start_res.returncode, 0, start_res.stderr)
+            task_info = json.loads(start_res.stdout)
+            task_wt = Path(task_info["worktree"])
+            task_br = task_info["branch"]
+
+            # Real foreign merged worktree should still be cleaned.
+            foreign_wt = self._worktree(repo, "wt-foreign", "feat-foreign")
+            self._commit_and_merge(repo, foreign_wt, "feat-foreign")
+
+            preview = self._foreign(repo)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            data = json.loads(preview.stdout)
+            paths = {item["path"] for item in data["worktrees"]}
+            self.assertNotIn(str(task_wt.resolve()), paths)
+            self.assertIn(str(foreign_wt.resolve()), paths)
+
+            applied = self._foreign(repo, "--apply")
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertFalse(foreign_wt.exists())
+            self.assertFalse(self._branch_exists(repo, "feat-foreign"))
+            self.assertTrue(task_wt.exists())
+            self.assertTrue(self._branch_exists(repo, task_br))
+
+    def test_untracked_symlink_unlinked_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = self._repo(tmp_path)
+            target_dir = tmp_path / "shared_node_modules"
+            target_dir.mkdir()
+            sentinel = target_dir / "keep.txt"
+            sentinel.write_text("keep\n", encoding="utf-8")
+
+            wt = self._worktree(repo, "wt-symlink", "feat-symlink")
+            self._commit_and_merge(repo, wt, "feat-symlink")
+            (wt / "ui" / "world").mkdir(parents=True)
+            os.symlink(target_dir, wt / "ui" / "world" / "node_modules")
+
+            applied = self._foreign(
+                repo, "--ignore-untracked", "ui/world/node_modules", "--apply")
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertFalse(wt.exists())
+            self.assertFalse(self._branch_exists(repo, "feat-symlink"))
+            self.assertTrue(sentinel.exists())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep\n")
 
 
 if __name__ == "__main__":
