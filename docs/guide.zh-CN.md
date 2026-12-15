@@ -139,6 +139,7 @@ todo: 0  doing: 0  review: 2  rework: 0  done: 0  dropped: 0
 - `READY` 列仅针对 `review` 状态任务计算（含对目标分支的 `merge-tree` 冲突检测及与其他活跃任务的冲突检测）：可合并显示 `✓`，否则显示 `✗ <第一个 blocker 代码>`；其余状态（`todo`、`doing`、`rework`、`done`、`dropped`）一律显示 `—`（`ready` 为 `null`）。
 - 在 `atb board --html` 中，`可合并` / `Ready` 列复用同一套判断，鼠标悬停可查看完整 `blockers` 列表（语言随 `--lang` 切换）。
 - `atb status --json` 会在 `tasks` 的每一行增加 `ready`（`true` / `false` / `null`）和 `blockers` 字段，顶层键（`tasks`、`summary`）保持不变。
+- **卡住的任务。** `doing` 任务的最近活动（文件/提交活动，或映射到它的最近一段 agent 会话结束时间）距今严格超过 `config.toml` 的 `stale_hours`（默认 `3`），且没有仍在增长的未提交文件时，判为卡住。此时 `IDLE` 列显示 `⚠ <空闲时长>`，仅在证据明确时附原因：`conflict markers in worktree: <文件>`（工作区有冲突标记）、`last session message is an agent question`（会话最后一句是 agent 提问）、`commits exist but no check --test record`（有提交但没跑过 `check --test`）。`atb status --stale` 只列这些任务；`--json` 为每个任务增加 `stale`、`stale_reason`、`file_activity_at`、`session_activity_at`。
 
 #### 快速分诊（`atb next`）
 
@@ -303,6 +304,20 @@ atb status --json | jq -r '.tasks[] | select(.ready == true) | .id'
 atb review T002 --json | jq -r 'select(.ready) | .id'
 ```
 
+#### 多任务交叉审查（`atb review --peer`）
+
+需要让另一个 agent 窗口一次审一批任务时，把它们打包成一份自包含的审查单，而不是分别转发多份 review：
+
+```bash
+atb review --peer T052 T053 --spec docs/review-rules.md --result reviews/R7.md --out R7-sheet.md
+atb review --peer --all-review --lang en
+```
+
+- `--peer` 只读：不改任务状态、不改任务单。每个任务列出分支、提交数、worktree 与任务单路径、对 `target` 的 `git merge-tree` 冲突检查，以及从任务单验收、规则小节提取的审查要点。
+- `--all-review`（仅配合 `--peer`，不能与 ID 同用）选中 `atb next` 里“待审”的全部任务：状态 `doing` 或 `review`、领先目标分支至少一个提交、工作区干净。
+- `--spec FILE` 指定审查者应先读的规则文件；`--result FILE` 指定审查者写结论的文件（之后可交给下文的 `atb done --reviewed`）。
+- `--peer` 不支持 `--json`；`--out FILE` 把审查单写入文件。
+
 ### 7. 打回返工或确认合并（`atb rework` / `atb done`）
 
 ```bash
@@ -403,6 +418,19 @@ T002 Localize greeting [done]
 
 加 `--verbose` 可附带每次测试输出的最后 5 行，加 `--json` 可输出结构化事件列表。
 
+#### 任务备注（`atb note`）
+
+agent 和协调者都可以给任务留简短状态，无需改任务单：
+
+```bash
+atb note T002 "测试已绿，等审"
+atb note T002 @status.md --by coordinator
+atb note T002              # 列出备注
+atb note T002 --json --lang en
+```
+
+备注存放在主 worktree 的 `.taskboard/notes/<ID>.jsonl`（在任务 worktree 里执行也一样）。`--by` 指定作者（默认取任务单的 `agent`）；`@FILE` 从 UTF-8 文件读正文。备注会出现在 `atb log` 时间线里，`atb review` 显示最近三条。
+
 ### 11. 看 CI 是不是真红（`atb ci`）
 
 收到 GitHub "CI failed" 邮件时，很多时候并不是代码坏了，而是 hosted runner（尤其是 macOS）没分配到被取消，或者被同分支更新的运行取代。`atb ci` 完全只读，调用本机 `gh` 查询当前仓库（或 `--repo OWNER/NAME`）默认分支最近的 CI 运行，自动把每次运行分为 `ok`、`real-failure`、`runner-capacity`、`superseded`、`running`、`unknown`。
@@ -471,28 +499,32 @@ stateDiagram-v2
 
 | 命令 | 用途 |
 |---|---|
-| `atb init` | 创建 `.taskboard/` 和默认配置。 |
-| `atb new "标题" --agent X [--allow G]... [--deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--no-lint]` | 创建 `todo` 任务单；`--body` 从 UTF-8 文件或 stdin 写入正文，`--copy-to DIR` 额外复制到 `DIR/ATB_TASK_<ID>.md`。创建后默认自动跑一遍 `atb lint`（输出到 stderr、不阻止创建），`--no-lint` 可关闭。 |
+| `atb init [--json]` | 创建 `.taskboard/` 和默认配置。 |
+| `atb new "标题" (--agent X \| --like ID) [--allow G]... [--deny G]... [--add-allow G]... [--add-deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | 创建 `todo` 任务单；`--like ID` 从已有任务单复制 agent/allow/deny/test 和正文前言（`--add-allow`/`--add-deny` 在其上追加，`--allow`/`--deny` 整体替换），`--dry-run` 只打印不落盘；`--body` 从 UTF-8 文件或 stdin 写入正文，`--copy-to DIR` 额外复制到 `DIR/ATB_TASK_<ID>.md`。创建后默认自动跑一遍 `atb lint`（输出到 stderr、不阻止创建），`--no-lint` 可关闭。 |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | 不用手改 TOML 直接编辑任务单（增删选项可重复）。 |
-| `atb list [--status S]` / `atb show ID` | 查看任务单。 |
-| `atb start ID [--base REV] [--force]` | 创建/复用 worktree，状态改为 `doing`。 |
+| `atb list [--status S] [--json]` / `atb show ID [--json]` | 查看任务单。 |
+| `atb start ID [--base REV] [--force] [--json]` | 创建/复用 worktree，状态改为 `doing`。 |
 | `atb prompt ID [--lang zh\|en] [--copy] [--json]` | 输出完整交接文本（分支落后目标时加"开工前先运行 atb sync ID"）；`--copy` 复制到剪贴板并在任务历史里记录一条备注。 |
 | `atb dispatch [--json] [--lang zh\|en] [--copy]` | 按窗口生成活跃任务转发清单（`--copy` 复制到剪贴板）。 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--notify] [--notify-on LIST] [--json]` | 阻塞等待状态/提交/可审/新增任务变化，或 stall/activity 告警；支持系统通知（`--notify-on` 可选 `ready`/`stall`/`activity`，默认 `ready`）。 |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | 范围检查；可选在隔离的临时 `HOME` 运行测试。 |
 | `atb report ID [--json] [--output FILE]` | 从任务单生成可填写的 Markdown 回报骨架，含范围检查与最近测试记录。 |
-| `atb status [--json]` | 看板指标、`DIRTY`、`IDLE`、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议。 |
+| `atb status [--json] [--stale]` | 看板指标、`DIRTY`、`IDLE`（卡住的 `doing` 任务带 `⚠` 和原因）、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议；`--stale` 只列卡住的任务。 |
+| `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务，附各 agent 在做数量。 |
 | `atb conflicts [--json]` | 文件重叠、merge-tree 冲突和基线漂移。 |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` | 生成增强审查表或结构化 JSON（含 `ready`/`blockers`）；会把 `doing`/`rework` 变为 `review`。 |
+| `atb review --peer (ID... \| --all-review) [--spec FILE] [--result FILE] [--out FILE] [--lang zh\|en]` | 只读：把多个任务打包成一份交叉审查单（merge-tree 冲突检查、提交数、路径、验收/规则要点），不改任何状态。 |
 | `atb rework ID --note TEXT`（或 `@file`） | 打回并追加返工记录。 |
-| `atb done ID [--merge] [--clean] [--force] [--push \| --no-push]` | 校验并收尾；`--merge` 用与 `review --json` 相同的 blocker 拒绝不 ready 的任务（`--force` 列出并忽略，或配置 `require_ready_for_done = false` 只警告）；可选清理与非强推。 |
+| `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 校验并收尾；`--merge` 用与 `review --json` 相同的 blocker 拒绝不 ready 的任务（`--force` 列出并忽略，或配置 `require_ready_for_done = false` 只警告）；`--reviewed FILE` 在互审结论判定可合并时允许 `doing`/`review` 收尾，其余 blocker 照常生效；可选清理与非强推。 |
 | `atb sync ID [--rebase \| --merge] [--dry-run]` | 在任务 worktree 内把目标分支同步进任务分支（默认 `--rebase`；脏 worktree 拒绝、冲突自动 abort 复原、`--dry-run` 用 merge-tree 预测）。 |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | 按 agent 汇总产出、返工率、周期与测试健康度。 |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Antigravity / Claude Code / Codex / Gemini CLI / OpenCode 会话并对应到任务。 |
-| `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 和分支。 |
+| `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 和分支；`--foreign` 检查非 atb 创建的 worktree。 |
 | `atb doctor [--json]` | 一次性只读环境体检（每个会话 adapter 一行）。 |
 | `atb lint [ID ...] [--json]` | 只读检查任务单（默认检查所有 `todo` 任务单）：编号写错、allow 路径不存在、规则段文件不在 allow 内、allow/deny 重叠、缺少验收项、依赖不存在、allow 为空。有 `error` 时退出 1，否则 0。 |
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
+| `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | 追加一条简短任务备注；省略 TEXT 则列出备注；备注出现在 `atb log` 时间线，`atb review` 显示最近三条。 |
+| `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | 带 schema 版本的只读 JSON 导出：任务、原生 agent 会话 ID 与 token 用量（见 `docs/export.zh-CN.md`）。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe] [--redact]` | 启动本地只读控制台和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话，可在任意目录启动；`--redact` 完全隐藏会话消息摘要。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
@@ -509,11 +541,20 @@ stateDiagram-v2
   不碰 TOML 就能改元数据和范围；`done`/`dropped` 任务拒绝编辑。
   `--copy-to DIR`（`new`/`edit` 都支持）把任务单复制一份到
   `DIR/ATB_TASK_<ID>.md`，方便只能打开一个目录的编辑器；目录必须已存在。
+- **照已有任务单新建。** `atb new "修复登出" --like T001` 从 T001 复制
+  `agent`、`allow`、`deny`、`test` 和正文前言；`--allow`/`--deny` 整体替换
+  复制来的列表，`--add-allow`/`--add-deny` 在其上追加。`--dry-run` 只打印
+  完整任务单不落盘，`--no-lint` 跳过自动 `atb lint`。`init`、`new`、`list`、
+  `show`、`start` 也都支持 `--json`，便于脚本调用。
 - **`done --merge` 有门禁。** 与 `review --json` 完全同一套判定（越界、
   未提交、测试未过或缺失、合并冲突、doctor FAIL），有 blocker 就逐条
   列出并拒绝；任务单没配 `test` 且从未跑过测试时，提示先
   `atb check ID --test` 或填写 `test` 字段。`--force` 照常合并并打印
-  "已忽略的 blocker" 清单（仍保留允许完成 `doing` 任务的原语义）；
+  "已忽略的 blocker" 清单（仍保留允许完成 `doing` 任务的原语义）。
+  `--reviewed FILE`（与 `--force` 互斥）读取互审结论 Markdown：该任务小节
+  （如 `## T052：…`）的结论行写明可合并（如 `- **结论**：已小修可合并` 或
+  `- **Verdict**: mergeable`，且没有要求返工）时，允许 `doing` 或 `review`
+  任务收尾，并在任务单记录 `reviewed = "FILE#<审后提交>"`（结论未写审后提交时只记 `FILE`）；其余 blocker 照常生效。
   `config.toml` 设 `require_ready_for_done = false` 则只警告不拒绝。
 - **`atb stats`** 回答"下一单给谁"：按 agent 显示完成/放弃/进行中、至少
   返工一次的任务占比、start→done 周期中位/P90、等待审查中位、最近一次
@@ -535,6 +576,11 @@ stateDiagram-v2
   会话消息摘要（与 `atb sessions --redact` 一致）；如需用 `--host` 绑定局域网
   地址，请填写实际网卡 IP 或主机名而非 `0.0.0.0`，以便远端请求的 `Host` 头匹
   配白名单。JSON API v1 契约见 `docs/api.md`。
+- **`atb export --json`** 输出带 schema 版本的只读 JSON，供其他工具读取任务、
+  原生 agent 会话 ID 和 token 用量（必须带 `--json`）。`--since YYYY-MM-DD`
+  只保留最近活动在该本地日期及之后的任务，`--max-days N` 只扫描最近 N 天
+  活跃的会话，`--no-cache` 绕过按文件的解析缓存。字段说明见
+  `docs/export.zh-CN.md`。
 
 ## 命令补全
 
