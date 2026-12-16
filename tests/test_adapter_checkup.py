@@ -32,12 +32,15 @@ SINCE = datetime(2026, 1, 1, tzinfo=timezone.utc)
 FIXED_NOW = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
 
 
-class _FixedDatetime(datetime):
-    @classmethod
-    def now(cls, tz=None):
-        if tz is None:
-            return FIXED_NOW.replace(tzinfo=None)
-        return FIXED_NOW.astimezone(tz)
+def _fixed_datetime(moment: datetime):
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return moment.replace(tzinfo=None)
+            return moment.astimezone(tz)
+
+    return _FixedDatetime
 
 
 def _now_iso(offset_seconds: int = 0) -> str:
@@ -557,11 +560,11 @@ class AdapterCheckupScriptTests(unittest.TestCase):
             now_ts = int(now.timestamp())
             now_ms = now_ts * 1000
 
-            # 1. Antigravity
+            # 1. Antigravity (step 1 is timestamp + 60s, so start 60s before now)
             ag_dir = fake_home / ".gemini" / "antigravity" / "conversations"
             antigravity_fixture.conversation(
                 ag_dir / "conv-1.db",
-                timestamp=now_ts,
+                timestamp=now_ts - 60,
                 paths=[f"/tmp/{secret}.py"],
                 calls=[{
                     "input": 100, "output": 20, "cache_read": 50,
@@ -683,6 +686,17 @@ class AdapterCheckupScriptTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            # Pin every fixture file's mtime to `now_ts` so adapter mtime
+            # cutoffs never depend on the host wall clock.
+            for fixture_file in (
+                ag_dir / "conv-1.db",
+                gc_chats / "session-1.json",
+                oc_db,
+                cc_file,
+                cx_file,
+            ):
+                os.utime(fixture_file, (now_ts, now_ts))
+
             env = {
                 "HOME": str(fake_home),
                 "ATB_ANTIGRAVITY_DIR": "",
@@ -694,7 +708,7 @@ class AdapterCheckupScriptTests(unittest.TestCase):
                 "LOCALAPPDATA": "",
             }
             with mock.patch.dict(os.environ, env), \
-                 mock.patch.object(checkup, "datetime", _FixedDatetime):
+                 mock.patch.object(checkup, "datetime", _fixed_datetime(now)):
                 buf_json = io.StringIO()
                 with redirect_stdout(buf_json):
                     rc = checkup.main(["--no-tokens", "--json"])
@@ -720,6 +734,20 @@ class AdapterCheckupScriptTests(unittest.TestCase):
             self.assertIn("usage.service_tier", adapters_out["claude-code"]["unhandled_fields"])
             self.assertEqual(adapters_out["codex"]["events_total_long"], 45)
             self.assertIn("usage.reasoning_output_tokens", adapters_out["codex"]["unhandled_fields"])
+
+    def test_window_bounds_across_midnight_boundaries(self):
+        checkup = _load_checkup_module()
+        before = datetime(2026, 12, 15, 23, 59, 59, 900000, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 16, 0, 0, 0, 100000, tzinfo=timezone.utc)
+        with mock.patch.object(checkup, "datetime", _fixed_datetime(before)):
+            b_before = checkup._window_bounds(days=30, recent_days=7)
+        with mock.patch.object(checkup, "datetime", _fixed_datetime(after)):
+            b_after = checkup._window_bounds(days=30, recent_days=7)
+        expected_before = before.astimezone(b_before["tz"]).date().isoformat()
+        expected_after = after.astimezone(b_after["tz"]).date().isoformat()
+        self.assertEqual(b_before["today"], expected_before)
+        self.assertEqual(b_after["today"], expected_after)
+        self.assertLessEqual(b_before["since_long_dt"], b_after["since_long_dt"])
 
 
 if __name__ == "__main__":
