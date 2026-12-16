@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
-import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -81,7 +80,10 @@ class StaleFieldsTests(unittest.TestCase):
         self.assertFalse(self._fields(file_ts=self.now - 9 * 3600)["stale"])
 
     def test_growing_uncommitted_file_is_not_stale(self):
-        (self.worktree / "wip.py").write_text("new\n", encoding="utf-8")
+        wip = self.worktree / "wip.py"
+        wip.write_text("new\n", encoding="utf-8")
+        recent = self.now - 60
+        os.utime(wip, (recent, recent))
         result = self._fields(
             file_ts=self.now - 4 * 3600, all_paths=["app.py", "wip.py"])
         self.assertFalse(result["stale"])
