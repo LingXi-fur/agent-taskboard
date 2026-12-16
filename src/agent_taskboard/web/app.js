@@ -1402,6 +1402,7 @@ function onKeyDown(event) {
       trapDetailFocus(event);
       return;
     }
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === "c" || event.key === "C") {
       event.preventDefault();
       copyHandoff();
@@ -1414,6 +1415,8 @@ function onKeyDown(event) {
     }
     return;
   }
+
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
 
   if (event.key === "t" || event.key === "T") {
     cycleTheme();
