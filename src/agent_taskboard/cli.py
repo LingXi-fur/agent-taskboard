@@ -1013,7 +1013,10 @@ def cmd_report(args: argparse.Namespace) -> int:
         text = report.render_markdown(data)
     if args.output:
         path = Path(args.output).expanduser()
-        report.write_output(path, text + ("" if text.endswith("\n") else "\n"))
+        try:
+            report.write_output(path, text + ("" if text.endswith("\n") else "\n"))
+        except OSError as exc:
+            raise AtbError(f"cannot write report to {path}: {exc}") from exc
         print(f"report written to {path}")
     else:
         print(text)
@@ -3082,15 +3085,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 observe = True
-    return serve.run(
-        repo_root,
-        host=args.host,
-        port=args.port,
-        poll=args.poll,
-        read_only=args.read_only,
-        observe=observe,
-        redact=args.redact,
-    )
+    try:
+        return serve.run(
+            repo_root,
+            host=args.host,
+            port=args.port,
+            poll=args.poll,
+            read_only=args.read_only,
+            observe=observe,
+            redact=args.redact,
+        )
+    except OSError as exc:
+        raise AtbError(f"cannot start server on {args.host}:{args.port}: {exc}") from exc
 
 
 def cmd_completion(args: argparse.Namespace) -> int:
@@ -3104,6 +3110,33 @@ def cmd_completion(args: argparse.Namespace) -> int:
 
 def cmd_ci(args: argparse.Namespace) -> int:
     return ci.cmd_ci(args)
+
+
+def _nonempty_arg(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return cleaned
+
+
+def _positive_float_arg(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not (number > 0):
+        raise argparse.ArgumentTypeError("must be greater than 0")
+    return number
+
+
+def _port_arg(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if not (0 <= number <= 65535):
+        raise argparse.ArgumentTypeError("must be between 0 and 65535")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3122,7 +3155,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_new = sub.add_parser("new", help="create a task sheet")
     p_new.add_argument("title", help="task title")
-    p_new.add_argument("--agent", help="agent name (opencode/claude/...); required unless --like supplies one")
+    p_new.add_argument("--agent", type=_nonempty_arg, help="agent name (opencode/claude/...); required unless --like supplies one")
     p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable; replaces --like values)")
     p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable; replaces --like values)")
     p_new.add_argument("--add-allow", action="append", default=[], metavar="GLOB", help="add an allowed glob on top of --like (repeatable)")
@@ -3156,7 +3189,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="replace the body; @FILE reads a UTF-8 file, - reads stdin",
     )
     p_edit.add_argument("--title", help="replace the title")
-    p_edit.add_argument("--agent", help="replace the agent name")
+    p_edit.add_argument("--agent", type=_nonempty_arg, help="replace the agent name")
     p_edit.add_argument(
         "--add-allow", action="append", default=[], metavar="GLOB",
         help="add an allowed glob (repeatable)",
@@ -3181,7 +3214,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_edit.set_defaults(func=cmd_edit)
 
     p_list = sub.add_parser("list", help="list task sheets")
-    p_list.add_argument("--status", help="only show tasks with this status")
+    p_list.add_argument("--status", choices=STATUSES, help="only show tasks with this status")
     p_list.add_argument("--json", action="store_true")
     p_list.set_defaults(func=cmd_list)
 
@@ -3248,7 +3281,7 @@ def build_parser() -> argparse.ArgumentParser:
         "next",
         help="show what awaits review, what is in progress, and what can be dispatched",
     )
-    p_next.add_argument("--agent", help="only show tasks for this agent")
+    p_next.add_argument("--agent", type=_nonempty_arg, help="only show tasks for this agent")
     p_next.add_argument("--json", action="store_true")
     p_next.set_defaults(func=lambda args: next_cmd.cmd_next(args))
 
@@ -3349,9 +3382,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.set_defaults(func=cmd_gc)
 
     p_watch = sub.add_parser("watch", help="wait until a task changes, then exit")
-    p_watch.add_argument("--interval", type=float, default=30.0, help="poll interval in seconds")
-    p_watch.add_argument("--timeout", type=float, default=None, help="give up after SECONDS (exit 3)")
-    p_watch.add_argument("--stall", type=float, default=None, help="alert when a doing/rework task has been idle for MINUTES")
+    p_watch.add_argument("--interval", type=_positive_float_arg, default=30.0, help="poll interval in seconds")
+    p_watch.add_argument("--timeout", type=_positive_float_arg, default=None, help="give up after SECONDS (exit 3)")
+    p_watch.add_argument("--stall", type=_positive_float_arg, default=None, help="alert when a doing/rework task has been idle for MINUTES")
     p_watch.add_argument("--activity", action="store_true", help="alert when a task's uncommitted file count changes")
     p_watch.add_argument("--notify", action="store_true", help="send a system notification in addition to printing")
     p_watch.add_argument(
@@ -3399,7 +3432,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--since", metavar="YYYY-MM-DD",
         help="only count tasks with recorded activity on or after this date",
     )
-    p_stats.add_argument("--agent", help="only show this agent")
+    p_stats.add_argument("--agent", type=_nonempty_arg, help="only show this agent")
     p_stats.add_argument("--json", action="store_true")
     p_stats.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
     p_stats.set_defaults(func=cmd_stats)
@@ -3449,7 +3482,7 @@ def build_parser() -> argparse.ArgumentParser:
         "serve", help="serve the local read-only console (stdlib only)"
     )
     p_serve.add_argument(
-        "--port", type=int, default=8766, help="port to listen on (default 8766)"
+        "--port", type=_port_arg, default=8766, help="port to listen on (default 8766)"
     )
     p_serve.add_argument(
         "--host", default="127.0.0.1",
@@ -3457,7 +3490,7 @@ def build_parser() -> argparse.ArgumentParser:
              "warning because other machines can reach it)",
     )
     p_serve.add_argument(
-        "--poll", type=float, default=5.0, metavar="SECONDS",
+        "--poll", type=_positive_float_arg, default=5.0, metavar="SECONDS",
         help="how often to re-check .taskboard/ for live updates "
              "(default 5 seconds)",
     )
