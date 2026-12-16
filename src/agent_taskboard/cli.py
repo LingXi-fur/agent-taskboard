@@ -647,14 +647,15 @@ def cmd_start(args: argparse.Namespace) -> int:
     cfg = config.load_config(repo_root)
     sheet = _load_task(repo_root, args.id)
     tasks_dir = _tasks_dir(repo_root)
-    lint_result, lint_blocked = _preflight_lint(repo_root, cfg, [sheet], args)
-    if lint_blocked:
-        return 1
 
     if sheet.status not in ("todo", "rework"):
         raise AtbError(
             f"task {args.id} has status {sheet.status!r}; only 'todo' or 'rework' can start"
         )
+
+    lint_result, lint_blocked = _preflight_lint(repo_root, cfg, [sheet], args)
+    if lint_blocked:
+        return 1
 
     # dependency check: all depends must be done (--force skips with a warning)
     unmet: list[str] = []
@@ -3220,8 +3221,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("id", help="task id, e.g. T001")
     p_start.add_argument("--base", help="baseline commit for the worktree")
     p_start.add_argument("--force", action="store_true", help="skip the dependency check")
-    p_start.add_argument("--strict", action="store_true", help="refuse to start if lint reports any issue")
-    p_start.add_argument("--no-lint", action="store_true", help="skip the pre-start lint check")
+    p_start_lint = p_start.add_mutually_exclusive_group()
+    p_start_lint.add_argument("--strict", action="store_true", help="refuse to start if lint reports any issue")
+    p_start_lint.add_argument("--no-lint", action="store_true", help="skip the pre-start lint check")
     p_start.add_argument("--json", action="store_true")
     p_start.set_defaults(func=cmd_start)
 
@@ -3357,8 +3359,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--copy", action="store_true",
         help="copy the checklist to the clipboard instead of printing",
     )
-    p_dispatch.add_argument("--strict", action="store_true", help="refuse to dispatch if lint reports any issue")
-    p_dispatch.add_argument("--no-lint", action="store_true", help="skip the pre-dispatch lint check")
+    p_dispatch_lint = p_dispatch.add_mutually_exclusive_group()
+    p_dispatch_lint.add_argument("--strict", action="store_true", help="refuse to dispatch if lint reports any issue")
+    p_dispatch_lint.add_argument("--no-lint", action="store_true", help="skip the pre-dispatch lint check")
     p_dispatch.set_defaults(func=cmd_dispatch)
 
     p_report = sub.add_parser("report", help="generate a fill-in Markdown report skeleton")

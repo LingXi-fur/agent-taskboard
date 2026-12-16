@@ -125,6 +125,21 @@ class PreflightLintTests(unittest.TestCase):
             self.assertEqual(skipped.stderr, "")
             self.assertIsNone(json.loads(skipped.stdout)["lint"])
 
+    def test_strict_and_no_lint_conflict_and_warn_blocks_strict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._repo(Path(tmp), "\n## 背景\n\nNo acceptance checklist here.\n")
+            conflict_start = self._atb(repo, "start", "T001", "--strict", "--no-lint")
+            self.assertEqual(conflict_start.returncode, 2)
+            self.assertIn("not allowed with", conflict_start.stderr)
+
+            conflict_dispatch = self._atb(repo, "dispatch", "--strict", "--no-lint")
+            self.assertEqual(conflict_dispatch.returncode, 2)
+            self.assertIn("not allowed with", conflict_dispatch.stderr)
+
+            warn_strict = self._atb(repo, "start", "T001", "--strict")
+            self.assertEqual(warn_strict.returncode, 1)
+            self.assertIn("warn T001 no-acceptance", warn_strict.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
