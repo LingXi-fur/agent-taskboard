@@ -18,11 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
 SINCE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+FIXED_NOW = datetime(2099, 12, 1, 12, 0, tzinfo=timezone.utc)
 
 
 def _now_iso(offset: int = 0) -> str:
     return (
-        datetime.now(timezone.utc) - timedelta(seconds=offset)
+        FIXED_NOW - timedelta(seconds=offset)
     ).isoformat().replace("+00:00", "Z")
 
 
@@ -286,7 +287,7 @@ class UsageAggregationTests(unittest.TestCase):
             id=tid, title=f"Task {tid}", agent="opencode", status=status,
             allow=["src/**"], test="python3 -c 'pass'",
             body="\n## 背景\n\nx\n\n## 验收\n\n- [ ] item\n",
-            created=datetime.now(timezone.utc) - timedelta(days=1),
+            created=FIXED_NOW - timedelta(days=1),
             branch=f"opencode/{tid.lower()}",
         )
         (repo / ".taskboard" / "tasks" / f"{tid}.md").write_text(
@@ -452,6 +453,16 @@ class UsageAggregationTests(unittest.TestCase):
             oc = {entry["agent"]: entry for entry in data["agents"]}["opencode"]
             self.assertIsNone(oc["avg_tokens_per_done_task"])
             self.assertEqual(oc["token_samples"], 0)
+
+
+class ScanSinceClockTests(unittest.TestCase):
+    def test_midnight_boundaries_use_injected_now(self):
+        from agent_taskboard import usage
+        before = datetime(2026, 12, 15, 23, 59, 59, 900000, tzinfo=timezone.utc)
+        after = datetime(2026, 12, 16, 0, 0, 0, 100000, tzinfo=timezone.utc)
+        window = usage.usage_window()
+        self.assertEqual(usage.scan_since(now=before), before - window)
+        self.assertEqual(usage.scan_since(now=after), after - window)
 
 
 if __name__ == "__main__":

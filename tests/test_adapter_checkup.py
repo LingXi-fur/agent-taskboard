@@ -29,11 +29,20 @@ from tests.fixtures import antigravity as antigravity_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 SINCE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+FIXED_NOW = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+
+
+class _FixedDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        if tz is None:
+            return FIXED_NOW.replace(tzinfo=None)
+        return FIXED_NOW.astimezone(tz)
 
 
 def _now_iso(offset_seconds: int = 0) -> str:
     return (
-        datetime.now(timezone.utc) - timedelta(seconds=offset_seconds)
+        FIXED_NOW - timedelta(seconds=offset_seconds)
     ).isoformat().replace("+00:00", "Z")
 
 
@@ -51,7 +60,7 @@ class OpenCodeModernFormatTests(unittest.TestCase):
 
     def _build_modern_db(self, db_path: Path) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        now_ms = int(FIXED_NOW.timestamp() * 1000)
         con = sqlite3.connect(db_path)
         con.executescript(
             f"""
@@ -186,7 +195,7 @@ class OpenCodeModernFormatTests(unittest.TestCase):
             root = Path(tmp) / "opencode"
             db_path = root / "opencode.db"
             db_path.parent.mkdir(parents=True, exist_ok=True)
-            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            now_ms = int(FIXED_NOW.timestamp() * 1000)
             con = sqlite3.connect(db_path)
             con.executescript(
                 f"""
@@ -543,7 +552,7 @@ class AdapterCheckupScriptTests(unittest.TestCase):
         secret = "SECRET_CONVERSATION_BODY_NEVER_PRINT_98765"
         with tempfile.TemporaryDirectory() as tmp:
             fake_home = Path(tmp)
-            now = datetime.now(timezone.utc)
+            now = FIXED_NOW
             now_iso = now.isoformat().replace("+00:00", "Z")
             now_ts = int(now.timestamp())
             now_ms = now_ts * 1000
@@ -684,7 +693,8 @@ class AdapterCheckupScriptTests(unittest.TestCase):
                 "XDG_DATA_HOME": "",
                 "LOCALAPPDATA": "",
             }
-            with mock.patch.dict(os.environ, env):
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(checkup, "datetime", _FixedDatetime):
                 buf_json = io.StringIO()
                 with redirect_stdout(buf_json):
                     rc = checkup.main(["--no-tokens", "--json"])

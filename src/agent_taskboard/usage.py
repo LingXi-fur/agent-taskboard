@@ -69,9 +69,17 @@ def summarize_usage(mapped_sessions) -> dict:
     return result
 
 
-def scan_since(sheet: Sheet | None = None) -> datetime:
-    """The session-scan start: the bounded window, never earlier."""
-    return datetime.now(timezone.utc) - usage_window()
+def scan_since(
+    sheet: Sheet | None = None, *, now: datetime | None = None
+) -> datetime:
+    """The session-scan start: the bounded window, never earlier.
+
+    ``now`` is injectable for deterministic tests; default is the wall clock.
+    """
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current - usage_window()
 
 
 def task_usage(

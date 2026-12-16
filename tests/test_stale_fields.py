@@ -31,7 +31,7 @@ class StaleFieldsTests(unittest.TestCase):
         self.worktree.mkdir(parents=True)
         subprocess.run(["git", "init", "-q"], cwd=self.worktree, check=True)
         (self.worktree / "app.py").write_text("ok\n", encoding="utf-8")
-        self.now = time.time()
+        self.now = 1765814400.0  # fixed epoch; no wall-clock dependence
         old = self.now - 4 * 3600
         os.utime(self.worktree / "app.py", (old, old))
 
