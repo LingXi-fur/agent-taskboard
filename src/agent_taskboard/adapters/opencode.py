@@ -263,6 +263,10 @@ class OpenCodeAdapter:
                         text = part_texts.get(str(message_id), "")
                     if text:
                         session.last_message = text
+                        role = str(msg_type or "")
+                        session.last_message_role = (
+                            "assistant" if role == "assistant" else
+                            "user" if role == "user" else "")
                         pending.discard(sid)
                         if not pending:
                             break

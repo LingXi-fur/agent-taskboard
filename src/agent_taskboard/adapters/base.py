@@ -135,6 +135,9 @@ class Session:
     state: str = "unknown"
     model: str = ""
     last_message: str = ""
+    #: Role of ``last_message`` when the adapter records it ("assistant"/"user"),
+    #: empty when unavailable. Used only for conservative stale reasons.
+    last_message_role: str = ""
     usage: dict[str, int] | None = None
     #: Optional lazy usage reader (e.g. claude-code streams a big file only
     #: when somebody actually asks for the tokens); excluded from compare.

@@ -402,6 +402,7 @@ class CodexAdapter:
                 "pending_user_turn": last_role == "user",
                 "model": model or pretty_model(meta_model),
                 "last_message": last_text,
+                "last_message_role": last_role if last_role == "assistant" else ("user" if last_role == "user" else ""),
                 "extra": {"originator": originator} if originator else {},
             }
             if cache is not None:
@@ -454,6 +455,7 @@ class CodexAdapter:
             ),
             model=meta["model"],
             last_message=meta["last_message"],
+            last_message_role=meta.get("last_message_role", ""),
             usage=usage,
             events=events,
             events_loader=events_loader,

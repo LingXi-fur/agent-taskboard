@@ -31,7 +31,7 @@ from .adapters.base import SessionEvent, home
 #: Bump this integer whenever any adapter's parsing logic or the cached
 #: record format changes. Entries written by an older version are ignored
 #: automatically and re-parsed from the source file.
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 _DISABLE_VALUES = frozenset({"1", "true", "yes", "on"})
 _SAFE_ADAPTER_RE = re.compile(r"[^A-Za-z0-9_.-]")

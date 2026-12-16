@@ -472,7 +472,7 @@ Notes:
 | Command | Use |
 |---|---|
 | `atb init` | Create `.taskboard/` and default config. |
-| `atb new "title" --agent X [--allow G]... [--deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR]` | Create a task sheet in `todo`; `--body` writes the Markdown body from a UTF-8 file or stdin, `--copy-to DIR` also copies the sheet to `DIR/ATB_TASK_<ID>.md`. |
+| `atb new "title" --agent X [--allow G]... [--deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--no-lint]` | Create a task sheet in `todo`; `--body` writes the Markdown body from a UTF-8 file or stdin, `--copy-to DIR` also copies the sheet to `DIR/ATB_TASK_<ID>.md`. Runs `atb lint` automatically on the new sheet (stderr, non-blocking) unless `--no-lint` is passed. |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | Edit a sheet without hand-editing TOML (repeatable add/remove options). |
 | `atb list [--status S]` / `atb show ID` | Inspect sheets. |
 | `atb start ID [--base REV] [--force]` | Open/reuse the worktree and set `doing`. |
@@ -491,6 +491,7 @@ Notes:
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only view of local Antigravity / Claude Code / Codex / Gemini CLI / OpenCode sessions, mapped to tasks. |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | Preview or safely clean up leftover worktrees and branches for `done`/`dropped` tasks. |
 | `atb doctor [--json]` | One-shot read-only environment and board health check (one line per session adapter). |
+| `atb lint [ID ...] [--json]` | Read-only check of task sheets (default: all `todo` sheets) for wrong IDs, missing allow paths, scope gaps, allow/deny overlaps, missing acceptance criteria, missing dependencies, and empty allow lists. Exits 1 on any `error`, 0 otherwise. |
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe] [--redact]` | Serve the local read-only console and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only and works in any directory; `--redact` hides session message summaries. |
@@ -598,4 +599,37 @@ Write directly to Fish's completions directory (loaded automatically in new shel
 ```fish
 mkdir -p ~/.config/fish/completions
 atb completion fish > ~/.config/fish/completions/atb.fish
+```
+
+## Linting task sheets before dispatch (`atb lint`)
+
+A brand-new agent window only sees what is written in its task sheet, so a copy-pasted task ID, missing path in `allow`, or contradictory `deny` rule can stall a run. `atb lint` is a read-only check that catches these issues before you hand off a task:
+
+```bash
+atb lint              # check all todo task sheets
+atb lint T048 T057    # check specific task sheets (any status)
+atb lint --json       # structured JSON output
+```
+
+- **Output format**: one line per finding, `<level> <ID> <rule>: <detail>` (`error` or `warn`). When nothing is flagged, it prints `ok: N task(s) checked, 0 error(s), 0 warning(s)`.
+- **Exit code**: `1` when at least one `error` is found; `0` when there are only `warn` findings or no findings at all.
+- **Automatic check on `atb new`**: `atb new` runs `atb lint` on the newly created sheet and prints any findings to `stderr` without blocking creation (exit code stays `0`). Pass `--no-lint` to disable it.
+
+### Rules
+
+| Rule | Level | What it checks | Example |
+|---|---|---|---|
+| `id-mismatch` | `error` | `atb start`, `check`, `atb prompt`, `worktree .../ID`, or `cd .../ID` commands in the body reference a different task ID than the sheet's own `id`. | Sheet `T057` has `atb start T056` or `cd .../agent-taskboard-tasks/T056` in its preamble. |
+| `allow-missing-path` | `warn` | A non-glob entry in `allow` does not exist in `base` (or `HEAD` when `base` is empty). Suppressed when the body mentions the path together with `新文件` or `新建`. | `allow = ["src/typo.py"]` when `src/typo.py` is not in `HEAD` and not described as a new file. |
+| `body-path-not-allowed` | `warn` | Backticked paths listed under `## 规则` / `## Rules` or `只改以下文件` are not allowed by the sheet's `allow`/`deny` scope (evaluated directly with `scope.classify` / `scope.match`, ignoring negated "do not edit" clauses). | `## 规则` lists `` `docs/release.md` `` while `allow = ["src/**"]`. |
+| `allow-deny-overlap` | `error` | An `allow` entry is shadowed by `deny` (matched by `scope.match`, or identical pattern). Narrowing a broader `allow` glob with a specific `deny` file (e.g. `allow = ["src/**"]`, `deny = ["src/secret.py"]`) is permitted because `deny` takes precedence. | `allow = ["CHANGELOG.md"]` together with `deny = ["CHANGELOG.md"]`, or `allow = ["docs/guide.md"]` with `deny = ["docs/**"]`. |
+| `no-acceptance` | `warn` | The body has no acceptance section (`## 验收` / `## Acceptance`), or the section contains no non-empty `- [ ]` checkbox or list item. | `## 验收` contains only prose or blank `- [ ] ` placeholders. |
+| `depends-missing` | `error` | A task ID listed in `depends` does not exist in `.taskboard/tasks/`. | `depends = ["T999"]` when `T999.md` does not exist. |
+| `empty-allow` | `warn` | The `allow` list is empty (imposes no allow restriction). | `allow = []`. |
+
+Example output:
+
+```text
+error T058 id-mismatch: body references T057 instead of T058 (atb start T057)
+warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 ```

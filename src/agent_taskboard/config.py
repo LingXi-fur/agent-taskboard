@@ -29,6 +29,7 @@ DEFAULTS: dict[str, Any] = {
     "merge_message": "Merge {branch} ({id}: {title})",
     "isolate_home": False,
     "require_ready_for_done": True,
+    "stale_hours": 3,
 }
 
 #: The known keys and the type each one must have.
@@ -42,6 +43,7 @@ TYPES: dict[str, type] = {
     "merge_message": str,
     "isolate_home": bool,
     "require_ready_for_done": bool,
+    "stale_hours": int,
 }
 
 #: Text written by ``atb init`` when no config exists yet.
@@ -55,6 +57,7 @@ test_timeout = 1800
 merge_message = "Merge {branch} ({id}: {title})"
 isolate_home = false
 require_ready_for_done = true
+stale_hours = 3
 """
 
 
@@ -106,6 +109,7 @@ class Config:
     merge_message: str = DEFAULTS["merge_message"]
     isolate_home: bool = DEFAULTS["isolate_home"]
     require_ready_for_done: bool = DEFAULTS["require_ready_for_done"]
+    stale_hours: int = DEFAULTS["stale_hours"]
     extra: dict[str, Any] = field(default_factory=dict)
     repo_root: Path = field(default_factory=Path)
     config_path: Path = field(default_factory=Path)
@@ -209,6 +213,7 @@ def load_config(repo_root: str | os.PathLike) -> Config:
         merge_message=merged["merge_message"],
         isolate_home=merged["isolate_home"],
         require_ready_for_done=merged["require_ready_for_done"],
+        stale_hours=merged["stale_hours"],
         extra=extra,
         repo_root=repo_root,
         config_path=config_path,

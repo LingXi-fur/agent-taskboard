@@ -1,9 +1,12 @@
 """Tests for ``atb serve``: JSON API v1, static UI, SSE and host safety."""
 
+import contextlib
 import http.client
+import io
 import json
 import os
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -13,6 +16,7 @@ import unittest
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 from agent_taskboard import serve, sheet as sheet_mod
 
@@ -582,29 +586,43 @@ class ServeTests(unittest.TestCase):
         for loopback in (
             "127.0.0.1",
             " 127.0.0.1 ",
+            "127.0.0.2",
+            "127.255.255.254",
             "::1",
             " ::1 ",
             "[::1]",
+            " [::1] ",
+            "0:0:0:0:0:0:0:1",
+            "[0:0:0:0:0:0:0:1]",
             "localhost",
             "LOCALHOST",
             " localhost ",
+            "",
+            "   ",
         ):
             self.assertIsNone(
                 serve.nonlocal_host_warning(loopback), loopback
             )
 
-        for ip_host in ("0.0.0.0", "192.168.1.50"):
+        for ip_host, expected in (
+            ("0.0.0.0", "0.0.0.0"),
+            ("192.168.1.50", "192.168.1.50"),
+            ("::", "::"),
+            ("[::]", "::"),
+            ("fe80::1", "fe80::1"),
+            ("[FE80::1]", "fe80::1"),
+        ):
             warning = serve.nonlocal_host_warning(ip_host)
             self.assertIsNotNone(warning, ip_host)
             self.assertIn("warning", warning)
-            self.assertIn(ip_host, warning)
+            self.assertIn(f"'{expected}'", warning)
             self.assertNotIn("allow-list", warning)
 
         for hostname in ("example.lan", " Example.LAN "):
             warning = serve.nonlocal_host_warning(hostname)
             self.assertIsNotNone(warning, hostname)
             self.assertIn("warning", warning)
-            self.assertIn(hostname.strip(), warning)
+            self.assertIn(f"'{hostname.strip().lower()}'", warning)
             self.assertIn("Host", warning)
             self.assertIn("allow-list", warning)
             self.assertIn("example.lan:<port>", warning)
@@ -612,6 +630,243 @@ class ServeTests(unittest.TestCase):
         self.assertIn(
             "example.lan:8766", serve._allowed_hosts(" Example.LAN ", 8766)
         )
+
+    def test_normalize_host_single_source_of_truth(self):
+        cases = (
+            (" localhost ", "localhost"),
+            ("LOCALHOST", "localhost"),
+            ("127.0.0.1", "127.0.0.1"),
+            (" 127.0.0.1 ", "127.0.0.1"),
+            ("127.0.0.2", "127.0.0.2"),
+            ("::1", "::1"),
+            (" ::1 ", "::1"),
+            ("[::1]", "::1"),
+            (" [::1] ", "::1"),
+            ("0:0:0:0:0:0:0:1", "::1"),
+            ("[0:0:0:0:0:0:0:1]", "::1"),
+            ("0.0.0.0", "0.0.0.0"),
+            ("::", "::"),
+            ("[::]", "::"),
+            ("fe80::1", "fe80::1"),
+            ("[FE80::1]", "fe80::1"),
+            ("", "127.0.0.1"),
+            ("   ", "127.0.0.1"),
+            ("example.lan", "example.lan"),
+            (" Example.LAN ", "example.lan"),
+            # Brackets are only stripped from IPv6 literals, never IPv4/empty.
+            ("[127.0.0.1]", "[127.0.0.1]"),
+            ("[]", "[]"),
+        )
+        for raw, expected in cases:
+            normalized = serve.normalize_host(raw)
+            self.assertEqual(normalized, expected, raw)
+            # Idempotent: normalizing twice changes nothing.
+            self.assertEqual(serve.normalize_host(normalized), expected, raw)
+
+    def test_host_consistency_across_bind_allow_list_and_warning(self):
+        """Bind address, Host allow-list, and warning all use the same host."""
+        cases = (
+            # raw, bind_host, family, allow_token, expect_warn, expect_allow_note
+            (" localhost ", "localhost", socket.AF_INET, "localhost", False, False),
+            ("LOCALHOST", "localhost", socket.AF_INET, "localhost", False, False),
+            ("127.0.0.2", "127.0.0.2", socket.AF_INET, "127.0.0.2", False, False),
+            ("::1", "::1", socket.AF_INET6, "[::1]", False, False),
+            ("[::1]", "::1", socket.AF_INET6, "[::1]", False, False),
+            ("0:0:0:0:0:0:0:1", "::1", socket.AF_INET6, "[::1]", False, False),
+            ("0.0.0.0", "0.0.0.0", socket.AF_INET, "0.0.0.0", True, False),
+            ("", "127.0.0.1", socket.AF_INET, "127.0.0.1", False, False),
+            ("   ", "127.0.0.1", socket.AF_INET, "127.0.0.1", False, False),
+            ("fe80::1", "fe80::1", socket.AF_INET6, "[fe80::1]", True, False),
+            ("[FE80::1]", "fe80::1", socket.AF_INET6, "[fe80::1]", True, False),
+            ("::", "::", socket.AF_INET6, "[::]", True, False),
+            ("example.lan", "example.lan", socket.AF_INET, "example.lan", True, True),
+            (" Example.LAN ", "example.lan", socket.AF_INET, "example.lan", True, True),
+        )
+
+        for raw, bind_host, family, token, expect_warn, expect_note in cases:
+            captured: list[tuple[tuple[str, int], int]] = []
+
+            def fake_tcp_init(srv, server_address, handler_cls):
+                srv.server_address = (server_address[0], 8766)
+                captured.append((server_address, srv.address_family))
+
+            with mock.patch.object(
+                socketserver.TCPServer, "__init__", fake_tcp_init
+            ):
+                server = serve.build_server(self.repo, host=raw, port=0, poll=5)
+
+            self.assertEqual(len(captured), 1, raw)
+            bound_addr, bound_family = captured[0]
+            self.assertEqual(bound_addr, (bind_host, 0), raw)
+            self.assertEqual(bound_family, family, raw)
+
+            # Host allow-list matches the same normalized host
+            self.assertEqual(
+                server.allowed_hosts, serve._allowed_hosts(raw, 8766), raw
+            )
+            self.assertEqual(
+                server.allowed_hosts, serve._allowed_hosts(bind_host, 8766), raw
+            )
+            self.assertIn(f"{token}:8766", server.allowed_hosts, raw)
+            self.assertNotIn(":8766", server.allowed_hosts, raw)
+            self.assertNotIn("", server.allowed_hosts, raw)
+            if family == socket.AF_INET6:
+                self.assertNotIn(f"{bind_host}:8766", server.allowed_hosts, raw)
+                self.assertNotIn(f"[[{bind_host}]]:8766", server.allowed_hosts, raw)
+
+            # Standard ports (80/443) also format IPv6 with brackets and skip ""
+            port80 = serve._allowed_hosts(raw, 80)
+            self.assertIn(token, port80, raw)
+            self.assertIn(f"{token}:80", port80, raw)
+            self.assertNotIn("", port80, raw)
+            self.assertNotIn(":80", port80, raw)
+            if family == socket.AF_INET6:
+                self.assertNotIn(bind_host, port80, raw)
+                self.assertNotIn(f"{bind_host}:80", port80, raw)
+
+            # Warning agrees with the same normalized host
+            warning = serve.nonlocal_host_warning(raw)
+            self.assertEqual(warning, serve.nonlocal_host_warning(bind_host), raw)
+            if not expect_warn:
+                self.assertIsNone(warning, raw)
+            else:
+                self.assertIsNotNone(warning, raw)
+                self.assertIn(f"'{bind_host}'", warning, raw)
+                if expect_note:
+                    self.assertIn("allow-list", warning, raw)
+                    self.assertIn(f"'{bind_host}:<port>'", warning, raw)
+                else:
+                    self.assertNotIn("allow-list", warning, raw)
+
+    def test_build_server_real_bind_normalized_hosts(self):
+        # Whitespace, uppercase, and empty string must all bind cleanly to
+        # loopback (never crash with gaierror or accidentally bind 0.0.0.0).
+        for raw, req_host in (
+            (" localhost ", "localhost"),
+            ("LOCALHOST", "localhost"),
+            (" 127.0.0.1 ", "127.0.0.1"),
+            ("", "127.0.0.1"),
+            ("   ", "127.0.0.1"),
+        ):
+            server = serve.build_server(self.repo, host=raw, port=0, poll=5)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(server.address_family, socket.AF_INET, raw)
+                self.assertEqual(server.server_address[0], "127.0.0.1", raw)
+                self.assertIn(f"{req_host}:{port}", server.allowed_hosts, raw)
+                self.assertNotIn(f":{port}", server.allowed_hosts, raw)
+                self.assertIsNone(serve.nonlocal_host_warning(raw), raw)
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.putrequest("GET", "/api/v1/overview", skip_host=True)
+                    conn.putheader("Host", f"{req_host}:{port}")
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200, raw)
+                    resp.read()
+                finally:
+                    conn.close()
+
+                # DNS-rebinding guard still rejects forged Host headers.
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.putrequest("GET", "/api/v1/overview", skip_host=True)
+                    conn.putheader("Host", f"evil.example:{port}")
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 403, raw)
+                    resp.read()
+                finally:
+                    conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+        # Live IPv6 loopback bind for both bare "::1" and bracketed "[::1]".
+        for raw in ("::1", "[::1]"):
+            try:
+                server = serve.build_server(self.repo, host=raw, port=0, poll=5)
+            except OSError:
+                self.skipTest("IPv6 loopback unavailable in this environment")
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.assertEqual(server.address_family, socket.AF_INET6, raw)
+                self.assertEqual(server.server_address[0], "::1", raw)
+                self.assertIn(f"[::1]:{port}", server.allowed_hosts, raw)
+                self.assertNotIn(f"::1:{port}", server.allowed_hosts, raw)
+                self.assertIsNone(serve.nonlocal_host_warning(raw), raw)
+
+                conn = http.client.HTTPConnection("::1", port, timeout=5)
+                try:
+                    conn.request("GET", "/api/v1/overview")
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200, raw)
+                    resp.read()
+                finally:
+                    conn.close()
+
+                # Unbracketed IPv6 Host header must be rejected.
+                conn = http.client.HTTPConnection("::1", port, timeout=5)
+                try:
+                    conn.putrequest("GET", "/api/v1/overview", skip_host=True)
+                    conn.putheader("Host", f"::1:{port}")
+                    conn.endheaders()
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 403, raw)
+                    resp.read()
+                finally:
+                    conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_run_normalizes_host_once_and_formats_ipv6_url(self):
+        class _DummyServer:
+            def __init__(self, bound_host: str, port: int):
+                self.server_address = (bound_host, port)
+                self.closed = False
+
+            def serve_forever(self) -> None:
+                return None
+
+            def server_close(self) -> None:
+                self.closed = True
+
+        cases = (
+            (" localhost ", "localhost", "http://localhost:8766", False),
+            ("[::1]", "::1", "http://[::1]:8766", False),
+            ("", "127.0.0.1", "http://127.0.0.1:8766", False),
+            (" Example.LAN ", "example.lan", "http://example.lan:8766", True),
+        )
+        for raw, expected_host, expected_url, expect_warn in cases:
+            seen_hosts: list[str] = []
+
+            def fake_build(repo_root, *, host, port, poll, observe, redact):
+                seen_hosts.append(host)
+                return _DummyServer(host, 8766)
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(serve, "build_server", fake_build),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = serve.run(self.repo, host=raw, port=8766, poll=5)
+
+            self.assertEqual(rc, 0, raw)
+            self.assertEqual(seen_hosts, [expected_host], raw)
+            self.assertIn(expected_url, stdout.getvalue(), raw)
+            if expect_warn:
+                self.assertIn(f"'{expected_host}'", stderr.getvalue(), raw)
+                self.assertIn("allow-list", stderr.getvalue(), raw)
+            else:
+                self.assertEqual(stderr.getvalue(), "", raw)
 
     def test_serve_prints_warning_for_nonlocal_host(self):
         port = _free_port()

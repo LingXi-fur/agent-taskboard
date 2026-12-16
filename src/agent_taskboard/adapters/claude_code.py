@@ -301,6 +301,7 @@ class ClaudeCodeAdapter:
             model = ""
             last_active: datetime | None = None
             last_text = ""
+            last_text_role = ""
             pending_user_turn = False
 
             for obj in json_lines(read_tail(path)):
@@ -323,9 +324,11 @@ class ClaudeCodeAdapter:
                 if role == "user":
                     pending_user_turn = True
                     last_text = text
+                    last_text_role = "user"
                 elif role == "assistant":
                     pending_user_turn = False
                     last_text = text
+                    last_text_role = "assistant"
 
             for sub in subagents:
                 try:
@@ -348,6 +351,7 @@ class ClaudeCodeAdapter:
                 "pending_user_turn": pending_user_turn,
                 "model": model,
                 "last_message": last_text,
+                "last_message_role": last_text_role,
                 "extra": {},
             }
             if cache is not None:
@@ -408,6 +412,7 @@ class ClaudeCodeAdapter:
             ),
             model=meta["model"],
             last_message=meta["last_message"],
+            last_message_role=meta.get("last_message_role", ""),
             usage=usage,
             usage_loader=usage_loader,
             events_loader=events_loader,
