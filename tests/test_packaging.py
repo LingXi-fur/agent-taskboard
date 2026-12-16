@@ -68,6 +68,21 @@ class PackagingMetadataTests(unittest.TestCase):
         ]
         self.assertEqual(relative, [], "README.md is rendered on PyPI; use absolute links")
 
+    def test_ci_matrix_python_versions_match_pyproject_classifiers(self):
+        import re
+
+        data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        prefix = "Programming Language :: Python :: "
+        classifier_versions = {
+            c[len(prefix):]
+            for c in data["project"]["classifiers"]
+            if re.fullmatch(r"3\.\d+", c[len(prefix):]) and c.startswith(prefix)
+        }
+        ci_text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci_versions = set(re.findall(r'python-version:\s*"(3\.\d+)"', ci_text))
+        self.assertIn("3.14", classifier_versions)
+        self.assertEqual(ci_versions, classifier_versions)
+
 
 if __name__ == "__main__":
     unittest.main()
