@@ -311,12 +311,20 @@ def _prepare_worktrees(
     """Build reusable substring matchers once for all worktree paths."""
     pairs: list[tuple[str, str]] = []
     for path, task_id in worktrees:
+        forms: list[str] = []
         native = str(path)
         posix = path.as_posix()
         if native:
-            pairs.append((native, task_id))
+            forms.append(native)
         if posix and posix != native:
-            pairs.append((posix, task_id))
+            forms.append(posix)
+        for form in list(forms):
+            if len(form) >= 2 and form[1] == ":" and form[0].isalpha():
+                swapped = form[0].swapcase() + form[1:]
+                if swapped not in forms:
+                    forms.append(swapped)
+        for form in forms:
+            pairs.append((form, task_id))
     # Timsort is stable: longest path comes first, equal-length ties preserve
     # the earlier entry in ``worktrees``.
     pairs.sort(key=lambda item: -len(item[0]))

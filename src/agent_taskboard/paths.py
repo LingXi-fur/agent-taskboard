@@ -8,8 +8,7 @@ mistaken for a relative POSIX path (and vice versa).
 
 from __future__ import annotations
 
-import os
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
 def is_abs_any(path: str) -> bool:
@@ -22,8 +21,12 @@ def is_abs_any(path: str) -> bool:
 
 
 def is_host_abs(path: str) -> bool:
-    """True only when the *host* filesystem considers ``path`` absolute."""
-    return os.path.isabs(path)
+    """True only when the *host* filesystem considers ``path`` absolute.
+
+    Uses :meth:`pathlib.Path.is_absolute` rather than ``os.path.isabs`` so
+    Windows on Python 3.11/3.12 also rejects drive-less ``/x`` paths.
+    """
+    return bool(path) and Path(path).is_absolute()
 
 
 def basename_any(path: str) -> str:
