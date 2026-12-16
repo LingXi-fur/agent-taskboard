@@ -66,6 +66,8 @@ task sheet updated (/tmp/.../demo-repo/.taskboard/tasks/T002.md); commit it your
 
 `start` 只接受 `todo` 或 `rework`。它会校验 `depends`、记录基线提交、创建 `worktree_root/<ID>` 并把状态改成 `doing`（`rework` 复用已有 worktree 与分支）。适时把 `.taskboard/tasks/` 的变更提交到主分支，这样 `atb log` 能精确记录每次状态变化时间。
 
+创建 worktree 前，`atb start` 会对任务跑与 `atb lint` 相同的检查并打印每个问题；默认只警告并继续。`--strict` 在 lint 发现问题时拒绝开工，`--no-lint` 跳过检查。`atb dispatch` 对其活跃任务执行同样的开工前 lint，支持相同的 `--strict` / `--no-lint`。`--json` 输出带 `lint` 字段（跳过时为 `null`）。
+
 ### 3. 生成并转发交接文本（`atb prompt` / `atb dispatch`）
 
 ```bash
