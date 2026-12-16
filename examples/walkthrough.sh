@@ -35,6 +35,18 @@ assert_contains() {
   esac
 }
 
+assert_not_contains() {
+  local needle="$1"
+  local haystack="$2"
+  case "$haystack" in
+    *"$needle"*)
+      echo "expected output NOT to contain: $needle" >&2
+      printf '%s\n' "$haystack" >&2
+      exit 1
+      ;;
+  esac
+}
+
 expect_fail_contains() {
   local needle="$1"
   shift
@@ -51,8 +63,15 @@ expect_fail_contains() {
   assert_contains "$needle" "$output"
 }
 
-# Keep any parse cache and agent stores inside the throwaway directory rather
-# than reading the user's real HOME.
+# Keep any parse cache, git config, HOME lookups, and agent stores inside the
+# throwaway directory rather than touching the user's real HOME or ~/.taskboard.
+export HOME="$TMP_ROOT/home"
+mkdir -p "$HOME"
+export XDG_CACHE_HOME="$TMP_ROOT/xdg-cache"
+export XDG_DATA_HOME="$TMP_ROOT/xdg-data"
+export XDG_CONFIG_HOME="$TMP_ROOT/xdg-config"
+export GIT_CONFIG_GLOBAL="$TMP_ROOT/empty-gitconfig"
+: > "$GIT_CONFIG_GLOBAL"
 export ATB_CACHE_DIR="$TMP_ROOT/atb-cache"
 EMPTY_STORES="$TMP_ROOT/empty-stores"
 mkdir -p "$EMPTY_STORES"
@@ -130,13 +149,15 @@ Localize the greeting in `src/app.py`.
 
 - [ ] Greeting is localized and the updated test passes.
 EOF
-atb new "Update greeting message" --agent claude --allow "src/app.py" --allow "tests/**" --deny "src/core.py" --body "@$TMP_ROOT/T001-body.md"
-atb new "Localize greeting" --agent opencode --allow "src/app.py" --allow "tests/**" --deny "src/core.py" --body "@$TMP_ROOT/T002-body.md"
+atb new "Update greeting message" --agent claude --allow "src/app.py" --allow "tests/**" --deny "src/core.py" --body "@../T001-body.md"
+atb new "Localize greeting" --agent opencode --allow "src/app.py" --allow "tests/**" --deny "src/core.py" --body "@../T002-body.md"
 git add .taskboard
 git commit -m "chore: add T001 and T002 task sheets" -q
 
 step "3. atb lint (good sheets before dispatch)"
-atb lint
+LINT_OUT="$(atb lint)"
+printf '%s\n' "$LINT_OUT"
+assert_contains "ok: 2 task(s) checked, 0 error(s), 0 warning(s)" "$LINT_OUT"
 
 step "4. atb lint catches a deliberately broken task sheet"
 atb new "Broken sheet for lint demo" --agent claude --allow "src/app.py" --deny "src/app.py" --no-lint >/dev/null
@@ -201,12 +222,13 @@ STALE_OUT="$(atb status --stale)"
 printf '%s\n' "$STALE_OUT"
 assert_contains "T001" "$STALE_OUT"
 assert_contains "commits exist but no check --test record" "$STALE_OUT"
+assert_not_contains "T002" "$STALE_OUT"
 
 step "9. atb next (coordinator overview)"
 atb next
 
 step "10. atb conflicts"
-atb conflicts || true
+expect_fail_contains "T001 <-> T002: src/app.py" atb conflicts
 
 step "11. atb review T001"
 atb review T001
