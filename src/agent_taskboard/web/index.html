@@ -1,61 +1,133 @@
 <!doctype html>
-<html lang="" data-theme="auto">
+<html lang="" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>atb console</title>
+  <title>atb</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header>
-    <div class="header-row">
-      <h1>atb</h1>
-      <div id="summary" class="summary" aria-live="polite"></div>
-      <div class="header-actions">
-        <button id="theme-toggle" type="button" title="theme (t)"></button>
-        <button id="lang-toggle" type="button" title="language"></button>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="4" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="6" rx="1.5"/>
+            <path d="M14 17h7"/>
+          </svg>
+        </span>
+        <div class="brand-copy">
+          <div class="brand-line">
+            <h1 class="brand-title">atb</h1>
+            <span id="observe-notice" class="observe-notice" hidden></span>
+          </div>
+          <p id="upstream" class="brand-meta"></p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <button id="theme-toggle" class="ctrl-btn" type="button"></button>
+        <button id="lang-toggle" class="ctrl-btn" type="button"></button>
       </div>
     </div>
-    <p id="observe-notice" class="observe-notice" hidden></p>
-    <p id="upstream" class="upstream"></p>
   </header>
 
-  <main>
+  <main class="page">
+    <section id="summary-sec" class="summary-section" aria-labelledby="summary-heading">
+      <h2 id="summary-heading" class="sr-only"></h2>
+      <div id="summary" class="summary-grid" aria-live="polite"></div>
+    </section>
+
+    <section id="stale-sec" class="card stale-card" aria-labelledby="stale-heading" hidden>
+      <div class="stale-head">
+        <div class="stale-title-row">
+          <span class="stale-icon" aria-hidden="true">
+            <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M8 2.2 14.2 13H1.8L8 2.2Z"/>
+              <path d="M8 6.2v3.3"/>
+              <circle cx="8" cy="11.3" r="0.6" fill="currentColor" stroke="none"/>
+            </svg>
+          </span>
+          <div>
+            <h2 id="stale-heading" class="card-title stale-title"></h2>
+            <p id="stale-sub" class="card-sub"></p>
+          </div>
+        </div>
+      </div>
+      <div id="stale-list" class="stale-list"></div>
+    </section>
+
+    <section id="task-list-sec" class="card" aria-labelledby="task-list-heading">
+      <div class="card-head">
+        <div>
+          <h2 id="task-list-heading" class="card-title"></h2>
+          <p id="task-list-sub" class="card-sub"></p>
+        </div>
+        <div id="task-filter-bar" class="filter-bar" hidden>
+          <span id="task-filter-label" class="filter-label"></span>
+          <button id="task-filter-clear" class="text-action" type="button"></button>
+        </div>
+      </div>
+      <div id="task-rows" class="task-list" role="list"></div>
+    </section>
+
     <section id="swimlanes-sec" class="card" aria-labelledby="swimlanes-heading">
-      <h2 id="swimlanes-heading"></h2>
+      <div class="card-head">
+        <div>
+          <h2 id="swimlanes-heading" class="card-title"></h2>
+        </div>
+      </div>
       <div id="swimlanes"></div>
     </section>
 
     <section id="sessions-sec" class="card" aria-labelledby="sessions-heading" hidden>
-      <h2 id="sessions-heading"></h2>
+      <div class="card-head">
+        <div>
+          <h2 id="sessions-heading" class="card-title"></h2>
+          <p id="sessions-sub" class="card-sub"></p>
+        </div>
+      </div>
       <div id="sessions"></div>
     </section>
 
-    <div class="split">
-      <section id="task-list-sec" class="card" aria-labelledby="task-list-heading">
-        <h2 id="task-list-heading"></h2>
-        <table id="task-table">
-          <thead><tr id="task-headers"></tr></thead>
-          <tbody id="task-rows"></tbody>
-        </table>
-      </section>
-
-      <section id="detail-sec" class="card" aria-labelledby="detail-heading" hidden>
-        <div class="detail-head">
-          <h2 id="detail-heading"></h2>
-          <button id="detail-close" type="button" title="close (Esc)">&times;</button>
-        </div>
-        <div id="detail"></div>
-      </section>
-    </div>
-
     <section id="budget-sec" class="card" aria-labelledby="budget-heading" hidden>
-      <h2 id="budget-heading"></h2>
+      <div class="card-head">
+        <div>
+          <h2 id="budget-heading" class="card-title"></h2>
+        </div>
+      </div>
       <div id="budget-panel"></div>
     </section>
   </main>
 
-  <footer>
+  <section id="detail-sec" class="detail-overlay" role="dialog" aria-modal="true" aria-labelledby="detail-heading" hidden>
+    <div id="detail-backdrop" class="detail-backdrop"></div>
+    <div class="detail-panel" tabindex="-1">
+      <div class="detail-head">
+        <div class="detail-head-copy">
+          <div class="detail-head-meta">
+            <span id="detail-id-badge" class="detail-id num"></span>
+            <span id="detail-status-slot"></span>
+          </div>
+          <h2 id="detail-heading" class="detail-title"></h2>
+        </div>
+        <button id="detail-close" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div id="detail" class="detail-body"></div>
+      <div class="detail-foot">
+        <button id="copy-handoff" class="ctrl-btn ctrl-btn-accent" type="button"></button>
+        <span id="copy-result" class="detail-copy-msg" aria-live="polite"></span>
+      </div>
+    </div>
+  </section>
+
+  <footer class="site-footer">
     <span id="status-line"></span>
   </footer>
 
