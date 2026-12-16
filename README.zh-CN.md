@@ -115,30 +115,36 @@ created = 2026-11-14T08:00:00Z
 
 | 命令 | 作用 | 状态 |
 |---|---|---|
-| `atb init` | 初始化 `.taskboard/` 与默认 `config.toml`，并检查 git 版本 | 已实现 |
-| `atb new "标题" --agent X [--allow G] [--deny G] [--depends ID] [--body @FILE\|-] [--copy-to DIR]` | 生成任务单；`--body` 从 UTF-8 文件或 stdin 直接写入正文，`--copy-to DIR` 额外复制一份到 `DIR/ATB_TASK_<ID>.md` | 已实现 |
+| `atb init [--json]` | 初始化 `.taskboard/` 与默认 `config.toml`，并检查 git 版本 | 已实现 |
+| `atb new "标题" (--agent X \| --like ID) [--allow G] [--deny G] [--add-allow G] [--add-deny G] [--depends ID] [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | 生成任务单；`--body` 从 UTF-8 文件或 stdin 直接写入正文，`--copy-to DIR` 额外复制一份到 `DIR/ATB_TASK_<ID>.md`；`--like ID` 从已有任务单复制 agent/allow/deny/test 与正文前言，`--dry-run` 只打印不落盘，创建后自动跑 `atb lint`（`--no-lint` 关闭） | 已实现 |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | 不用手改 TOML 即可替换正文/标题/agent、增删 allow/deny（选项可重复；拒绝编辑 `done`/`dropped`） | 已实现 |
-| `atb list [--status S]` / `atb show ID` | 列出任务单 / 查看单个任务单 | 已实现 |
-| `atb start ID [--base REV] [--force]` | 校验依赖、创建独立 worktree，并将 `base` 和 `branch` 写回任务单 | 已实现 |
-| `atb prompt ID [--lang zh\|en]` | 生成完整交接文本（有返工时返工置顶，后接范围与任务正文） | 已实现 |
+| `atb list [--status S] [--json]` / `atb show ID [--json]` | 列出任务单 / 查看单个任务单 | 已实现 |
+| `atb start ID [--base REV] [--force] [--json]` | 校验依赖、创建独立 worktree，并将 `base` 和 `branch` 写回任务单 | 已实现 |
+| `atb prompt ID [--lang zh\|en] [--copy] [--json]` | 生成完整交接文本（有返工时返工置顶，后接范围与任务正文）；`--copy` 复制到剪贴板并记一条备注 | 已实现 |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | 校验已提交与未提交改动的范围，可选在隔离的临时 `HOME` 中运行测试 | 已实现 |
-| `atb status [--json]` | 展示任务看板：状态、分支、领先/落后提交、改动文件数、未提交文件数(DIRTY)、越界数、空闲时长(IDLE)、最近测试、`READY`（是否可合并）及上游未推送计数 | 已实现 |
+| `atb report ID [--json] [--output FILE]` | 根据任务单、越界检查和最近测试记录生成待填写的 Markdown 回报骨架 | 已实现 |
+| `atb status [--json] [--stale]` | 展示任务看板：状态、分支、领先/落后提交、改动文件数、未提交文件数(DIRTY)、越界数、空闲时长(IDLE)、最近测试、`READY`（是否可合并）及上游未推送计数；卡住的 `doing` 任务在空闲列显示 `⚠` 和原因，`--stale` 只列这些任务 | 已实现 |
+| `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务，附各 agent 在做数量 | 已实现 |
 | `atb conflicts [--json]` | 两两对比活跃任务的文件重叠、`merge-tree` 真实冲突与基线漂移 | 已实现 |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` | 生成 Markdown 或结构化 JSON（含 `ready`/`blockers`）审查表，汇总检查、测试、活动与历史、doctor 提示、diffstat、冲突与验收清单（会把 `doing`/`rework` 改为 `review`） | 已实现 |
+| `atb review --peer (ID... \| --all-review) [--spec FILE] [--result FILE] [--out FILE] [--lang zh\|en]` | 只读：把多个任务打包成一份自包含交叉审查单，含 `git merge-tree` 冲突检查、提交数、worktree/任务单路径，以及从验收、规则小节提取的审查要点（从不修改任务单） | 已实现 |
 | `atb rework ID --note "..."` | 将状态改为 `rework` 并追加意见，使下次 `atb prompt` 优先展示 | 已实现 |
-| `atb done ID [--merge] [--clean] [--force] [--push \| --no-push]` | 校验检查通过后执行 `merge --no-ff`；有 blocker（与 `review --json` 同一套判定）时拒绝合并——`--force` 列出并忽略，`require_ready_for_done = false` 只警告；可选清理 worktree/分支；仅在传 `--push` 或开启 `push_after_done = true`（未传 `--no-push`）时推送 | 已实现 |
+| `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 校验检查通过后执行 `merge --no-ff`；有 blocker（与 `review --json` 同一套判定）时拒绝合并——`--force` 列出并忽略，`require_ready_for_done = false` 只警告；可选清理 worktree/分支；仅在传 `--push` 或开启 `push_after_done = true`（未传 `--no-push`）时推送；`--reviewed FILE` 在互审结论判定可合并时允许 `doing`/`review` 收尾并记录 `reviewed = "FILE#审后提交"`，其余 blocker 照常生效（与 `--force` 互斥） | 已实现 |
 | `atb sync ID [--rebase \| --merge] [--dry-run]` | 在任务 worktree 内把目标分支同步进任务分支（默认 `--rebase`；脏 worktree 拒绝、冲突自动 abort 复原、`--dry-run` 用 `git merge-tree` 预测） | 已实现 |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | 按 agent 汇总产出、返工率、周期中位/P90、等待审查中位与最近测试失败率 | 已实现 |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Antigravity / Claude Code / Codex / Gemini CLI / OpenCode 会话，按工作目录或分支对应到任务（其他工具经 `agent_taskboard.adapters` 入口点注册） | 已实现 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe] [--redact]` | 启动本地实时控制台与 JSON API v1（只用标准库、无 CDN、完全离线；见 `docs/api.md`）；`--observe` 只显示本机 agent 会话，可在任意目录启动；`--redact` 隐藏会话消息摘要 | 已实现 |
-| `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 与分支（只用 `git branch -d`） | 已实现 |
+| `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 与分支（只用 `git branch -d`）；`--foreign` 检查非 atb 创建的 worktree | 已实现 |
 | `atb doctor [--json]` | 一次性只读环境体检：git 版本、配置、任务单、活跃 worktree、残留与孤儿 worktree | 已实现 |
+| `atb lint [ID ...] [--json]` | 派单前只读检查任务单（默认全部 `todo`）：ID 写错、allow 路径不存在、范围缺口、allow/deny 重叠、缺验收、缺依赖；有 `error` 时退出码 1 | 已实现 |
+| `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 通过本机 `gh` 只读查看 CI：区分真失败与 runner 容量不足取消、被新运行取代、运行中 | 已实现 |
 | `atb log ID [--json] [--verbose]` | 按时间线追溯单个任务的历史：状态变迁、返工记录、测试运行与合并提交 | 已实现 |
 | `atb note ID [TEXT] [--by NAME] [--json] [--lang zh\|en]` | 追加一条简短的任务备注（`@FILE` 读取 UTF-8 文件）或列出全部备注；备注会出现在 `atb log` 时间线中，`atb review` 显示最近 3 条 | 已实现 |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | 导出单文件静态 HTML 看板（含未提交/空闲/可合并列，悬停显示 blockers，卡住高亮及中英双语，默认 `zh`） | 已实现 |
-| `atb dispatch [--json] [--lang zh\|en]` | 输出转发清单（项目 → 工具·窗口/agent → 任务），只列活跃任务 | 已实现 |
-| `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--json]` | 阻塞等待任务状态/分支提交/新增任务单变化，或 stall/activity 告警，逐行打印摘要后退出（超时退出码 3） | 已实现 |
-| `atb export --json [--since YYYY-MM-DD] [--max-days N]` | 有版本号、只读的 JSON 导出：任务、各工具原生会话 ID 与 token 用量，供其他工具读取；见 `docs/export.md` | 已实现 |
+| `atb dispatch [--json] [--lang zh\|en] [--copy]` | 输出转发清单（项目 → 工具·窗口/agent → 任务），只列活跃任务；`--copy` 复制到剪贴板 | 已实现 |
+| `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--notify] [--notify-on LIST] [--json]` | 阻塞等待任务状态/分支提交/新增任务单变化，或 stall/activity 告警，逐行打印摘要后退出（超时退出码 3）；`--notify` 对 `--notify-on` 选中的事件（`ready`、`stall`、`activity`，默认 `ready`）发桌面通知 | 已实现 |
+| `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | 有版本号、只读的 JSON 导出：任务、各工具原生会话 ID 与 token 用量，供其他工具读取；见 `docs/export.md` | 已实现 |
+| `atb completion zsh\|bash\|fish` | 输出带实时任务 ID 补全的 shell 补全脚本 | 已实现 |
 
 ### 监视进度
 
