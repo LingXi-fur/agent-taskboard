@@ -464,6 +464,30 @@ class ScanSinceClockTests(unittest.TestCase):
         self.assertEqual(usage.scan_since(now=before), before - window)
         self.assertEqual(usage.scan_since(now=after), after - window)
 
+    def test_naive_now_is_treated_as_utc_and_default_uses_wall_clock(self):
+        from unittest import mock
+        from agent_taskboard import usage
+
+        naive = datetime(2026, 12, 15, 23, 59, 59, 900000)
+        window = usage.usage_window()
+        result = usage.scan_since(now=naive)
+        self.assertEqual(result.tzinfo, timezone.utc)
+        self.assertEqual(result, naive.replace(tzinfo=timezone.utc) - window)
+
+        for moment in (
+            datetime(2026, 12, 15, 23, 59, 59, 900000, tzinfo=timezone.utc),
+            datetime(2026, 12, 16, 0, 0, 0, 100000, tzinfo=timezone.utc),
+        ):
+            class _Clock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return moment if tz is None else moment.astimezone(tz)
+
+            with mock.patch.object(usage, "datetime", _Clock):
+                default_since = usage.scan_since()
+            self.assertEqual(default_since.tzinfo, timezone.utc)
+            self.assertEqual(default_since, moment - window)
+
 
 if __name__ == "__main__":
     unittest.main()
