@@ -13,9 +13,15 @@ All notable changes to `atb` are documented in this file.
 
 ### Fixed / 修复
 
+- Fixed cross-platform path handling so POSIX and Windows paths recorded by agents are recognized on any host, fixing Gemini `projects.json` matching, session cwd/worktree matching (including drive-letter case), off-repo checks, and `file:///` drive-letter normalization (T068). / 修复跨平台路径处理，在任意系统上统一识别记录中的 POSIX 与 Windows 路径，解决 Gemini `projects.json` 匹配、会话 cwd 与 worktree 匹配（含盘符大小写）、仓库外路径判断及 `file:///` 盘符归一化问题（T068）。
+
 - `atb done --reviewed` now accepts single-task verdict files that name the task only in a level-1 heading (with no per-task sections), while still rejecting unsplit multi-task headings and never borrowing a verdict from another task's subsection (T066). / `atb done --reviewed` 现支持任务号仅出现在一级标题、无任务分段的单任务审查结论文件，同时仍拒绝未分段的多任务标题，且不会误取其他任务子节里的结论（T066）。
 
 - Security: `atb serve --host` is now normalized once (trimming whitespace, lowercasing, falling back empty values to `127.0.0.1` instead of `0.0.0.0`, and handling IPv6 brackets and loopback ranges) so socket binding, the Host allow-list (`[addr]:port` for IPv6), and non-loopback warnings always agree (T067). / 安全修复：`atb serve --host` 改为统一规范化一次（去首尾空白、转小写、空值回退至 `127.0.0.1` 而非全网卡、正确处理 IPv6 方括号与回环地址段），使端口绑定、Host 白名单（IPv6 统一使用 `[addr]:port`）与非本机告警三者始终一致（T067）。
+
+### Documentation / 文档
+
+- Synced English and Chinese guides and README command tables with all current CLI subcommands and options, and added a test that catches missing subcommands or options in either guide. / 将中英文使用指南与 README 命令表同步到当前全部 CLI 子命令及选项，并新增测试在任一指南遗漏子命令或选项时报错。
 
 ## [0.2.0] - YYYY-MM-DD
 

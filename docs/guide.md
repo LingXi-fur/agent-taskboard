@@ -139,6 +139,7 @@ todo: 0  doing: 0  review: 2  rework: 0  done: 0  dropped: 0
 - `READY` is computed for `review` tasks (including `merge-tree` conflict checks against `target` and active-task conflicts): `✓` when merge-ready, `✗ <code>` showing the first blocker otherwise. Non-`review` tasks (`todo`, `doing`, `rework`, `done`, `dropped`) show `—` (`ready: null`).
 - In `atb board --html`, the `Ready` / `可合并` column uses the same logic and shows the full `blockers` list on hover in the selected `--lang`.
 - `atb status --json` adds `ready` (`true` / `false` / `null`) and `blockers` to each item under `tasks` without changing top-level keys (`tasks`, `summary`).
+- **Stuck tasks.** A `doing` task is flagged stale when its latest activity (file/commit activity or the end of its latest mapped agent session) is strictly older than `stale_hours` in `config.toml` (default `3`) and no uncommitted file is still growing. The `IDLE` column then shows `⚠ <idle>`, followed by a reason only when the evidence is unambiguous: `conflict markers in worktree: <file>`, `last session message is an agent question`, or `commits exist but no check --test record`. `atb status --stale` lists only those tasks; `--json` adds `stale`, `stale_reason`, `file_activity_at` and `session_activity_at` to each task.
 
 #### Quick triage (`atb next`)
 
@@ -303,6 +304,20 @@ atb status --json | jq -r '.tasks[] | select(.ready == true) | .id'
 atb review T002 --json | jq -r 'select(.ready) | .id'
 ```
 
+#### Cross-review several tasks (`atb review --peer`)
+
+When another agent window should review a batch of tasks, bundle them into one self-contained sheet instead of forwarding several reviews:
+
+```bash
+atb review --peer T052 T053 --spec docs/review-rules.md --result reviews/R7.md --out R7-sheet.md
+atb review --peer --all-review --lang en
+```
+
+- `--peer` is read-only: it never changes task status or sheets. For each task it lists the branch, commit count, worktree and sheet paths, `git merge-tree` conflict checks against `target`, and focus points extracted from the sheet's acceptance and rules sections.
+- `--all-review` (only with `--peer`, not combined with IDs) selects every task shown under "Awaiting review" in `atb next`: `doing` or `review`, at least one commit ahead of the target, and a clean worktree.
+- `--json` is not supported with `--peer`; `--out FILE` writes the sheet to a file.
+- `--spec FILE` names a review-rules file the reviewer should read first; `--result FILE` names where the reviewer should write the verdicts (use that file with `atb done --reviewed`, below).
+
 ### 7. Request rework or finish & merge (`atb rework` / `atb done`)
 
 ```bash
@@ -403,6 +418,19 @@ T002 Localize greeting [done]
 
 Pass `--verbose` to also print the last 5 lines of each recorded test run output, or `--json` for structured history events.
 
+#### Per-task notes (`atb note`)
+
+Agents and the coordinator can leave short status lines on a task without editing its sheet:
+
+```bash
+atb note T002 "tests green, waiting for review"
+atb note T002 @status.md --by coordinator
+atb note T002              # list notes
+atb note T002 --json --lang en
+```
+
+Notes are stored in the main worktree's `.taskboard/notes/<ID>.jsonl` (even when run from a task worktree). `--by` sets the author (default: the sheet's `agent`); `@FILE` reads the text from a UTF-8 file. Notes show up in `atb log`'s timeline and the last three appear in `atb review`.
+
 ### 11. Check whether CI is really red (`atb ci`)
 
 GitHub Actions "CI failed" emails are often noise from hosted runner capacity shortages (for example, macOS jobs cancelled before acquiring a runner) or superseded runs rather than real regressions. `atb ci` is strictly read-only: it queries recent runs on the default branch via the local `gh` CLI (or another repository with `--repo OWNER/NAME`) and classifies each run into `ok`, `real-failure`, `runner-capacity`, `superseded`, `running`, or `unknown`.
@@ -471,28 +499,32 @@ Notes:
 
 | Command | Use |
 |---|---|
-| `atb init` | Create `.taskboard/` and default config. |
-| `atb new "title" --agent X [--allow G]... [--deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--no-lint]` | Create a task sheet in `todo`; `--body` writes the Markdown body from a UTF-8 file or stdin, `--copy-to DIR` also copies the sheet to `DIR/ATB_TASK_<ID>.md`. Runs `atb lint` automatically on the new sheet (stderr, non-blocking) unless `--no-lint` is passed. |
+| `atb init [--json]` | Create `.taskboard/` and default config. |
+| `atb new "title" (--agent X \| --like ID) [--allow G]... [--deny G]... [--add-allow G]... [--add-deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | Create a task sheet in `todo`; `--like ID` copies agent/allow/deny/test and the preamble from another sheet (`--add-allow`/`--add-deny` extend, `--allow`/`--deny` replace), `--dry-run` prints without writing; `--body` writes the Markdown body from a UTF-8 file or stdin, `--copy-to DIR` also copies the sheet to `DIR/ATB_TASK_<ID>.md`. Runs `atb lint` automatically on the new sheet (stderr, non-blocking) unless `--no-lint` is passed. |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | Edit a sheet without hand-editing TOML (repeatable add/remove options). |
-| `atb list [--status S]` / `atb show ID` | Inspect sheets. |
-| `atb start ID [--base REV] [--force]` | Open/reuse the worktree and set `doing`. |
+| `atb list [--status S] [--json]` / `atb show ID [--json]` | Inspect sheets. |
+| `atb start ID [--base REV] [--force] [--json]` | Open/reuse the worktree and set `doing`. |
 | `atb prompt ID [--lang zh\|en] [--copy] [--json]` | Print the complete handoff (with a "run atb sync first" line when the branch is behind); `--copy` copies it to the clipboard and records a note in task history. |
 | `atb dispatch [--json] [--lang zh\|en] [--copy]` | Print a per-window forwarding checklist (`--copy` copies it to the clipboard). |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--notify] [--notify-on LIST] [--json]` | Block until status/commits/ready/new-task changes, stalls, or activity changes; optional desktop notifications (`--notify-on`: `ready`, `stall`, `activity`; default `ready`). |
 | `atb check ID [--test] [--strict] [--isolate-home] [--json]` | Scope check; optionally run tests (isolated `HOME` option). |
 | `atb report ID [--json] [--output FILE]` | Fill-in Markdown report skeleton from the sheet, check scope and last test record. |
-| `atb status [--json]` | Board metrics, `DIRTY`, `IDLE`, last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target. |
+| `atb status [--json] [--stale]` | Board metrics, `DIRTY`, `IDLE` (with `⚠` and a reason for stuck `doing` tasks), last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target; `--stale` lists only stuck tasks. |
+| `atb next [--agent NAME] [--json]` | Read-only triage: awaiting review, in progress, and dispatchable tasks with per-agent `doing` counts. |
 | `atb conflicts [--json]` | File overlap, merge-tree conflicts, and drift. |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` | Build an enriched review sheet or structured JSON (`ready`/`blockers`); flips `doing`/`rework` to `review`. |
+| `atb review --peer (ID... \| --all-review) [--spec FILE] [--result FILE] [--out FILE] [--lang zh\|en]` | Read-only cross-review sheet bundling several tasks (merge-tree checks, commit counts, paths, acceptance/rules focus points); never changes status. |
 | `atb rework ID --note TEXT` (or `@file`) | Send back and append rework notes. |
-| `atb done ID [--merge] [--clean] [--force] [--push \| --no-push]` | Verify and finish; `--merge` refuses not-ready tasks (same blockers as `review --json`) unless `--force` or `require_ready_for_done = false`; optional cleanup and non-forced push. |
+| `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | Verify and finish; `--merge` refuses not-ready tasks (same blockers as `review --json`) unless `--force` or `require_ready_for_done = false`; `--reviewed FILE` accepts `doing`/`review` when the peer-review verdict marks the task mergeable (other blockers still enforced); optional cleanup and non-forced push. |
 | `atb sync ID [--rebase \| --merge] [--dry-run]` | Bring the target up to date inside the task worktree (default `--rebase`; refuses dirty worktrees, aborts conflicts back to the original state, predicts them with `--dry-run`). |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | Per-agent throughput, rework rate, cycle times and test health. |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only view of local Antigravity / Claude Code / Codex / Gemini CLI / OpenCode sessions, mapped to tasks. |
-| `atb gc [ID...] [--apply] [--include-unmerged] [--json]` | Preview or safely clean up leftover worktrees and branches for `done`/`dropped` tasks. |
+| `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | Preview or safely clean up leftover worktrees and branches for `done`/`dropped` tasks; `--foreign` inspects worktrees atb did not create. |
 | `atb doctor [--json]` | One-shot read-only environment and board health check (one line per session adapter). |
 | `atb lint [ID ...] [--json]` | Read-only check of task sheets (default: all `todo` sheets) for wrong IDs, missing allow paths, scope gaps, allow/deny overlaps, missing acceptance criteria, missing dependencies, and empty allow lists. Exits 1 on any `error`, 0 otherwise. |
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
+| `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | Append a short per-task note, or list notes when TEXT is omitted; shown in `atb log` and (last three) `atb review`. |
+| `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | Schema-versioned read-only JSON export of tasks, agent session IDs and token usage (see `docs/export.md`). |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--read-only] [--observe] [--redact]` | Serve the local read-only console and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only and works in any directory; `--redact` hides session message summaries. |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
@@ -511,12 +543,24 @@ All commands accept `--help`.
   refused. `--copy-to DIR` (on `new` and `edit`) writes an extra copy to
   `DIR/ATB_TASK_<ID>.md` for editors that only open one directory; the
   directory must already exist.
+- **Copy an existing sheet.** `atb new "Fix logout" --like T001` copies
+  `agent`, `allow`, `deny`, `test` and the body preamble from T001;
+  `--allow`/`--deny` replace the copied lists while `--add-allow`/`--add-deny`
+  extend them. `--dry-run` prints the complete sheet without writing it, and
+  `--no-lint` skips the automatic `atb lint` run. `init`, `new`, `list`,
+  `show` and `start` also accept `--json` for scripting.
 - **`done --merge` is gated.** It refuses tasks with blockers, using exactly
   the same evaluation as `review --json` (scope violations, uncommitted
   changes, failing or missing tests, merge conflicts, doctor failures). If
   the sheet has no test command and no test record, the refusal explains how
   to configure one. `--force` merges anyway and lists what it ignored (it
-  still allows finishing a `doing` task, as before); set
+  still allows finishing a `doing` task, as before). `--reviewed FILE`
+  (mutually exclusive with `--force`) takes a peer-review verdict Markdown
+  file: when the task's section (e.g. `## T052: …`) has a verdict line such
+  as `- **结论**：已小修可合并` or `- **Verdict**: mergeable` (and does not ask
+  for rework), a `doing` or `review` task may finish and the sheet records
+  `reviewed = "FILE#<post-review commit>"` (just `FILE` when the verdict
+  names no post-review commit); every other blocker is still enforced. Set
   `require_ready_for_done = false` in `config.toml` to warn instead of
   refusing.
 - **`atb stats`** answers "who should get the next task": per agent it shows
@@ -546,6 +590,12 @@ All commands accept `--help`.
   another interface with `--host`, pass that interface's IP or hostname rather
   than `0.0.0.0` so remote requests match the `Host` allow-list. See
   `docs/api.md` for the JSON API v1 contract.
+- **`atb export --json`** prints a schema-versioned, read-only JSON export of
+  tasks, their native agent session IDs and token usage for other tools
+  (`--json` is required). `--since YYYY-MM-DD` keeps tasks whose last activity
+  is on or after that local date, `--max-days N` only scans sessions active in
+  the last N days, and `--no-cache` bypasses the per-file parse cache. See
+  `docs/export.md` for the schema.
 
 ## Shell completion
 

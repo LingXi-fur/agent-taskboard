@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from . import adapters, config
 from .adapters import antigravity
 from .adapters.base import USAGE_KEYS
+from .paths import is_host_abs
 from .sheet import Sheet
 
 if TYPE_CHECKING:
@@ -103,7 +104,7 @@ def map_session_to_task(
     session, worktrees: list[tuple[Path, str]], branches: dict[str, str]
 ) -> str | None:
     """Map a session to a task: worktree cwd first, then branch name."""
-    if session.cwd:
+    if session.cwd and is_host_abs(session.cwd):
         try:
             cwd = Path(session.cwd).resolve()
         except OSError:
@@ -163,12 +164,11 @@ def _evidence_paths(text: str):
         raw = match.group(0).split("#", 1)[0].rstrip(".,;:")
         if not raw:
             continue
+        # ``file:///C:/x`` leaves ``/C:/x`` after the scheme; a drive letter
+        # must lead on every host so recorded Windows paths stay recognisable.
+        raw = re.sub(r"^/+(?=[A-Za-z]:[\\/])", "", raw)
         if os.sep == "/":
             raw = re.sub(r"^/+", "/", raw)
-        else:
-            # ``file:///C:/x`` leaves ``/C:/x`` after the scheme; on Windows
-            # the drive letter must lead for the path to resolve.
-            raw = re.sub(r"^/+(?=[A-Za-z]:[\\/])", "", raw)
         yield raw
 
 
@@ -273,7 +273,7 @@ def has_off_repo_evidence(
             else:
                 membership = None
                 try:
-                    if os.path.exists(raw):
+                    if is_host_abs(raw) and os.path.exists(raw):
                         resolved = os.path.realpath(raw)
                         if not _within(resolved, ignored):
                             membership = _within(resolved, roots)
@@ -311,12 +311,20 @@ def _prepare_worktrees(
     """Build reusable substring matchers once for all worktree paths."""
     pairs: list[tuple[str, str]] = []
     for path, task_id in worktrees:
+        forms: list[str] = []
         native = str(path)
         posix = path.as_posix()
         if native:
-            pairs.append((native, task_id))
+            forms.append(native)
         if posix and posix != native:
-            pairs.append((posix, task_id))
+            forms.append(posix)
+        for form in list(forms):
+            if len(form) >= 2 and form[1] == ":" and form[0].isalpha():
+                swapped = form[0].swapcase() + form[1:]
+                if swapped not in forms:
+                    forms.append(swapped)
+        for form in forms:
+            pairs.append((form, task_id))
     # Timsort is stable: longest path comes first, equal-length ties preserve
     # the earlier entry in ``worktrees``.
     pairs.sort(key=lambda item: -len(item[0]))
