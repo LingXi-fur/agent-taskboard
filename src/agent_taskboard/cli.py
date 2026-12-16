@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -2161,7 +2162,10 @@ def cmd_board(args: argparse.Namespace) -> int:
         rows, summary, conflicts, stall_minutes=args.stall, lang=args.lang,
         upstream_text=upstream_text,
     )
-    Path(args.html).write_text(html_text, encoding="utf-8")
+    try:
+        Path(args.html).write_text(html_text, encoding="utf-8")
+    except OSError as exc:
+        raise AtbError(f"cannot write board to {args.html}: {exc}") from exc
     print(f"board written to {args.html}")
     return 0
 
@@ -3124,8 +3128,8 @@ def _positive_float_arg(value: str) -> float:
         number = float(value)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("must be a number") from exc
-    if not (number > 0):
-        raise argparse.ArgumentTypeError("must be greater than 0")
+    if not (math.isfinite(number) and number > 0):
+        raise argparse.ArgumentTypeError("must be a finite number greater than 0")
     return number
 
 

@@ -75,11 +75,13 @@ class BadInputTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._repo(Path(tmp))
             self._assert_bad(self._atb(repo, "watch", "--interval", "0"))
+            self._assert_bad(self._atb(repo, "watch", "--interval", "inf"))
             self._assert_bad(self._atb(repo, "watch", "--stall", "0"))
             self._assert_bad(self._atb(repo, "watch", "--timeout", "-1"))
             self._assert_bad(self._atb(repo, "serve", "--port", "-1"))
             self._assert_bad(self._atb(repo, "serve", "--port", "70000"))
             self._assert_bad(self._atb(repo, "serve", "--poll", "0"))
+            self._assert_bad(self._atb(repo, "serve", "--poll", "inf"))
 
     def test_report_unwritable_output_is_friendly(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,6 +89,8 @@ class BadInputTests(unittest.TestCase):
             result = self._atb(
                 repo, "report", "T001", "--output", str(repo))
             self._assert_bad(result, needle="cannot write report")
+            board_res = self._atb(repo, "board", "--html", str(repo))
+            self._assert_bad(board_res, needle="cannot write board")
 
     def test_missing_body_file_and_conflicting_flags(self):
         with tempfile.TemporaryDirectory() as tmp:
