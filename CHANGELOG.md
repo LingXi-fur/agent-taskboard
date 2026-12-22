@@ -13,9 +13,15 @@ All notable changes to `atb` are documented in this file.
 
 ### Changed / 变更
 
+- Redesign the `atb serve` web console with an Apple-style dark-first Bento layout, glare-free soft-light theme, 3-state theme switcher, status overview cards, stale task alerts, and a keyboard-accessible task detail drawer showing sheet body, scope paths, and session activity while preserving all T064/T065/T067 security guards (T069). / 重做 `atb serve` 网页控制台为苹果风暗色主设计 Bento 界面，新增柔和浅色与三态主题切换、按状态数量概览卡、卡住任务提醒及支持键盘与 Esc 归还焦点的任务详情抽屉（含任务单正文、允许路径与会话活动），完整保留 T064/T065/T067 安全防护（T069）。
+
+- `atb start` and `atb dispatch` now run task-sheet lint via `lint.py` before work begins: issues print as warnings by default, `--strict` blocks with exit code 1, `--no-lint` skips the check (mutually exclusive with `--strict`), and `--json` includes a `lint` field (T070). / `atb start` 与 `atb dispatch` 开工前自动调用 `lint.py` 检查任务单：默认输出警告并继续，`--strict` 发现问题时退出码 1 并拒绝开工，`--no-lint` 跳过检查（与 `--strict` 互斥），`--json` 输出新增 `lint` 字段（T070）。
+
 - Added Python 3.14 support in Ubuntu CI and package metadata (with `DeprecationWarning` checked as errors) while keeping Python 3.11+ compatibility unchanged (T072). / 新增 Python 3.14 的 Ubuntu CI 验证与打包元数据声明（在开启 `DeprecationWarning` 视为错误下全量通过），继续保持 Python 3.11+ 兼容不变（T072）。
 
 ### Fixed / 修复
+
+- Validate bad CLI inputs with clear one-line errors and exit code 2 instead of hanging or raising tracebacks: invalid `--status`, empty `--agent`, non-positive or non-finite watch/serve intervals (`0`, negative, `inf`, `nan`), out-of-range serve ports, and unwritable `report`/`board` output paths (T075). / CLI 坏参数统一给出一行清晰报错和退出码 2，不再挂起或输出 Python 堆栈：覆盖非法 `--status`、空 `--agent`、非正数或非有限的 watch/serve 间隔（`0`、负数、`inf`、`nan`）、越界端口及不可写的 `report`/`board` 输出路径（T075）。
 
 - Made clock-sensitive tests deterministic with fixed clocks and pinned fixture timestamps, and added cross-midnight coverage for usage, budgets, and checkup windows (T071). / 依赖当前时间的测试改为使用固定时钟并锁定测试文件时间戳，同时补齐用量、预算与体检窗口的跨午夜测试，消除午夜和时区导致的偶发失败（T071）。
 
