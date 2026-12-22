@@ -66,6 +66,8 @@ task sheet updated (/tmp/.../demo-repo/.taskboard/tasks/T002.md); commit it your
 
 `start` only accepts `todo` or `rework`. It validates `depends`, records the baseline commit, creates `worktree_root/<ID>`, and flips the sheet status to `doing` (`rework` reuses the existing worktree and branch). Commit `.taskboard/tasks/` changes on the main branch when convenient so `atb log` records status timestamps cleanly.
 
+Before creating the worktree, `atb start` runs the same lint checks as `atb lint` on the task and prints each issue; by default it only warns and continues. `--strict` refuses to start when lint reports anything, and `--no-lint` skips the check. `atb dispatch` runs the same preflight lint over its active tasks with the same `--strict` / `--no-lint` switches. `--json` output includes a `lint` field (or `null` when skipped).
+
 ### 3. Generate and forward handoffs (`atb prompt` / `atb dispatch`)
 
 ```bash

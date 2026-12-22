@@ -623,6 +623,23 @@ def cmd_show(args: argparse.Namespace) -> int:
 # start
 # --------------------------------------------------------------------------- #
 
+def _preflight_lint(
+    repo_root: Path, cfg: config.Config, sheets: list[Sheet], args
+) -> tuple[dict | None, bool]:
+    """Run lint before start/dispatch; return (payload, blocked_by_strict)."""
+    if getattr(args, "no_lint", False):
+        return None, False
+    known = {sheet.id for sheet in _load_tasks(repo_root)}
+    result, _code = lint.run_lint(
+        repo_root, sheets, all_known_ids=known, id_prefix=cfg.id_prefix,
+    )
+    findings = result.get("findings", [])
+    if findings:
+        print(lint.render_findings(findings), file=sys.stderr)
+    blocked = bool(getattr(args, "strict", False) and findings)
+    return result, blocked
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
@@ -635,6 +652,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         raise AtbError(
             f"task {args.id} has status {sheet.status!r}; only 'todo' or 'rework' can start"
         )
+
+    lint_result, lint_blocked = _preflight_lint(repo_root, cfg, [sheet], args)
+    if lint_blocked:
+        return 1
 
     # dependency check: all depends must be done (--force skips with a warning)
     unmet: list[str] = []
@@ -689,6 +710,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "base": base,
             "branch": branch,
             "worktree": str(worktree),
+            "lint": lint_result,
         }, ensure_ascii=False))
     else:
         print(f"started {sheet.id}: branch={branch}")
@@ -2215,6 +2237,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     _require_initialized(repo_root)
     sheets = _load_tasks(repo_root)
     active = [s for s in sheets if s.status in DISPATCH_STATUSES]
+    cfg = config.load_config(repo_root)
+    lint_result, lint_blocked = _preflight_lint(repo_root, cfg, active, args)
+    if lint_blocked:
+        return 1
 
     grouped: dict[str, list[dict]] = {}
     for sheet in active:
@@ -2233,7 +2259,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     if args.json:
         output = json.dumps(
-            {"project": project, "groups": groups}, ensure_ascii=False, indent=2
+            {"project": project, "groups": groups, "lint": lint_result},
+            ensure_ascii=False, indent=2,
         )
     else:
         output = render.render_dispatch(project, groups, lang=args.lang)
@@ -3194,6 +3221,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("id", help="task id, e.g. T001")
     p_start.add_argument("--base", help="baseline commit for the worktree")
     p_start.add_argument("--force", action="store_true", help="skip the dependency check")
+    p_start_lint = p_start.add_mutually_exclusive_group()
+    p_start_lint.add_argument("--strict", action="store_true", help="refuse to start if lint reports any issue")
+    p_start_lint.add_argument("--no-lint", action="store_true", help="skip the pre-start lint check")
     p_start.add_argument("--json", action="store_true")
     p_start.set_defaults(func=cmd_start)
 
@@ -3329,6 +3359,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--copy", action="store_true",
         help="copy the checklist to the clipboard instead of printing",
     )
+    p_dispatch_lint = p_dispatch.add_mutually_exclusive_group()
+    p_dispatch_lint.add_argument("--strict", action="store_true", help="refuse to dispatch if lint reports any issue")
+    p_dispatch_lint.add_argument("--no-lint", action="store_true", help="skip the pre-dispatch lint check")
     p_dispatch.set_defaults(func=cmd_dispatch)
 
     p_report = sub.add_parser("report", help="generate a fill-in Markdown report skeleton")
