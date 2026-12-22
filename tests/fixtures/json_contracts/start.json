@@ -1,0 +1,10 @@
+{
+  "keys": {
+    "base": "string",
+    "branch": "string",
+    "id": "string",
+    "status": "string",
+    "worktree": "string"
+  },
+  "type": "object"
+}

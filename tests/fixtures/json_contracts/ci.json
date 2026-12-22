@@ -1,0 +1,42 @@
+{
+  "keys": {
+    "branch": "string",
+    "limit": "number",
+    "repo": "string",
+    "runs": {
+      "items": {
+        "keys": {
+          "attempt": "number",
+          "branch": "string",
+          "category": "string",
+          "conclusion": "string",
+          "created_at": "string",
+          "event": "string",
+          "failures": {
+            "items": null,
+            "type": "array"
+          },
+          "first_attempt_category": "null",
+          "id": "number",
+          "number": "number",
+          "reruns": "number",
+          "status": "string",
+          "updated_at": "string",
+          "url": "string",
+          "workflow": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "summary": {
+      "keys": {
+        "branch": "string",
+        "status": "string",
+        "text": "string"
+      },
+      "type": "object"
+    }
+  },
+  "type": "object"
+}

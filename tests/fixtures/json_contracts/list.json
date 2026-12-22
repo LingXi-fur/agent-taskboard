@@ -1,0 +1,12 @@
+{
+  "items": {
+    "keys": {
+      "agent": "string",
+      "id": "string",
+      "status": "string",
+      "title": "string"
+    },
+    "type": "object"
+  },
+  "type": "array"
+}

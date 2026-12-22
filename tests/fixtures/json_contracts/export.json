@@ -1,0 +1,49 @@
+{
+  "keys": {
+    "excluded": {
+      "keys": {
+        "off_repo_time_window": {
+          "keys": {
+            "segments": "number",
+            "sessions": "number",
+            "usage": "null"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "generated": "string",
+    "repo": "string",
+    "schema": "number",
+    "target": "string",
+    "tasks": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "branch": "any",
+          "created": "string",
+          "done_at": "null",
+          "file_activity_at": "any",
+          "id": "string",
+          "merge_commit": "null",
+          "merged": "boolean",
+          "rework_count": "number",
+          "session_activity_at": "null",
+          "sessions": {
+            "items": null,
+            "type": "array"
+          },
+          "stale": "boolean",
+          "stale_reason": "null",
+          "status": "string",
+          "title": "string",
+          "usage": "null"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

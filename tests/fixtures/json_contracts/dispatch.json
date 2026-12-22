@@ -1,0 +1,29 @@
+{
+  "keys": {
+    "groups": {
+      "items": {
+        "keys": {
+          "name": "string",
+          "tasks": {
+            "items": {
+              "keys": {
+                "agent": "string",
+                "id": "string",
+                "message": "string",
+                "status": "string",
+                "title": "string",
+                "window": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "project": "string"
+  },
+  "type": "object"
+}

@@ -1,0 +1,8 @@
+{
+  "keys": {
+    "id": "string",
+    "path": "string",
+    "title": "string"
+  },
+  "type": "object"
+}

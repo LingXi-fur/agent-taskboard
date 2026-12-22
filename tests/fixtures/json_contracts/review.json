@@ -1,0 +1,143 @@
+{
+  "keys": {
+    "acceptance": {
+      "items": {
+        "keys": {
+          "checked": "boolean",
+          "text": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "activity": {
+      "keys": {
+        "dirty": "number",
+        "idle_seconds": "number",
+        "rework_count": "number",
+        "status_history": {
+          "items": null,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "agent": "string",
+    "base": "string",
+    "blockers": {
+      "items": null,
+      "type": "array"
+    },
+    "branch": "string",
+    "conflicts": {
+      "items": {
+        "keys": {
+          "a": "string",
+          "b": "string",
+          "files": {
+            "items": "string",
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "diffstat": {
+      "keys": {
+        "files": {
+          "items": {
+            "keys": {
+              "binary": "boolean",
+              "deletions": "number",
+              "insertions": "number",
+              "path": "string"
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "totals": {
+          "keys": {
+            "deletions": "number",
+            "files": "number",
+            "insertions": "number"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "doctor_fails": {
+      "items": null,
+      "type": "array"
+    },
+    "drift": {
+      "items": null,
+      "type": "array"
+    },
+    "id": "string",
+    "mergeable": {
+      "items": null,
+      "type": "array"
+    },
+    "notes": {
+      "items": null,
+      "type": "array"
+    },
+    "ready": "boolean",
+    "scope": {
+      "keys": {
+        "denied": {
+          "items": null,
+          "type": "array"
+        },
+        "outside": {
+          "items": null,
+          "type": "array"
+        },
+        "uncommitted": {
+          "items": null,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "status": "string",
+    "test": {
+      "keys": {
+        "last_run": {
+          "keys": {
+            "duration": "number",
+            "exit_code": "number",
+            "time_local": "string",
+            "timestamp": "string"
+          },
+          "type": "object"
+        },
+        "result": "string"
+      },
+      "type": "object"
+    },
+    "title": "string",
+    "usage": {
+      "keys": {
+        "missing": "number",
+        "sessions": "number",
+        "with_usage": "number"
+      },
+      "type": "object"
+    },
+    "warnings": {
+      "items": {
+        "keys": {
+          "code": "string",
+          "message": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

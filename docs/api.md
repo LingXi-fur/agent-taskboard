@@ -143,3 +143,194 @@ data: {"type": "refresh", "checksum": "…"}
 
 whenever anything changes (also once immediately on connect). Clients refetch
 the endpoints they care about; `EventSource` reconnects by itself.
+
+# CLI `--json` output contracts
+
+Every command that accepts `--json` has a machine-readable contract fixture in
+`tests/fixtures/json_contracts/<command>.json`. `tests/test_json_contracts.py`
+runs each command in a temporary repository and checks that the output contains
+every contract key with the same value type. **Adding a key is allowed**;
+removing a key or changing its type fails the test with the offending key path.
+Fields captured as `null` are only required to exist (their populated type is
+unknown), and array item shapes are merged across the whole array.
+
+The fixtures are the full source of truth; the summaries below list the keys
+and what they mean. All object keys are required unless marked optional.
+Timestamps are ISO-8601 strings with offset; durations are seconds unless noted.
+
+## `atb init --json`
+
+Object: `initialized` (true when this call created `.taskboard/`),
+`already_exists`, `config_path`, `gitignore` (paths written).
+
+## `atb new --json`
+
+Object: `id`, `path` (new task sheet), `title`; optional `like` (template task
+id when `--like` was used) and `copy_path` (when `--copy-to` copied the sheet).
+With `--dry-run` the payload instead has `dry_run: true` and `sheet` (complete
+sheet text) alongside `id`, `path`, `title`.
+
+## `atb list --json`
+
+Array of `{id, status, agent, title}`.
+
+## `atb show --json`
+
+Object with the full sheet: `id`, `title`, `agent`, `status`, `base`, `branch`,
+`allow` (array of globs), `deny`, `depends` (array of task ids), `test`
+(command string), `created`, `body` (markdown).
+
+## `atb start --json`
+
+Object: `id`, `status` (now `doing`), `base` (commit the worktree branched
+from), `branch`, `worktree` (absolute path). Newer versions may add a `lint`
+object when preflight lint runs.
+
+## `atb prompt --json`
+
+Object: `text` (handoff prompt), `worktree`, `branch`. With `--copy` the
+prompt may also be copied to the clipboard without changing the JSON on stdout.
+
+## `atb check --json`
+
+Object: `id`, `ahead`, `behind` (task branch vs target), `changed_files`,
+`denied` (paths), `outside` (paths), `uncommitted` (paths), `ok` (no scope
+violation and, with `--test`, a passing test). With `--test`, `test` is
+`{exit_code, duration, output}`; optional `home_writes` lists paths written
+into `$HOME` by the test command.
+
+## `atb status --json`
+
+Object: `tasks` and `summary`.
+
+- `tasks[]` — one row per task: `id`, `status`, `agent`, `title`, `branch`,
+  `missing` (branch or worktree missing), `ahead`, `behind`,
+  `changed_files`, `violations` (count), `test` (last test summary or null),
+  `dirty`, `idle_seconds`, `file_activity_at`, `session_activity_at`,
+  `stale`, `stale_reason`, `ready` (`true`/`false`/null outside review),
+  `blockers` and `warnings` (`[{code, message}]`).
+- `summary` — counts per status (`todo`, `doing`, `review`, `rework`, `done`,
+  `dropped`) plus `upstream`: `{target, upstream, ahead, behind}` from local
+  refs.
+
+## `atb next --json`
+
+Object: `agent` (filter, or null), `awaiting_review`, `in_progress`,
+`dispatchable`, `agent_doing`, `counts`.
+
+- `awaiting_review[]` — `{id, status, agent, title, branch, commits,
+  last_commit_at, wait_seconds, wait, violations}`.
+- `in_progress[]` — `{id, status, agent, title, branch, commits, dirty,
+  idle_seconds, idle}`.
+- `dispatchable[]` — `{id, status, agent, title, depends}` (todo tasks whose
+  dependencies are done).
+- `agent_doing` — map of agent name to number of doing/rework tasks.
+- `counts` — `{awaiting_review, in_progress, dispatchable}`.
+
+## `atb conflicts --json`
+
+Object: `conflicts` (`[{a, b, files}]` — branches that would conflict),
+`mergeable` (`[{a, b, files}]` — overlapping but mergeable files), `drift`
+(`[{task, files}]` — task branch changed since inspection), `errors`
+(`[{tasks, message}]`). Exit code is 1 when `conflicts` is non-empty and 2
+when `errors` is non-empty.
+
+## `atb review --json`
+
+The full review payload used by `GET /api/v1/tasks/{id}` (minus the server's
+`events`): `id`, `title`, `agent`, `status`, `branch`, `base`, `ready`,
+`blockers`, `warnings`, `doctor_fails`, `notes`, `acceptance`
+(`[{text, checked}]`), `activity` (`{dirty, idle_seconds, rework_count,
+status_history}`), `scope` (`{denied, outside, uncommitted}`), `test`
+(`{result, last_run}` with `last_run: {timestamp, time_local, duration,
+exit_code}`), `diffstat` (`{files: [{path, insertions, deletions, binary}],
+totals: {files, insertions, deletions}}`), `conflicts`, `mergeable`, `drift`,
+`usage` (`{sessions, with_usage, missing}` plus recorded token fields).
+
+## `atb dispatch --json`
+
+Object: `project` (repository directory name), `groups` (`[{name, tasks}]`).
+Each task is `{id, title, agent, status, window, message}` where `message` is
+the short handoff text for that group.
+
+## `atb report --json`
+
+Object: `id`, `title`, `status`, `branch`, `commits` (`[{hash, subject}]`),
+`diffstat` (`{files, insertions, deletions}`), `scope` (`{changed_files,
+denied, outside, uncommitted, ok}`), `test` (last test record `{timestamp,
+exit_code, duration, command, output}` or null), `acceptance` (array of
+checklist strings), `acceptance_hint` (null when acceptance items exist),
+`decisions` (array).
+
+## `atb gc --json`
+
+Object: `apply` (whether removals were performed), `include_unmerged`,
+`candidates` (`[{id, status, worktree, branch, action, reason}]`), `errors`
+(`[{id, error}]`). Without `--apply` nothing is removed.
+
+## `atb watch --json`
+
+Object: `changed`, `changes` (array), `timeout`. Each change is `{id, kind,
+from, to, text}` where `kind` is one of `new_task`, `status`, `commits`,
+`ready`, `stall`, `activity`, `branch_rewritten`, `branch_deleted`; `from`
+and `to` are kind-specific strings or null. On `--timeout` the command prints
+`{"changed": false, "changes": [], "timeout": true}` and exits 3.
+
+## `atb doctor --json`
+
+Object: `status`, `exit_code`, `checks` (`[{name, status, message, hint}]`).
+
+## `atb lint --json`
+
+Object: `checked` (task ids), `errors` (count), `warnings` (count), `ok`
+(exit code 0), `exit_code` (0 or 1), `findings` (`[{level, id, rule,
+message}]`; `level` is `error` or `warn`).
+
+## `atb log --json`
+
+Object: `id`, `title`, `status`, `branch`, `events` (`[{kind, timestamp,
+time_local, exit_code, duration, text}]`), `rework_count`, `rework_notes`
+(array), `parse_errors` (count of unreadable history entries).
+
+## `atb note --json`
+
+List form (no text): `{id, notes: [{timestamp, by, text}]}`. Append form:
+`{id, timestamp, by, text}` for the note just recorded.
+
+## `atb stats --json`
+
+Object: `since` (date filter or null), `agent_filter` (or null), `agents`,
+`missing_history_total`, `budgets`.
+
+- `agents[]` — `agent`, `tasks`, `done`, `dropped`, `active`, `rework_rate`,
+  `avg_rework_count`, `cycle_median_seconds`, `cycle_p90_seconds`,
+  `cycle_samples`, `review_wait_median_seconds`, `review_wait_samples`,
+  `test_failure_rate`, `test_samples`, `avg_tokens_per_done_task`,
+  `token_samples`, `missing_history`. Rates and medians are null with no
+  samples.
+- `budgets[]` — same entries as the HTTP overview: `{agent, tokens_per_day,
+  tokens_per_week, used_today, used_week, day_ratio, week_ratio, day_status,
+  week_status, status}` (empty when no budgets are configured).
+
+## `atb export --json`
+
+Stable schema-versioned export (see `docs/export.md`): `schema`, `generated`,
+`repo`, `target`, `tasks`, `excluded` (`{off_repo_time_window: {sessions,
+segments, usage}}`). Each task: `id`, `title`, `agent`, `status`, `branch`,
+`created`, `done_at`, `merged`, `merge_commit`, `rework_count`, `sessions`,
+`usage`, `file_activity_at`, `session_activity_at`, `stale`, `stale_reason`.
+
+## `atb sessions --json`
+
+Object: `since`, `since_spec`, `redacted`, `adapters` (`[{name, available,
+error, count}]`), `sessions`, `unmapped`, `off_repo_evidence`. Each session
+row: `adapter`, `id`, `cwd`, `branch`, `started_at`, `last_active_at`,
+`state`, `model`, `last_message` (null with `--redact`), `usage`, `task`
+(mapped task id or null), `mapped`, `off_repo_evidence`.
+
+## `atb ci --json`
+
+Object: `repo`, `branch`, `limit`, `summary` (`{branch, status, text}`),
+`runs`. Each run: `id`, `number`, `workflow`, `branch`, `event`, `status`,
+`conclusion`, `created_at`, `updated_at`, `attempt`, `reruns`, `category`,
+`first_attempt_category`, `failures` (`[{job, step}]`), `url`.

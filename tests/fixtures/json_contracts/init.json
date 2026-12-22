@@ -1,0 +1,9 @@
+{
+  "keys": {
+    "already_exists": "boolean",
+    "config_path": "string",
+    "gitignore": "string",
+    "initialized": "boolean"
+  },
+  "type": "object"
+}

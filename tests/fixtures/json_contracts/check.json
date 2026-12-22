@@ -1,0 +1,30 @@
+{
+  "keys": {
+    "ahead": "number",
+    "behind": "number",
+    "changed_files": "number",
+    "denied": {
+      "items": null,
+      "type": "array"
+    },
+    "id": "string",
+    "ok": "boolean",
+    "outside": {
+      "items": null,
+      "type": "array"
+    },
+    "test": {
+      "keys": {
+        "duration": "number",
+        "exit_code": "number",
+        "output": "string"
+      },
+      "type": "object"
+    },
+    "uncommitted": {
+      "items": null,
+      "type": "array"
+    }
+  },
+  "type": "object"
+}
