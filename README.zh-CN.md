@@ -10,7 +10,7 @@
 
 **多个 AI 编程 Agent（Claude Code、Codex、Cursor、OpenCode、Gemini CLI、Antigravity 等）并行协作时的工程化任务看板与审查门禁。**
 
-用纯文本任务单定义 `allow`/`deny` 修改范围，为每个任务自动开独立 `git worktree`，合并前校验越界改动、实跑测试并用 `git merge-tree` 提前抓住跨任务冲突；自带离线苹果风本地实时 Web 控制台（看板与列表双视图、抽屉内联 Git Diff、纯 SVG 依赖 DAG、实时 Agent 效能分析、`⌘K` 命令面板与多仓库工作区）、可选无头启动器 `atb run` 以及零依赖原生 MCP 服务 `atb mcp`——**全程仅使用 Python 标准库与 `git`，零第三方依赖**。
+用纯文本任务单（或可复用的 `[templates.<name>]` 命名模板）定义 `allow`/`deny` 修改范围，为每个任务自动开独立 `git worktree`，可选安装 worktree 感知的实时 Git 钩子（`atb hooks`）在提交/推送瞬间拦截越界与误推，合并前通过终端彩色 Diff（`atb diff`）、实跑测试与 `git merge-tree` 提前抓住跨任务冲突，一键生成带验证证据的 GitHub PR 描述（`atb pr`）；自带离线苹果风本地实时 Web 控制台（带工程门禁的看板拖拽、抽屉内联 Git Diff、纯 SVG 依赖 DAG、实时 Agent 效能分析、`⌘K` 命令面板与多仓库工作区）、可选无头启动器 `atb run` 以及零依赖原生 MCP 服务 `atb mcp`——**全程仅使用 Python 标准库与 `git`，零第三方依赖**。
 
 ![agent-taskboard 暗色看板控制台：冲突告警、卡住提醒与 5 列看板](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
 
@@ -44,11 +44,11 @@ PYTHONPATH=src python3 -m agent_taskboard serve --demo --open
 
 市面上的多 Agent 编排器大多试图**接管**你的终端或 IDE 并由它们来启动 Agent；`atb` 从另一头出发：**你继续在自己习惯的工具里跑 Agent，`atb` 只负责交接规范、范围契约、冲突预警和合并证据门禁。**
 
-- **Agent 改了不该改的文件** → `atb check` 用 `allow`/`deny` 通配符校验已提交与未提交 diff（`deny` 永远优先），越界立即非零退出。
-- **两个并行 Agent 撞到同一文件** → `atb conflicts` 用只读 `git merge-tree --write-tree`（不碰任何 worktree）区分真正合并冲突、可自动合并重叠与主线基线漂移。
-- **合并前不知道测试到底跑过没** → `atb check --test` 在任务 worktree 里实跑测试（支持隔离 `HOME`）并落盘记录；`atb done --merge` 对未就绪任务默认拒绝合并。
-- **返工意见散落在聊天记录里** → `atb rework` 把反馈写入任务单，下次 `atb prompt` 自动把返工小节置顶。
-- **Agent 悄悄停工卡住** → `atb status --stale` 与 `atb watch --stall 30 --notify` 结合文件活动与本机 Agent 会话日志，用确凿证据标出卡住的任务。
+- **Agent 改了不该改的文件** → `atb check`（及批量 `atb check --all`）用 `allow`/`deny` 通配符校验已提交与未提交 diff（`deny` 永远优先），`atb diff` 直接在终端高亮 `[ok]` / `[OUTSIDE]` / `[DENIED]` 范围徽章，可选 `atb hooks install` 在任务 worktree 内实时阻断越界提交与直接 push（主 worktree 零开销直通）。
+- **两个并行 Agent 撞到同一文件** → `atb conflicts` 用只读 `git merge-tree --write-tree`（不碰任何 worktree）区分真正合并冲突、可自动合并重叠与主线基线漂移，`atb sync --all --dry-run` 一键预演所有活跃分支同步。
+- **合并前不知道测试到底跑过没** → `atb check --test` 在任务 worktree 里实跑测试（支持隔离 `HOME`）并落盘记录；`atb done --merge` 对未就绪任务默认拒绝合并，`atb pr` 则自动把全部验证证据整理成 GitHub PR 正文。
+- **返工意见散落在聊天记录里** → `atb rework` 把反馈写入任务单，下次 `atb prompt` 自动把返工小节置顶，`atb pr` 生成公开 PR 时自动剥离内部返工记录。
+- **Agent 悄悄停工卡住** → `atb status --stale` 与持续监听 `atb watch --loop --stall 30 --notify --notify-on all --lang zh` 结合文件活动与本机 Agent 会话日志，用确凿证据标出卡住的任务。
 
 ### 与常见方案对比
 
@@ -56,11 +56,11 @@ PYTHONPATH=src python3 -m agent_taskboard serve --demo --open
 |---|---|---|---|
 | **工具绑定** | 零绑定，任意 CLI / IDE Agent 通用（另附可选 `atb run` 预设） | 常绑定特定 Agent 或包装器 | 无 |
 | **观察本机已有会话** | 内置 6 大工具只读适配器 + 插件扩展 | 仅可见由它启动的会话 | 手动切窗口 |
-| **文件范围契约（allow/deny）** | 已提交 + 未提交改动自动校验 | 少见 | 肉眼看 diff |
-| **合并前冲突预测** | 只读 `git merge-tree` 全量两两检测 | 合并时才发现 | 合并时才发现 |
-| **合并证据门禁** | 越界 / 脏工作区 / 测试未过 / 冲突自动拦停 | 手动判断 | 手动判断 |
-| **本地实时控制台 + 看板** | 标准库内置：看板、内联 Diff、依赖 DAG、效能分析、`⌘K` | Electron / Node / Docker | 无 |
-| **原生 MCP 服务** | 零依赖内置 `atb mcp`（17 工具、4 资源） | 需额外配置 | 无 |
+| **文件范围契约（allow/deny）** | `atb check`/`diff` 校验 + 可选实时 `pre-commit`/`pre-push` 钩子 | 少见 | 肉眼看 diff |
+| **合并前冲突预测** | 只读 `git merge-tree` 全量两两检测 + `atb sync --all` | 合并时才发现 | 合并时才发现 |
+| **合并门禁与 PR 证据** | 越界 / 脏工作区 / 测试未过 / 冲突自动拦停 + 只读 `atb pr` | 手动判断 | 手动判断 |
+| **本地实时控制台 + 看板** | 标准库内置：门禁看板拖拽、内联 Diff、依赖 DAG、效能分析、`⌘K` | Electron / Node / Docker | 无 |
+| **原生 MCP 服务** | 零依赖内置 `atb mcp`（18 工具、4 资源） | 需额外配置 | 无 |
 | **运行时依赖** | **0**（Python 3.11+ 标准库 + `git`） | 较重 | 0 |
 
 ## 工作流一览
@@ -88,7 +88,7 @@ atb serve --observe --open                              # 纯观察模式（无�
 atb serve --read-only                                   # 只读模式（关闭写接口）
 ```
 
-- **看板 + 列表双视图与依赖 DAG**：一键切换 5 列看板（待办 / 进行中 / 审查中 / 返工 / 完成）与高密度列表视图，支持实时搜索（`/`）、按 Agent 筛选以及「仅卡住 / 仅可合并」快捷过滤；当任务声明了 `depends` 时，主面板自动呈现纯 SVG **依赖关系图（DAG）**（按拓扑分列、按状态着色的可点击节点）。
+- **看板门禁拖拽 + 列表双视图与依赖 DAG**：一键切换 5 列看板（待办 / 进行中 / 审查中 / 返工 / 完成）与高密度列表视图，支持实时搜索（`/`）、按 Agent 筛选以及「仅卡住 / 仅可合并」快捷过滤；看板卡片支持带工程门禁的拖拽流转（`待办 → 进行中` 开工、`进行中/返工 → 审查中`、`→ 返工` 弹出必填修改意见框、`审查中 → 完成` 弹出实时就绪检查与本地合并确认框，非法拖拽自动拦截提示）。当任务声明了 `depends` 时，主面板自动呈现纯 SVG **依赖关系图（DAG）**（按拓扑分列、按状态着色的可点击节点）。
 - **网页内安全交互（CSRF Token 防护）**：支持在控制台直接新建或抽屉内编辑任务单（标题、Agent、`allow`/`deny`、`depends` 与正文）、开工建 worktree、对落后分支做同步预演（`dry_run`）或安全同步（遇冲突自动撤回）、运行 `check --test`、写进度备注、提交审查、打回返工、本地合并完成（绝不自动 push）。绑定非本机 `--host` 时自动强制 `--read-only`。
 - **任务详情抽屉与内联 Git Diff 阅读器**：展示检查证据芯片、点击任一变更文件即可展开**结构化 unified git diff**（带行号与 `+`/`−` 高亮，覆盖已提交 + 未提交 worktree 改动，内置二进制与截断保护）、跨任务冲突详情、`allow`/`deny` 范围、可点击跳转的上游 `depends` / 下游 `blocks` 依赖芯片、可展开的最近一次 Agent 运行日志（**Last agent run log**）、关联本机会话、Markdown 正文、验收清单与状态时间线。
 - **实时 Agent 效能分析卡**：异步非阻塞展示各 Agent 的已完成数、进行中、返工率、周期中位/P90 时长、测试失败率及 Token 预算。
@@ -117,11 +117,12 @@ atb start T002 && atb prompt T002 --copy
 
 # 4. 在 Web 控制台或终端持续跟进
 atb serve --open
-# 或在终端监听：
-atb watch --stall 30 --activity --notify
-atb check T001 --test && atb conflicts && atb review T001
+# 或在终端持续监听与批量验收：
+atb watch --loop --stall 30 --activity --notify --notify-on all --lang zh
+atb check --all --test && atb diff T001 --stat && atb conflicts && atb review T001
 
-# 5. 证据全部通过后合并并清理 worktree
+# 5. 通过门禁本地合并，或只读生成 GitHub PR 描述
+atb pr T001 --lang zh --copy
 atb done T001 --merge --clean
 ```
 
@@ -130,6 +131,25 @@ atb done T001 --merge --clean
 ```bash
 bash examples/walkthrough.sh
 ```
+
+## 实时 Git 钩子、终端 Diff 与 GitHub PR 描述生成
+
+- **Worktree 感知实时 Git 钩子（`atb hooks`）**：可选 POSIX `/bin/sh` 钩子，在活跃任务 worktree 内实时阻断越界暂存提交（`pre-commit`）与直接 `git push`（`pre-push`），在主 worktree 上零开销直通（支持 `ATB_SKIP_HOOKS=1` / `ATB_ALLOW_TASK_PUSH=1` 紧急放行）：
+  ```bash
+  atb hooks install                      # 同时安装 pre-commit 范围守卫与 pre-push 防误推
+  atb hooks install --pre-commit-only --append
+  atb hooks status
+  ```
+- **带范围徽章的终端 Diff（`atb diff`）**：在终端查看已提交 + 未提交改动，逐文件标注 `[ok]` / `[OUTSIDE]` / `[DENIED]`：
+  ```bash
+  atb diff T001 --stat
+  atb diff T001 src/api/limiter.py --committed --max-lines 200
+  ```
+- **只读 GitHub PR 描述生成器（`atb pr`）**：自动汇总提交、diffstat、范围校验、最近测试、`git merge-tree` 预检、验收清单与可选进度备注；自动剥离内部 `## 返工` / `## Rework` 小节，存在阻塞项时插入 GitHub `[!WARNING]` 警示块，并打印可复制的 `gh pr create` 命令提示（绝不 push）：
+  ```bash
+  atb pr T001 --lang zh --copy
+  atb pr T001 --out pr.md --no-notes
+  ```
 
 ## 可选无头 Agent 启动器（`atb run`）
 
@@ -158,7 +178,7 @@ timeout = 1800
 
 ## 零依赖原生 MCP 服务（`atb mcp`）
 
-`atb mcp` 内置纯标准库 stdio **Model Context Protocol** 服务（**17 个工具**、**4 个资源**），让各家 AI 编程工具直接调用 `atb` 查询看板、查看结构化 Git Diff、做范围与冲突检查、读取 Agent 效能统计、安全同步分支、记进度备注及管理任务。
+`atb mcp` 内置纯标准库 stdio **Model Context Protocol** 服务（**18 个工具**、**4 个资源**），让各家 AI 编程工具直接调用 `atb` 查询看板、查看结构化 Git Diff、生成 PR 描述、做范围与冲突检查、读取 Agent 效能统计、安全同步分支、记进度备注及管理任务。
 
 **一键输出各宿主可直接粘贴的 MCP 配置：**
 
@@ -185,8 +205,8 @@ claude mcp add agent-taskboard -- atb mcp --repo /path/to/your-repo
 }
 ```
 
-- **10 个只读工具**（加 `--read-only` 时同样可用）：`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`。
-- **7 个写工具**（`--read-only` 下关闭）：`atb_new`、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）。
+- **11 个只读工具**（加 `--read-only` 时同样可用）：`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`。
+- **7 个写工具**（`--read-only` 下关闭）：`atb_new`（支持可选 `template`）、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）。
 - **4 个资源**：`atb://status`、`atb://conflicts`、`atb://stats`、`atb://tasks/<ID>`。
 
 ## 内置 6 大本机会话适配器
@@ -261,38 +281,51 @@ created = 2026-11-14T08:00:00Z
 | 命令 | 作用 |
 |---|---|
 | `atb init [--target B] [--test CMD] [--agent-rules [FILE]] [--json]` | 初始化 `.taskboard/`（自动探测分支与测试命令），可选写入幂等 `AGENTS.md`/`CLAUDE.md` 协作规则 |
-| `atb new "标题" (--agent X \| --like ID) [--allow G] [--deny G] [--depends ID] [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | 新建任务单（默认自动执行 `atb lint`） |
+| `atb new ["标题"] (--agent X \| --like ID \| --template NAME \| --list-templates) [--allow G] [--deny G] [--depends ID] [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | 新建任务单（或用 `--list-templates` 列出 `[templates.<name>]` 模板），默认自动执行 `atb lint` |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G]` | 免手改 TOML 编辑任务单 |
 | `atb list [--status S] [--json]` / `atb show ID [--json]` | 列出或查看单个任务单 |
 | `atb lint [ID ...] [--json]` | 派单前只读检查任务单常见错误（编号写错、路径缺失、allow/deny 冲突、缺验收或依赖） |
 | `atb start ID [--base REV] [--force] [--strict \| --no-lint] [--json]` | 校验依赖与 lint、创建独立 worktree 并回写 `base`/`branch` |
 | `atb prompt ID [--lang zh\|en] [--copy] [--json]` | 生成完整交接文本（返工置顶）；`--copy` 直接进剪贴板 |
 | `atb dispatch [--lang zh\|en] [--copy] [--strict \| --no-lint] [--json]` | 生成活跃任务的逐窗口派发清单 |
-| `atb check ID [--test] [--strict] [--isolate-home] [--json]` | 校验已提交与未提交改动范围，可选在隔离 `HOME` 中实跑测试 |
+| `atb check (ID \| --all) [--test] [--strict] [--isolate-home] [--json]` | 校验单个或 `--all` 全部活跃任务的已提交与未提交改动范围，可选在隔离 `HOME` 中实跑测试 |
+| `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | 终端彩色 unified diff 或 `--stat` 汇总表，自动标注 `[ok]` / `[OUTSIDE]` / `[DENIED]` 范围徽章 |
+| `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | 严格只读生成带验证证据的 GitHub PR Markdown 描述（剥离返工、阻塞警示、`gh pr create` 提示，绝不 push） |
+| `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 直通） |
 | `atb status [--stale] [--json]` | 终端看板：领先/落后、脏文件、越界、空闲/卡住提醒、最近测试与 `READY` 门禁 |
 | `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务 |
 | `atb conflicts [--json]` | 两两 `git merge-tree` 冲突检测与目标分支基线漂移 |
-| `atb sync ID [--rebase \| --merge] [--dry-run]` | 安全把目标分支同步进任务分支（冲突自动撤回） |
+| `atb sync (ID \| --all) [--rebase \| --merge] [--dry-run] [--json]` | 安全把目标分支同步进单个或 `--all` 全部活跃任务分支（冲突自动撤回） |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` / `atb review --peer ...` | 生成单任务审查表/结构化 JSON 或多任务交叉互审单 |
 | `atb rework ID --note "..."` | 标记返工并追加意见（下次 `atb prompt` 自动置顶） |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 通过就绪门禁后本地 `--no-ff` 合并，可选清理 worktree/分支 |
 | `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test` |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地实时交互 Web 控制台（看板+列表、内联 Diff、依赖 DAG、效能分析、`⌘K`、CSRF 防护写操作）与 JSON API v1 |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（17 工具、4 资源），支持一键打印各宿主配置片段 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地实时交互 Web 控制台（门禁看板拖拽+列表、内联 Diff、依赖 DAG、效能分析、`⌘K`、CSRF 防护写操作）与 JSON API v1 |
+| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（18 工具、4 资源），支持一键打印各宿主配置片段 |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | 导出离线单文件静态 HTML 看板 |
-| `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--notify] [--notify-on LIST] [--json]` | 阻塞等待任务进展/卡住/活动变化并支持桌面系统通知 |
+| `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | 监听（或 `--loop` 持续流式输出 / NDJSON）状态/提交/可审/测试失败/卡住/活动变化并支持中英桌面通知 |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json]` / `atb log ID [--verbose] [--json]` | 追加/查看里程碑备注与完整任务时间线 |
 | `atb report ID [--output FILE] [--json]` | 生成待填写的 Markdown 回报骨架 |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json]` | 只读观察本机 6 大工具会话并映射至任务 |
 | `atb stats [--since DATE] [--agent NAME] [--json]` | 按 Agent 统计产出、返工率、周期中位/P90、测试失败率与 Token 预算 |
 | `atb export --json [--since DATE] [--max-days N] [--no-cache]` | 有版本号的只读 JSON 导出（含按证据切段的会话与 Token 用量） |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json]` | 只读汇总 GitHub Actions，区分真失败与 Runner 容量不足取消 |
-| `atb gc [ID...] [--apply] [--foreign ...] [--json]` / `atb doctor [--json]` | 安全清理已完成遗留 worktree / 一次性环境与适配器体检 |
+| `atb gc [ID...] [--apply] [--foreign ...] [--json]` / `atb doctor [--json]` | 安全清理已完成遗留 worktree / 一次性环境、模板、钩子与适配器体检 |
 | `atb completion zsh\|bash\|fish` | 动态生成带实时任务编号补全的 shell 补全脚本 |
 
-## Token 预算（可选）
+## 命名任务模板与 Token 预算（可选）
 
-可在 `.taskboard/config.toml` 中为各 Agent 配置日/周 Token 上限（仅统计 Token，不估算金额）：
+在 `.taskboard/config.toml` 中配置 `[templates.<name>]` 可复用模板，建单时通过 `atb new --template NAME` 一键套用（也支持 `atb new --list-templates`、`GET /api/v1/templates` 与 MCP `atb_new`）：
+
+```toml
+[templates.bugfix]
+agent = "claude"
+allow = ["src/**", "tests/**"]
+deny = ["pyproject.toml"]
+test = "pytest -q"
+```
+
+也可在 `.taskboard/config.toml` 中为各 Agent 配置日/周 Token 上限（仅统计 Token，不估算金额）：
 
 ```toml
 [budgets.opencode]
@@ -310,7 +343,7 @@ tokens_per_day = 30000000
 - **纯本地、零第三方依赖**：仅用 Python 3.11+ 标准库与 `git` 命令行，状态全部为 `.taskboard/` 下的纯文本，无遥测、无 CDN、无账号。
 - **默认安全**：默认绝不 push、绝不 `--force` 或 `reset --hard`，本地控制台交互接口具备 Host + Origin + `Sec-Fetch-Site` + 一次性 CSRF Token 四重防护。
 - **不绑定 Agent**：不调用任何模型 API，不修改你所用编程工具的内部数据。
-- **自举开发**：`atb` 本身全程用 `.taskboard/` dogfooding 开发，CI 覆盖 Linux / macOS / Windows 与 Python 3.11–3.14。
+- **自举开发与自动化发布**：`atb` 本身全程用 `.taskboard/` dogfooding 开发，CI 覆盖 Linux / macOS / Windows 与 Python 3.11–3.14，内置 PyPI OIDC Trusted Publishing 与 GitHub Release 发布流（[`release.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/.github/workflows/release.yml)）以及零依赖 Homebrew Formula 生成脚本（[`scripts/gen_homebrew_formula.py`](https://github.com/LingXi-fur/agent-taskboard/blob/main/scripts/gen_homebrew_formula.py)）。
 
 ## 参与贡献
 

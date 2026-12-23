@@ -1,10 +1,12 @@
 # The `atb serve` JSON API (v1)
 
 `atb serve` (default <http://127.0.0.1:8766>) exposes a small versioned JSON
-API. It is read-only, standard-library-only, and reuses the exact payload
-builders of `atb status`, `atb review --json`, `atb log` and `atb sessions`:
-what the CLI prints is what the API returns. The web UI under `/` is a client
-of this API and the extension point for other tools.
+API. It is standard-library-only, read-only under `--read-only` or non-loopback
+bindings (with CSRF-protected interactive actions on loopback), and reuses the
+exact payload builders of `atb status`, `atb review --json`, `atb pr --json`,
+`atb diff --json`, `atb log`, and `atb sessions`: what the CLI prints is what
+the API returns. The web UI under `/` is a client of this API and the extension
+point for other tools.
 
 All timestamps are ISO-8601 with offset (`...+00:00`); `time_local` fields are
 rendered in the server's local timezone. Every response is `application/json;
@@ -39,7 +41,10 @@ repository and no `.taskboard/` are needed.
 - `GET /api/v1/sessions` behaves exactly as in task mode; sessions are all
   unmapped because there are no task worktrees to match.
 - Every task endpoint (`/api/v1/tasks`, `/api/v1/tasks/{id}`,
-  `/api/v1/tasks/{id}/prompt`, `/api/v1/events`) returns `404` with
+  `/api/v1/tasks/{id}/prompt`, `/api/v1/tasks/{id}/diff`,
+  `/api/v1/tasks/{id}/pr`, `/api/v1/tasks/{id}/run-log`,
+  `/api/v1/conflicts`, `/api/v1/templates`, `/api/v1/stats`,
+  `/api/v1/events`) returns `404` with
   `{"error": "task endpoints are unavailable in observe mode ..."}`.
 - `GET /api/v1/stream` keeps sending `refresh` events; in observe mode the
   page refreshes once per poll interval (no repository state to hash).
@@ -150,6 +155,13 @@ Cross-task conflicts and baseline drift across active tasks (same payload as
 `atb conflicts --json` plus `generated_at`): `{"conflicts", "mergeable",
 "drift", "errors", "generated_at"}`.
 
+## `GET /api/v1/templates`
+
+Configured `[templates.<name>]` presets from `.taskboard/config.toml`:
+`{"templates": [{name, agent, allow, deny, test, body}], "errors": [...],
+"generated_at"}`. Invalid entries are listed in `errors` and skipped so valid
+templates remain usable.
+
 ## `GET /api/v1/stats?since=YYYY-MM-DD&agent=NAME&tokens=0|1`
 
 Per-agent throughput, rework rate, median/P90 cycle time, test failure rate,
@@ -162,9 +174,21 @@ default to avoid extra session-store scans): `{"since", "agent_filter",
 Structured bounded unified git diff for a started task against its effective
 merge-base (`base...branch`), plus any uncommitted worktree diff: `{"id",
 "base", "branch", "truncated", "files", "uncommitted_files"}`. Each file entry
-includes `{path, old_path, status, binary, additions, deletions, truncated,
-hunks[{header, lines[{kind, old_no, new_no, text}]}]}`. Invalid or traversal
-`file` parameters return `400`.
+includes `{path, old_path, status, scope, binary, additions, deletions,
+truncated, hunks[{header, lines[{kind, old_no, new_no, text}]}]}` where
+`scope` is `"ok"`, `"outside"`, or `"denied"` (evaluating both sides of
+renames and keeping the worst severity). Invalid or traversal `file`
+parameters return `400`.
+
+## `GET /api/v1/tasks/{id}/pr?lang=en|zh`
+
+Strictly read-only evidence-backed GitHub Pull Request description payload
+matching `atb pr ID --json`: `{"id", "title", "status", "agent", "target",
+"base", "base_ref", "branch", "pr_title", "gh_command", "ready", "blockers",
+"summary", "commits", "diffstat", "scope", "test", "merge",
+"target_conflicts", "acceptance", "notes", "markdown"}`. Internal
+`## 返工` / `## Rework` sections are stripped from `summary` and `markdown`;
+blockers emit a GitHub `> [!WARNING]` block. Defaults to `lang=en`.
 
 ## `GET /api/v1/tasks/{id}/run-log`
 
@@ -175,9 +199,10 @@ for a task: `{"id", "has_run", "last_run", "log_tail"}`.
 
 Server capabilities and multi-repository workspace summary: `{"enabled",
 "active", "read_only", "demo", "repo_name", "repos", "generated_at"}`. When
-`atb serve --workspace FILE` is active, any task/overview/events/conflicts or
-write endpoint accepts `?repo=<name>` to select one configured repository by
-name (unknown names return `404`; arbitrary filesystem paths are rejected).
+`atb serve --workspace FILE` is active, any task/overview/events/conflicts/
+templates or write endpoint accepts `?repo=<name>` to select one configured
+repository by name (unknown names return `404`; arbitrary filesystem paths are
+rejected).
 
 ## Interactive write endpoints (`POST`, loopback only)
 
@@ -186,8 +211,10 @@ Disabled when `--read-only`, `--observe`, or a non-loopback `--host` is active
 from `<meta name="atb-token">` in header `X-ATB-Token` alongside the existing
 Host, Origin, and `Sec-Fetch-Site` checks:
 
-- `POST /api/v1/tasks` — create a task sheet (`title`, `agent`, optional
-  `allow`, `deny`, `depends`, `body`); returns `201 {"task", "lint"}`.
+- `POST /api/v1/tasks` — create a task sheet (`title`, optional `template`
+  referencing `[templates.<name>]`, `agent` required unless supplied by
+  `template`, optional `allow`, `deny`, `depends`, `test`, `body`); returns
+  `201 {"task", "lint"}`.
 - `POST /api/v1/tasks/{id}/edit` — edit an unfinished task sheet (`title?`,
   `agent?`, `allow?`, `deny?`, `depends?`, `body?`; refuses `done`/`dropped`
   and rejects dependency cycles); returns `200 {"task", "lint"}`.
@@ -204,6 +231,24 @@ Host, Origin, and `Sec-Fetch-Site` checks:
 - `POST /api/v1/tasks/{id}/done` — verify readiness and optionally `--merge`
   / `--clean` locally (never pushes; returns `409` with `blockers` when not
   ready).
+
+## Native MCP server (`atb mcp`)
+
+`atb mcp [--repo PATH] [--read-only]` exposes **18 tools** and **4 resources**
+over stdio JSON-RPC 2.0 (supporting both newline-delimited and
+`Content-Length` framing):
+
+- **11 read-only tools** (always enabled, including with `--read-only`):
+  `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`,
+  `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`
+  (`{id, lang?, include_notes?}`).
+- **7 write tools** (disabled under `--read-only`): `atb_new` (accepts
+  `{title, agent?, template?, allow?, deny?, depends?, body?}` — `agent` is
+  optional when `template` defines one), `atb_start`, `atb_check`, `atb_note`
+  (omitting `text` lists notes), `atb_review`, `atb_rework`, `atb_sync`
+  (defaults to `dry_run: true`).
+- **4 resources**: `atb://status`, `atb://conflicts`, `atb://stats`,
+  `atb://tasks/<ID>`.
 
 # CLI `--json` output contracts
 
@@ -227,10 +272,12 @@ Object: `initialized` (true when this call created `.taskboard/`),
 
 ## `atb new --json`
 
-Object: `id`, `path` (new task sheet), `title`; optional `like` (template task
-id when `--like` was used) and `copy_path` (when `--copy-to` copied the sheet).
-With `--dry-run` the payload instead has `dry_run: true` and `sheet` (complete
-sheet text) alongside `id`, `path`, `title`.
+Object: `id`, `path` (new task sheet), `title`; optional `like` (source task
+id when `--like` was used), `template` (named template when `--template` was
+used), and `copy_path` (when `--copy-to` copied the sheet). With `--dry-run`
+the payload instead has `dry_run: true` and `sheet` (complete sheet text)
+alongside `id`, `path`, `title`. With `--list-templates --json`, returns
+`{"templates": [{name, agent, allow, deny, test, body}], "errors": [...]}`.
 
 ## `atb list --json`
 
@@ -255,11 +302,25 @@ prompt may also be copied to the clipboard without changing the JSON on stdout.
 
 ## `atb check --json`
 
-Object: `id`, `ahead`, `behind` (task branch vs target), `changed_files`,
-`denied` (paths), `outside` (paths), `uncommitted` (paths), `ok` (no scope
-violation and, with `--test`, a passing test). With `--test`, `test` is
-`{exit_code, duration, output}`; optional `home_writes` lists paths written
-into `$HOME` by the test command.
+Single-task object: `id`, `ahead`, `behind` (task branch vs target),
+`changed_files`, `denied` (paths), `outside` (paths), `uncommitted` (paths),
+`ok` (no scope violation and, with `--test`, a passing test). With `--test`,
+`test` is `{exit_code, duration, output}`; optional `home_writes` lists paths
+written into `$HOME` by the test command.
+
+Batch mode (`atb check --all [--test] [--strict] --json`):
+`{"tasks": [...], "ok": bool}` where each item in `tasks` is a single-task
+check result (or `{id, ok: false, error}` if an active task failed to check).
+
+## `atb sync --json`
+
+Single-task object: `id`, `branch`, `target`, `mode` (`"rebase"` or
+`"merge"`), `dry_run`, `ahead`, `behind`, `up_to_date`, `synced`, `clean`,
+`conflicts` (plus `before`/`after` commits when synced, or `error`/`restored`
+with exit code 1 on conflict).
+
+Batch mode (`atb sync --all [--dry-run] [--rebase|--merge] --json`):
+`{"tasks": [{ok, ...}], "ok": bool, "mode": "rebase"|"merge", "dry_run": bool}`.
 
 ## `atb status --json`
 
@@ -335,8 +396,11 @@ Object: `apply` (whether removals were performed), `include_unmerged`,
 
 Object: `changed`, `changes` (array), `timeout`. Each change is `{id, kind,
 from, to, text}` where `kind` is one of `new_task`, `status`, `commits`,
-`ready`, `stall`, `activity`, `branch_rewritten`, `branch_deleted`; `from`
-and `to` are kind-specific strings or null. On `--timeout` the command prints
+`ready`, `stall`, `activity`, `test_fail`, `branch_rewritten`,
+`branch_deleted`, `sheet_error`; `from` and `to` are kind-specific values or
+null. With `--loop --json`, each batch of changes is flushed immediately as one
+compact NDJSON line (`{"changed": true, "changes": [...], "timeout": false}`).
+On `--timeout` with no reported changes, prints
 `{"changed": false, "changes": [], "timeout": true}` and exits 3.
 
 ## `atb doctor --json`
@@ -397,3 +461,40 @@ Object: `repo`, `branch`, `limit`, `summary` (`{branch, status, text}`),
 `runs`. Each run: `id`, `number`, `workflow`, `branch`, `event`, `status`,
 `conclusion`, `created_at`, `updated_at`, `attempt`, `reruns`, `category`,
 `first_attempt_category`, `failures` (`[{job, step}]`), `url`.
+
+## `atb diff --json`
+
+Same structured diff payload as `GET /api/v1/tasks/{id}/diff`:
+`{"id", "base", "branch", "truncated", "files", "uncommitted_files"}`. Each
+entry in `files` / `uncommitted_files` includes `path`, `old_path`, `status`,
+`scope` (`"ok"` | `"outside"` | `"denied"`), `binary`, `additions`,
+`deletions`, `truncated`, and `hunks`.
+
+## `atb pr --json`
+
+Read-only PR description payload matching `GET /api/v1/tasks/{id}/pr`:
+`id`, `title`, `status`, `agent`, `target`, `base`, `base_ref`, `branch`,
+`pr_title`, `gh_command`, `ready`, `blockers`, `summary`, `commits`
+(`[{hash, subject}]`), `diffstat` (`{files, totals}`), `scope` (`{ok,
+committed, uncommitted, denied, outside, allow, deny}`), `test` (`{ok, result,
+last_run}`), `merge` (`{target, clean, conflicts, error}`),
+`target_conflicts`, `acceptance` (`[{text, checked}]`), `notes`, and
+`markdown`.
+
+## `atb hooks ... --json`
+
+- `atb hooks status --json` — `{"hooks_dir", "hooks": {"pre-commit":
+  {installed, custom_present, executable, path}, "pre-push": {...}},
+  "installed_count", "total"}`.
+- `atb hooks install --json` — `{"hooks_dir", "installed", "updated",
+  "unchanged"}`.
+- `atb hooks uninstall --json` — `{"hooks_dir", "removed", "stripped",
+  "not_installed"}`.
+
+## `atb run --json`
+
+With `--list-presets --json`: `{"presets": {<agent>: {command, note}}}`.
+For a task run (`atb run ID [--start] [--check] [--dry-run] --json`):
+`id`, `agent`, `worktree`, `branch`, `prompt_file`, `command`, `timeout`,
+`dry_run`, `started`, plus (when executed) `exit_code`, `duration`, `log_file`,
+`output_tail`, and optional `check` (same shape as `atb check --json`).

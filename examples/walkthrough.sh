@@ -131,6 +131,22 @@ atb() {
 step "1. atb init"
 atb init
 
+step "1b. named task templates (atb new --list-templates & --template --dry-run)"
+cat >> .taskboard/config.toml <<'EOF'
+
+[templates.bugfix]
+agent = "claude"
+allow = ["src/**", "tests/**"]
+deny = ["src/core.py"]
+EOF
+TPL_OUT="$(atb new --list-templates)"
+printf '%s\n' "$TPL_OUT"
+assert_contains "bugfix:" "$TPL_OUT"
+assert_contains "agent=claude" "$TPL_OUT"
+TPL_PREVIEW="$(atb new "Template preview" --template bugfix --dry-run)"
+assert_contains 'agent = "claude"' "$TPL_PREVIEW"
+assert_contains 'deny = ["src/core.py"]' "$TPL_PREVIEW"
+
 step "2. atb new (T001 & T002)"
 cat > "$TMP_ROOT/T001-body.md" <<'EOF'
 ## 背景
@@ -209,8 +225,14 @@ EOF
 git -C "$WT2" add src/app.py tests/test_app.py
 git -C "$WT2" commit -m "feat: localize greeting and update test" -q
 
-step "6. atb check T001 (scope violation)"
+step "6. atb check T001 (scope violation) & atb diff --stat scope badges"
 expect_fail_contains "src/core.py" atb check T001
+DIFF_OUT="$(atb diff T001 --stat --no-color)"
+printf '%s\n' "$DIFF_OUT"
+assert_contains "src/app.py" "$DIFF_OUT"
+assert_contains "[ok]" "$DIFF_OUT"
+assert_contains "src/core.py" "$DIFF_OUT"
+assert_contains "[DENIED]" "$DIFF_OUT"
 
 step "7. atb check T002 --test"
 atb check T002 --test
@@ -270,6 +292,23 @@ EOF
 git -C "$WT1" add src/app.py src/core.py
 git -C "$WT1" commit -m "fix: apply the rework note (match localized greeting)" -q
 
+step "16b. batch check (atb check --all), read-only PR body (atb pr), and hooks status"
+CHECK_ALL_OUT="$(atb check --all)"
+printf '%s\n' "$CHECK_ALL_OUT"
+assert_contains "T001:" "$CHECK_ALL_OUT"
+assert_contains "clean" "$CHECK_ALL_OUT"
+
+PR_OUT="$(atb pr T001 --lang en 2>/dev/null)"
+printf '%s\n' "$PR_OUT"
+assert_contains "## Summary" "$PR_OUT"
+assert_contains "## Verification" "$PR_OUT"
+assert_not_contains "Revert changes to src/core.py" "$PR_OUT"
+
+HOOKS_OUT="$(atb hooks status)"
+printf '%s\n' "$HOOKS_OUT"
+assert_contains "pre-commit: not installed" "$HOOKS_OUT"
+assert_contains "pre-push: not installed" "$HOOKS_OUT"
+
 step "17. atb board offline HTML export"
 atb board --html "$TMP_ROOT/board.html" >/dev/null
 test -s "$TMP_ROOT/board.html"
@@ -317,10 +356,13 @@ assert_contains '[runners.claude]' "$RUN_PRESETS"
 assert_contains '[runners.codex]' "$RUN_PRESETS"
 assert_contains '{prompt_file}' "$RUN_PRESETS"
 
-step "24. offline help for serve, mcp, run and ci"
+step "24. offline help for serve, mcp, run, diff, pr, hooks and ci"
 atb serve --help >/dev/null
 atb mcp --help >/dev/null
 atb run --help >/dev/null
+atb diff --help >/dev/null
+atb pr --help >/dev/null
+atb hooks --help >/dev/null
 atb ci --help >/dev/null
 atb completion bash >/dev/null
-echo "serve/mcp/run/ci/completion offline checks ok"
+echo "serve/mcp/run/diff/pr/hooks/ci/completion offline checks ok"
