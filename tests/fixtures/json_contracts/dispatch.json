@@ -23,6 +23,23 @@
       },
       "type": "array"
     },
+    "lint": {
+      "keys": {
+        "checked": {
+          "items": "string",
+          "type": "array"
+        },
+        "errors": "number",
+        "exit_code": "number",
+        "findings": {
+          "items": null,
+          "type": "array"
+        },
+        "ok": "boolean",
+        "warnings": "number"
+      },
+      "type": "object"
+    },
     "project": "string"
   },
   "type": "object"

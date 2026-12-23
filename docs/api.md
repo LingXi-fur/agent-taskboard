@@ -83,7 +83,7 @@ one row per task, the same shape `atb status --json` uses: `id`, `status`,
 
 The `atb review --json` payload, plus the full event list:
 
-`{id, title, agent, status, branch, base, scope{denied, outside,
+`{id, title, agent, status, branch, base, body, allow, deny, scope{denied, outside,
 uncommitted}, test{result, last_run}, activity{dirty, idle_seconds,
 rework_count, status_history}, doctor_fails, diffstat{files, totals},
 conflicts, mergeable, drift, acceptance[{text, checked}], notes, usage,
@@ -183,8 +183,8 @@ Object with the full sheet: `id`, `title`, `agent`, `status`, `base`, `branch`,
 ## `atb start --json`
 
 Object: `id`, `status` (now `doing`), `base` (commit the worktree branched
-from), `branch`, `worktree` (absolute path). Newer versions may add a `lint`
-object when preflight lint runs.
+from), `branch`, `worktree` (absolute path), `lint` (preflight lint payload
+matching `atb lint --json`, or `null` with `--no-lint`).
 
 ## `atb prompt --json`
 
@@ -249,9 +249,10 @@ totals: {files, insertions, deletions}}`), `conflicts`, `mergeable`, `drift`,
 
 ## `atb dispatch --json`
 
-Object: `project` (repository directory name), `groups` (`[{name, tasks}]`).
-Each task is `{id, title, agent, status, window, message}` where `message` is
-the short handoff text for that group.
+Object: `project` (repository directory name), `groups` (`[{name, tasks}]`),
+`lint` (preflight lint payload matching `atb lint --json`, or `null` with
+`--no-lint`). Each task is `{id, title, agent, status, window, message}` where
+`message` is the short handoff text for that group.
 
 ## `atb report --json`
 
