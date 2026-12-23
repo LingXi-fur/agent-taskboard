@@ -7,6 +7,8 @@ All notable changes to `atb` are documented in this file.
 
 ### Added / 新增
 
+- Added JSON output contracts and tests for all 23 `--json` commands (including `lint` on `start`/`dispatch`); removing a key or changing a value type now fails with the offending key path, and `docs/api.md` documents every command's keys (T074). / 为全部 23 个支持 `--json` 的命令新增输出契约与测试（含 `start`/`dispatch` 的 `lint` 字段）：删键或改类型会失败并指出键路径，`docs/api.md` 补齐每个命令的键说明（T074）。
+
 - Flag `doing` tasks that look stuck by combining file/commit activity with the latest agent session activity (`stale_hours`, default `3`): `atb status` prefixes `⚠` with an evidence-based reason, `atb status --stale` shows only stuck tasks, and `status --json`, `export --json`, and `atb serve` add `file_activity_at`, `session_activity_at`, `stale`, and `stale_reason` (T050). / 结合文件/提交活动与最近 agent 会话活动识别疑似卡住的 `doing` 任务（可在配置中设 `stale_hours`，默认 `3` 小时）：`atb status` 在空闲时长前加 `⚠` 并附带明确证据原因，新增 `atb status --stale` 仅列出卡住任务，`status --json`、`export --json` 与 `atb serve` 同步新增 `file_activity_at`、`session_activity_at`、`stale` 与 `stale_reason` 字段（T050）。
 
 - Add read-only `atb lint [ID ...]` (with `--json`) to catch broken task sheets before dispatch (wrong task ID, missing or out-of-scope paths, overlapping allow/deny rules, missing acceptance items or dependencies, empty allow list), and run it automatically on `atb new` unless `--no-lint` is passed (T057). / 新增只读命令 `atb lint [ID ...]`（支持 `--json`），在派单前检查任务单常见问题（任务号写错、路径缺失或越界、allow/deny 重叠、缺验收项或依赖、allow 为空），并在 `atb new` 创建后默认自动检查（传 `--no-lint` 可关闭）（T057）。
