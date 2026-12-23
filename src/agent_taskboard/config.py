@@ -344,6 +344,132 @@ def configured_budgets(config: Config) -> tuple[dict[str, Budget], list[str]]:
     return parse_budgets(config.extra.get("budgets"))
 
 
+#: Allowed keys under ``[templates.<name>]``; all are optional.
+TEMPLATE_KEYS = ("agent", "allow", "deny", "test", "body")
+_TEMPLATE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")
+
+
+@dataclass(frozen=True)
+class TaskTemplate:
+    """Optional named task template under ``[templates.<name>]``."""
+
+    name: str
+    agent: str = ""
+    allow: tuple[str, ...] = ()
+    deny: tuple[str, ...] = ()
+    test: str = ""
+    body: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize this template as a plain JSON-friendly dict."""
+        return {
+            "name": self.name,
+            "agent": self.agent,
+            "allow": list(self.allow),
+            "deny": list(self.deny),
+            "test": self.test,
+            "body": self.body,
+        }
+
+
+def parse_templates(raw: Any) -> tuple[dict[str, TaskTemplate], list[str]]:
+    """Validate ``[templates.<name>]`` tables.
+
+    Returns ``(templates, errors)``. Invalid entries are reported in ``errors``
+    and skipped so a config typo never breaks ``load_config()`` or unrelated
+    commands; ``atb doctor`` and template lookups can surface them cleanly.
+    """
+    templates: dict[str, TaskTemplate] = {}
+    errors: list[str] = []
+    if raw is None:
+        return templates, errors
+    if not isinstance(raw, dict):
+        return {}, ["[templates] must be a table of template tables"]
+
+    for raw_name, table in raw.items():
+        if not isinstance(raw_name, str) or not _TEMPLATE_NAME_RE.fullmatch(raw_name):
+            errors.append(
+                f"templates.{raw_name!r} has an invalid name "
+                "(must match ^[a-zA-Z0-9][a-zA-Z0-9_-]*$)"
+            )
+            continue
+        if not isinstance(table, dict):
+            errors.append(f"templates.{raw_name} must be a table")
+            continue
+
+        agent = ""
+        allow: tuple[str, ...] = ()
+        deny: tuple[str, ...] = ()
+        test = ""
+        body = ""
+        valid = True
+
+        for key, value in table.items():
+            if key not in TEMPLATE_KEYS:
+                errors.append(
+                    f"templates.{raw_name}.{key} is not a known key "
+                    f"(use {' / '.join(TEMPLATE_KEYS)})"
+                )
+                valid = False
+                continue
+            if key in ("agent", "test", "body"):
+                if not isinstance(value, str):
+                    errors.append(
+                        f"templates.{raw_name}.{key} must be a string, "
+                        f"got {type(value).__name__}"
+                    )
+                    valid = False
+                    continue
+                if key == "agent":
+                    agent = value.strip()
+                elif key == "test":
+                    test = value.strip()
+                else:
+                    body = value
+            else:
+                if not isinstance(value, list):
+                    errors.append(
+                        f"templates.{raw_name}.{key} must be a list of "
+                        f"non-empty strings, got {type(value).__name__}"
+                    )
+                    valid = False
+                    continue
+                cleaned: list[str] = []
+                list_ok = True
+                for item in value:
+                    if not isinstance(item, str) or not item.strip():
+                        errors.append(
+                            f"templates.{raw_name}.{key} items must be "
+                            f"non-empty strings, got {item!r}"
+                        )
+                        valid = False
+                        list_ok = False
+                        continue
+                    cleaned.append(item.strip())
+                if list_ok:
+                    if key == "allow":
+                        allow = tuple(cleaned)
+                    else:
+                        deny = tuple(cleaned)
+
+        if valid:
+            templates[raw_name] = TaskTemplate(
+                name=raw_name,
+                agent=agent,
+                allow=allow,
+                deny=deny,
+                test=test,
+                body=body,
+            )
+
+    return templates, errors
+
+
+def configured_templates(cfg: Config) -> tuple[dict[str, TaskTemplate], list[str]]:
+    """Parse the named task templates stored in the config's preserved unknown keys."""
+    return parse_templates(cfg.extra.get("templates"))
+
+
 def load_config(repo_root: str | os.PathLike) -> Config:
     """Read ``<repo_root>/.taskboard/config.toml`` with defaults filled in."""
     repo_root = Path(repo_root)

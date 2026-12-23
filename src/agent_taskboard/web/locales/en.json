@@ -108,7 +108,9 @@
   "detail": "Task detail",
   "close": "Close",
   "copyHandoff": "Copy handoff text",
+  "copyPr": "Copy PR markdown",
   "copied": "Handoff text copied to clipboard.",
+  "copiedPr": "GitHub PR Markdown copied to clipboard.",
   "copyFailed": "Copy failed: {error}",
   "evidence": "Evidence",
   "detailSections": {
@@ -182,6 +184,8 @@
   },
   "create": {
     "heading": "Create task sheet",
+    "template": "Template preset (optional)",
+    "templateApplied": "Applied template: {name}",
     "title": "Title",
     "titlePlaceholder": "e.g. Add rate limiter for /api/v1/login",
     "agent": "Agent",
@@ -314,6 +318,24 @@
     "near": "Near limit",
     "over": "Over budget",
     "noDataStatus": "No data"
+  },
+  "dnd": {
+    "reworkTitle": "Request rework",
+    "reworkLabel": "Rework feedback (required — hoisted to top of next handoff)",
+    "reworkRequired": "Please enter rework feedback before submitting.",
+    "doneTitle": "Confirm local merge & done",
+    "loadingDetail": "Checking latest task readiness…",
+    "branchFlow": "{branch} → {target}",
+    "readySummary": "All pre-merge checks passed. Ready to merge locally.",
+    "blockedSummary": "Merge is blocked until all blockers are resolved.",
+    "notInReview": "This task is currently {status}; only tasks in Review can be merged.",
+    "localMergeReminder": "Merges locally into {target} — never pushes to a remote.",
+    "invalidDone": "Completed tasks cannot be moved back from Done.",
+    "invalidTodo": "Start {id} in Doing first before moving it to {to}.",
+    "invalidNotReview": "Move {id} to Review first so readiness checks can run before Done.",
+    "invalidToTodo": "Started tasks cannot be moved back to Todo.",
+    "invalidReviewToDoing": "Drag {id} to Rework with feedback instead of directly to Doing.",
+    "invalidGeneric": "Cannot move {id} directly from {from} to {to}."
   },
   "budgetHeading": "Token budgets"
 }

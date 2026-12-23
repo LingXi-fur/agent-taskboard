@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gc, gitops
+from . import checks, config, gc, gitops, hooks
 from .errors import AtbError
 from .sheet import Sheet, parse
 
@@ -332,6 +332,66 @@ def _check_budgets(cfg: config.Config | None) -> dict[str, Any]:
     )
 
 
+def _check_templates(cfg: config.Config | None) -> dict[str, Any]:
+    """Report invalid [templates.*] config cleanly."""
+    if cfg is None:
+        return _check_entry(
+            "templates", "INFO", "skipped: config could not be loaded"
+        )
+    templates, errors = config.configured_templates(cfg)
+    if errors:
+        return _check_entry(
+            "templates",
+            "FAIL",
+            "invalid task template config: " + "; ".join(errors),
+            "check [templates.<name>] entries in .taskboard/config.toml",
+        )
+    if not templates:
+        return _check_entry(
+            "templates", "INFO", "no task templates configured"
+        )
+    return _check_entry(
+        "templates",
+        "OK",
+        f"{len(templates)} task template(s): " + ", ".join(sorted(templates)),
+    )
+
+
+def _check_hooks(repo_root: Path) -> dict[str, Any]:
+    """Report status of optional atb git hooks without failing when absent."""
+    try:
+        status = hooks.hooks_status(repo_root)
+    except AtbError as exc:
+        return _check_entry("hooks", "WARN", f"cannot inspect git hooks: {exc}")
+    installed = [
+        name for name, info in status["hooks"].items() if info["installed"]
+    ]
+    if not installed:
+        return _check_entry(
+            "hooks",
+            "INFO",
+            "git scope/no-push hooks not installed (optional)",
+            "run: atb hooks install",
+        )
+    non_exec = [
+        name
+        for name in installed
+        if not status["hooks"][name]["executable"]
+    ]
+    if non_exec:
+        return _check_entry(
+            "hooks",
+            "WARN",
+            f"installed hook(s) not executable: {', '.join(non_exec)}",
+            "run: atb hooks install",
+        )
+    return _check_entry(
+        "hooks",
+        "OK",
+        f"{len(installed)} git hook(s) active: {', '.join(installed)}",
+    )
+
+
 def _check_gitignore(repo_root: Path) -> dict[str, Any]:
     """WARN when local-only .taskboard state could be committed by mistake."""
     path = repo_root / ".gitignore"
@@ -433,6 +493,8 @@ def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
     orphan_item = _check_orphan_worktrees(valid_sheets, cfg, repo_root)
     gitignore_item = _check_gitignore(repo_root)
     budget_item = _check_budgets(cfg)
+    templates_item = _check_templates(cfg)
+    hooks_item = _check_hooks(repo_root)
     adapter_items = _check_adapters()
 
     items = [
@@ -445,6 +507,8 @@ def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
         orphan_item,
         gitignore_item,
         budget_item,
+        templates_item,
+        hooks_item,
     ] + adapter_items
     has_fail = any(item["status"] == "FAIL" for item in items)
     has_warn = any(item["status"] == "WARN" for item in items)

@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import __version__, checks, config, doctor, history, lint, next_cmd, notes, serve
+from . import __version__, checks, config, doctor, history, lint, next_cmd, notes, pr, serve
 from .errors import AtbError, CheckError
 from .sheet import to_dict
 
@@ -142,23 +142,44 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "atb_pr",
+        "description": "Generate an evidence-backed GitHub Pull Request Markdown description and readiness report (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Task ID, e.g. T001."},
+                "lang": {
+                    "type": "string",
+                    "enum": ["en", "zh"],
+                    "description": "Markdown language (default: en).",
+                },
+                "include_notes": {
+                    "type": "boolean",
+                    "description": "Include collapsible progress notes section (default: true).",
+                },
+            },
+            "required": ["id"],
+        },
+    },
 )
 
 _WRITE_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "name": "atb_new",
-        "description": "Create a new task sheet with allow/deny scope globs and automatic lint report.",
+        "description": "Create a new task sheet with allow/deny scope globs, optional [templates.<name>], and automatic lint report.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "title": {"type": "string", "description": "Task title."},
-                "agent": {"type": "string", "description": "Target agent name."},
+                "agent": {"type": "string", "description": "Target agent name (optional when template defines one)."},
+                "template": {"type": "string", "description": "Optional [templates.<name>] preset from config.toml."},
                 "allow": {"type": "array", "items": {"type": "string"}},
                 "deny": {"type": "array", "items": {"type": "string"}},
                 "depends": {"type": "array", "items": {"type": "string"}},
                 "body": {"type": "string", "description": "Optional Markdown body."},
             },
-            "required": ["title", "agent"],
+            "required": ["title"],
         },
     },
     {
@@ -344,6 +365,15 @@ class McpServer:
                 self.repo_root, cfg, sheets, since_raw=since_raw, agent=agent_filter
             )
 
+        if name == "atb_pr":
+            tid = self._validate_id(args.get("id"))
+            sheet = cli._load_task(self.repo_root, tid)
+            lang = str(args.get("lang") or "en")
+            include_notes = bool(args.get("include_notes", True))
+            return pr.build_pr(
+                self.repo_root, cfg, sheet, include_notes=include_notes, lang=lang
+            )
+
         if self.read_only:
             raise AtbError(f"tool {name!r} is disabled in --read-only mode")
 
@@ -366,7 +396,7 @@ class McpServer:
             text = args.get("text")
             if text is None or not str(text).strip():
                 cli._load_task(self.repo_root, tid)
-                return {"id": tid, "notes": notes.read_notes(self.repo_root, tid)}
+                return {"id": tid, "notes": notes.load_notes(self.repo_root, tid)}
             _status, payload = serve._action_add_note(self.repo_root, cfg, tid, args)
             return payload
 

@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import budgets, checks, config, diffview, gitops, history, lint, notes, prompts, runner, scope, stats
+from . import budgets, checks, config, diffview, gitops, history, lint, notes, pr, prompts, runner, scope, stats
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
@@ -282,6 +282,23 @@ def _payload_run_log(repo_root: Path, task_id: str) -> dict:
     return runner.read_last_run_log(repo_root, task_id)
 
 
+def _payload_pr(
+    repo_root: Path, cfg: config.Config, task_id: str, *, lang: str = "en"
+) -> dict:
+    sheet = _cli()._load_task(repo_root, task_id)
+    chosen = lang if lang in ("en", "zh") else "en"
+    return pr.build_pr(repo_root, cfg, sheet, include_notes=True, lang=chosen)
+
+
+def _payload_templates(cfg: config.Config) -> dict:
+    templates, errors = config.configured_templates(cfg)
+    return {
+        "templates": [templates[name].to_dict() for name in sorted(templates)],
+        "errors": errors,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def _payload_stats(
     repo_root: Path,
     cfg: config.Config,
@@ -465,17 +482,32 @@ def _clean_str_list(value: Any, field: str) -> list[str]:
 def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any]) -> tuple[int, dict]:
     cli = _cli()
     title = str(data.get("title") or "").strip()
-    agent = str(data.get("agent") or "").strip()
     if not title:
         raise AtbError("title is required")
+
+    tpl: config.TaskTemplate | None = None
+    tpl_name = str(data.get("template") or "").strip()
+    if tpl_name:
+        templates_map, _tpl_errs = config.configured_templates(cfg)
+        tpl = templates_map.get(tpl_name)
+        if tpl is None:
+            raise AtbError(f"unknown task template {tpl_name!r}")
+
+    agent = str(data.get("agent") or "").strip() or (tpl.agent if tpl else "")
     if not agent:
         raise AtbError("agent is required")
 
-    allow = _clean_str_list(data.get("allow"), "allow")
-    deny = _clean_str_list(data.get("deny"), "deny")
+    allow = _clean_str_list(data.get("allow"), "allow") if "allow" in data and data.get("allow") is not None else (list(tpl.allow) if tpl else [])
+    deny = _clean_str_list(data.get("deny"), "deny") if "deny" in data and data.get("deny") is not None else (list(tpl.deny) if tpl else [])
     depends = _clean_str_list(data.get("depends"), "depends")
     raw_body = data.get("body")
-    body = normalize_body(str(raw_body)) if isinstance(raw_body, str) and raw_body.strip() else TEMPLATE_BODY
+    if isinstance(raw_body, str) and raw_body.strip():
+        body = normalize_body(raw_body)
+    elif tpl and tpl.body.strip():
+        body = normalize_body(tpl.body)
+    else:
+        body = TEMPLATE_BODY
+    test_cmd = str(data.get("test") or "").strip() or (tpl.test if tpl else "")
 
     tasks_dir = cli._tasks_dir(repo_root)
     tasks_dir.mkdir(parents=True, exist_ok=True)
@@ -493,6 +525,7 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
         allow=allow,
         deny=deny,
         depends=depends,
+        test=test_cmd,
         created=datetime.now(timezone.utc),
         body=body,
     )
@@ -1437,6 +1470,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/conflicts":
                 repo_root, cfg, sheets, _ = self._context(query)
                 self._send_json(_payload_conflicts(repo_root, cfg, sheets))
+            elif path == "/api/v1/templates":
+                repo_root, cfg, _sheets_list, _ = self._context(query)
+                self._send_json(_payload_templates(cfg))
             elif path == "/api/v1/stats":
                 repo_root, cfg, sheets, _ = self._context(query)
                 since_raw = (query.get("since") or [None])[0]
@@ -1460,6 +1496,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     ("/prompt", "prompt"),
                     ("/diff", "diff"),
                     ("/run-log", "run-log"),
+                    ("/pr", "pr"),
                 ):
                     if rest.endswith(suffix):
                         task_id = rest[: -len(suffix)]
@@ -1481,6 +1518,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     )
                 elif sub == "run-log":
                     self._send_json(_payload_run_log(repo_root, task_id))
+                elif sub == "pr":
+                    lang = (query.get("lang") or ["en"])[0]
+                    self._send_json(_payload_pr(repo_root, cfg, task_id, lang=lang))
             elif path == "/api/v1/events":
                 day = (query.get("day") or [None])[0]
                 days_raw = (query.get("days") or [None])[0]

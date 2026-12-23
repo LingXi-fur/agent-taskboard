@@ -214,7 +214,11 @@ def create_demo_env() -> DemoEnv:
     (tb_dir / "config.toml").write_text(
         config.render_config_toml(target="main", test="python3 -m unittest discover -s tests")
         + "\n[budgets.claude-code]\ntokens_per_day = 1500000\ntokens_per_week = 6000000\n"
-        + "\n[budgets.opencode]\ntokens_per_day = 2000000\n",
+        + "\n[budgets.opencode]\ntokens_per_day = 2000000\n"
+        + "\n[templates.bugfix]\nagent = \"claude\"\nallow = [\"src/**\", \"tests/**\"]\ndeny = [\"src/auth/tokens.py\"]\n"
+        + 'body = "## Context\\n\\nReproduce and fix the issue.\\n\\n## Acceptance\\n\\n- [ ] Regression test added and passing\\n"\n'
+        + "\n[templates.feature]\nagent = \"opencode\"\nallow = [\"src/api/**\", \"tests/**\"]\ndeny = [\"src/auth/**\"]\n"
+        + 'body = "## Context\\n\\nImplement the requested capability.\\n\\n## Acceptance\\n\\n- [ ] Unit tests cover happy & edge cases\\n"\n',
         encoding="utf-8",
     )
     _git(repo, env, "add", "-A")

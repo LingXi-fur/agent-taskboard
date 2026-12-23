@@ -1,4 +1,4 @@
-"""Structured, bounded unified git diff collector for the console and MCP.
+"""Structured, bounded unified git diff collector and terminal renderer.
 
 Read-only: runs ``git diff --no-color`` against the task's effective merge-base
 (matching ``atb check``) without modifying any worktree or index.
@@ -6,18 +6,37 @@ Read-only: runs ``git diff --no-color`` against the task's effective merge-base
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
+import unicodedata
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gitops
+from . import checks, config, gitops, scope
 from .errors import AtbError
 from .sheet import Sheet
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 _MAX_TOTAL_BYTES = 300_000
 _MAX_LINES_PER_FILE = 400
+
+_SCOPE_SEVERITY: dict[str, int] = {"ok": 0, "outside": 1, "denied": 2}
+
+_ANSI_RESET = "\x1b[0m"
+_ANSI_BOLD = "\x1b[1m"
+_ANSI_DIM = "\x1b[2m"
+_ANSI_RED = "\x1b[31m"
+_ANSI_BOLD_RED = "\x1b[1;31m"
+_ANSI_GREEN = "\x1b[32m"
+_ANSI_YELLOW = "\x1b[33m"
+_ANSI_CYAN = "\x1b[36m"
+
+_SCOPE_BADGES: dict[str, tuple[str, str]] = {
+    "ok": ("[ok]", _ANSI_GREEN),
+    "outside": ("[OUTSIDE]", _ANSI_YELLOW),
+    "denied": ("[DENIED]", _ANSI_BOLD_RED),
+}
 
 
 def _validate_file_path(file_path: str | None) -> str | None:
@@ -164,6 +183,36 @@ def _run_diff(
     return raw.decode("utf-8", errors="replace"), truncated
 
 
+def _classify_file_scope(
+    entry: dict[str, Any], allow: list[str], deny: list[str]
+) -> str:
+    """Classify a parsed diff file entry against ``allow``/``deny``.
+
+    When a file was renamed (``old_path != path``), both paths are checked and
+    the worst severity wins: ``"denied"`` > ``"outside"`` > ``"ok"``.
+    """
+    path = str(entry.get("path") or "")
+    old_path = str(entry.get("old_path") or path)
+    paths = [path] if path else []
+    if old_path and old_path != path:
+        paths.append(old_path)
+    if not paths:
+        return "ok"
+    classified = scope.classify(paths, allow, deny)
+    return max(
+        classified.values(),
+        key=lambda verdict: _SCOPE_SEVERITY.get(verdict, 0),
+    )
+
+
+def _annotate_scope(files: list[dict[str, Any]], sheet: Sheet) -> list[dict[str, Any]]:
+    allow = list(sheet.allow or ())
+    deny = list(sheet.deny or ())
+    for entry in files:
+        entry["scope"] = _classify_file_scope(entry, allow, deny)
+    return files
+
+
 def task_diff(
     repo_root: Path,
     cfg: config.Config,
@@ -171,9 +220,12 @@ def task_diff(
     *,
     file_path: str | None = None,
     max_bytes: int = _MAX_TOTAL_BYTES,
+    max_lines_per_file: int = _MAX_LINES_PER_FILE,
 ) -> dict[str, Any]:
     """Return structured committed (and optional uncommitted) diff for ``sheet``."""
     safe_file = _validate_file_path(file_path)
+    if max_lines_per_file < 0:
+        raise AtbError(f"max_lines_per_file must be >= 0, got {max_lines_per_file}")
     if not sheet.base or not sheet.branch:
         return {
             "id": sheet.id,
@@ -189,18 +241,24 @@ def task_diff(
     if safe_file:
         argv.extend(["--", safe_file])
     raw_committed, trunc_committed = _run_diff(argv, repo_root, max_bytes)
-    committed_files = parse_unified_diff(raw_committed)
+    committed_files = _annotate_scope(
+        parse_unified_diff(raw_committed, max_lines_per_file=max_lines_per_file),
+        sheet,
+    )
 
     uncommitted_files: list[dict[str, Any]] = []
     trunc_uncommitted = False
     worktree = checks.resolve_worktree(cfg, sheet)
     if worktree.is_dir():
-        wt_argv = ["diff", "--no-color", "--unified=3", "HEAD"]
+        wt_argv = ["diff", "--no-color", "--unified=3", "-M", "HEAD"]
         if safe_file:
             wt_argv.extend(["--", safe_file])
         raw_wt, trunc_uncommitted = _run_diff(wt_argv, worktree, max_bytes // 2)
         if raw_wt.strip():
-            uncommitted_files = parse_unified_diff(raw_wt)
+            uncommitted_files = _annotate_scope(
+                parse_unified_diff(raw_wt, max_lines_per_file=max_lines_per_file),
+                sheet,
+            )
 
     return {
         "id": sheet.id,
@@ -210,3 +268,232 @@ def task_diff(
         "files": committed_files,
         "uncommitted_files": uncommitted_files,
     }
+
+
+def _display_width(text: str) -> int:
+    """Display width of ``text`` counting East-Asian wide chars as 2 columns."""
+    return sum(
+        2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        for char in text
+    )
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
+
+
+def _style(text: str, code: str, enabled: bool) -> str:
+    if not enabled or not code:
+        return text
+    return f"{code}{text}{_ANSI_RESET}"
+
+
+def _scope_badge(scope_value: str | None, use_color: bool) -> tuple[str, str]:
+    """Return ``(plain_badge, rendered_badge)`` for a file's scope classification."""
+    key = scope_value or "ok"
+    if key in _SCOPE_BADGES:
+        plain, code = _SCOPE_BADGES[key]
+        return plain, _style(plain, code, use_color)
+    plain = f"[{key}]"
+    return plain, plain
+
+
+def _display_path(entry: dict[str, Any]) -> str:
+    path = str(entry.get("path") or "")
+    old_path = str(entry.get("old_path") or path)
+    if old_path and old_path != path:
+        return f"{old_path} -> {path}"
+    return path
+
+
+def _render_stat_block(files: list[dict[str, Any]], use_color: bool) -> list[str]:
+    rows: list[tuple[str, str, str, str, str, str, bool]] = []
+    for entry in files:
+        status = str(entry.get("status") or "M")
+        path_text = _display_path(entry)
+        ins_text = f"+{int(entry.get('additions') or 0)}"
+        del_text = f"-{int(entry.get('deletions') or 0)}"
+        badge_plain, badge_styled = _scope_badge(entry.get("scope"), use_color)
+        is_binary = bool(entry.get("binary"))
+        rows.append(
+            (status, path_text, ins_text, del_text, badge_plain, badge_styled, is_binary)
+        )
+
+    status_w = max(_display_width(r[0]) for r in rows)
+    path_w = max(_display_width(r[1]) for r in rows)
+    ins_w = max(len(r[2]) for r in rows)
+    del_w = max(len(r[3]) for r in rows)
+    badge_w = max(len(r[4]) for r in rows)
+
+    lines: list[str] = []
+    for (
+        status,
+        path_text,
+        ins_text,
+        del_text,
+        badge_plain,
+        badge_styled,
+        is_binary,
+    ) in rows:
+        status_cell = _style(_pad(status, status_w), _ANSI_BOLD, use_color)
+        path_cell = _pad(path_text, path_w)
+        ins_cell = _style(ins_text.rjust(ins_w), _ANSI_GREEN, use_color)
+        del_cell = _style(del_text.rjust(del_w), _ANSI_RED, use_color)
+        if is_binary:
+            badge_pad = " " * max(0, badge_w - len(badge_plain))
+            bin_marker = _style("(binary)", _ANSI_DIM, use_color)
+            line = (
+                f"{status_cell}  {path_cell}  {ins_cell}  {del_cell}  "
+                f"{badge_styled}{badge_pad}  {bin_marker}"
+            )
+        else:
+            line = f"{status_cell}  {path_cell}  {ins_cell}  {del_cell}  {badge_styled}"
+        lines.append(line)
+
+    total_files = len(files)
+    total_ins = sum(int(entry.get("additions") or 0) for entry in files)
+    total_del = sum(int(entry.get("deletions") or 0) for entry in files)
+    outside_count = sum(1 for entry in files if entry.get("scope") == "outside")
+    denied_count = sum(1 for entry in files if entry.get("scope") == "denied")
+
+    noun = "file" if total_files == 1 else "files"
+    ins_total = _style(f"+{total_ins}", _ANSI_GREEN, use_color)
+    del_total = _style(f"-{total_del}", _ANSI_RED, use_color)
+    summary = f"{total_files} {noun} changed, {ins_total}/{del_total}"
+    scope_notes: list[str] = []
+    if outside_count:
+        scope_notes.append(_style(f"{outside_count} outside", _ANSI_YELLOW, use_color))
+    if denied_count:
+        scope_notes.append(_style(f"{denied_count} denied", _ANSI_BOLD_RED, use_color))
+    if scope_notes:
+        summary += " (" + ", ".join(scope_notes) + ")"
+    lines.append(summary)
+    return lines
+
+
+def _render_file_diff(entry: dict[str, Any], use_color: bool) -> list[str]:
+    path = str(entry.get("path") or "")
+    old_path = str(entry.get("old_path") or path)
+    status = str(entry.get("status") or "M")
+    additions = int(entry.get("additions") or 0)
+    deletions = int(entry.get("deletions") or 0)
+    is_binary = bool(entry.get("binary"))
+    hunks = list(entry.get("hunks") or ())
+    _, badge_styled = _scope_badge(entry.get("scope"), use_color)
+
+    if is_binary:
+        header_text = (
+            f"diff --git a/{old_path} b/{path}  {status}  +{additions}/-{deletions}  (binary)"
+        )
+    else:
+        header_text = (
+            f"diff --git a/{old_path} b/{path}  {status}  +{additions}/-{deletions}"
+        )
+    lines = [f"{_style(header_text, _ANSI_BOLD, use_color)}  {badge_styled}"]
+
+    if status == "R" and old_path != path:
+        lines.append(_style(f"rename from {old_path}", _ANSI_BOLD, use_color))
+        lines.append(_style(f"rename to {path}", _ANSI_BOLD, use_color))
+
+    if is_binary:
+        lines.append(_style("Binary files differ", _ANSI_DIM, use_color))
+        return lines
+
+    if hunks:
+        old_hdr = "/dev/null" if status == "A" else f"a/{old_path}"
+        new_hdr = "/dev/null" if status == "D" else f"b/{path}"
+        lines.append(_style(f"--- {old_hdr}", _ANSI_BOLD, use_color))
+        lines.append(_style(f"+++ {new_hdr}", _ANSI_BOLD, use_color))
+        for hunk in hunks:
+            header = str(hunk.get("header") or "")
+            if header:
+                lines.append(_style(header, _ANSI_CYAN, use_color))
+            for item in hunk.get("lines") or ():
+                kind = item.get("kind")
+                text = str(item.get("text") or "")
+                if kind == "add":
+                    lines.append(_style(f"+{text}", _ANSI_GREEN, use_color))
+                elif kind == "del":
+                    lines.append(_style(f"-{text}", _ANSI_RED, use_color))
+                else:
+                    lines.append(_style(f" {text}", _ANSI_DIM, use_color))
+    elif status == "A":
+        lines.append(_style("new file (empty)", _ANSI_DIM, use_color))
+    elif status == "D":
+        lines.append(_style("deleted file (empty)", _ANSI_DIM, use_color))
+
+    if entry.get("truncated"):
+        lines.append(_style(f"... (truncated: {path})", _ANSI_YELLOW, use_color))
+
+    return lines
+
+
+def render_terminal_diff(
+    payload: dict[str, Any],
+    *,
+    stat_only: bool = False,
+    color: bool = True,
+    include_committed: bool = True,
+    include_uncommitted: bool = True,
+) -> str:
+    """Render a :func:`task_diff` payload for terminal output."""
+    use_color = bool(color) and not os.environ.get("NO_COLOR")
+
+    committed = list(payload.get("files") or ()) if include_committed else []
+    uncommitted = (
+        list(payload.get("uncommitted_files") or ()) if include_uncommitted else []
+    )
+
+    if not committed and not uncommitted:
+        return "(no diff)"
+
+    lines: list[str] = []
+
+    if stat_only:
+        if committed:
+            lines.extend(_render_stat_block(committed, use_color))
+        if uncommitted:
+            if lines:
+                lines.append("")
+            lines.append(_style("Uncommitted worktree changes:", _ANSI_BOLD, use_color))
+            lines.extend(_render_stat_block(uncommitted, use_color))
+        if payload.get("truncated"):
+            lines.append("")
+            lines.append(
+                _style(
+                    "Note: diff output was truncated (filter by file path to view more).",
+                    _ANSI_YELLOW,
+                    use_color,
+                )
+            )
+        return "\n".join(lines)
+
+    if committed:
+        for index, entry in enumerate(committed):
+            if index > 0:
+                lines.append("")
+            lines.extend(_render_file_diff(entry, use_color))
+
+    if uncommitted:
+        if lines:
+            lines.append("")
+        lines.append(_style("Uncommitted worktree changes:", _ANSI_BOLD, use_color))
+        for index, entry in enumerate(uncommitted):
+            if index > 0:
+                lines.append("")
+            lines.extend(_render_file_diff(entry, use_color))
+
+    any_file_truncated = any(bool(f.get("truncated")) for f in committed) or any(
+        bool(f.get("truncated")) for f in uncommitted
+    )
+    if payload.get("truncated") or any_file_truncated:
+        lines.append("")
+        lines.append(
+            _style(
+                "Note: diff output was truncated (pass --max-lines N or filter by file path to view more).",
+                _ANSI_YELLOW,
+                use_color,
+            )
+        )
+
+    return "\n".join(lines)

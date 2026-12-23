@@ -2186,6 +2186,17 @@ button:focus-visible,
   background: var(--bg-surface-alt);
   min-width: 0;
   min-height: 180px;
+  transition: background-color 140ms ease, opacity 140ms ease, outline-color 140ms ease;
+}
+
+.kanban-col.is-drop-valid {
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+  background: var(--accent-tint);
+}
+
+.kanban-col.is-drop-invalid {
+  opacity: 0.65;
 }
 
 .kanban-col-head {
@@ -2238,6 +2249,18 @@ button:focus-visible,
 
 .kanban-card:hover {
   border-color: var(--accent);
+}
+
+.kanban-card.is-draggable {
+  cursor: grab;
+}
+
+.kanban-card.is-draggable:active {
+  cursor: grabbing;
+}
+
+.kanban-card.is-dragging {
+  opacity: 0.45;
 }
 
 .kanban-card.is-stale {
@@ -3109,8 +3132,136 @@ button:focus-visible,
   border-left-color: var(--status-success);
 }
 
+.toast.is-warn {
+  border-left-color: var(--status-warning);
+}
+
 .toast.is-error {
   border-left-color: var(--status-error);
+}
+
+/* Guarded Kanban DnD confirmation modal */
+.dnd-modal-card {
+  width: min(520px, 100%);
+}
+
+.dnd-head-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.dnd-transition-arrow {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dnd-task-summary {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.dnd-branch-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+.dnd-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dnd-readiness-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--separator);
+}
+
+.dnd-readiness-box.is-ready {
+  border-color: var(--status-success);
+}
+
+.dnd-readiness-box.is-blocked {
+  border-color: var(--status-error);
+}
+
+.dnd-readiness-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dnd-readiness-copy {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.dnd-list-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.dnd-blockers,
+.dnd-warnings {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.dnd-blockers {
+  color: var(--status-error);
+}
+
+.dnd-warnings {
+  color: var(--status-warning);
+}
+
+.dnd-blocker-code {
+  font-weight: 600;
+  margin-right: 4px;
+}
+
+.dnd-local-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--accent-tint);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.dnd-local-note svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--accent);
+}
+
+.dnd-done-foot {
+  flex-wrap: wrap;
 }
 
 @media (max-width: 960px) {

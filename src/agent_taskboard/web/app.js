@@ -15,6 +15,7 @@ const state = {
   sessions: null,
   sessionsLoading: false,
   stats: null,
+  templates: [],
   events: [],
   eventsRange: null,
   selected: null,
@@ -36,12 +37,26 @@ const state = {
   lastFocusId: null,
   stream: null,
   actionBusy: false,
+  dragTask: null,
+  dragJustEnded: false,
+  dndModal: null,
+  dndModalToken: null,
+  dndReturnFocus: null,
+  dndReturnTaskId: null,
   themes: ["dark", "light", "auto"],
 };
 
 const AGENT_PRESETS = ["claude", "codex", "opencode", "gemini", "cursor", "antigravity"];
 const KANBAN_STATUSES = ["todo", "doing", "review", "rework", "done"];
+const ALLOWED_KANBAN_TRANSITIONS = {
+  todo: { doing: "start" },
+  rework: { doing: "start", review: "review" },
+  doing: { review: "review", rework: "rework" },
+  review: { rework: "rework", done: "done" },
+  done: {},
+};
 const RECENT_DONE_LIMIT = 6;
+let dragEndTimer = null;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -108,7 +123,8 @@ function showToast(message, kind) {
   const stack = $("toast-stack");
   if (!stack || !message) return;
   const item = document.createElement("div");
-  item.className = "toast" + (kind === "ok" ? " is-ok" : (kind === "error" ? " is-error" : ""));
+  const kindCls = kind === "ok" ? " is-ok" : (kind === "error" ? " is-error" : (kind === "warn" ? " is-warn" : ""));
+  item.className = "toast" + kindCls;
   item.textContent = String(message);
   stack.append(item);
   setTimeout(() => {
@@ -407,6 +423,8 @@ async function loadTexts() {
   $("detail-close").title = `${t("close")} (Esc)`;
   $("detail-close").setAttribute("aria-label", t("close"));
   $("copy-handoff").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("copyHandoff"))}</span>`;
+  $("copy-pr").innerHTML = `${svgIcon("branch", 15)}<span>${escapeHTML(t("copyPr"))}</span>`;
+  $("lbl-template").textContent = t("create.template");
   $("new-task-btn").innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("actions.newTask"))}</span>`;
   $("cmdk-btn").textContent = t("cmdk.button");
   $("cmdk-btn").title = t("cmdk.tooltip");
@@ -416,6 +434,8 @@ async function loadTexts() {
   $("cmdk-foot").textContent = t("cmdk.hint");
   $("help-heading").textContent = t("help.heading");
   $("help-close").setAttribute("aria-label", t("close"));
+  $("dnd-close").title = `${t("close")} (Esc)`;
+  $("dnd-close").setAttribute("aria-label", t("close"));
   $("dag-heading").textContent = t("dag.heading");
   $("stats-heading").textContent = t("stats.heading");
   $("stats-sub").textContent = t("stats.sub");
@@ -522,6 +542,46 @@ async function fetchStatsAsync() {
   }
 }
 
+async function fetchTemplatesAsync() {
+  if (state.observe) return;
+  try {
+    const payload = await fetchJSON(apiUrl("/api/v1/templates"));
+    state.templates = (payload && Array.isArray(payload.templates)) ? payload.templates : [];
+    renderTemplatePresets();
+  } catch (error) {
+    state.templates = [];
+    renderTemplatePresets();
+  }
+}
+
+function renderTemplatePresets() {
+  const field = $("template-presets-field");
+  const box = $("template-presets");
+  if (!field || !box) return;
+  box.textContent = "";
+  if (!state.templates || !state.templates.length) {
+    field.hidden = true;
+    return;
+  }
+  field.hidden = false;
+  for (const tpl of state.templates) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "preset-chip";
+    chip.textContent = tpl.name;
+    chip.title = tpl.agent ? `${tpl.name} (${tpl.agent})` : tpl.name;
+    chip.addEventListener("click", () => {
+      if (tpl.agent) $("inp-agent").value = tpl.agent;
+      if (Array.isArray(tpl.allow)) $("inp-allow").value = tpl.allow.join("\n");
+      if (Array.isArray(tpl.deny)) $("inp-deny").value = tpl.deny.join("\n");
+      if (tpl.body) $("inp-body").value = tpl.body;
+      showToast(fmt(t("create.templateApplied"), { name: tpl.name }), "ok");
+      $("inp-title").focus();
+    });
+    box.append(chip);
+  }
+}
+
 async function fetchAll() {
   const [ws, overview] = await Promise.all([
     fetchJSON(apiUrl("/api/v1/workspace")).catch(() => null),
@@ -562,6 +622,7 @@ async function fetchAll() {
   }
   fetchEventsAsync();
   fetchStatsAsync();
+  fetchTemplatesAsync();
   fetchSessionsAsync();
 }
 
@@ -583,6 +644,7 @@ function switchRepo(repoName) {
   state.quickFilter = null;
   state.searchQuery = "";
   $("task-search").value = "";
+  closeDndModal();
   closeDetail();
   fetchAll().catch(showError);
   const live = new URLSearchParams(location.search).get("live") !== "0";
@@ -1052,13 +1114,157 @@ function taskCard(row) {
   return btn;
 }
 
+function canDragKanban() {
+  return !state.readOnly && !state.observe && Boolean(state.actionToken) && !state.actionBusy;
+}
+
+function getKanbanTransition(fromStatus, toStatus) {
+  if (!fromStatus || !toStatus || fromStatus === toStatus) return null;
+  const row = ALLOWED_KANBAN_TRANSITIONS[fromStatus];
+  return row ? (row[toStatus] || null) : null;
+}
+
+function syncKanbanDraggable() {
+  const enabled = canDragKanban();
+  document.querySelectorAll("#task-rows .kanban-card").forEach((card) => {
+    card.draggable = enabled;
+    card.setAttribute("draggable", enabled ? "true" : "false");
+    card.classList.toggle("is-draggable", enabled);
+  });
+}
+
+function clearKanbanDropStates() {
+  document.querySelectorAll("#task-rows .kanban-col").forEach((el) => {
+    el.classList.remove("is-drop-valid", "is-drop-invalid");
+  });
+  document.querySelectorAll("#task-rows .kanban-card.is-dragging").forEach((el) => {
+    el.classList.remove("is-dragging");
+  });
+}
+
+function invalidTransitionMessage(dragged, targetStatus) {
+  const from = dragged.status;
+  const to = targetStatus;
+  const id = dragged.id;
+  const fromLabel = t(`summary.${from}`);
+  const toLabel = t(`summary.${to}`);
+  if (from === "done") return t("dnd.invalidDone");
+  if (from === "todo" && to !== "doing") return fmt(t("dnd.invalidTodo"), { id, to: toLabel });
+  if (to === "done" && from !== "review") return fmt(t("dnd.invalidNotReview"), { id });
+  if (to === "todo") return t("dnd.invalidToTodo");
+  if (from === "review" && to === "doing") return fmt(t("dnd.invalidReviewToDoing"), { id });
+  return fmt(t("dnd.invalidGeneric"), { id, from: fromLabel, to: toLabel });
+}
+
+async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
+  if (state.actionBusy) return;
+  state.actionBusy = true;
+  syncKanbanDraggable();
+  try {
+    const result = await requestFn();
+    await fetchAll();
+    if (state.detail && !$("detail-sec").hidden && state.detail.id === taskId) {
+      await renderDetail(state.detail.id, { preserveFocus: true });
+    }
+    const msg = labelFn(result);
+    showToast(msg, "ok");
+  } catch (error) {
+    const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+    showToast(msg, "error");
+  } finally {
+    state.actionBusy = false;
+    syncKanbanDraggable();
+    if (state.detail) renderDetailActions(state.detail);
+  }
+}
+
+function handleKanbanDrop(dragged, targetStatus) {
+  if (!dragged || !targetStatus || dragged.status === targetStatus) return;
+  if (!canDragKanban()) return;
+
+  const action = getKanbanTransition(dragged.status, targetStatus);
+  if (!action) {
+    showToast(invalidTransitionMessage(dragged, targetStatus), "warn");
+    return;
+  }
+
+  const id = dragged.id;
+  if (action === "start") {
+    runKanbanDirectTransition(
+      id,
+      (res) => fmt(t("actions.startedOk"), { branch: (res && res.branch) || "" }),
+      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`), {}),
+    );
+    return;
+  }
+  if (action === "review") {
+    runKanbanDirectTransition(
+      id,
+      () => fmt(t("actions.reviewOk"), { id }),
+      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`), {}),
+    );
+    return;
+  }
+  if (action === "rework") {
+    openDndReworkModal(dragged);
+    return;
+  }
+  if (action === "done") {
+    openDndDoneModal(dragged);
+  }
+}
+
 function renderKanbanBoard(box, rows) {
   const grid = document.createElement("div");
   grid.className = "kanban-grid";
+  const draggable = canDragKanban();
 
   for (const status of KANBAN_STATUSES) {
     const col = document.createElement("div");
     col.className = "kanban-col";
+    col.dataset.status = status;
+
+    col.addEventListener("dragover", (event) => {
+      if (!canDragKanban()) return;
+      const dragged = state.dragTask;
+      if (!dragged) return;
+      const transition = getKanbanTransition(dragged.status, status);
+      const isSame = dragged.status === status;
+      if (transition) {
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      } else if (!isSame) {
+        event.preventDefault();
+      }
+      document.querySelectorAll("#task-rows .kanban-col").forEach((other) => {
+        if (other !== col) other.classList.remove("is-drop-valid", "is-drop-invalid");
+      });
+      col.classList.toggle("is-drop-valid", Boolean(transition));
+      col.classList.toggle("is-drop-invalid", !transition);
+    });
+
+    col.addEventListener("dragleave", (event) => {
+      if (event.relatedTarget && col.contains(event.relatedTarget)) return;
+      col.classList.remove("is-drop-valid", "is-drop-invalid");
+    });
+
+    col.addEventListener("drop", (event) => {
+      event.preventDefault();
+      clearKanbanDropStates();
+      if (!canDragKanban()) return;
+      let dragged = state.dragTask;
+      if (!dragged && event.dataTransfer) {
+        const id = (event.dataTransfer.getData("text/plain") || "").trim();
+        if (id) {
+          const found = state.tasks.find((item) => item.id === id);
+          if (found) dragged = { id: found.id, status: found.status, title: found.title };
+        }
+      }
+      state.dragTask = null;
+      if (!dragged) return;
+      handleKanbanDrop(dragged, status);
+    });
+
     const items = rows.filter((r) => r.status === status);
     if (status === "done") {
       items.sort((a, b) => String(b.id).localeCompare(String(a.id)));
@@ -1083,9 +1289,11 @@ function renderKanbanBoard(box, rows) {
       for (const row of visible) {
         const card = document.createElement("button");
         card.type = "button";
-        card.className = "kanban-card" + (row.stale ? " is-stale" : "");
+        card.className = "kanban-card" + (row.stale ? " is-stale" : "") + (draggable ? " is-draggable" : "");
         card.dataset.id = row.id;
         card.dataset.status = row.status;
+        card.draggable = draggable;
+        card.setAttribute("draggable", draggable ? "true" : "false");
 
         const top = document.createElement("div");
         top.className = "kanban-card-top";
@@ -1115,7 +1323,35 @@ function renderKanbanBoard(box, rows) {
           (delta ? `<span class="num">${escapeHTML(delta)}</span>` : "");
 
         card.append(top, title, meta);
-        card.addEventListener("click", () => openDetail(row.id, card));
+        card.addEventListener("dragstart", (event) => {
+          if (!canDragKanban()) {
+            event.preventDefault();
+            return;
+          }
+          state.dragTask = { id: row.id, status: row.status, title: row.title };
+          card.classList.add("is-dragging");
+          if (event.dataTransfer) {
+            event.dataTransfer.effectAllowed = "move";
+            try {
+              event.dataTransfer.setData("text/plain", row.id);
+            } catch (e) { /* ignore */ }
+          }
+        });
+        card.addEventListener("dragend", () => {
+          card.classList.remove("is-dragging");
+          clearKanbanDropStates();
+          state.dragTask = null;
+          state.dragJustEnded = true;
+          if (dragEndTimer) clearTimeout(dragEndTimer);
+          dragEndTimer = setTimeout(() => {
+            state.dragJustEnded = false;
+            dragEndTimer = null;
+          }, 120);
+        });
+        card.addEventListener("click", () => {
+          if (state.dragJustEnded) return;
+          openDetail(row.id, card);
+        });
         col.append(card);
       }
       if (status === "done" && items.length > RECENT_DONE_LIMIT) {
@@ -1279,6 +1515,7 @@ function setActionStatus(message, isError) {
 async function runTaskAction(labelFn, requestFn) {
   if (state.actionBusy) return;
   state.actionBusy = true;
+  syncKanbanDraggable();
   setActionStatus(t("actions.working"), false);
   renderDetailActions(state.detail);
   try {
@@ -1296,6 +1533,7 @@ async function runTaskAction(labelFn, requestFn) {
     showToast(msg, "error");
   } finally {
     state.actionBusy = false;
+    syncKanbanDraggable();
     if (state.detail) renderDetailActions(state.detail);
   }
 }
@@ -1359,6 +1597,7 @@ function renderDetailActions(detail) {
         async () => {
           if (state.actionBusy) return;
           state.actionBusy = true;
+          syncKanbanDraggable();
           setActionStatus(t("actions.working"), false);
           renderDetailActions(state.detail);
           try {
@@ -1379,6 +1618,7 @@ function renderDetailActions(detail) {
             showToast(msg, "error");
           } finally {
             state.actionBusy = false;
+            syncKanbanDraggable();
             if (state.detail) renderDetailActions(state.detail);
           }
         },
@@ -1528,6 +1768,8 @@ async function renderDetail(id, options) {
   statusSlot.textContent = "";
   statusSlot.append(statusBadge(detail.status));
   $("detail-heading").textContent = detail.title;
+  const copyPrBtn = $("copy-pr");
+  if (copyPrBtn) copyPrBtn.hidden = !detail.branch;
   if (!preserveFocus) setActionStatus("", false);
   renderDetailActions(detail);
 
@@ -2074,12 +2316,38 @@ async function copyHandoff() {
   }
 }
 
+async function copyPrMarkdown() {
+  const id = state.detail && state.detail.id;
+  if (!id) return;
+  try {
+    const payload = await fetchJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/pr`, { lang: state.lang || "en" })
+    );
+    await navigator.clipboard.writeText(payload.markdown || "");
+    setActionStatus(t("copiedPr"), false);
+    showToast(t("copiedPr"), "ok");
+  } catch (error) {
+    const msg = fmt(t("copyFailed"), { error: error.message || error });
+    setActionStatus(msg, true);
+    showToast(msg, "error");
+  }
+}
+
+function syncBodyScrollLock() {
+  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal"]
+    .some((id) => {
+      const el = $(id);
+      return el && !el.hidden;
+    });
+  document.body.style.overflow = anyOpen ? "hidden" : "";
+}
+
 function closeDetail() {
   const overlay = $("detail-sec");
   if (overlay.hidden) return;
   overlay.hidden = true;
   $("rework-box").hidden = true;
-  document.body.style.overflow = "";
+  syncBodyScrollLock();
   $("detail").textContent = "";
   state.detail = null;
 
@@ -2102,7 +2370,7 @@ function openCreateModal() {
   $("create-form").reset();
   $("create-error").hidden = true;
   $("create-modal").hidden = false;
-  document.body.style.overflow = "hidden";
+  syncBodyScrollLock();
   $("inp-title").focus();
 }
 
@@ -2110,7 +2378,7 @@ function closeCreateModal() {
   const modal = $("create-modal");
   if (modal.hidden) return;
   modal.hidden = true;
-  document.body.style.overflow = "";
+  syncBodyScrollLock();
   $("new-task-btn").focus();
 }
 
@@ -2492,9 +2760,7 @@ function closeCmdk() {
   const input = $("cmdk-input");
   if (input) input.blur();
   modal.hidden = true;
-  if ($("detail-sec").hidden && $("create-modal").hidden && $("help-modal").hidden) {
-    document.body.style.overflow = "";
-  }
+  syncBodyScrollLock();
   const prev = state.cmdkReturnFocus;
   state.cmdkReturnFocus = null;
   if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body) {
@@ -2525,7 +2791,7 @@ function openHelp() {
       ).join("") +
     `</div>`;
   modal.hidden = false;
-  document.body.style.overflow = "hidden";
+  syncBodyScrollLock();
   $("help-close").focus();
 }
 
@@ -2533,13 +2799,278 @@ function closeHelp() {
   const modal = $("help-modal");
   if (!modal || modal.hidden) return;
   modal.hidden = true;
-  if ($("detail-sec").hidden && $("create-modal").hidden && $("cmdk-modal").hidden) {
-    document.body.style.overflow = "";
-  }
+  syncBodyScrollLock();
   const prev = state.helpReturnFocus;
   state.helpReturnFocus = null;
   if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body) {
     prev.focus();
+  }
+}
+
+/* ----------------------------------------------------- kanban dnd modals */
+
+function setDndModalHeader(taskId, fromStatus, toStatus, heading) {
+  const meta = $("dnd-meta");
+  meta.textContent = "";
+  const idBadge = document.createElement("span");
+  idBadge.className = "detail-id num";
+  idBadge.textContent = taskId;
+  const arrow = document.createElement("span");
+  arrow.className = "dnd-transition-arrow";
+  arrow.setAttribute("aria-hidden", "true");
+  arrow.textContent = "→";
+  meta.append(idBadge, statusBadge(fromStatus), arrow, statusBadge(toStatus));
+  $("dnd-heading").textContent = heading;
+}
+
+function closeDndModal(force) {
+  const modal = $("dnd-modal");
+  if (!modal || modal.hidden) return;
+  if (!force && state.dndModal && state.dndModal.submitting) return;
+  modal.hidden = true;
+  $("dnd-body").textContent = "";
+  $("dnd-meta").textContent = "";
+  state.dndModal = null;
+  state.dndModalToken = null;
+  syncBodyScrollLock();
+
+  let target = state.dndReturnFocus;
+  if (!target || !document.contains(target) || target === document.body) {
+    if (state.dndReturnTaskId) {
+      target = document.querySelector(`#task-rows [data-id="${CSS.escape(state.dndReturnTaskId)}"]`);
+    }
+  }
+  state.dndReturnFocus = null;
+  state.dndReturnTaskId = null;
+  if (target && typeof target.focus === "function" && target !== document.body) {
+    target.focus();
+  }
+}
+
+function openDndReworkModal(task) {
+  const modal = $("dnd-modal");
+  const body = $("dnd-body");
+  if (!modal || !body) return;
+  state.dndReturnFocus = document.activeElement;
+  state.dndReturnTaskId = task.id;
+  state.dndModal = { kind: "rework", taskId: task.id, submitting: false };
+  state.dndModalToken = Symbol("dnd-rework");
+
+  setDndModalHeader(task.id, task.status, "rework", t("dnd.reworkTitle"));
+  body.innerHTML =
+    `<p class="dnd-task-summary">${escapeHTML(task.title || task.id)}</p>` +
+    `<form id="dnd-rework-form" class="dnd-form">` +
+      `<label class="form-field">` +
+        `<span class="form-label">${escapeHTML(t("dnd.reworkLabel"))}</span>` +
+        `<textarea id="dnd-rework-note" class="form-textarea" rows="4" required placeholder="${escapeHTML(t("actions.reworkPlaceholder"))}"></textarea>` +
+      `</label>` +
+      `<p id="dnd-error" class="form-error" hidden></p>` +
+      `<div class="modal-foot">` +
+        `<button id="dnd-cancel" class="ctrl-btn" type="button">${escapeHTML(t("actions.cancel"))}</button>` +
+        `<button id="dnd-rework-submit" class="ctrl-btn ctrl-btn-warn" type="submit">${escapeHTML(t("actions.reworkSubmit"))}</button>` +
+      `</div>` +
+    `</form>`;
+
+  modal.hidden = false;
+  syncBodyScrollLock();
+
+  const noteInput = $("dnd-rework-note");
+  const cancelBtn = $("dnd-cancel");
+  const submitBtn = $("dnd-rework-submit");
+  const errEl = $("dnd-error");
+  const form = $("dnd-rework-form");
+
+  cancelBtn.addEventListener("click", () => closeDndModal());
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    errEl.hidden = true;
+    const note = (noteInput.value || "").trim();
+    if (!note) {
+      errEl.textContent = t("dnd.reworkRequired");
+      errEl.hidden = false;
+      noteInput.focus();
+      return;
+    }
+    if (state.actionBusy) return;
+    state.actionBusy = true;
+    if (state.dndModal) state.dndModal.submitting = true;
+    syncKanbanDraggable();
+    submitBtn.disabled = true;
+    cancelBtn.disabled = true;
+    submitBtn.textContent = t("actions.working");
+    try {
+      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/rework`), { note });
+      closeDndModal(true);
+      await fetchAll();
+      if (state.detail && !$("detail-sec").hidden && state.detail.id === task.id) {
+        await renderDetail(state.detail.id, { preserveFocus: true });
+      }
+      showToast(fmt(t("actions.reworkOk"), { id: task.id }), "ok");
+    } catch (error) {
+      const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+      errEl.textContent = msg;
+      errEl.hidden = false;
+      showToast(msg, "error");
+      submitBtn.disabled = false;
+      cancelBtn.disabled = false;
+      submitBtn.textContent = t("actions.reworkSubmit");
+      if (state.dndModal) state.dndModal.submitting = false;
+    } finally {
+      state.actionBusy = false;
+      syncKanbanDraggable();
+      if (state.detail) renderDetailActions(state.detail);
+    }
+  });
+
+  noteInput.focus();
+}
+
+async function openDndDoneModal(task) {
+  const modal = $("dnd-modal");
+  const body = $("dnd-body");
+  if (!modal || !body) return;
+  const token = Symbol("dnd-done");
+  state.dndReturnFocus = document.activeElement;
+  state.dndReturnTaskId = task.id;
+  state.dndModal = { kind: "done", taskId: task.id, submitting: false };
+  state.dndModalToken = token;
+
+  setDndModalHeader(task.id, "review", "done", t("dnd.doneTitle"));
+  body.innerHTML =
+    `<p class="dnd-task-summary">${escapeHTML(task.title || task.id)}</p>` +
+    `<p class="muted">${escapeHTML(t("dnd.loadingDetail"))}</p>` +
+    `<div class="modal-foot">` +
+      `<button id="dnd-cancel" class="ctrl-btn" type="button">${escapeHTML(t("actions.cancel"))}</button>` +
+    `</div>`;
+
+  modal.hidden = false;
+  syncBodyScrollLock();
+  const initialCancel = $("dnd-cancel");
+  if (initialCancel) {
+    initialCancel.addEventListener("click", () => closeDndModal());
+    initialCancel.focus();
+  }
+
+  let detail;
+  try {
+    detail = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}`));
+  } catch (error) {
+    if (state.dndModalToken !== token || modal.hidden) return;
+    body.innerHTML =
+      `<p class="dnd-task-summary">${escapeHTML(task.title || task.id)}</p>` +
+      `<p class="form-error">${escapeHTML(fmt(t("actions.actionFailed"), { error: error.message || error }))}</p>` +
+      `<div class="modal-foot">` +
+        `<button id="dnd-cancel" class="ctrl-btn" type="button">${escapeHTML(t("actions.cancel"))}</button>` +
+      `</div>`;
+    const cancelBtn = $("dnd-cancel");
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", () => closeDndModal());
+      cancelBtn.focus();
+    }
+    return;
+  }
+
+  if (state.dndModalToken !== token || modal.hidden) return;
+
+  const targetBranch = (state.overview && state.overview.target) || "main";
+  const branchText = detail.branch || t("taskMeta.noBranch");
+  const blockers = Array.isArray(detail.blockers) ? detail.blockers : [];
+  const warnings = Array.isArray(detail.warnings) ? detail.warnings : [];
+  const notInReview = detail.status !== "review";
+  const blocked = detail.ready === false || notInReview;
+
+  const readyPillHtml = !blocked
+    ? `<span class="ready-badge ready-yes">${svgIcon("check", 12)}<span>${escapeHTML(t("readyYes"))}</span></span>`
+    : `<span class="ready-badge ready-no">${svgIcon("close", 12)}<span>${escapeHTML(t("readyNo"))}</span></span>`;
+  const summaryCopy = notInReview
+    ? fmt(t("dnd.notInReview"), { status: t(`summary.${detail.status}`) })
+    : (detail.ready === false ? t("dnd.blockedSummary") : t("dnd.readySummary"));
+
+  const blockersHtml = blockers.length
+    ? `<p class="dnd-list-title">${escapeHTML(t("chips.blockers"))}</p>` +
+      `<ul class="dnd-blockers">` +
+        blockers.map((item) =>
+          `<li><span class="dnd-blocker-code">[${escapeHTML(item.code || "blocked")}]</span><span>${escapeHTML(item.message || "")}</span></li>`
+        ).join("") +
+      `</ul>`
+    : "";
+
+  const warningsHtml = warnings.length
+    ? `<p class="dnd-list-title">${escapeHTML(t("chips.warnings"))}</p>` +
+      `<ul class="dnd-warnings">` +
+        warnings.map((item) => `<li>${escapeHTML(item.message || "")}</li>`).join("") +
+      `</ul>`
+    : "";
+
+  body.innerHTML =
+    `<p class="dnd-task-summary">${escapeHTML(detail.title || task.title || task.id)}</p>` +
+    `<div class="dnd-branch-line">${svgIcon("branch", 13)}<span>${escapeHTML(fmt(t("dnd.branchFlow"), { branch: branchText, target: targetBranch }))}</span></div>` +
+    `<div class="dnd-readiness-box ${blocked ? "is-blocked" : "is-ready"}">` +
+      `<div class="dnd-readiness-head">${readyPillHtml}<span class="dnd-readiness-copy">${escapeHTML(summaryCopy)}</span></div>` +
+      blockersHtml +
+      warningsHtml +
+    `</div>` +
+    `<div class="dnd-local-note">${svgIcon("branch", 14)}<span>${escapeHTML(fmt(t("dnd.localMergeReminder"), { target: targetBranch }))}</span></div>` +
+    `<p id="dnd-error" class="form-error" hidden></p>` +
+    `<div class="modal-foot dnd-done-foot">` +
+      `<button id="dnd-cancel" class="ctrl-btn" type="button">${escapeHTML(t("actions.cancel"))}</button>` +
+      `<button id="dnd-merge-clean" class="ctrl-btn" type="button"${blocked ? " disabled" : ""}>${escapeHTML(t("actions.mergeDoneClean"))}</button>` +
+      `<button id="dnd-merge-done" class="ctrl-btn ctrl-btn-success" type="button"${blocked ? " disabled" : ""}>${escapeHTML(t("actions.mergeDone"))}</button>` +
+    `</div>`;
+
+  const cancelBtn = $("dnd-cancel");
+  const mergeDoneBtn = $("dnd-merge-done");
+  const mergeCleanBtn = $("dnd-merge-clean");
+  const errEl = $("dnd-error");
+
+  const runMerge = async (clean) => {
+    if (blocked || state.actionBusy) return;
+    errEl.hidden = true;
+    state.actionBusy = true;
+    if (state.dndModal) state.dndModal.submitting = true;
+    syncKanbanDraggable();
+    mergeDoneBtn.disabled = true;
+    mergeCleanBtn.disabled = true;
+    cancelBtn.disabled = true;
+    const activeBtn = clean ? mergeCleanBtn : mergeDoneBtn;
+    const prevLabel = activeBtn.textContent;
+    activeBtn.textContent = t("actions.working");
+    try {
+      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/done`), {
+        merge: true,
+        clean: Boolean(clean),
+      });
+      closeDndModal(true);
+      await fetchAll();
+      if (state.detail && !$("detail-sec").hidden && state.detail.id === task.id) {
+        await renderDetail(state.detail.id, { preserveFocus: true });
+      }
+      showToast(fmt(t("actions.doneOk"), { id: task.id }), "ok");
+    } catch (error) {
+      const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+      errEl.textContent = msg;
+      errEl.hidden = false;
+      showToast(msg, "error");
+      activeBtn.textContent = prevLabel;
+      mergeDoneBtn.disabled = blocked;
+      mergeCleanBtn.disabled = blocked;
+      cancelBtn.disabled = false;
+      if (state.dndModal) state.dndModal.submitting = false;
+    } finally {
+      state.actionBusy = false;
+      syncKanbanDraggable();
+      if (state.detail) renderDetailActions(state.detail);
+    }
+  };
+
+  cancelBtn.addEventListener("click", () => closeDndModal());
+  mergeDoneBtn.addEventListener("click", () => runMerge(false));
+  mergeCleanBtn.addEventListener("click", () => runMerge(true));
+
+  if (!blocked) {
+    mergeDoneBtn.focus();
+  } else {
+    cancelBtn.focus();
   }
 }
 
@@ -2934,10 +3465,9 @@ function renderSessions() {
 
 /* --------------------------------------------------------------- keyboard */
 
-function trapDetailFocus(event) {
-  const panel = document.querySelector("#detail-sec .detail-panel");
-  if (!panel) return;
-  const focusables = [...panel.querySelectorAll(
+function trapFocusInContainer(container, event) {
+  if (!container) return;
+  const focusables = [...container.querySelectorAll(
     'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
   )].filter((el) => el.offsetParent !== null);
   if (!focusables.length) return;
@@ -2950,6 +3480,10 @@ function trapDetailFocus(event) {
     event.preventDefault();
     first.focus();
   }
+}
+
+function trapDetailFocus(event) {
+  trapFocusInContainer(document.querySelector("#detail-sec .detail-panel"), event);
 }
 
 function onKeyDown(event) {
@@ -2998,6 +3532,19 @@ function onKeyDown(event) {
     if (event.key === "Escape" || event.key === "?") {
       event.preventDefault();
       closeHelp();
+    }
+    return;
+  }
+
+  if (!$("dnd-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeDndModal();
+      return;
+    }
+    if (event.key === "Tab") {
+      trapFocusInContainer($("dnd-modal").querySelector(".modal-card"), event);
+      return;
     }
     return;
   }
@@ -3138,6 +3685,8 @@ async function main() {
   });
   $("help-close").addEventListener("click", closeHelp);
   $("help-backdrop").addEventListener("click", closeHelp);
+  $("dnd-close").addEventListener("click", () => closeDndModal());
+  $("dnd-backdrop").addEventListener("click", () => closeDndModal());
   $("create-close").addEventListener("click", closeCreateModal);
   $("create-backdrop").addEventListener("click", closeCreateModal);
   $("create-cancel").addEventListener("click", closeCreateModal);
@@ -3145,6 +3694,7 @@ async function main() {
   $("detail-close").addEventListener("click", closeDetail);
   $("detail-backdrop").addEventListener("click", closeDetail);
   $("copy-handoff").addEventListener("click", copyHandoff);
+  $("copy-pr").addEventListener("click", copyPrMarkdown);
   $("rework-cancel").addEventListener("click", () => {
     $("rework-box").hidden = true;
     $("rework-note-input").value = "";

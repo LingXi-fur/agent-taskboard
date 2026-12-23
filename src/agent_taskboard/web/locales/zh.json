@@ -108,7 +108,9 @@
   "detail": "任务详情",
   "close": "关闭",
   "copyHandoff": "复制交接文本",
+  "copyPr": "复制 PR 描述",
   "copied": "交接文本已复制到剪贴板。",
+  "copiedPr": "GitHub PR Markdown 已复制到剪贴板。",
   "copyFailed": "复制失败：{error}",
   "evidence": "检查证据",
   "detailSections": {
@@ -182,6 +184,8 @@
   },
   "create": {
     "heading": "新建任务单",
+    "template": "任务模板预设（可选）",
+    "templateApplied": "已应用模板：{name}",
     "title": "任务标题",
     "titlePlaceholder": "例如：为 /api/v1/login 增加限流中间件",
     "agent": "执行 Agent",
@@ -314,6 +318,24 @@
     "near": "接近上限",
     "over": "已超出",
     "noDataStatus": "无数据"
+  },
+  "dnd": {
+    "reworkTitle": "打回返工",
+    "reworkLabel": "返工修改意见（必填，下次生成交接文本会自动置顶）",
+    "reworkRequired": "请先填写返工修改意见再提交。",
+    "doneTitle": "确认本地合并并完成",
+    "loadingDetail": "正在刷新任务合并前检查状态…",
+    "branchFlow": "{branch} → {target}",
+    "readySummary": "全部合并前检查已通过，可在本地安全合并。",
+    "blockedSummary": "存在未解决阻塞项，暂不可合并。",
+    "notInReview": "该任务当前状态为「{status}」，仅「审查中」的任务可合并完成。",
+    "localMergeReminder": "仅在本地合并到 {target} 分支，绝不会自动 push 到远程仓库。",
+    "invalidDone": "已完成的任务无法再拖回其他列。",
+    "invalidTodo": "请先将 {id} 拖到「进行中」开工，再流转到「{to}」。",
+    "invalidNotReview": "请先将 {id} 移至「审查中」完成合并前检查，再合并到「完成」。",
+    "invalidToTodo": "已开工的任务无法退回「待办」列。",
+    "invalidReviewToDoing": "请将 {id} 拖到「返工」填写修改意见，而不是直接拖回「进行中」。",
+    "invalidGeneric": "无法将 {id} 直接从「{from}」拖到「{to}」。"
   },
   "budgetHeading": "Token 预算"
 }

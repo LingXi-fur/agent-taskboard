@@ -11,7 +11,7 @@ from pathlib import Path
 from . import gitops
 from .errors import AtbError
 
-NOTIFY_EVENTS: tuple[str, ...] = ("ready", "stall", "activity")
+NOTIFY_EVENTS: tuple[str, ...] = ("ready", "review", "stall", "test_fail", "activity")
 DEFAULT_NOTIFY_ON = "ready"
 WATCH_ACTIVE_STATUSES: tuple[str, ...] = ("doing", "rework")
 
@@ -25,17 +25,19 @@ _OSASCRIPT_NOTIFY = (
 
 
 def parse_notify_on(spec: str | None) -> set[str]:
-    """Parse a comma-separated ``--notify-on`` event list."""
+    """Parse a comma-separated ``--notify-on`` event list (or ``all``)."""
     raw = DEFAULT_NOTIFY_ON if spec is None else spec
     tokens = [part.strip().lower() for part in raw.split(",") if part.strip()]
     if not tokens:
-        allowed = ", ".join(NOTIFY_EVENTS)
+        allowed = ", ".join((*NOTIFY_EVENTS, "all"))
         raise AtbError(f"--notify-on requires at least one event ({allowed})")
-    invalid = [tok for tok in tokens if tok not in NOTIFY_EVENTS]
+    invalid = [tok for tok in tokens if tok != "all" and tok not in NOTIFY_EVENTS]
     if invalid:
-        allowed = ", ".join(NOTIFY_EVENTS)
+        allowed = ", ".join((*NOTIFY_EVENTS, "all"))
         bad = ", ".join(invalid)
         raise AtbError(f"invalid --notify-on event: {bad} (allowed: {allowed})")
+    if "all" in tokens:
+        return set(NOTIFY_EVENTS)
     return set(tokens)
 
 
@@ -81,29 +83,74 @@ def format_notification(
     *,
     task_title: str = "",
     commit_first_line: str = "",
+    lang: str = "zh",
 ) -> tuple[str, str]:
     """Build ``(title, body)`` for a watch change notification."""
     task_id = str(change.get("id", ""))
     kind = change.get("kind", "")
+    is_en = str(lang or "zh").strip().lower().startswith("en")
+    prefix = f"atb · {task_id}" if task_id else "atb"
     clean_title = sanitize_notification_text(task_title, single_line=True)
     clean_subject = sanitize_notification_text(commit_first_line, single_line=True)
     clean_detail = sanitize_notification_text(
         str(change.get("text", "")), single_line=True
     )
 
-    if kind == "ready":
-        title = f"atb · {task_id} 可审"
-        body_lines = [line for line in (clean_title, clean_subject) if line]
-        body = "\n".join(body_lines) if body_lines else clean_detail
-    elif kind == "stall":
-        title = f"atb · {task_id} 停滞"
-        body = f"{clean_title}\n{clean_detail}" if clean_title else clean_detail
-    elif kind == "activity":
-        title = f"atb · {task_id} 改动"
-        body = f"{clean_title}\n{clean_detail}" if clean_title else clean_detail
+    if is_en:
+        if kind == "ready":
+            title = f"{prefix} ready for review"
+            body_lines = [line for line in (clean_title, clean_subject) if line]
+            body = (
+                "\n".join(body_lines)
+                if body_lines
+                else (clean_detail or "New clean commit ready for review")
+            )
+        elif kind == "review":
+            title = f"{prefix} in review"
+            body_lines = [
+                line for line in (clean_title, clean_subject or clean_detail) if line
+            ]
+            body = "\n".join(body_lines) if body_lines else "Moved to review"
+        elif kind == "stall":
+            title = f"{prefix} stalled"
+            body_lines = [line for line in (clean_title, clean_detail) if line]
+            body = "\n".join(body_lines) if body_lines else "No recent activity"
+        elif kind == "test_fail":
+            title = f"{prefix} test failed"
+            body_lines = [line for line in (clean_title, clean_detail) if line]
+            body = "\n".join(body_lines) if body_lines else "Latest test run failed"
+        elif kind == "activity":
+            title = f"{prefix} activity"
+            body_lines = [line for line in (clean_title, clean_detail) if line]
+            body = "\n".join(body_lines) if body_lines else "Working tree changed"
+        else:
+            title = f"{prefix} update" if task_id else "atb"
+            body_lines = [line for line in (clean_title, clean_detail) if line]
+            body = "\n".join(body_lines)
     else:
-        title = f"atb · {task_id}" if task_id else "atb"
-        body = clean_detail
+        if kind == "ready":
+            title = f"{prefix} 可审"
+            body_lines = [line for line in (clean_title, clean_subject) if line]
+            body = "\n".join(body_lines) if body_lines else clean_detail
+        elif kind == "review":
+            title = f"{prefix} 待审"
+            body_lines = [
+                line for line in (clean_title, clean_subject or clean_detail) if line
+            ]
+            body = "\n".join(body_lines) if body_lines else "状态变更为 review"
+        elif kind == "stall":
+            title = f"{prefix} 停滞"
+            body = f"{clean_title}\n{clean_detail}" if clean_title else clean_detail
+        elif kind == "test_fail":
+            title = f"{prefix} 测试失败"
+            body_lines = [line for line in (clean_title, clean_detail) if line]
+            body = "\n".join(body_lines) if body_lines else "最近一次测试未通过"
+        elif kind == "activity":
+            title = f"{prefix} 改动"
+            body = f"{clean_title}\n{clean_detail}" if clean_title else clean_detail
+        else:
+            title = prefix
+            body = clean_detail
 
     return (
         sanitize_notification_text(title, single_line=True),
@@ -182,6 +229,7 @@ def notify_changes(
     snapshot: dict[str, dict] | None = None,
     repo_root: Path | None = None,
     notify_on: set[str] | None = None,
+    lang: str = "zh",
     platform: str | None = None,
     which: Callable[[str], str | None] | None = None,
     runner: Callable[[list[str]], bool] | None = None,
@@ -201,7 +249,7 @@ def notify_changes(
         if kind == "ready" and repo_root is not None and change.get("to"):
             subject = commit_subject(str(change["to"]), repo_root)
         title, body = format_notification(
-            change, task_title=task_title, commit_first_line=subject
+            change, task_title=task_title, commit_first_line=subject, lang=lang
         )
         if send_notification(
             title, body, platform=platform, which=which, runner=runner

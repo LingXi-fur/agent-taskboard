@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from agent_taskboard import config, diffview, runner, sheet as sheet_mod
 from agent_taskboard.errors import AtbError, ConfigError
@@ -132,8 +133,345 @@ class DiffviewAndRunnerTests(unittest.TestCase):
             self.assertEqual(len(payload["files"]), 1)
             self.assertEqual(payload["files"][0]["additions"], 1)
             self.assertEqual(payload["files"][0]["deletions"], 1)
+            self.assertEqual(payload["files"][0]["scope"], "ok")
             self.assertEqual(len(payload["uncommitted_files"]), 1)
             self.assertEqual(payload["uncommitted_files"][0]["additions"], 1)
+            self.assertEqual(payload["uncommitted_files"][0]["scope"], "ok")
+
+    def test_task_diff_scope_classification_and_renames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            (repo / "src" / "secret.py").write_text("KEY = 'a'\n", encoding="utf-8")
+            (repo / "src" / "secret_orig.py").write_text("TOKEN = '1'\nLINE2 = '2'\n", encoding="utf-8")
+            (repo / "src" / "keep.py").write_text("KEEP = 1\nKEEP2 = 2\n", encoding="utf-8")
+            (repo / "docs").mkdir()
+            (repo / "docs" / "notes.md").write_text("# Notes\n", encoding="utf-8")
+            (repo / "other").mkdir()
+            (repo / "other" / "moved_in.py").write_text("X = 1\nY = 2\n", encoding="utf-8")
+            self._git(repo, base, "add", "-A")
+            self._git(repo, base, "commit", "-qm", "seed files")
+
+            s = sheet_mod.Sheet(
+                id="T001",
+                title="Scope diff test",
+                agent="claude",
+                status="todo",
+                allow=["src/**"],
+                deny=["src/secret*.py"],
+            )
+            (repo / ".taskboard" / "tasks" / "T001.md").write_text(
+                sheet_mod.dump(s), encoding="utf-8"
+            )
+            self.assertEqual(self._atb(repo, base, "start", "T001").returncode, 0)
+            wt = base / "wts" / "T001"
+
+            # Committed changes spanning ok, outside, denied, and renames across scopes
+            (wt / "src" / "app.py").write_text("a = 1\nb = 20\nc = 30\n", encoding="utf-8")
+            (wt / "docs" / "notes.md").write_text("# Notes\nupdated\n", encoding="utf-8")
+            (wt / "src" / "secret.py").write_text("KEY = 'leaked'\n", encoding="utf-8")
+            self._git(wt, base, "mv", "other/moved_in.py", "src/moved_in.py")
+            self._git(wt, base, "mv", "src/secret_orig.py", "src/innocent.py")
+            self._git(wt, base, "mv", "src/keep.py", "src/renamed_ok.py")
+            self._git(wt, base, "add", "-A")
+            self._git(wt, base, "commit", "-qm", "mixed scope changes")
+
+            # Uncommitted changes across all three severities
+            (wt / "src" / "app.py").write_text("a = 1\nb = 20\nc = 30\nd = 40\n", encoding="utf-8")
+            (wt / "docs" / "notes.md").write_text("# Notes\nupdated\nwip\n", encoding="utf-8")
+            (wt / "src" / "secret.py").write_text("KEY = 'leaked2'\n", encoding="utf-8")
+
+            cfg = config.load_config(repo)
+            sheet = sheet_mod.parse(
+                (repo / ".taskboard" / "tasks" / "T001.md").read_text(encoding="utf-8")
+            )
+            payload = diffview.task_diff(repo, cfg, sheet)
+
+            # Backwards-compatible top-level keys preserved
+            self.assertEqual(
+                set(payload.keys()),
+                {"id", "base", "branch", "truncated", "files", "uncommitted_files"},
+            )
+
+            committed_by_path = {f["path"]: f for f in payload["files"]}
+            self.assertEqual(committed_by_path["src/app.py"]["scope"], "ok")
+            self.assertEqual(committed_by_path["docs/notes.md"]["scope"], "outside")
+            self.assertEqual(committed_by_path["src/secret.py"]["scope"], "denied")
+
+            # Renamed files pick worst severity across old_path and path
+            self.assertEqual(committed_by_path["src/moved_in.py"]["old_path"], "other/moved_in.py")
+            self.assertEqual(committed_by_path["src/moved_in.py"]["status"], "R")
+            self.assertEqual(committed_by_path["src/moved_in.py"]["scope"], "outside")
+
+            self.assertEqual(committed_by_path["src/innocent.py"]["old_path"], "src/secret_orig.py")
+            self.assertEqual(committed_by_path["src/innocent.py"]["status"], "R")
+            self.assertEqual(committed_by_path["src/innocent.py"]["scope"], "denied")
+
+            self.assertEqual(committed_by_path["src/renamed_ok.py"]["old_path"], "src/keep.py")
+            self.assertEqual(committed_by_path["src/renamed_ok.py"]["status"], "R")
+            self.assertEqual(committed_by_path["src/renamed_ok.py"]["scope"], "ok")
+
+            uncommitted_by_path = {f["path"]: f for f in payload["uncommitted_files"]}
+            self.assertEqual(uncommitted_by_path["src/app.py"]["scope"], "ok")
+            self.assertEqual(uncommitted_by_path["docs/notes.md"]["scope"], "outside")
+            self.assertEqual(uncommitted_by_path["src/secret.py"]["scope"], "denied")
+
+            # Direct severity ordering check for outside vs denied rename
+            self.assertEqual(
+                diffview._classify_file_scope(
+                    {"old_path": "docs/notes.md", "path": "src/secret.py"},
+                    ["src/**"],
+                    ["src/secret*.py"],
+                ),
+                "denied",
+            )
+
+            # max_lines_per_file parameter bounds hunk lines cleanly
+            bounded = diffview.task_diff(
+                repo, cfg, sheet, file_path="src/app.py", max_lines_per_file=1
+            )
+            self.assertTrue(bounded["files"][0]["truncated"])
+            self.assertEqual(len(bounded["files"][0]["hunks"][0]["lines"]), 1)
+            self.assertTrue(bounded["uncommitted_files"][0]["truncated"])
+            self.assertEqual(len(bounded["uncommitted_files"][0]["hunks"][0]["lines"]), 1)
+
+            with self.assertRaises(AtbError):
+                diffview.task_diff(repo, cfg, sheet, max_lines_per_file=-1)
+
+    def _sample_diff_payload(self) -> dict:
+        return {
+            "id": "T001",
+            "base": "main",
+            "branch": "task/T001-demo",
+            "truncated": False,
+            "files": [
+                {
+                    "path": "src/app.py",
+                    "old_path": "src/app.py",
+                    "status": "M",
+                    "binary": False,
+                    "additions": 2,
+                    "deletions": 1,
+                    "truncated": False,
+                    "scope": "ok",
+                    "hunks": [
+                        {
+                            "header": "@@ -1,2 +1,3 @@",
+                            "lines": [
+                                {"kind": "ctx", "old_no": 1, "new_no": 1, "text": "a = 1"},
+                                {"kind": "del", "old_no": 2, "new_no": None, "text": "b = 2"},
+                                {"kind": "add", "old_no": None, "new_no": 2, "text": "b = 20"},
+                                {"kind": "add", "old_no": None, "new_no": 3, "text": "c = 3"},
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "path": "src/new.py",
+                    "old_path": "other/old.py",
+                    "status": "R",
+                    "binary": False,
+                    "additions": 1,
+                    "deletions": 0,
+                    "truncated": False,
+                    "scope": "outside",
+                    "hunks": [
+                        {
+                            "header": "@@ -1 +1,2 @@",
+                            "lines": [
+                                {"kind": "ctx", "old_no": 1, "new_no": 1, "text": "x = 1"},
+                                {"kind": "add", "old_no": None, "new_no": 2, "text": "y = 2"},
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "path": ".env",
+                    "old_path": ".env",
+                    "status": "M",
+                    "binary": False,
+                    "additions": 1,
+                    "deletions": 0,
+                    "truncated": False,
+                    "scope": "denied",
+                    "hunks": [
+                        {
+                            "header": "@@ -1 +1,2 @@",
+                            "lines": [
+                                {"kind": "add", "old_no": None, "new_no": 2, "text": "SECRET=1"},
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "path": "assets/logo.png",
+                    "old_path": "assets/logo.png",
+                    "status": "A",
+                    "binary": True,
+                    "additions": 0,
+                    "deletions": 0,
+                    "truncated": False,
+                    "scope": "ok",
+                    "hunks": [],
+                },
+            ],
+            "uncommitted_files": [
+                {
+                    "path": "src/wip.py",
+                    "old_path": "src/wip.py",
+                    "status": "M",
+                    "binary": False,
+                    "additions": 1,
+                    "deletions": 1,
+                    "truncated": False,
+                    "scope": "ok",
+                    "hunks": [
+                        {
+                            "header": "@@ -1 +1 @@",
+                            "lines": [
+                                {"kind": "del", "old_no": 1, "new_no": None, "text": "old = 0"},
+                                {"kind": "add", "old_no": None, "new_no": 1, "text": "new = 1"},
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    def test_render_terminal_diff_stat_and_full_colors(self):
+        payload = self._sample_diff_payload()
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("NO_COLOR", None)
+
+            # stat_only=True, color=False
+            stat_plain = diffview.render_terminal_diff(payload, stat_only=True, color=False)
+            self.assertNotIn("\x1b[", stat_plain)
+            stat_lines = stat_plain.splitlines()
+            self.assertIn("other/old.py -> src/new.py", stat_plain)
+            self.assertIn("[ok]", stat_plain)
+            self.assertIn("[OUTSIDE]", stat_plain)
+            self.assertIn("[DENIED]", stat_plain)
+            self.assertIn("(binary)", stat_plain)
+            self.assertIn("4 files changed, +4/-1 (1 outside, 1 denied)", stat_plain)
+            self.assertIn("Uncommitted worktree changes:", stat_plain)
+            self.assertIn("src/wip.py", stat_plain)
+            self.assertIn("1 file changed, +1/-1", stat_plain)
+            # Check aligned columns across the 4 committed file rows
+            badge_cols = [line.index("[") for line in stat_lines[:4]]
+            self.assertEqual(len(set(badge_cols)), 1, stat_plain)
+
+            # stat_only=True, color=True
+            stat_color = diffview.render_terminal_diff(payload, stat_only=True, color=True)
+            self.assertIn("\x1b[32m[ok]\x1b[0m", stat_color)
+            self.assertIn("\x1b[33m[OUTSIDE]\x1b[0m", stat_color)
+            self.assertIn("\x1b[1;31m[DENIED]\x1b[0m", stat_color)
+            self.assertIn("\x1b[1mUncommitted worktree changes:\x1b[0m", stat_color)
+
+            # stat_only=False, color=True
+            full_color = diffview.render_terminal_diff(payload, stat_only=False, color=True)
+            self.assertIn(
+                "\x1b[1mdiff --git a/src/app.py b/src/app.py  M  +2/-1\x1b[0m  \x1b[32m[ok]\x1b[0m",
+                full_color,
+            )
+            self.assertIn("\x1b[33m[OUTSIDE]\x1b[0m", full_color)
+            self.assertIn("\x1b[1;31m[DENIED]\x1b[0m", full_color)
+            self.assertIn("\x1b[36m@@ -1,2 +1,3 @@\x1b[0m", full_color)
+            self.assertIn("\x1b[2m a = 1\x1b[0m", full_color)
+            self.assertIn("\x1b[31m-b = 2\x1b[0m", full_color)
+            self.assertIn("\x1b[32m+b = 20\x1b[0m", full_color)
+            self.assertIn("rename from other/old.py", full_color)
+            self.assertIn("rename to src/new.py", full_color)
+            self.assertIn("Binary files differ", full_color)
+            self.assertIn("\x1b[1mUncommitted worktree changes:\x1b[0m", full_color)
+            self.assertNotIn("truncated", full_color.lower())
+
+            # stat_only=False, color=False
+            full_plain = diffview.render_terminal_diff(payload, stat_only=False, color=False)
+            self.assertNotIn("\x1b[", full_plain)
+            self.assertIn("diff --git a/src/app.py b/src/app.py  M  +2/-1  [ok]", full_plain)
+            self.assertIn("@@ -1,2 +1,3 @@", full_plain)
+            self.assertIn("-b = 2", full_plain)
+            self.assertIn("+b = 20", full_plain)
+            self.assertIn("Uncommitted worktree changes:", full_plain)
+
+        # NO_COLOR=1 disables ANSI even when color=True
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}, clear=False):
+            no_color_full = diffview.render_terminal_diff(payload, stat_only=False, color=True)
+            no_color_stat = diffview.render_terminal_diff(payload, stat_only=True, color=True)
+            self.assertNotIn("\x1b[", no_color_full)
+            self.assertNotIn("\x1b[", no_color_stat)
+            self.assertEqual(no_color_full, full_plain)
+            self.assertEqual(no_color_stat, stat_plain)
+
+    def test_render_terminal_diff_filters_empty_and_truncation(self):
+        payload = self._sample_diff_payload()
+
+        # include_committed=False shows only uncommitted changes
+        only_wt_full = diffview.render_terminal_diff(
+            payload, stat_only=False, color=False, include_committed=False
+        )
+        self.assertNotIn("src/app.py", only_wt_full)
+        self.assertIn("Uncommitted worktree changes:", only_wt_full)
+        self.assertIn("src/wip.py", only_wt_full)
+
+        only_wt_stat = diffview.render_terminal_diff(
+            payload, stat_only=True, color=False, include_committed=False
+        )
+        self.assertNotIn("src/app.py", only_wt_stat)
+        self.assertIn("Uncommitted worktree changes:", only_wt_stat)
+        self.assertIn("src/wip.py", only_wt_stat)
+
+        # include_uncommitted=False hides uncommitted changes
+        only_committed_full = diffview.render_terminal_diff(
+            payload, stat_only=False, color=False, include_uncommitted=False
+        )
+        self.assertIn("src/app.py", only_committed_full)
+        self.assertNotIn("Uncommitted worktree changes:", only_committed_full)
+        self.assertNotIn("src/wip.py", only_committed_full)
+
+        only_committed_stat = diffview.render_terminal_diff(
+            payload, stat_only=True, color=False, include_uncommitted=False
+        )
+        self.assertIn("src/app.py", only_committed_stat)
+        self.assertNotIn("Uncommitted worktree changes:", only_committed_stat)
+        self.assertNotIn("src/wip.py", only_committed_stat)
+
+        # Empty / fully filtered payload returns "(no diff)"
+        empty_payload = {
+            "id": "T001",
+            "base": "main",
+            "branch": "task/T001-demo",
+            "truncated": False,
+            "files": [],
+            "uncommitted_files": [],
+        }
+        self.assertEqual(diffview.render_terminal_diff(empty_payload, stat_only=False), "(no diff)")
+        self.assertEqual(diffview.render_terminal_diff(empty_payload, stat_only=True), "(no diff)")
+        self.assertEqual(
+            diffview.render_terminal_diff(
+                payload, include_committed=False, include_uncommitted=False
+            ),
+            "(no diff)",
+        )
+
+        # Truncation notice when payload["truncated"] is True
+        payload_trunc = self._sample_diff_payload()
+        payload_trunc["truncated"] = True
+        rendered_payload_trunc = diffview.render_terminal_diff(
+            payload_trunc, stat_only=False, color=False
+        )
+        self.assertIn("truncated", rendered_payload_trunc.lower())
+        self.assertIn("truncated", rendered_payload_trunc.splitlines()[-1].lower())
+
+        # Truncation notice when only a file has file["truncated"] == True
+        file_trunc = self._sample_diff_payload()
+        file_trunc["files"][0]["truncated"] = True
+        rendered_file_trunc = diffview.render_terminal_diff(
+            file_trunc, stat_only=False, color=False
+        )
+        self.assertIn("... (truncated: src/app.py)", rendered_file_trunc)
+        self.assertIn("truncated", rendered_file_trunc.splitlines()[-1].lower())
 
     def test_runner_placeholders_and_presets(self):
         rendered = runner.render_command(

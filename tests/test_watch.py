@@ -765,6 +765,141 @@ class WatchNotifyTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
+    def test_notify_on_all_and_new_events(self):
+        self.assertEqual(watch_mod.DEFAULT_NOTIFY_ON, "ready")
+        for event in ("ready", "review", "stall", "test_fail", "activity"):
+            self.assertIn(event, watch_mod.NOTIFY_EVENTS)
+
+        self.assertEqual(watch_mod.parse_notify_on("all"), set(watch_mod.NOTIFY_EVENTS))
+        self.assertEqual(watch_mod.parse_notify_on(" ALL "), set(watch_mod.NOTIFY_EVENTS))
+        self.assertEqual(watch_mod.parse_notify_on("ready,all"), set(watch_mod.NOTIFY_EVENTS))
+        self.assertEqual(
+            watch_mod.parse_notify_on("review,test_fail"),
+            {"review", "test_fail"},
+        )
+        with self.assertRaises(AtbError):
+            watch_mod.parse_notify_on("all,bogus")
+
+    def test_format_notification_review_and_test_fail_zh_and_en(self):
+        review_change = {
+            "id": "T080",
+            "kind": "review",
+            "from": "doing",
+            "to": "review",
+            "text": "T080 doing → review",
+        }
+        title_zh, body_zh = watch_mod.format_notification(
+            review_change, task_title="Ship templates"
+        )
+        self.assertEqual(title_zh, "atb · T080 待审")
+        self.assertEqual(body_zh, "Ship templates\nT080 doing → review")
+
+        title_en, body_en = watch_mod.format_notification(
+            review_change, task_title="Ship templates", lang="en"
+        )
+        self.assertEqual(title_en, "atb · T080 in review")
+        self.assertEqual(body_en, "Ship templates\nT080 doing → review")
+
+        # Empty detail falls back to clean localized default.
+        _, body_zh_fallback = watch_mod.format_notification({"id": "T080", "kind": "review"})
+        _, body_en_fallback = watch_mod.format_notification(
+            {"id": "T080", "kind": "review"}, lang="en"
+        )
+        self.assertIn("review", body_zh_fallback)
+        self.assertEqual(body_en_fallback, "Moved to review")
+
+        fail_change = {
+            "id": "T081",
+            "kind": "test_fail",
+            "from": "pass",
+            "to": "fail",
+            "text": "pytest exited with code 1",
+        }
+        fail_title_zh, fail_body_zh = watch_mod.format_notification(
+            fail_change, task_title="Fix parser"
+        )
+        self.assertEqual(fail_title_zh, "atb · T081 测试失败")
+        self.assertEqual(fail_body_zh, "Fix parser\npytest exited with code 1")
+
+        fail_title_en, fail_body_en = watch_mod.format_notification(
+            fail_change, task_title="Fix parser", lang="en"
+        )
+        self.assertEqual(fail_title_en, "atb · T081 test failed")
+        self.assertEqual(fail_body_en, "Fix parser\npytest exited with code 1")
+
+        _, fail_body_en_fallback = watch_mod.format_notification(
+            {"id": "T081", "kind": "test_fail"}, lang="en"
+        )
+        self.assertEqual(fail_body_en_fallback, "Latest test run failed")
+
+    def test_format_notification_en_all_kinds_and_notify_changes_all(self):
+        cases = [
+            (
+                {"id": "T090", "kind": "ready", "text": "T090 可审"},
+                {"task_title": "Add API", "commit_first_line": "feat: add endpoint"},
+                "atb · T090 ready for review",
+                "Add API\nfeat: add endpoint",
+            ),
+            (
+                {"id": "T090", "kind": "stall", "text": "idle 45m"},
+                {"task_title": "Add API"},
+                "atb · T090 stalled",
+                "Add API\nidle 45m",
+            ),
+            (
+                {"id": "T090", "kind": "activity", "text": "2 dirty files"},
+                {"task_title": "Add API"},
+                "atb · T090 activity",
+                "Add API\n2 dirty files",
+            ),
+            (
+                {"id": "T090", "kind": "commits", "text": "1 new commit"},
+                {"task_title": "Add API"},
+                "atb · T090 update",
+                "Add API\n1 new commit",
+            ),
+            (
+                {"id": "", "kind": "other", "text": "board refreshed"},
+                {},
+                "atb",
+                "board refreshed",
+            ),
+        ]
+        for change, kwargs, expected_title, expected_body in cases:
+            title, body = watch_mod.format_notification(change, lang="en", **kwargs)
+            self.assertEqual(title, expected_title)
+            self.assertEqual(body, expected_body)
+
+        snapshot = {"T090": {"title": "Add API"}}
+        changes = [
+            {"id": "T090", "kind": "commits", "from": "a", "to": "b", "text": "1 commit"},
+            {"id": "T090", "kind": "ready", "from": "a", "to": "b", "text": "ready"},
+            {"id": "T090", "kind": "review", "from": "doing", "to": "review", "text": "doing → review"},
+            {"id": "T090", "kind": "stall", "from": None, "to": 1800, "text": "idle 30m"},
+            {"id": "T090", "kind": "test_fail", "from": "pass", "to": "fail", "text": "exit 1"},
+            {"id": "T090", "kind": "activity", "from": 0, "to": 2, "text": "0 → 2"},
+        ]
+        sent: list[list[str]] = []
+        count = watch_mod.notify_changes(
+            changes,
+            snapshot=snapshot,
+            notify_on=watch_mod.parse_notify_on("all"),
+            lang="en",
+            platform="darwin",
+            runner=lambda cmd: (sent.append(cmd), True)[1],
+        )
+        self.assertEqual(count, 5)
+        self.assertEqual(
+            [cmd[-2] for cmd in sent],
+            [
+                "atb · T090 ready for review",
+                "atb · T090 in review",
+                "atb · T090 stalled",
+                "atb · T090 test failed",
+                "atb · T090 activity",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

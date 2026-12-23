@@ -78,11 +78,13 @@ doctor = _LazyModule("doctor")
 export = _LazyModule("export")
 gc = _LazyModule("gc")
 history = _LazyModule("history")
+hooks = _LazyModule("hooks")
 lint = _LazyModule("lint")
 mcp_server = _LazyModule("mcp_server")
 next_cmd = _LazyModule("next_cmd")
 notes = _LazyModule("notes")
 peer_review = _LazyModule("peer_review")
+pr = _LazyModule("pr")
 prompts = _LazyModule("prompts")
 render = _LazyModule("render")
 report = _LazyModule("report")
@@ -461,19 +463,83 @@ def cmd_new(args: argparse.Namespace) -> int:
     cfg = config.load_config(repo_root)
     tasks_dir = _tasks_dir(repo_root)
 
+    if getattr(args, "list_templates", False):
+        templates_map, tpl_errors = config.configured_templates(cfg)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "templates": [
+                            templates_map[name].to_dict()
+                            for name in sorted(templates_map)
+                        ],
+                        "errors": tpl_errors,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        if not templates_map:
+            print("No [templates.<name>] entries configured in .taskboard/config.toml.")
+        else:
+            for name in sorted(templates_map):
+                tpl = templates_map[name]
+                parts = [f"agent={tpl.agent or '-'}"]
+                if tpl.allow:
+                    parts.append("allow=" + ",".join(tpl.allow))
+                if tpl.deny:
+                    parts.append("deny=" + ",".join(tpl.deny))
+                print(f"{name}: " + "  ".join(parts))
+        for err in tpl_errors:
+            print(f"warning: {err}", file=sys.stderr)
+        return 0
+
+    if not args.title:
+        raise AtbError("atb new requires a task title (or pass --list-templates)")
+
+    if args.like and getattr(args, "template", None):
+        raise AtbError("--like and --template cannot be used together")
+
+    named_tpl: config.TaskTemplate | None = None
+    tpl_name = getattr(args, "template", None)
+    if tpl_name:
+        templates_map, _tpl_errors = config.configured_templates(cfg)
+        named_tpl = templates_map.get(tpl_name)
+        if named_tpl is None:
+            available = ", ".join(sorted(templates_map)) or "(none)"
+            raise AtbError(
+                f"unknown template {tpl_name!r} (configured: {available})"
+            )
+
     template = _load_task(repo_root, args.like) if args.like else None
-    agent = args.agent or (template.agent if template else "")
+    agent = (
+        args.agent
+        or (template.agent if template else "")
+        or (named_tpl.agent if named_tpl else "")
+    )
     if not agent:
-        raise AtbError("atb new requires --agent unless --like supplies one")
+        raise AtbError(
+            "atb new requires --agent unless --like or --template supplies one"
+        )
 
     if args.allow:
         allow = list(args.allow)
+    elif template is not None:
+        allow = list(template.allow)
+    elif named_tpl is not None:
+        allow = list(named_tpl.allow)
     else:
-        allow = list(template.allow) if template else []
+        allow = []
+
     if args.deny:
         deny = list(args.deny)
+    elif template is not None:
+        deny = list(template.deny)
+    elif named_tpl is not None:
+        deny = list(named_tpl.deny)
     else:
-        deny = list(template.deny) if template else []
+        deny = []
     allow = _unique_globs(allow, args.add_allow, "--add-allow")
     deny = _unique_globs(deny, args.add_deny, "--add-deny")
 
@@ -488,11 +554,18 @@ def cmd_new(args: argparse.Namespace) -> int:
     task_id = next_id(tasks_dir, cfg.id_prefix)
     if template is not None:
         body = _like_body(template, task_id, args.body)
+    elif args.body is not None:
+        body = normalize_body(_read_body_argument(args.body))
+    elif named_tpl is not None and named_tpl.body.strip():
+        body = normalize_body(named_tpl.body)
     else:
-        body = (
-            normalize_body(_read_body_argument(args.body))
-            if args.body is not None else TEMPLATE_BODY
-        )
+        body = TEMPLATE_BODY
+
+    sheet_test = (
+        template.test
+        if template is not None
+        else (named_tpl.test if named_tpl is not None else "")
+    )
 
     sheet = Sheet(
         id=task_id,
@@ -501,7 +574,7 @@ def cmd_new(args: argparse.Namespace) -> int:
         status="todo",
         allow=allow,
         deny=deny,
-        test=template.test if template is not None else "",
+        test=sheet_test,
         depends=list(args.depends),
         created=datetime.now(timezone.utc).replace(microsecond=0),
         body=body,
@@ -520,6 +593,8 @@ def cmd_new(args: argparse.Namespace) -> int:
             }
             if template is not None:
                 payload["like"] = template.id
+            if named_tpl is not None:
+                payload["template"] = named_tpl.name
             print(json.dumps(payload, ensure_ascii=False))
         else:
             print(text, end="" if text.endswith("\n") else "\n")
@@ -537,6 +612,8 @@ def cmd_new(args: argparse.Namespace) -> int:
         }
         if template is not None:
             payload["like"] = template.id
+        if named_tpl is not None:
+            payload["template"] = named_tpl.name
         if copy_path is not None:
             payload["copy_path"] = str(copy_path)
         print(json.dumps(payload, ensure_ascii=False))
@@ -859,6 +936,61 @@ def cmd_sync(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    mode = "merge" if args.merge else "rebase"
+
+    if getattr(args, "all", False):
+        if args.id:
+            raise AtbError("atb sync: cannot pass both a task ID and --all")
+        active = [
+            s for s in _load_tasks(repo_root)
+            if s.status in checks.ACTIVE_STATUSES and s.branch
+        ]
+        results: list[dict] = []
+        any_failed = False
+        for sheet in active:
+            try:
+                status_code, payload = serve._action_sync_task(
+                    repo_root,
+                    cfg,
+                    sheet.id,
+                    {"mode": mode, "dry_run": bool(args.dry_run)},
+                )
+                ok = status_code < 400 and bool(payload.get("clean", True))
+                if not ok:
+                    any_failed = True
+                results.append({"ok": ok, **payload})
+            except AtbError as exc:
+                any_failed = True
+                results.append({"id": sheet.id, "ok": False, "error": str(exc)})
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {"tasks": results, "ok": not any_failed, "mode": mode, "dry_run": bool(args.dry_run)},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        elif not results:
+            print("没有需要同步的活跃任务分支")
+        else:
+            for item in results:
+                tid = item.get("id", "?")
+                if item.get("error"):
+                    print(f"✗ {tid}: {item['error']}")
+                elif item.get("up_to_date"):
+                    print(f"✓ {tid}: 已同步")
+                elif item.get("dry_run"):
+                    if item.get("clean"):
+                        print(f"✓ {tid}: 预测可干净 {mode}（落后 {item.get('behind', 0)} 个提交）")
+                    else:
+                        print(f"✗ {tid}: 预测冲突 — {', '.join(item.get('conflicts') or [])}")
+                else:
+                    print(f"✓ {tid}: 已 {mode} {item.get('behind', 0)} 个提交（{item.get('before')} → {item.get('after')}）")
+        return 1 if any_failed else 0
+
+    if not args.id:
+        raise AtbError("atb sync requires a task id (or pass --all)")
+
     sheet = _load_task(repo_root, args.id)
     if not sheet.branch:
         raise AtbError(f"task {args.id} has no branch; run 'atb start {args.id}' first")
@@ -867,7 +999,18 @@ def cmd_sync(args: argparse.Namespace) -> int:
         raise AtbError(
             f"worktree {worktree} does not exist; run 'atb start {args.id}' first"
         )
-    mode = "merge" if args.merge else "rebase"
+
+    if getattr(args, "json", False):
+        status_code, payload = serve._action_sync_task(
+            repo_root,
+            cfg,
+            sheet.id,
+            {"mode": mode, "dry_run": bool(args.dry_run)},
+        )
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if status_code >= 400 or not payload.get("clean", True):
+            return 1
+        return 0
 
     try:
         _ahead, behind = gitops.rev_list_count(
@@ -1081,6 +1224,68 @@ def cmd_check(args: argparse.Namespace) -> int:
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
+
+    if getattr(args, "all", False):
+        if args.id:
+            raise AtbError("atb check: cannot pass both a task ID and --all")
+        active = [
+            s for s in _load_tasks(repo_root)
+            if s.status in checks.ACTIVE_STATUSES and s.base and s.branch
+        ]
+        results: list[dict] = []
+        any_failed = False
+        for sheet in active:
+            try:
+                _status_code, payload = serve._action_check_task(
+                    repo_root,
+                    cfg,
+                    sheet.id,
+                    {
+                        "run_tests": bool(args.test),
+                        "strict": bool(args.strict),
+                    },
+                )
+                if not payload.get("ok"):
+                    any_failed = True
+                results.append(payload)
+            except AtbError as exc:
+                any_failed = True
+                results.append({"id": sheet.id, "ok": False, "error": str(exc)})
+        if args.json:
+            print(
+                json.dumps(
+                    {"tasks": results, "ok": not any_failed},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        elif not results:
+            print("没有活跃任务可检查")
+        else:
+            for item in results:
+                mark = "✓" if item.get("ok") else "✗"
+                if item.get("error"):
+                    print(f"{mark} {item['id']}: {item['error']}")
+                    continue
+                extra = []
+                if item.get("denied"):
+                    extra.append(f"denied={len(item['denied'])}")
+                if item.get("outside"):
+                    extra.append(f"outside={len(item['outside'])}")
+                if item.get("uncommitted"):
+                    extra.append(f"uncommitted={len(item['uncommitted'])}")
+                if item.get("test") is not None:
+                    extra.append(f"test=exit {item['test']['exit_code']}")
+                detail = ", ".join(extra) if extra else "clean"
+                print(
+                    f"{mark} {item['id']}: +{item['ahead']}/-{item['behind']} "
+                    f"files={item['changed_files']} ({detail})"
+                )
+        return 1 if any_failed else 0
+
+    if not args.id:
+        raise AtbError("atb check requires a task id (or pass --all)")
+
     sheet = _load_task(repo_root, args.id)
 
     if not sheet.base:
@@ -2449,12 +2654,19 @@ def _watch_scan(
                 except gitops.GitError:
                     tip = None
         dirty, idle = _watch_activity(cfg, sheet, repo_root, tip, commit_ts=commit_ts)
+        last_run = checks.last_test_record(repo_root, task_id)
+        last_test = (
+            (str(last_run.get("timestamp") or ""), last_run.get("exit_code"))
+            if last_run is not None
+            else None
+        )
         snapshot[task_id] = {
             "status": sheet.status,
             "title": sheet.title,
             "tip": tip,
             "dirty": dirty,
             "idle": idle,
+            "last_test": last_test,
         }
     return snapshot, failed
 
@@ -2493,6 +2705,7 @@ def _watch_changes(
     known_ids: set[str] | None = None,
     reported_ready: set[tuple[str, str]] | None = None,
     pending_ready: dict[str, str] | None = None,
+    reported_test_fail: set[tuple[str, str]] | None = None,
 ) -> list[dict]:
     changes: list[dict] = []
     for task_id in sorted(set(new) - set(old) - (known_ids or set())):
@@ -2582,6 +2795,23 @@ def _watch_changes(
                 f"{task_id} 未提交改动 {before['dirty']} → {after['dirty']}",
                 source=before["dirty"], target=after["dirty"],
             ))
+        after_test = after.get("last_test")
+        before_test = before.get("last_test")
+        if (
+            after_test is not None
+            and after_test != before_test
+            and after_test[1] is not None
+            and after_test[1] != 0
+            and (reported_test_fail is None or (task_id, after_test[0]) not in reported_test_fail)
+        ):
+            changes.append(_change(
+                task_id, "test_fail",
+                f"{task_id} 测试失败（exit {after_test[1]}）",
+                source=before_test[1] if before_test else None,
+                target=after_test[1],
+            ))
+            if reported_test_fail is not None:
+                reported_test_fail.add((task_id, after_test[0]))
     changes.extend(_stall_changes(new, stall_seconds, reported_stall))
     return changes
 
@@ -2593,21 +2823,29 @@ def _watch_report(
     snapshot: dict[str, dict] | None = None,
     repo_root: Path | None = None,
     notify_on: set[str] | None = None,
+    streaming: bool = False,
 ) -> int:
     if args.json:
-        print(json.dumps(
-            {"changed": True, "changes": changes, "timeout": False},
-            ensure_ascii=False, indent=2,
-        ))
+        payload = {"changed": True, "changes": changes, "timeout": False}
+        if streaming:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
     else:
         for change in changes:
-            print(change["text"])
+            print(change["text"], flush=True)
     if getattr(args, "notify", False):
+        notify_items = list(changes)
+        if notify_on and "review" in notify_on:
+            for change in changes:
+                if change.get("kind") == "status" and change.get("to") == "review":
+                    notify_items.append({**change, "kind": "review"})
         watch.notify_changes(
-            changes,
+            notify_items,
             snapshot=snapshot,
             repo_root=repo_root,
             notify_on=notify_on,
+            lang=getattr(args, "lang", "zh"),
         )
     return 0
 
@@ -2629,6 +2867,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     cfg = config.load_config(repo_root)
     notify_on = watch.parse_notify_on(getattr(args, "notify_on", watch.DEFAULT_NOTIFY_ON))
     interval = args.interval
+    loop_mode = bool(getattr(args, "loop", False))
     stall_seconds = args.stall * 60 if args.stall is not None else None
     deadline = time.monotonic() + args.timeout if args.timeout is not None else None
 
@@ -2636,67 +2875,81 @@ def cmd_watch(args: argparse.Namespace) -> int:
     failure_counts = {task_id: 1 for task_id in failed}
     reported_stall: set[str] = set()
     reported_ready: set[tuple[str, str]] = set()
+    reported_test_fail: set[tuple[str, str]] = set()
     pending_ready: dict[str, str] = {}
     reported_error: set[str] = set()
     # Sheets that exist at start (even if unparsable then) are not "new" later.
     known_ids: set[str] = set(baseline) | set(failed)
+    any_reported = False
 
     # Report tasks that are already stalled when the watch starts (immediately).
     immediate = _stall_changes(baseline, stall_seconds, reported_stall)
     if immediate:
-        return _watch_report(
+        _watch_report(
             args, immediate,
             snapshot=baseline, repo_root=repo_root, notify_on=notify_on,
+            streaming=loop_mode,
         )
+        any_reported = True
+        if not loop_mode:
+            return 0
 
     previous = baseline
-    while True:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return _watch_timeout(args)
-            wait = min(interval, remaining)
-        else:
-            wait = interval
-        time.sleep(wait)
+    try:
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return 0 if (loop_mode and any_reported) else _watch_timeout(args)
+                wait = min(interval, remaining)
+            else:
+                wait = interval
+            time.sleep(wait)
 
-        current, failed = _watch_scan(repo_root, cfg)
-        # A sheet that fails to parse this round keeps its last known state,
-        # so it is neither dropped nor later re-reported as a new task.
-        for task_id in failed:
-            if task_id in previous:
-                current[task_id] = previous[task_id]
-        for task_id in list(failure_counts):
-            if task_id not in failed:
-                failure_counts.pop(task_id, None)
-        for task_id in failed:
-            failure_counts[task_id] = failure_counts.get(task_id, 0) + 1
+            current, failed = _watch_scan(repo_root, cfg)
+            # A sheet that fails to parse this round keeps its last known state,
+            # so it is neither dropped nor later re-reported as a new task.
+            for task_id in failed:
+                if task_id in previous:
+                    current[task_id] = previous[task_id]
+            for task_id in list(failure_counts):
+                if task_id not in failed:
+                    failure_counts.pop(task_id, None)
+            for task_id in failed:
+                failure_counts[task_id] = failure_counts.get(task_id, 0) + 1
 
-        changes = _watch_changes(
-            previous, current, repo_root,
-            stall_seconds=stall_seconds,
-            activity=args.activity,
-            reported_stall=reported_stall,
-            known_ids=known_ids,
-            reported_ready=reported_ready,
-            pending_ready=pending_ready,
-        )
-        known_ids.update(current)
-        for task_id in sorted(failed):
-            if failure_counts.get(task_id, 0) >= 3 and task_id not in reported_error:
-                changes.append(_change(
-                    task_id, "sheet_error", f"{task_id} 任务单无法解析",
-                ))
-                reported_error.add(task_id)
-
-        if changes:
-            return _watch_report(
-                args, changes,
-                snapshot=current, repo_root=repo_root, notify_on=notify_on,
+            changes = _watch_changes(
+                previous, current, repo_root,
+                stall_seconds=stall_seconds,
+                activity=args.activity,
+                reported_stall=reported_stall,
+                known_ids=known_ids,
+                reported_ready=reported_ready,
+                pending_ready=pending_ready,
+                reported_test_fail=reported_test_fail,
             )
-        previous = current
-        if deadline is not None and time.monotonic() >= deadline:
-            return _watch_timeout(args)
+            known_ids.update(current)
+            for task_id in sorted(failed):
+                if failure_counts.get(task_id, 0) >= 3 and task_id not in reported_error:
+                    changes.append(_change(
+                        task_id, "sheet_error", f"{task_id} 任务单无法解析",
+                    ))
+                    reported_error.add(task_id)
+
+            if changes:
+                _watch_report(
+                    args, changes,
+                    snapshot=current, repo_root=repo_root, notify_on=notify_on,
+                    streaming=loop_mode,
+                )
+                any_reported = True
+                if not loop_mode:
+                    return 0
+            previous = current
+            if deadline is not None and time.monotonic() >= deadline:
+                return 0 if (loop_mode and any_reported) else _watch_timeout(args)
+    except KeyboardInterrupt:
+        return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -3305,6 +3558,130 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_diff(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    sheet = _load_task(repo_root, args.id)
+    if not sheet.base or not sheet.branch:
+        raise AtbError(f"task {args.id} is not started yet; run 'atb start {args.id}' first")
+
+    payload = diffview.task_diff(
+        repo_root,
+        cfg,
+        sheet,
+        file_path=args.file,
+        max_lines_per_file=args.max_lines,
+    )
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    use_color = (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    include_committed = not args.uncommitted
+    include_uncommitted = not args.committed
+    print(
+        diffview.render_terminal_diff(
+            payload,
+            stat_only=bool(args.stat),
+            color=use_color,
+            include_committed=include_committed,
+            include_uncommitted=include_uncommitted,
+        )
+    )
+    return 0
+
+
+def cmd_pr(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    sheet = _load_task(repo_root, args.id)
+    payload = pr.build_pr(
+        repo_root,
+        cfg,
+        sheet,
+        include_notes=not bool(args.no_notes),
+        lang=args.lang,
+    )
+    markdown = payload["markdown"]
+
+    if args.out:
+        out_path = Path(args.out).expanduser()
+        out_path.write_text(markdown + "\n", encoding="utf-8")
+
+    if args.copy:
+        copied_ok, err_msg = clipboard.copy_text(markdown)
+        if not copied_ok:
+            print(f"warning: clipboard copy failed: {err_msg}", file=sys.stderr)
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(markdown)
+        if payload.get("gh_command"):
+            print(f"\n# Create PR manually (atb never pushes):\n# {payload['gh_command']}", file=sys.stderr)
+    return 0
+
+
+def cmd_hooks(args: argparse.Namespace) -> int:
+    action = args.action
+    if action == "run":
+        if not args.hook:
+            raise AtbError("atb hooks run requires a hook name (pre-commit or pre-push)")
+        rc, msg = hooks.run_hook(args.hook)
+        if msg:
+            print(msg, file=sys.stderr if rc != 0 else sys.stdout)
+        return rc
+
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    if action == "status":
+        status = hooks.hooks_status(repo_root)
+        if args.json:
+            print(json.dumps(status, ensure_ascii=False, indent=2))
+        else:
+            print(f"hooks dir: {status['hooks_dir']}")
+            for name, info in status["hooks"].items():
+                state = "installed" if info["installed"] else "not installed"
+                extra = " (custom hook present)" if info["custom_present"] else ""
+                print(f"  {name}: {state}{extra}")
+        return 0
+
+    selected = list(hooks.MANAGED_HOOKS)
+    if args.pre_commit_only or args.no_push_guard:
+        selected = ["pre-commit"]
+
+    if action == "install":
+        res = hooks.install_hooks(
+            repo_root,
+            hooks=tuple(selected),
+            force=bool(args.force),
+            append=bool(args.append),
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"hooks dir: {res['hooks_dir']}")
+            for key in ("installed", "updated", "unchanged"):
+                if res[key]:
+                    print(f"  {key}: {', '.join(res[key])}")
+        return 0
+
+    if action == "uninstall":
+        res = hooks.uninstall_hooks(repo_root, hooks=tuple(selected))
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"hooks dir: {res['hooks_dir']}")
+            for key in ("removed", "stripped", "not_installed"):
+                if res[key]:
+                    print(f"  {key}: {', '.join(res[key])}")
+        return 0
+
+    raise AtbError(f"unknown hooks action: {action!r}")
+
+
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
@@ -3365,14 +3742,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_new = sub.add_parser("new", help="create a task sheet")
-    p_new.add_argument("title", help="task title")
-    p_new.add_argument("--agent", type=_nonempty_arg, help="agent name (opencode/claude/...); required unless --like supplies one")
-    p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable; replaces --like values)")
-    p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable; replaces --like values)")
-    p_new.add_argument("--add-allow", action="append", default=[], metavar="GLOB", help="add an allowed glob on top of --like (repeatable)")
-    p_new.add_argument("--add-deny", action="append", default=[], metavar="GLOB", help="add a denied glob on top of --like (repeatable)")
+    p_new.add_argument("title", nargs="?", help="task title (omit with --list-templates)")
+    p_new.add_argument("--agent", type=_nonempty_arg, help="agent name (opencode/claude/...); required unless --like or --template supplies one")
+    p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable; replaces --like/--template values)")
+    p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable; replaces --like/--template values)")
+    p_new.add_argument("--add-allow", action="append", default=[], metavar="GLOB", help="add an allowed glob on top of --like/--template (repeatable)")
+    p_new.add_argument("--add-deny", action="append", default=[], metavar="GLOB", help="add a denied glob on top of --like/--template (repeatable)")
     p_new.add_argument("--depends", action="append", default=[], help="dependency task id (repeatable)")
     p_new.add_argument("--like", metavar="ID", help="copy agent/allow/deny/test and the preamble from an existing sheet")
+    p_new.add_argument("--template", metavar="NAME", help="apply a named [templates.<name>] preset from .taskboard/config.toml")
+    p_new.add_argument("--list-templates", action="store_true", help="list configured [templates.<name>] presets and exit")
     p_new.add_argument("--dry-run", action="store_true", help="print the complete sheet without writing it")
     p_new.add_argument(
         "--body",
@@ -3457,7 +3836,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser(
         "sync", help="bring a task branch up to date with the target"
     )
-    p_sync.add_argument("id", help="task id, e.g. T001")
+    p_sync.add_argument("id", nargs="?", help="task id, e.g. T001 (omit with --all)")
+    p_sync.add_argument("--all", action="store_true", help="sync or dry-run every active task branch")
     sync_mode = p_sync.add_mutually_exclusive_group()
     sync_mode.add_argument(
         "--rebase", action="store_true",
@@ -3471,10 +3851,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true",
         help="predict conflicts with git merge-tree; change nothing",
     )
+    p_sync.add_argument("--json", action="store_true")
     p_sync.set_defaults(func=cmd_sync)
 
     p_check = sub.add_parser("check", help="scope-check a task's changes")
-    p_check.add_argument("id", help="task id, e.g. T001")
+    p_check.add_argument("id", nargs="?", help="task id, e.g. T001 (omit with --all)")
+    p_check.add_argument("--all", action="store_true", help="check all active tasks (doing/review/rework)")
     p_check.add_argument("--test", action="store_true", help="run the test command in the worktree")
     p_check.add_argument("--strict", action="store_true", help="fail on uncommitted changes too")
     p_check.add_argument(
@@ -3598,16 +3980,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.add_argument("--json", action="store_true")
     p_gc.set_defaults(func=cmd_gc)
 
-    p_watch = sub.add_parser("watch", help="wait until a task changes, then exit")
+    p_watch = sub.add_parser("watch", help="wait until a task changes, then exit (or keep watching with --loop)")
     p_watch.add_argument("--interval", type=_positive_float_arg, default=30.0, help="poll interval in seconds")
     p_watch.add_argument("--timeout", type=_positive_float_arg, default=None, help="give up after SECONDS (exit 3)")
     p_watch.add_argument("--stall", type=_positive_float_arg, default=None, help="alert when a doing/rework task has been idle for MINUTES")
     p_watch.add_argument("--activity", action="store_true", help="alert when a task's uncommitted file count changes")
+    p_watch.add_argument("--loop", action="store_true", help="keep watching and streaming updates until interrupted or --timeout")
     p_watch.add_argument("--notify", action="store_true", help="send a system notification in addition to printing")
     p_watch.add_argument(
         "--notify-on", default="ready",
-        help="comma-separated events to notify on: ready, stall, activity (default: ready)",
+        help="comma-separated events to notify on: ready, review, stall, test_fail, activity, or all (default: ready)",
     )
+    p_watch.add_argument("--lang", choices=["zh", "en"], default="zh", help="desktop notification language (default: zh)")
     p_watch.add_argument("--json", action="store_true")
     p_watch.set_defaults(func=cmd_watch)
 
@@ -3835,6 +4219,46 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--json", action="store_true")
     p_run.set_defaults(func=cmd_run)
+
+    p_diff = sub.add_parser(
+        "diff",
+        help="show colorized unified diff (or --stat) with scope badges for a task",
+    )
+    p_diff.add_argument("id", help="task id, e.g. T001")
+    p_diff.add_argument("file", nargs="?", help="optional repository-relative file path to narrow diff")
+    p_diff.add_argument("--stat", action="store_true", help="show compact file diffstat table with scope badges")
+    diff_scope = p_diff.add_mutually_exclusive_group()
+    diff_scope.add_argument("--committed", action="store_true", help="show committed branch diff only")
+    diff_scope.add_argument("--uncommitted", action="store_true", help="show uncommitted worktree diff only")
+    p_diff.add_argument("--no-color", action="store_true", help="disable ANSI color output")
+    p_diff.add_argument("--max-lines", type=int, default=400, metavar="N", help="maximum diff lines rendered per file (default: 400)")
+    p_diff.add_argument("--json", action="store_true")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_pr = sub.add_parser(
+        "pr",
+        help="generate an evidence-backed GitHub PR Markdown description (read-only)",
+    )
+    p_pr.add_argument("id", help="task id, e.g. T001")
+    p_pr.add_argument("--lang", choices=["en", "zh"], default="en", help="PR description language (default: en)")
+    p_pr.add_argument("--copy", action="store_true", help="copy generated PR Markdown to clipboard")
+    p_pr.add_argument("--out", metavar="FILE", help="write generated PR Markdown to FILE")
+    p_pr.add_argument("--no-notes", action="store_true", help="omit the collapsible progress notes section")
+    p_pr.add_argument("--json", action="store_true")
+    p_pr.set_defaults(func=cmd_pr)
+
+    p_hooks = sub.add_parser(
+        "hooks",
+        help="manage opt-in worktree-aware git pre-commit scope guard and pre-push protection",
+    )
+    p_hooks.add_argument("action", choices=["install", "uninstall", "status", "run"], help="hook management action")
+    p_hooks.add_argument("hook", nargs="?", choices=["pre-commit", "pre-push"], help="hook name (required for 'run')")
+    p_hooks.add_argument("--pre-commit-only", action="store_true", help="manage pre-commit scope guard only")
+    p_hooks.add_argument("--no-push-guard", action="store_true", help="skip installing/uninstalling pre-push guard")
+    p_hooks.add_argument("--append", action="store_true", help="append atb hook block after an existing custom hook")
+    p_hooks.add_argument("--force", action="store_true", help="overwrite an existing non-atb hook file")
+    p_hooks.add_argument("--json", action="store_true")
+    p_hooks.set_defaults(func=cmd_hooks)
 
     p_completion = sub.add_parser(
         "completion",
