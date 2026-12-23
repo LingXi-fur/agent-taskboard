@@ -126,9 +126,9 @@ history, so prefer `day`/`days` for polling).
 
 Exactly what `atb sessions --json` prints: `{"since", "since_spec",
 "redacted", "adapters", "sessions", "unmapped"}`. Sessions come from the
-read-only adapters (Antigravity, Claude Code, Codex, Gemini CLI, OpenCode,
-plus plugins registered under the `agent_taskboard.adapters` entry-point
-group) and map to tasks by worktree cwd first, branch second; unmapped
+read-only adapters (Antigravity, Claude Code, Cline/Roo Code, Codex, Cursor,
+Gemini CLI, OpenCode, Windsurf, plus plugins registered under the
+`agent_taskboard.adapters` entry-point group) and map to tasks by worktree cwd first, branch second; unmapped
 sessions are free sessions. See `atb sessions --help` for `--since` syntax
 (`6h`, `3d`, a date, ISO). Message summaries (`last_message`) are truncated
 by the adapters; starting the server with `atb serve --redact` sets
@@ -197,12 +197,26 @@ for a task: `{"id", "has_run", "last_run", "log_tail"}`.
 
 ## `GET /api/v1/workspace`
 
-Server capabilities and multi-repository workspace summary: `{"enabled",
-"active", "read_only", "demo", "repo_name", "repos", "generated_at"}`. When
-`atb serve --workspace FILE` is active, any task/overview/events/conflicts/
-templates or write endpoint accepts `?repo=<name>` to select one configured
-repository by name (unknown names return `404`; arbitrary filesystem paths are
-rejected).
+Server capabilities and multi-repository workspace command-center summary:
+`{"enabled", "active", "read_only", "demo", "repo_name", "repos", "attention",
+"totals", "generated_at"}`.
+
+- `repos[]` — one summary object per configured repository: `{name, available,
+  error, active, doing, review, rework, todo, done, dropped, total, ready,
+  blocked, stale, conflicts}`. Unavailable or broken repositories are isolated
+  with `available: false` and an `error` message without failing the endpoint.
+- `attention[]` — priority-sorted cross-repo attention queue (`conflict` →
+  `stale` → `blocked` → `ready`, capped at 24 items): `{repo, kind, task, peer,
+  title, agent, detail}` (`kind` is `"conflict"`, `"stale"`, `"blocked"`, or
+  `"ready"`; `peer` is the conflicting peer task id or `null`).
+- `totals` — aggregate counts across available repositories: `{repos,
+  available, active, review, ready, blocked, stale, conflicts, total}`.
+- `generated_at` — ISO-8601 UTC timestamp when the summary was collected.
+
+When `atb serve --workspace FILE` is active, any task/overview/events/
+conflicts/templates or write endpoint accepts `?repo=<name>` to select one
+configured repository by name (unknown names return `404`; arbitrary filesystem
+paths are rejected).
 
 ## Interactive write endpoints (`POST`, loopback only)
 
@@ -498,3 +512,21 @@ For a task run (`atb run ID [--start] [--check] [--dry-run] --json`):
 `id`, `agent`, `worktree`, `branch`, `prompt_file`, `command`, `timeout`,
 `dry_run`, `started`, plus (when executed) `exit_code`, `duration`, `log_file`,
 `output_tail`, and optional `check` (same shape as `atb check --json`).
+
+## `atb archive --json`
+
+- Dry-run or `--apply`: `{"applied", "moved", "candidates", "skipped",
+  "errors"}`. Each entry in `candidates` and `moved` is `{id, status, title,
+  agent, source, destination, created}`; each entry in `skipped` is `{id,
+  status, reason}`; each entry in `errors` is `{id, error}`.
+- With `--list --json`: `{"archived": [{id, status, agent, title, created,
+  path}], "count"}`.
+- With `--restore ID --json`: `{"id", "source", "destination", "restored"}`.
+
+## `atb workspace ... --json`
+
+- `atb workspace init [DIR ...] --json`: `{"out", "repos": [{name, path}]}`
+  (also includes `"toml"` when `--out -` writes to stdout).
+- `atb workspace status [--file FILE] --json`: `{"enabled", "active", "repos",
+  "attention", "totals", "generated_at"}` — the same multi-repository summary
+  shape returned by `GET /api/v1/workspace` (without HTTP-only server flags).

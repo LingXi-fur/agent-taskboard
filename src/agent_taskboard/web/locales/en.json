@@ -59,6 +59,7 @@
   "taskList": "Tasks",
   "taskListSub": "{active} active · {total} total",
   "taskFilterLabel": "Filtered by {status}",
+  "taskFilterShowing": "Showing {shown} of {total}",
   "clearFilter": "Show all",
   "taskEmpty": "No tasks registered yet.",
   "taskFilterEmpty": "No tasks match the current filter.",
@@ -83,7 +84,17 @@
     "heading": "Workspace repositories",
     "sub": "{count} repositories configured · click to switch",
     "activeSummary": "{active} active · {total} total",
-    "unavailable": "unavailable"
+    "unavailable": "unavailable",
+    "chipConflict": "{count} conflict",
+    "chipConflicts": "{count} conflicts",
+    "chipStale": "{count} stale",
+    "chipBlocked": "{count} blocked",
+    "chipReady": "{count} ready",
+    "attentionHeading": "Cross-repo attention",
+    "kindConflict": "Conflict",
+    "kindStale": "Stale",
+    "kindBlocked": "Blocked",
+    "kindReady": "Ready"
   },
   "taskColumns": {
     "id": "ID",
@@ -103,7 +114,8 @@
     "minutesAgo": "{n}m ago",
     "hoursAgo": "{n}h ago",
     "daysAgo": "{n}d ago",
-    "freeSession": "free session"
+    "freeSession": "free session",
+    "dependsTooltip": "Depends on: {ids}"
   },
   "detail": "Task detail",
   "close": "Close",
@@ -111,6 +123,7 @@
   "copyPr": "Copy PR markdown",
   "copied": "Handoff text copied to clipboard.",
   "copiedPr": "GitHub PR Markdown copied to clipboard.",
+  "copiedBranch": "Copied branch: {branch}",
   "copyFailed": "Copy failed: {error}",
   "evidence": "Evidence",
   "detailSections": {
@@ -148,7 +161,11 @@
     "diffBinary": "Binary file changed.",
     "diffTruncated": "Diff truncated for display.",
     "diffUncommitted": "Uncommitted worktree changes",
-    "diffHint": "Click file to view diff"
+    "diffHint": "Click file to view diff",
+    "diffScopeOk": "In scope",
+    "diffScopeOutside": "Outside scope",
+    "diffScopeDenied": "Denied path",
+    "copyBranchTooltip": "Copy branch name: {branch}"
   },
   "actions": {
     "newTask": "New task",

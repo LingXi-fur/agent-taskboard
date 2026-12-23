@@ -43,6 +43,7 @@ const state = {
   dndModalToken: null,
   dndReturnFocus: null,
   dndReturnTaskId: null,
+  repoSwitchToken: null,
   themes: ["dark", "light", "auto"],
 };
 
@@ -154,6 +155,7 @@ function svgIcon(name, size) {
     check: `<path d="M3.5 8.3 6.6 11.2 12.5 5"/>`,
     close: `<path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/>`,
     copy: `<rect x="5.5" y="5.5" width="7.5" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5.5A1.5 1.5 0 0 0 4 11h1.5"/>`,
+    link: `<path d="M6.8 9.2 9.2 6.8"/><path d="M9.6 10.2 8.2 11.6a2.6 2.6 0 0 1-3.7-3.7l1.4-1.4"/><path d="M6.4 5.8 7.8 4.4a2.6 2.6 0 0 1 3.7 3.7l-1.4 1.4"/>`,
     plus: `<path d="M8 3.2v9.6M3.2 8h9.6"/>`,
     play: `<path d="M5 3.6 12.6 8 5 12.4V3.6Z" fill="currentColor" stroke="none"/>`,
     working: `<circle cx="8" cy="8" r="5"/><path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none"/>`,
@@ -637,7 +639,9 @@ function startStream() {
   state.stream = source;
 }
 
-function switchRepo(repoName) {
+function switchRepo(repoName, options) {
+  const openTaskId = options && options.openTaskId ? String(options.openTaskId) : null;
+  const triggerEl = (options && options.triggerEl) || null;
   state.activeRepo = repoName || null;
   state.statusFilter = null;
   state.agentFilter = null;
@@ -646,9 +650,16 @@ function switchRepo(repoName) {
   $("task-search").value = "";
   closeDndModal();
   closeDetail();
-  fetchAll().catch(showError);
+  const reqToken = Symbol("switch-repo");
+  state.repoSwitchToken = reqToken;
+  const promise = fetchAll().then(() => {
+    if (openTaskId && state.repoSwitchToken === reqToken && !state.observe) {
+      openDetail(openTaskId, triggerEl);
+    }
+  }).catch(showError);
   const live = new URLSearchParams(location.search).get("live") !== "0";
   if (live) startStream();
+  return promise;
 }
 
 /* --------------------------------------------------------------- render */
@@ -686,12 +697,27 @@ function renderModeBadges() {
   newBtn.hidden = state.observe || state.readOnly || !state.actionToken;
 }
 
+function workspaceAttentionKindMeta(kind) {
+  if (kind === "conflict") return { label: t("workspace.kindConflict"), cls: "is-error" };
+  if (kind === "stale") return { label: t("workspace.kindStale"), cls: "is-warn" };
+  if (kind === "blocked") return { label: t("workspace.kindBlocked"), cls: "is-error" };
+  if (kind === "ready") return { label: t("workspace.kindReady"), cls: "is-ok" };
+  if (kind === "drift") return { label: t("conflicts.driftTag"), cls: "is-warn" };
+  return { label: String(kind || ""), cls: "" };
+}
+
 function renderWorkspaceStrip() {
   const sec = $("workspace-strip");
   const box = $("workspace-repos");
+  const attentionBox = $("workspace-attention");
   const ws = state.workspace;
-  if (!ws || !ws.enabled || !ws.repos || ws.repos.length < 2) {
+  const attention = (ws && Array.isArray(ws.attention)) ? ws.attention : [];
+  if (!ws || !ws.enabled || !ws.repos || (ws.repos.length < 2 && !attention.length)) {
     sec.hidden = true;
+    if (attentionBox) {
+      attentionBox.hidden = true;
+      attentionBox.textContent = "";
+    }
     return;
   }
   sec.hidden = false;
@@ -707,12 +733,88 @@ function renderWorkspaceStrip() {
     const meta = repo.available
       ? fmt(t("workspace.activeSummary"), { active: repo.active, total: repo.total })
       : (repo.error || t("workspace.unavailable"));
+    const repoChips = [];
+    if (repo.available) {
+      const conflicts = Number(repo.conflicts || 0);
+      const stale = Number(repo.stale || 0);
+      const blocked = Number(repo.blocked || 0);
+      const ready = Number(repo.ready || 0);
+      if (conflicts > 0) {
+        const cKey = conflicts === 1 ? "workspace.chipConflict" : "workspace.chipConflicts";
+        repoChips.push(`<span class="workspace-repo-chip is-error num">${escapeHTML(fmt(t(cKey), { count: conflicts }))}</span>`);
+      }
+      if (stale > 0) {
+        repoChips.push(`<span class="workspace-repo-chip is-warn num">${escapeHTML(fmt(t("workspace.chipStale"), { count: stale }))}</span>`);
+      }
+      if (blocked > 0) {
+        repoChips.push(`<span class="workspace-repo-chip is-error num">${escapeHTML(fmt(t("workspace.chipBlocked"), { count: blocked }))}</span>`);
+      }
+      if (ready > 0) {
+        repoChips.push(`<span class="workspace-repo-chip is-ok num">${escapeHTML(fmt(t("workspace.chipReady"), { count: ready }))}</span>`);
+      }
+    }
+    const chipsHtml = repoChips.length
+      ? `<span class="workspace-repo-chips">${repoChips.join("")}</span>`
+      : "";
     btn.innerHTML =
       `<span class="workspace-repo-name">${escapeHTML(repo.name)}</span>` +
-      `<span class="workspace-repo-meta num">${escapeHTML(meta)}</span>`;
+      `<span class="workspace-repo-meta num">${escapeHTML(meta)}</span>` +
+      chipsHtml;
     btn.addEventListener("click", () => switchRepo(repo.name));
     box.append(btn);
   }
+
+  if (!attentionBox) return;
+  attentionBox.textContent = "";
+  if (!attention.length) {
+    attentionBox.hidden = true;
+    return;
+  }
+  attentionBox.hidden = false;
+
+  const head = document.createElement("div");
+  head.className = "workspace-attention-head";
+  head.innerHTML =
+    `<h3 class="workspace-attention-title-head">${escapeHTML(t("workspace.attentionHeading"))}</h3>` +
+    `<span class="workspace-attention-count num">${escapeHTML(String(attention.length))}</span>`;
+  attentionBox.append(head);
+
+  const list = document.createElement("div");
+  list.className = "workspace-attention-list";
+  for (const item of attention) {
+    const kindMeta = workspaceAttentionKindMeta(item.kind);
+    const taskLabel = item.peer ? `${item.task} ↔ ${item.peer}` : (item.task || "");
+    const titleStr = item.title ? String(item.title) : "";
+    const detailStr = item.detail ? String(item.detail) : "";
+    const showDetail = detailStr && detailStr !== titleStr;
+    const tipParts = [item.repo ? `[${item.repo}]` : "", taskLabel, kindMeta.label, titleStr, showDetail ? detailStr : ""].filter(Boolean);
+
+    const rowBtn = document.createElement("button");
+    rowBtn.type = "button";
+    rowBtn.className = "workspace-attention-item";
+    rowBtn.dataset.attentionRepo = item.repo || "";
+    rowBtn.dataset.attentionTask = item.task || "";
+    rowBtn.dataset.attentionKind = item.kind || "";
+    rowBtn.title = tipParts.join(" · ");
+    rowBtn.innerHTML =
+      `<span class="workspace-attention-main">` +
+        `<span class="workspace-attention-repo">${escapeHTML(item.repo || "")}</span>` +
+        `<span class="workspace-attention-task num">${escapeHTML(taskLabel)}</span>` +
+        `<span class="workspace-attention-kind ${kindMeta.cls}">${escapeHTML(kindMeta.label)}</span>` +
+        (titleStr ? `<span class="workspace-attention-title">${escapeHTML(titleStr)}</span>` : "") +
+        (showDetail ? `<span class="workspace-attention-detail">${escapeHTML(detailStr)}</span>` : "") +
+      `</span>` +
+      `<span class="workspace-attention-meta">` +
+        (item.agent ? `<span class="workspace-attention-agent">${escapeHTML(item.agent)}</span>` : "") +
+        `<span class="task-chevron" aria-hidden="true">${svgIcon("chevron", 14)}</span>` +
+      `</span>`;
+    rowBtn.addEventListener("click", () => {
+      if (!item.repo) return;
+      switchRepo(item.repo, { openTaskId: item.task, triggerEl: rowBtn });
+    });
+    list.append(rowBtn);
+  }
+  attentionBox.append(list);
 }
 
 function renderAll() {
@@ -1023,6 +1125,18 @@ function readyBadge(row, compact) {
   return null;
 }
 
+function depCountBadge(row) {
+  const deps = Array.isArray(row.depends) ? row.depends.filter(Boolean) : [];
+  if (!deps.length) return null;
+  const span = document.createElement("span");
+  span.className = "dep-count-pill num";
+  const tip = fmt(t("taskMeta.dependsTooltip"), { ids: deps.join(", ") });
+  span.title = tip;
+  span.setAttribute("aria-label", tip);
+  span.innerHTML = `${svgIcon("link", 11)}<span>${escapeHTML(String(deps.length))}</span>`;
+  return span;
+}
+
 const STATUS_RANK = { review: 0, doing: 1, rework: 1, todo: 2, done: 3, dropped: 4 };
 
 function matchesFilters(row) {
@@ -1101,6 +1215,9 @@ function taskCard(row) {
   if (activity.title) actPill.title = activity.title;
   actPill.innerHTML = `${svgIcon("clock", 13)}<span>${escapeHTML(activity.label)}</span>`;
   meta.append(actPill);
+
+  const depPill = depCountBadge(row);
+  if (depPill) meta.append(depPill);
 
   body.append(top, meta);
 
@@ -1321,6 +1438,8 @@ function renderKanbanBoard(box, rows) {
         meta.innerHTML =
           `<span>${escapeHTML(row.agent || t("taskMeta.noAgent"))}</span>` +
           (delta ? `<span class="num">${escapeHTML(delta)}</span>` : "");
+        const depPill = depCountBadge(row);
+        if (depPill) meta.append(depPill);
 
         card.append(top, title, meta);
         card.addEventListener("dragstart", (event) => {
@@ -1383,15 +1502,23 @@ function renderTaskList() {
     total: state.tasks.length,
   });
 
+  const filtered = state.tasks.filter(matchesFilters);
   const filterBar = $("task-filter-bar");
   const hasExplicitFilter = Boolean(
     state.statusFilter || state.agentFilter || state.quickFilter || state.searchQuery.trim()
   );
-  if (state.statusFilter) {
+  if (hasExplicitFilter) {
     filterBar.hidden = false;
-    $("task-filter-label").textContent = fmt(t("taskFilterLabel"), {
-      status: t(`summary.${state.statusFilter}`),
+    const showingText = fmt(t("taskFilterShowing"), {
+      shown: filtered.length,
+      total: state.tasks.length,
     });
+    if (state.statusFilter) {
+      $("task-filter-label").textContent =
+        `${fmt(t("taskFilterLabel"), { status: t(`summary.${state.statusFilter}`) })} · ${showingText}`;
+    } else {
+      $("task-filter-label").textContent = showingText;
+    }
   } else {
     filterBar.hidden = true;
   }
@@ -1404,7 +1531,6 @@ function renderTaskList() {
     return;
   }
 
-  const filtered = state.tasks.filter(matchesFilters);
   if (!filtered.length) {
     const empty = document.createElement("p");
     empty.className = "empty-state";
@@ -1682,6 +1808,72 @@ function renderDetailActions(detail) {
   }
 }
 
+async function copyTextToClipboard(text) {
+  const value = String(text == null ? "" : text);
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(value);
+      return;
+    } catch (err) {
+      if (!document.queryCommandSupported || !document.queryCommandSupported("copy")) {
+        throw err;
+      }
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = value;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  ta.style.pointerEvents = "none";
+  document.body.append(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) {
+    throw new Error("clipboard unavailable");
+  }
+}
+
+function diffScopeMeta(scopeVal) {
+  if (scopeVal === "denied") {
+    return { cls: "scope-denied", icon: "close", label: t("detailSections.diffScopeDenied") };
+  }
+  if (scopeVal === "outside") {
+    return { cls: "scope-outside", icon: "warn", label: t("detailSections.diffScopeOutside") };
+  }
+  if (scopeVal === "ok") {
+    return { cls: "scope-ok", icon: "check", label: t("detailSections.diffScopeOk") };
+  }
+  return null;
+}
+
+function worstDiffScope(payload) {
+  if (!payload) return null;
+  const rank = { ok: 0, outside: 1, denied: 2 };
+  let worst = null;
+  const all = [
+    ...(Array.isArray(payload.files) ? payload.files : []),
+    ...(Array.isArray(payload.uncommitted_files) ? payload.uncommitted_files : []),
+  ];
+  for (const file of all) {
+    const sc = file && file.scope;
+    if (sc in rank && (worst == null || rank[sc] > rank[worst])) {
+      worst = sc;
+    }
+  }
+  return worst;
+}
+
+function applyDiffScopeDecoration(viewerEl, payload) {
+  const item = viewerEl && viewerEl.closest(".diff-file-item");
+  if (!item) return;
+  const worst = worstDiffScope(payload);
+  if (!worst) return;
+  item.classList.toggle("scope-outside", worst === "outside");
+  item.classList.toggle("scope-denied", worst === "denied");
+}
+
 function renderDiffPayloadHTML(payload) {
   const parts = [];
   const renderFileEntries = (entries, heading) => {
@@ -1690,6 +1882,16 @@ function renderDiffPayloadHTML(payload) {
       parts.push(`<div class="diff-viewer-note"><strong>${escapeHTML(heading)}</strong></div>`);
     }
     for (const file of entries) {
+      const scopeMeta = diffScopeMeta(file.scope);
+      const renameNote = (file.status === "R" && file.old_path && file.path && file.old_path !== file.path)
+        ? `<span class="diff-rename-note">${escapeHTML(`${file.old_path} → ${file.path}`)}</span>`
+        : "";
+      if (scopeMeta || renameNote) {
+        const badgeHtml = scopeMeta
+          ? `<span class="diff-scope-badge ${scopeMeta.cls}" data-diff-scope="${escapeHTML(file.scope)}">${svgIcon(scopeMeta.icon, 11)}<span>${escapeHTML(scopeMeta.label)}</span></span>`
+          : "";
+        parts.push(`<div class="diff-scope-bar">${badgeHtml}${renameNote}</div>`);
+      }
       if (file.binary) {
         parts.push(`<div class="diff-viewer-note">${escapeHTML(t("detailSections.diffBinary"))}</div>`);
         continue;
@@ -1733,6 +1935,7 @@ function renderDiffPayloadHTML(payload) {
 async function loadFileDiff(taskId, filePath, viewerEl) {
   const key = `${taskId}:${filePath}`;
   if (state.diffCache[key]) {
+    applyDiffScopeDecoration(viewerEl, state.diffCache[key]);
     viewerEl.innerHTML = renderDiffPayloadHTML(state.diffCache[key]);
     return;
   }
@@ -1742,6 +1945,7 @@ async function loadFileDiff(taskId, filePath, viewerEl) {
       apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`, { file: filePath })
     );
     state.diffCache[key] = payload;
+    applyDiffScopeDecoration(viewerEl, payload);
     viewerEl.innerHTML = renderDiffPayloadHTML(payload);
   } catch (error) {
     viewerEl.innerHTML = `<div class="diff-viewer-note error">${escapeHTML(error.message || String(error))}</div>`;
@@ -1828,17 +2032,30 @@ async function renderDetail(id, options) {
   }
 
   const activity = relativeTimeLabel(row);
+  const hasBranch = Boolean(detail.branch);
   const branchText = detail.branch || t("taskMeta.noBranch");
+  const copyBranchTip = hasBranch
+    ? fmt(t("detailSections.copyBranchTooltip"), { branch: detail.branch })
+    : branchText;
+  const branchTileHtml = hasBranch
+    ? `<button id="detail-copy-branch" type="button" class="detail-meta-tile detail-meta-copy" data-copy-branch="${escapeHTML(detail.branch)}" title="${escapeHTML(copyBranchTip)}" aria-label="${escapeHTML(copyBranchTip)}">` +
+        `<span class="detail-meta-label-row">` +
+          `<span class="detail-meta-label">${escapeHTML(t("detailSections.branch"))}</span>` +
+          `<span class="detail-meta-copy-icon" aria-hidden="true">${svgIcon("copy", 12)}</span>` +
+        `</span>` +
+        `<span class="detail-meta-value">${escapeHTML(detail.branch)}</span>` +
+      `</button>`
+    : `<div class="detail-meta-tile">` +
+        `<span class="detail-meta-label">${escapeHTML(t("detailSections.branch"))}</span>` +
+        `<span class="detail-meta-value" title="${escapeHTML(branchText)}">${escapeHTML(branchText)}</span>` +
+      `</div>`;
   sections.push(
     `<div class="detail-meta-grid">` +
       `<div class="detail-meta-tile">` +
         `<span class="detail-meta-label">${escapeHTML(t("detailSections.agent"))}</span>` +
         `<span class="detail-meta-value">${escapeHTML(detail.agent || t("taskMeta.noAgent"))}</span>` +
       `</div>` +
-      `<div class="detail-meta-tile">` +
-        `<span class="detail-meta-label">${escapeHTML(t("detailSections.branch"))}</span>` +
-        `<span class="detail-meta-value" title="${escapeHTML(branchText)}">${escapeHTML(branchText)}</span>` +
-      `</div>` +
+      branchTileHtml +
       `<div class="detail-meta-tile">` +
         `<span class="detail-meta-label">${escapeHTML(t("detailSections.activity"))}</span>` +
         `<span class="detail-meta-value num" title="${escapeHTML(activity.title)}">${escapeHTML(activity.label)}</span>` +
@@ -1921,6 +2138,8 @@ async function renderDetail(id, options) {
   // Changed files (diffstat.files) with interactive inline git diff viewer
   const diffFiles = (detail.diffstat && Array.isArray(detail.diffstat.files)) ? detail.diffstat.files : [];
   if (diffFiles.length) {
+    const deniedSet = new Set(Array.isArray(scope.denied) ? scope.denied : []);
+    const outsideSet = new Set(Array.isArray(scope.outside) ? scope.outside : []);
     const allOpen = diffFiles.every((f) => state.diffOpenFiles.has(f.path));
     const toggleBtnHtml = diffFiles.length <= 8
       ? `<button id="diff-toggle-all" class="text-action" type="button">${escapeHTML(allOpen ? t("detailSections.diffCollapseAll") : t("detailSections.diffExpandAll"))}</button>`
@@ -1936,8 +2155,14 @@ async function renderDetail(id, options) {
             const ins = f.insertions != null ? `<span class="diff-ins num">+${f.insertions}</span>` : "";
             const del = f.deletions != null ? `<span class="diff-del num">−${f.deletions}</span>` : "";
             const isOpen = state.diffOpenFiles.has(f.path);
+            const cachedScope = worstDiffScope(state.diffCache[`${detail.id}:${f.path}`]);
+            const fileScope = cachedScope
+              || (deniedSet.has(f.path) ? "denied" : (outsideSet.has(f.path) ? "outside" : "ok"));
+            const scopeCls = fileScope === "denied"
+              ? " scope-denied"
+              : (fileScope === "outside" ? " scope-outside" : "");
             return (
-              `<li class="diff-file-item ${isOpen ? "is-open" : ""}" data-diff-idx="${idx}" data-diff-path="${escapeHTML(f.path)}">` +
+              `<li class="diff-file-item${isOpen ? " is-open" : ""}${scopeCls}" data-diff-idx="${idx}" data-diff-path="${escapeHTML(f.path)}">` +
                 `<button type="button" class="diff-file-btn" aria-expanded="${isOpen ? "true" : "false"}">` +
                   `<span class="diff-file-left">` +
                     `<span class="diff-chevron" aria-hidden="true">${svgIcon("chevron", 13)}</span>` +
@@ -2166,6 +2391,25 @@ async function renderDetail(id, options) {
   );
 
   $("detail").innerHTML = sections.join("");
+
+  // Wire click-to-copy branch tile
+  const copyBranchBtn = $("detail-copy-branch");
+  if (copyBranchBtn) {
+    copyBranchBtn.addEventListener("click", async () => {
+      const branch = copyBranchBtn.dataset.copyBranch || "";
+      if (!branch) return;
+      try {
+        await copyTextToClipboard(branch);
+        const msg = fmt(t("copiedBranch"), { branch });
+        setActionStatus(msg, false);
+        showToast(msg, "ok");
+      } catch (error) {
+        const msg = fmt(t("copyFailed"), { error: error.message || error });
+        setActionStatus(msg, true);
+        showToast(msg, "error");
+      }
+    });
+  }
 
   // Wire inline edit form
   const editForm = $("detail-edit-form");

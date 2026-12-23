@@ -68,6 +68,7 @@ class _LazyModule:
 
 
 adapters = _LazyModule("adapters")
+archive = _LazyModule("archive")
 budgets = _LazyModule("budgets")
 checks = _LazyModule("checks")
 clipboard = _LazyModule("clipboard")
@@ -94,6 +95,7 @@ scope = _LazyModule("scope")
 serve = _LazyModule("serve")
 stale = _LazyModule("stale")
 stats = _LazyModule("stats")
+top_tui = _LazyModule("top_tui")
 usage = _LazyModule("usage")
 watch = _LazyModule("watch")
 workspace = _LazyModule("workspace")
@@ -3682,6 +3684,128 @@ def cmd_hooks(args: argparse.Namespace) -> int:
     raise AtbError(f"unknown hooks action: {action!r}")
 
 
+def cmd_top(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    return top_tui.run_top(
+        repo_root,
+        cfg,
+        interval=args.interval,
+        lang=args.lang,
+        once=bool(args.once),
+        stale_only=bool(args.stale_only),
+        color=(False if args.no_color else None),
+    )
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+
+    if args.list and args.restore:
+        raise AtbError("cannot combine --list and --restore")
+
+    if args.list:
+        items = archive.list_archived(repo_root)
+        if args.json:
+            print(json.dumps({"archived": items, "count": len(items)}, ensure_ascii=False, indent=2))
+        else:
+            print(archive.render_archived_list(items, lang=args.lang))
+        return 0
+
+    if args.restore:
+        res = archive.restore_archived(repo_root, args.restore)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.lang == "zh":
+            print(f"已恢复 {res['id']} -> .taskboard/tasks/{res['id']}.md")
+        else:
+            print(f"Restored {res['id']} -> .taskboard/tasks/{res['id']}.md")
+        return 0
+
+    before_dt = archive.parse_before_date(args.before) if args.before else None
+    cfg = config.load_config(repo_root)
+    sheets = _load_tasks(repo_root)
+    res = archive.apply_archive(
+        repo_root,
+        cfg,
+        sheets,
+        before=before_dt,
+        older_than_days=args.older_than,
+        keep_recent=args.keep_recent,
+        ids=args.ids or None,
+        apply=bool(args.apply),
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(archive.render_archive(res, lang=args.lang))
+    return 1 if res.get("errors") else 0
+
+
+def cmd_workspace(args: argparse.Namespace) -> int:
+    action = args.action
+    zh = args.lang == "zh"
+
+    if action == "init":
+        roots = [Path(d) for d in args.dirs] if args.dirs else [Path.cwd()]
+        entries = workspace.discover_repos(roots, max_depth=args.max_depth)
+        if not entries:
+            raise AtbError(
+                "no initialized taskboard repositories found (.taskboard/config.toml)"
+            )
+        toml_text = workspace.render_workspace_toml(entries)
+        repos_payload = [{"name": name, "path": str(path)} for name, path in entries]
+        if args.out == "-":
+            if args.json:
+                print(
+                    json.dumps(
+                        {"out": "-", "repos": repos_payload, "toml": toml_text},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(toml_text, end="")
+            return 0
+
+        target = Path(args.out).expanduser() if args.out else workspace.default_workspace_path()
+        if target.exists() and not args.force:
+            raise AtbError(
+                f"workspace file already exists: {target} (re-run with --force to overwrite)"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(toml_text, encoding="utf-8")
+        if args.json:
+            print(
+                json.dumps(
+                    {"out": str(target), "repos": repos_payload},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        elif zh:
+            print(f"已写入工作区配置（{len(entries)} 个仓库）：{target}")
+            print(f"下一步：atb serve --workspace {target}")
+        else:
+            print(f"Wrote workspace config ({len(entries)} repo(s)): {target}")
+            print(f"Next: atb serve --workspace {target}")
+        return 0
+
+    if action == "status":
+        ws_path = Path(args.file).expanduser() if args.file else workspace.default_workspace_path()
+        repos = workspace.load_workspace(ws_path)
+        summary = workspace.collect_workspace_summary(repos)
+        if args.json:
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+        else:
+            print(workspace.render_workspace_status(summary, lang=args.lang))
+        return 0
+
+    raise AtbError(f"unknown workspace action: {action!r}")
+
+
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
@@ -4069,7 +4193,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sessions.add_argument(
         "--adapter", metavar="NAME",
-        help="only one adapter (claude-code, codex, gemini-cli, opencode)",
+        help="only one adapter (antigravity, claude-code, cline, codex, cursor, gemini-cli, opencode, windsurf)",
     )
     p_sessions.add_argument(
         "--redact", action="store_true",
@@ -4259,6 +4383,139 @@ def build_parser() -> argparse.ArgumentParser:
     p_hooks.add_argument("--force", action="store_true", help="overwrite an existing non-atb hook file")
     p_hooks.add_argument("--json", action="store_true")
     p_hooks.set_defaults(func=cmd_hooks)
+
+    p_top = sub.add_parser(
+        "top",
+        help="run the live interactive terminal dashboard (read-only)",
+    )
+    p_top.add_argument(
+        "--interval",
+        type=_positive_float_arg,
+        default=2.0,
+        metavar="SECONDS",
+        help="refresh interval in seconds (default: 2.0)",
+    )
+    p_top.add_argument(
+        "--lang",
+        choices=["en", "zh"],
+        default="en",
+        help="dashboard language (default: en)",
+    )
+    p_top.add_argument(
+        "--once",
+        action="store_true",
+        help="render a single snapshot frame and exit",
+    )
+    p_top.add_argument(
+        "--stale-only",
+        action="store_true",
+        help="filter to stale doing/rework tasks only",
+    )
+    p_top.add_argument(
+        "--no-color",
+        action="store_true",
+        help="disable ANSI colors",
+    )
+    p_top.set_defaults(func=cmd_top)
+
+    p_archive = sub.add_parser(
+        "archive",
+        help="safely archive finished (done/dropped) task sheets into .taskboard/archive/",
+    )
+    p_archive.add_argument(
+        "ids",
+        nargs="*",
+        metavar="ID",
+        help="optional task ids to inspect/archive (e.g. T001 T002)",
+    )
+    p_archive.add_argument(
+        "--before",
+        metavar="DATE",
+        help="archive finished tasks created before YYYY-MM-DD or ISO-8601 timestamp",
+    )
+    p_archive.add_argument(
+        "--older-than",
+        type=int,
+        default=None,
+        metavar="DAYS",
+        help="archive finished tasks older than DAYS days",
+    )
+    p_archive.add_argument(
+        "--keep-recent",
+        type=int,
+        default=0,
+        metavar="N",
+        help="always keep the N most recent eligible finished tasks in .taskboard/tasks/",
+    )
+    p_archive.add_argument(
+        "--apply",
+        action="store_true",
+        help="move eligible task sheets into .taskboard/archive/ (dry-run by default)",
+    )
+    p_archive.add_argument(
+        "--list",
+        action="store_true",
+        help="list archived task sheets in .taskboard/archive/",
+    )
+    p_archive.add_argument(
+        "--restore",
+        metavar="ID",
+        help="restore an archived task sheet back to .taskboard/tasks/",
+    )
+    p_archive.add_argument(
+        "--lang",
+        choices=["en", "zh"],
+        default="en",
+        help="output language (default: en)",
+    )
+    p_archive.add_argument("--json", action="store_true")
+    p_archive.set_defaults(func=cmd_archive)
+
+    p_workspace = sub.add_parser(
+        "workspace",
+        help="discover repositories into workspace.toml or inspect cross-repo status",
+    )
+    p_workspace.add_argument(
+        "action",
+        choices=["init", "status"],
+        help="workspace action (init or status)",
+    )
+    p_workspace.add_argument(
+        "dirs",
+        nargs="*",
+        metavar="DIR",
+        help="directories to scan for initialized repositories (used with 'init'; default: current directory)",
+    )
+    p_workspace.add_argument(
+        "--out",
+        metavar="FILE",
+        help="output workspace TOML path for 'init' (default: ~/.config/atb/workspace.toml; '-' for stdout)",
+    )
+    p_workspace.add_argument(
+        "--file",
+        metavar="FILE",
+        help="workspace TOML path for 'status' (default: ~/.config/atb/workspace.toml)",
+    )
+    p_workspace.add_argument(
+        "--max-depth",
+        type=int,
+        default=2,
+        metavar="N",
+        help="maximum directory scan depth for 'init' (default: 2)",
+    )
+    p_workspace.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite an existing workspace file on 'init'",
+    )
+    p_workspace.add_argument(
+        "--lang",
+        choices=["en", "zh"],
+        default="en",
+        help="output language (default: en)",
+    )
+    p_workspace.add_argument("--json", action="store_true")
+    p_workspace.set_defaults(func=cmd_workspace)
 
     p_completion = sub.add_parser(
         "completion",

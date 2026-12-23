@@ -81,10 +81,12 @@ _DEFAULT_SESSIONS_TTL = 15.0
 _ADAPTER_ENV_KEYS: tuple[str, ...] = (
     "ATB_ANTIGRAVITY_DIR",
     "ATB_CLAUDE_HOME",
+    "ATB_CLINE_HOME",
     "ATB_CODEX_HOME",
     "ATB_CURSOR_HOME",
     "ATB_GEMINI_HOME",
     "ATB_OPENCODE_HOME",
+    "ATB_WINDSURF_HOME",
     "ATB_NO_CACHE",
     "ATB_CACHE_DIR",
 )
@@ -214,38 +216,7 @@ def _payload_workspace(
     repos: list[workspace_mod.WorkspaceRepo],
     active_name: str | None,
 ) -> dict:
-    items: list[dict[str, Any]] = []
-    for repo in repos:
-        entry: dict[str, Any] = {
-            "name": repo.name,
-            "available": repo.available,
-            "error": repo.error,
-            "active": 0,
-            "doing": 0,
-            "review": 0,
-            "rework": 0,
-            "todo": 0,
-            "done": 0,
-            "total": 0,
-        }
-        if repo.available:
-            try:
-                sheets = _sheets(repo.path)
-                entry["total"] = len(sheets)
-                for sheet in sheets:
-                    if sheet.status in entry:
-                        entry[sheet.status] += 1
-                entry["active"] = entry["doing"] + entry["review"] + entry["rework"]
-            except Exception:
-                entry["available"] = False
-                entry["error"] = "failed to inspect repository"
-        items.append(entry)
-    return {
-        "enabled": bool(repos),
-        "active": active_name,
-        "repos": items,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-    }
+    return workspace_mod.collect_workspace_summary(repos, active_name=active_name)
 
 
 def _payload_task(repo_root: Path, cfg: config.Config, task_id: str) -> dict:

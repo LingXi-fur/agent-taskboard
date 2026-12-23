@@ -318,13 +318,23 @@ def to_dict(sheet: Sheet) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 
 def next_id(tasks_dir: str | Path, prefix: str = "T") -> str:
-    """Return the next free task id such as ``T001``, ``T002``, ..."""
+    """Return the next free task id such as ``T001``, ``T002``, ...
+
+    Also avoids colliding with archived task sheets in sibling
+    ``.taskboard/archive/`` when ``tasks_dir`` is ``.taskboard/tasks``.
+    """
     tasks_dir = Path(tasks_dir)
     taken: set[str] = set()
-    if tasks_dir.is_dir():
-        for path in tasks_dir.iterdir():
-            if path.is_file() and path.suffix == ".md":
-                taken.add(path.stem)
+    scan_dirs: list[Path] = [tasks_dir]
+    if tasks_dir.name == "tasks" and tasks_dir.parent.name == ".taskboard":
+        arch_dir = tasks_dir.parent / "archive"
+        if not arch_dir.is_symlink() and arch_dir.is_dir():
+            scan_dirs.append(arch_dir)
+    for folder in scan_dirs:
+        if folder.is_dir():
+            for path in folder.iterdir():
+                if path.is_file() and path.suffix == ".md":
+                    taken.add(path.stem)
     number = 1
     while True:
         candidate = f"{prefix}{number:03d}"

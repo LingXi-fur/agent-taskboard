@@ -21,10 +21,12 @@ class ServeActionsAndWorkspaceTests(unittest.TestCase):
     EMPTY_HOMES = (
         "ATB_ANTIGRAVITY_DIR",
         "ATB_CLAUDE_HOME",
+        "ATB_CLINE_HOME",
         "ATB_CODEX_HOME",
         "ATB_CURSOR_HOME",
         "ATB_GEMINI_HOME",
         "ATB_OPENCODE_HOME",
+        "ATB_WINDSURF_HOME",
     )
 
     def setUp(self) -> None:

@@ -3264,6 +3264,357 @@ button:focus-visible,
   flex-wrap: wrap;
 }
 
+/* ------------------------ iteration 4: diff scope, attention, deps, copy */
+
+.diff-file-item.scope-outside,
+.diff-file-item.is-open.scope-outside {
+  border-color: var(--status-warning);
+  box-shadow: inset 3px 0 0 var(--status-warning);
+}
+
+.diff-file-item.scope-denied,
+.diff-file-item.is-open.scope-denied {
+  border-color: var(--status-error);
+  box-shadow: inset 3px 0 0 var(--status-error);
+}
+
+.diff-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  background: var(--bg-surface-alt);
+  border-bottom: 1px solid var(--separator);
+}
+
+.diff-scope-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.diff-scope-badge.scope-ok {
+  background: rgba(48, 209, 88, 0.14);
+  color: var(--status-success);
+}
+
+.diff-scope-badge.scope-outside {
+  background: rgba(255, 159, 10, 0.16);
+  color: var(--status-warning);
+}
+
+.diff-scope-badge.scope-denied {
+  background: rgba(255, 69, 58, 0.16);
+  color: var(--status-error);
+}
+
+.diff-rename-note {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+/* Workspace per-repo alert chips & cross-repo attention queue */
+.workspace-repo-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.workspace-repo-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+.workspace-repo-chip.is-error {
+  background: rgba(255, 69, 58, 0.16);
+  color: var(--status-error);
+}
+
+.workspace-repo-chip.is-warn {
+  background: rgba(255, 159, 10, 0.16);
+  color: var(--status-warning);
+}
+
+.workspace-repo-chip.is-ok {
+  background: rgba(48, 209, 88, 0.14);
+  color: var(--status-success);
+}
+
+.workspace-attention {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--separator);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.workspace-attention-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.workspace-attention-title-head {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.workspace-attention-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.workspace-attention-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.workspace-attention-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform var(--spring-press-duration) var(--spring-press-ease);
+}
+
+.workspace-attention-item:hover {
+  background: var(--fill-control);
+  border-color: var(--separator-strong);
+}
+
+.workspace-attention-item:active {
+  transform: scale(0.99);
+}
+
+.workspace-attention-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.workspace-attention-repo {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--separator);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.workspace-attention-task {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.workspace-attention-kind {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+}
+
+.workspace-attention-kind.is-error {
+  background: rgba(255, 69, 58, 0.16);
+  color: var(--status-error);
+}
+
+.workspace-attention-kind.is-warn {
+  background: rgba(255, 159, 10, 0.16);
+  color: var(--status-warning);
+}
+
+.workspace-attention-kind.is-ok {
+  background: rgba(48, 209, 88, 0.14);
+  color: var(--status-success);
+}
+
+.workspace-attention-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 340px;
+}
+
+.workspace-attention-detail {
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-attention-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.workspace-attention-agent {
+  white-space: nowrap;
+}
+
+/* Dependency count indicator pill (List rows + Kanban cards) */
+.dep-count-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--separator);
+  background: var(--bg-surface-alt);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dep-count-pill svg {
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.task-item:hover .dep-count-pill {
+  background: var(--bg-surface);
+}
+
+.kanban-card .dep-count-pill {
+  height: 19px;
+  padding: 0 6px;
+}
+
+/* Click-to-copy branch tile in detail drawer */
+.detail-meta-copy {
+  width: 100%;
+  border: 1px solid transparent;
+  text-align: left;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, transform var(--spring-press-duration) var(--spring-press-ease);
+}
+
+.detail-meta-copy:hover {
+  background: var(--fill-control);
+  border-color: var(--accent);
+}
+
+.detail-meta-copy:active {
+  transform: scale(0.98);
+}
+
+.detail-meta-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.detail-meta-label-row .detail-meta-label {
+  margin-bottom: 0;
+}
+
+.detail-meta-copy-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+  transition: color 140ms ease;
+}
+
+.detail-meta-copy:hover .detail-meta-copy-icon,
+.detail-meta-copy:focus-visible .detail-meta-copy-icon {
+  color: var(--accent);
+}
+
+@media (max-width: 640px) {
+  .workspace-attention-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .workspace-attention-title {
+    max-width: 100%;
+  }
+}
+
 @media (max-width: 960px) {
   .kanban-grid {
     grid-template-columns: repeat(2, minmax(220px, 1fr));

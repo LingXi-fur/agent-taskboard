@@ -8,9 +8,9 @@
 
 > [中文文档](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.zh-CN.md) · [Workflow Guide](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.md) · [JSON API & Contracts](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md) · [Console Design](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/design/console.md)
 
-**Coordinate multiple AI coding agents (Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Antigravity, …) in parallel without losing control.**
+**Coordinate multiple AI coding agents (Claude Code, Codex, Cursor, Windsurf, Cline/Roo Code, OpenCode, Gemini CLI, Antigravity, …) in parallel without losing control.**
 
-Write plain-text task sheets (or reusable `[templates.<name>]` presets) with `allow`/`deny` file scopes, hand each task its own `git worktree`, enforce scopes in real time with opt-in worktree-aware `atb hooks`, inspect terminal diffs (`atb diff`) and cross-task `git merge-tree` conflicts before merging, generate evidence-backed GitHub PR descriptions (`atb pr`), manage guarded Kanban drag-and-drop, inline git diffs, dependency DAGs, and live agent analytics in an offline Apple-style local Web Console, optionally launch agents headlessly with `atb run`, or connect your agents natively via `atb mcp` — with **zero third-party Python dependencies**.
+Write plain-text task sheets (or reusable `[templates.<name>]` presets) with `allow`/`deny` file scopes, hand each task its own `git worktree`, enforce scopes in real time with opt-in worktree-aware `atb hooks`, monitor progress live in your terminal (`atb top`) or across repositories (`atb workspace`), inspect terminal diffs (`atb diff`) and cross-task `git merge-tree` conflicts before merging, generate evidence-backed GitHub PR descriptions (`atb pr`), safely archive finished sheets (`atb archive`), manage guarded Kanban drag-and-drop, inline git diffs, dependency DAGs, cross-repo attention queues, and live agent analytics in an offline Apple-style local Web Console, optionally launch agents headlessly with `atb run`, or connect your agents natively via `atb mcp` — with **zero third-party Python dependencies**.
 
 ![agent-taskboard dark mode Kanban console with conflict and stale alerts](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
 
@@ -48,18 +48,18 @@ Most multi-agent tools try to **replace** your terminal or IDE and launch agents
 - **Parallel agents collide on the same file** → `atb conflicts` runs read-only `git merge-tree --write-tree` (without touching any worktree) to separate real merge conflicts from clean auto-merges and baseline drift, and `atb sync --all --dry-run` previews rebases across every active branch.
 - **You don't know if tests actually ran before merging** → `atb check --test` runs your repo's test command inside the task worktree (optionally in an isolated `HOME`) and logs results; `atb done --merge` refuses to merge blocked tasks unless explicitly overridden, and `atb pr` packages the evidence into a GitHub PR description.
 - **Rework feedback gets buried in chat logs** → `atb rework` writes feedback into the task sheet, `atb prompt` hoists the rework block to the very top of the next handoff, and `atb pr` strips internal rework chatter automatically.
-- **Agents quietly stall** → `atb status --stale` and continuous `atb watch --loop --stall 30 --notify --notify-on all --lang en` combine file/commit activity with local agent session logs to flag stuck `doing` tasks with concrete evidence.
+- **Agents quietly stall** → `atb top` (live terminal TUI), `atb status --stale`, and continuous `atb watch --loop --stall 30 --notify --notify-on all --lang en` combine file/commit activity with local agent session logs to flag stuck `doing` tasks with concrete evidence.
 
 ### How `atb` Compares
 
 | Capability | `atb` (agent-taskboard) | Terminal multiplexers / Kanban launchers | Ad-hoc multiple terminals |
 |---|---|---|---|
 | **Agent lock-in** | None — works with any CLI/IDE agent (plus opt-in `atb run` presets) | Often tied to specific CLIs or wrappers | None |
-| **Observes existing sessions** | Built-in read-only adapters for 6 tools + plugins | Only tracks sessions it launched | Manual |
+| **Observes existing sessions** | Built-in read-only adapters for 8 tools + plugins | Only tracks sessions it launched | Manual |
 | **File scope contract (`allow`/`deny`)** | Enforced on diffs (`atb check`/`diff`) + opt-in `pre-commit` / `pre-push` hooks | Rarely | Manual diff review |
 | **Pre-merge conflict detection** | Read-only `git merge-tree` across all active tasks + `atb sync --all` | Usually discovered at merge time | Discovered at merge time |
 | **Merge readiness & PR evidence** | Blocks merge on scope/dirty/test/conflict failures + read-only `atb pr` | Manual | Manual |
-| **Local Web Console + Kanban** | Built-in stdlib server: guarded Kanban drag-and-drop, inline diff, DAG, analytics, `⌘K` | Electron / Node / Docker stack | None |
+| **Local Web Console + Terminal TUI** | Built-in stdlib Web Console (Kanban drag-and-drop, inline diff, DAG, multi-repo queue, `⌘K`) + `atb top` TUI | Electron / Node / Docker stack | None |
 | **Native MCP Server** | Built-in zero-dependency `atb mcp` (18 tools, 4 resources) | Separate setup | None |
 | **Runtime dependencies** | **0** (Python 3.11+ stdlib + `git`) | Heavy | 0 |
 
@@ -69,7 +69,7 @@ Most multi-agent tools try to **replace** your terminal or IDE and launch agents
 flowchart LR
     A["atb init --agent-rules<br/>Auto-detect branch & tests"] --> B["atb new<br/>Task sheet + allow/deny"]
     B --> C["atb start & prompt<br/>Isolated git worktree"]
-    C --> D["AI Agents work in parallel<br/>Claude · Codex · Cursor · OpenCode · Gemini · Antigravity"]
+    C --> D["AI Agents work in parallel<br/>Claude · Codex · Cursor · Windsurf · Cline · OpenCode · Gemini · Antigravity"]
     D --> E["atb check --test & conflicts<br/>Scope · Tests · git merge-tree"]
     E -->|Issues found| F["atb rework<br/>Notes hoisted to top of prompt"]
     F --> D
@@ -88,10 +88,10 @@ atb serve --observe --open                              # sessions-only view (no
 atb serve --read-only                                   # disable write endpoints (GET-only)
 ```
 
-- **Kanban + Guarded Drag-and-Drop, List Views & Dependency DAG**: Switch between a 5-column Kanban board (`Todo / Doing / Review / Rework / Done`) and a dense list view with instant search (`/`), agent pills, and `Stale` / `Ready` quick filters. Drag task cards across valid workflow transitions (`todo → doing` start, `doing/rework → review`, `→ rework` modal requiring feedback note, `review → done` modal with live readiness check & local-only `--no-ff` merge confirmation; invalid jumps are blocked with explanatory toasts). Whenever tasks declare `depends`, a pure-SVG **Dependency Graph (DAG)** card renders topological columns with clickable status-colored nodes.
+- **Kanban + Guarded Drag-and-Drop, List Views & Dependency DAG**: Switch between a 5-column Kanban board (`Todo / Doing / Review / Rework / Done`) and a dense list view with instant search (`/`), agent pills, `Stale` / `Ready` quick filters, an active filter summary bar (`Showing X of Y` + one-click Reset), and dependency count pills on cards. Drag task cards across valid workflow transitions (`todo → doing` start, `doing/rework → review`, `→ rework` modal requiring feedback note, `review → done` modal with live readiness check & local-only `--no-ff` merge confirmation; invalid jumps are blocked with explanatory toasts). Whenever tasks declare `depends`, a pure-SVG **Dependency Graph (DAG)** card renders topological columns with clickable status-colored nodes.
 - **Interactive Actions (CSRF-Protected)**: Create and edit task sheets in-drawer (title, agent, `allow`/`deny`, `depends`, body), start worktrees, preview (`dry_run`) or sync behind-target branches (auto-aborts cleanly on conflict), run `check --test`, add milestone notes, move to review, request rework, and merge locally (`--no-ff`, never pushes). Non-loopback `--host` bindings automatically force `--read-only`.
-- **Rich Task Inspector & Inline Git Diff Viewer**: Evidence chips, clickable changed files that open an **inline structured unified diff viewer** (`+` / `−` with line numbers for committed + uncommitted changes, plus binary & truncation guards), cross-task conflicts, `allow`/`deny` scope pills, clickable upstream `depends` / downstream `blocks` chips, expandable **Last agent run log**, linked agent sessions, rendered Markdown sheet, acceptance checklist, and timeline.
-- **Live Agent Performance Analytics**: Async non-blocking analytics card showing per-agent Done, Active, Rework rate, Median/P90 cycle time, and Test failure rate alongside token budgets.
+- **Rich Task Inspector & Inline Git Diff Viewer**: Evidence chips, click-to-copy branch name tile, clickable changed files that open an **inline structured unified diff viewer** with per-file scope badges (`In scope` / `Outside scope` / `Denied path`, `+` / `−` with line numbers for committed + uncommitted changes, plus binary & truncation guards), cross-task conflicts, `allow`/`deny` scope pills, clickable upstream `depends` / downstream `blocks` chips, expandable **Last agent run log**, linked agent sessions, rendered Markdown sheet, acceptance checklist, and timeline.
+- **Multi-Repo Command Center & Live Agent Analytics**: When started with `--workspace FILE`, displays per-repo alert chips (`conflicts`, `stale`, `blocked`, `ready`) and a clickable **Cross-repo attention** queue that switches repositories and opens the target task drawer directly; plus an async non-blocking analytics card showing per-agent Done, Active, Rework rate, Median/P90 cycle time, and Test failure rate alongside token budgets.
 - **Spotlight Command Palette, Shortcuts & Themes**: Press `⌘K` / `Ctrl+K` to jump to tasks or run actions, `?` for keyboard shortcuts help, floating toast notifications, Apple-style Dark / Soft-Light / System Auto / High-Contrast themes (`t`), instant English / 中文 toggle, and zero CDN calls.
 
 ![Interactive task detail drawer with evidence chips, changed files, notes, and merge actions](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-detail-drawer.png)
@@ -117,13 +117,16 @@ atb start T002 && atb prompt T002 --lang en --copy
 
 # 4. Monitor & manage from the live console or terminal
 atb serve --open
-# or in terminal:
+# or live interactive terminal dashboard (pure stdlib, strictly read-only):
+atb top
+# or watch & batch-verify in terminal:
 atb watch --loop --stall 30 --activity --notify --notify-on all --lang en
 atb check --all --test && atb diff T001 --stat && atb conflicts && atb review T001
 
-# 5. Merge locally with evidence gate, or generate a GitHub PR description (read-only)
+# 5. Merge locally with evidence gate, generate a PR description, or archive finished sheets
 atb pr T001 --copy
 atb done T001 --merge --clean
+atb archive --older-than 30 --keep-recent 10   # dry-run preview; pass --apply to archive
 ```
 
 Run a full end-to-end executable demo in a temporary git repository (touches nothing in your checkout):
@@ -211,22 +214,33 @@ claude mcp add agent-taskboard -- atb mcp --repo /path/to/your-repo
 
 ## Built-in Local Session Observers
 
-`atb sessions`, `atb serve`, `atb stats`, and `atb export` observe local sessions read-only (never writing to or locking tool databases) across **6 built-in coding tools**:
+`atb sessions`, `atb serve`, `atb stats`, and `atb export` observe local sessions read-only (never writing to or locking tool databases) across **8 built-in coding tools**:
 
 | Adapter | Store Observed (Read-Only) | Env Override |
 |---|---|---|
 | `antigravity` | `~/.gemini/antigravity/conversations/*.db` | `ATB_ANTIGRAVITY_DIR` |
 | `claude-code` | `~/.claude/projects/**/*.jsonl` | `ATB_CLAUDE_HOME` |
+| `cline` | `User/globalStorage/{saoudrizwan.claude-dev,rooveterinaryinc.roo-cline}/tasks/` (Cline & Roo Code) | `ATB_CLINE_HOME` |
 | `codex` | `~/.codex/sessions/**/*.jsonl[.zst]` | `ATB_CODEX_HOME` |
 | `cursor` | `Cursor/User/workspaceStorage/*/state.vscdb` | `ATB_CURSOR_HOME` |
 | `gemini-cli` | `~/.gemini/tmp/**/chats/session-*.json` | `ATB_GEMINI_HOME` |
 | `opencode` | `~/.local/share/opencode/opencode.db` | `ATB_OPENCODE_HOME` |
+| `windsurf` | `~/.codeium/windsurf/cascade/` & `Windsurf/User/workspaceStorage/*/state.vscdb` | `ATB_WINDSURF_HOME` |
 
 Third-party adapters plug in via the `agent_taskboard.adapters` Python entry-point group. All session parsing is accelerated by an automatic per-file parse cache (`ATB_NO_CACHE=1` to disable).
 
-## Multi-Repo Workspace (`--workspace`)
+## Multi-Repo Workspace Command Center (`atb workspace` & `--workspace`)
 
-Manage multiple repositories from one console by creating `~/.config/atb/workspace.toml`:
+Auto-discover initialized repositories into `~/.config/atb/workspace.toml`, inspect cross-repo health and priority-sorted attention items (`conflict → stale → blocked → ready`) from your terminal, or open them together in the Web Console:
+
+```bash
+# Auto-discover initialized repos under ~/code (skipping .git, node_modules, .venv, linked worktrees)
+atb workspace init ~/code
+atb workspace status                    # cross-repo summary table + attention queue
+atb serve --workspace ~/.config/atb/workspace.toml --open
+```
+
+Generated `workspace.toml` format:
 
 ```toml
 [[repos]]
@@ -236,10 +250,6 @@ path = "~/code/agent-taskboard"
 [[repos]]
 name = "api-service"
 path = "~/code/api-service"
-```
-
-```bash
-atb serve --workspace ~/.config/atb/workspace.toml --open
 ```
 
 ## Task Sheet Format
@@ -293,6 +303,7 @@ created = 2026-11-14T08:00:00Z
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | Read-only evidence-backed GitHub PR Markdown description (strips rework notes, warns on blockers, prints `gh pr create` hint; never pushes) |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | Opt-in worktree-aware git `pre-commit` scope guard & `pre-push` protection (no-op on main worktree) |
 | `atb status [--stale] [--json]` | Show board with ahead/behind, dirty count, violations, idle/stale flags, test result, and `READY` gate |
+| `atb top [--interval S] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (read-only; keyboard navigation, `--once` / non-TTY snapshot) |
 | `atb next [--agent NAME] [--json]` | Fast read-only triage: awaiting review, in progress, dispatchable |
 | `atb conflicts [--json]` | Pairwise `git merge-tree` conflict detection and target baseline drift |
 | `atb sync (ID \| --all) [--rebase \| --merge] [--dry-run] [--json]` | Bring one or `--all` active task branches up to date with the target safely (auto-aborts on conflict) |
@@ -306,11 +317,13 @@ created = 2026-11-14T08:00:00Z
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | Wait for (or continuously stream with `--loop` / NDJSON) status/commit/ready/test_fail/stall/activity changes with localized desktop notifications |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json]` / `atb log ID [--verbose] [--json]` | Append/list milestone notes and view chronological task history |
 | `atb report ID [--output FILE] [--json]` | Generate a fill-in Markdown completion report skeleton |
-| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json]` | Observe local sessions across 6 built-in adapters mapped to tasks |
+| `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json]` | Observe local sessions across 8 built-in adapters mapped to tasks |
 | `atb stats [--since DATE] [--agent NAME] [--json]` | Per-agent throughput, rework rate, cycle median/P90, test failure rate, and token budgets |
 | `atb export --json [--since DATE] [--max-days N] [--no-cache]` | Versioned read-only JSON export of tasks, segmented sessions, and token usage |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json]` | Read-only GitHub Actions summary separating real failures from runner-capacity cancellations |
 | `atb gc [ID...] [--apply] [--foreign ...] [--json]` / `atb doctor [--json]` | Clean merged leftovers safely / run one-shot environment, template, hook & adapter health checks |
+| `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | Dry-run by default: safely archive eligible `done`/`dropped` sheets into `.taskboard/archive/`, list, or restore |
+| `atb workspace (init [DIR ...] [--out FILE] [--max-depth N] [--force] \| status [--file FILE]) [--lang en\|zh] [--json]` | Auto-discover repos into `workspace.toml` (`init`) and show cross-repo status & attention queue (`status`) |
 | `atb completion zsh\|bash\|fish` | Dynamic shell completions with live task-ID lookup |
 
 ## Named Task Templates & Token Budgets (Optional)

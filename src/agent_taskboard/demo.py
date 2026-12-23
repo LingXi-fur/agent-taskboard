@@ -450,10 +450,12 @@ def create_demo_env() -> DemoEnv:
     sessions_env = {
         "ATB_CLAUDE_HOME": str(demo_stores / "claude"),
         "ATB_ANTIGRAVITY_DIR": str(empty_store),
+        "ATB_CLINE_HOME": str(empty_store),
         "ATB_CODEX_HOME": str(empty_store),
         "ATB_CURSOR_HOME": str(empty_store),
         "ATB_GEMINI_HOME": str(empty_store),
         "ATB_OPENCODE_HOME": str(empty_store),
+        "ATB_WINDSURF_HOME": str(empty_store),
         "ATB_CACHE_DIR": str(root / "cache"),
     }
     return DemoEnv(root=root, repo_root=repo, sessions_env=sessions_env)

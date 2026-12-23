@@ -85,10 +85,12 @@ class SessionsTests(unittest.TestCase):
         env["PYTHONPATH"] = str(SRC) + os.pathsep + env.get("PYTHONPATH", "")
         # point every adapter at a controlled copy of the fixtures
         env["ATB_CLAUDE_HOME"] = str(base / "claude-home")
+        env["ATB_CLINE_HOME"] = str(base / "cline-home")
         env["ATB_CODEX_HOME"] = str(base / "codex-home")
         env["ATB_CURSOR_HOME"] = str(base / "cursor-home")
         env["ATB_GEMINI_HOME"] = str(base / "gemini-home")
         env["ATB_OPENCODE_HOME"] = str(base / "oc-home")
+        env["ATB_WINDSURF_HOME"] = str(base / "windsurf-home")
         env["ATB_ANTIGRAVITY_DIR"] = str(base / "antigravity-home")
         return env
 
@@ -157,6 +159,8 @@ class SessionsTests(unittest.TestCase):
                 str(worktree),
             )
         (base / "cursor-home" / "workspaceStorage").mkdir(parents=True, exist_ok=True)
+        (base / "cline-home" / "tasks").mkdir(parents=True, exist_ok=True)
+        (base / "windsurf-home" / "cascade").mkdir(parents=True, exist_ok=True)
         _build_db(base / "oc-home" / "opencode.db", str(worktree).replace(os.sep, "/"))
         antigravity_fixture.conversation(
             base / "antigravity-home" / f"{ANTIGRAVITY_ID}.db",

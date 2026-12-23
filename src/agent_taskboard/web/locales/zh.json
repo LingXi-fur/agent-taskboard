@@ -59,7 +59,8 @@
   "taskList": "任务",
   "taskListSub": "{active} 个活跃 · 共 {total} 个任务",
   "taskFilterLabel": "已按「{status}」筛选",
-  "clearFilter": "显示全部",
+  "taskFilterShowing": "显示 {shown} / 共 {total}",
+  "clearFilter": "重置筛选",
   "taskEmpty": "当前还没有登记的任务。",
   "taskFilterEmpty": "没有符合当前筛选条件的任务。",
   "recentCompleted": "最近完成（显示 {shown} / 共 {total}）",
@@ -83,7 +84,17 @@
     "heading": "多仓库工作区",
     "sub": "已配置 {count} 个仓库 · 点击切换",
     "activeSummary": "{active} 个活跃 · 共 {total} 个",
-    "unavailable": "不可用"
+    "unavailable": "不可用",
+    "chipConflict": "{count} 冲突",
+    "chipConflicts": "{count} 冲突",
+    "chipStale": "{count} 卡住",
+    "chipBlocked": "{count} 被阻塞",
+    "chipReady": "{count} 可合并",
+    "attentionHeading": "跨仓库待处理",
+    "kindConflict": "冲突",
+    "kindStale": "卡住",
+    "kindBlocked": "被阻塞",
+    "kindReady": "可合并"
   },
   "taskColumns": {
     "id": "ID",
@@ -103,7 +114,8 @@
     "minutesAgo": "{n} 分钟前",
     "hoursAgo": "{n} 小时前",
     "daysAgo": "{n} 天前",
-    "freeSession": "自由会话"
+    "freeSession": "自由会话",
+    "dependsTooltip": "前置依赖：{ids}"
   },
   "detail": "任务详情",
   "close": "关闭",
@@ -111,6 +123,7 @@
   "copyPr": "复制 PR 描述",
   "copied": "交接文本已复制到剪贴板。",
   "copiedPr": "GitHub PR Markdown 已复制到剪贴板。",
+  "copiedBranch": "已复制分支：{branch}",
   "copyFailed": "复制失败：{error}",
   "evidence": "检查证据",
   "detailSections": {
@@ -148,7 +161,11 @@
     "diffBinary": "二进制文件变更。",
     "diffTruncated": "差异内容较长，已截断展示。",
     "diffUncommitted": "工作区未提交变更",
-    "diffHint": "点击文件展开 Diff"
+    "diffHint": "点击文件展开 Diff",
+    "diffScopeOk": "范围内",
+    "diffScopeOutside": "超出范围",
+    "diffScopeDenied": "禁止路径",
+    "copyBranchTooltip": "复制分支名：{branch}"
   },
   "actions": {
     "newTask": "新建任务",

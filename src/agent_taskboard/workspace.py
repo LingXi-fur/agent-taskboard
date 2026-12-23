@@ -1,4 +1,4 @@
-"""Multi-repository workspace support for ``atb serve --workspace``.
+"""Multi-repository workspace support for ``atb serve --workspace`` and CLI helpers.
 
 Reads a TOML workspace file (default ``~/.config/atb/workspace.toml``) listing
 local repositories that share one console::
@@ -17,12 +17,35 @@ by configured ``name`` — arbitrary filesystem paths are never accepted.
 
 from __future__ import annotations
 
+import json
 import os
+import time
 import tomllib
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from .errors import ConfigError
+from . import checks, config, gitops, render, stale
+from . import sheet as sheet_mod
+from .errors import AtbError, ConfigError
+
+_ATTENTION_PRIORITY: dict[str, int] = {
+    "conflict": 0,
+    "stale": 1,
+    "blocked": 2,
+    "ready": 3,
+}
+_ATTENTION_LIMIT = 24
+_DISCOVER_SKIP_DIRS: frozenset[str] = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".taskboard",
+})
 
 
 @dataclass(frozen=True)
@@ -128,3 +151,635 @@ def resolve_repo(
         if repo.available:
             return repo
     return repos[0]
+
+
+# --------------------------------------------------------------------------- #
+# Workspace TOML rendering & repository discovery
+# --------------------------------------------------------------------------- #
+
+def _toml_str(value: str) -> str:
+    """Encode ``value`` as a valid TOML 1.0 basic string literal."""
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def render_workspace_toml(entries: list[tuple[str, Path]]) -> str:
+    """Render a valid TOML workspace file from ``(name, path)`` pairs.
+
+    Validates that at least one repository is present, every name is non-empty
+    and unique, and every path is non-empty. Output round-trips cleanly through
+    :func:`load_workspace`.
+    """
+    if not entries:
+        raise ConfigError("workspace must define at least one repository")
+
+    seen: set[str] = set()
+    blocks: list[str] = []
+    for raw_name, raw_path in entries:
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            raise ConfigError(
+                f"workspace repo name must be a non-empty string: {raw_name!r}"
+            )
+        name = raw_name.strip()
+        if name in seen:
+            raise ConfigError(f"duplicate workspace repo name: {name!r}")
+        seen.add(name)
+
+        if not isinstance(raw_path, (str, os.PathLike)):
+            raise ConfigError(f"workspace repo {name!r} is missing a valid path")
+        path_str = os.fspath(raw_path)
+        if not isinstance(path_str, str) or not path_str.strip():
+            raise ConfigError(f"workspace repo {name!r} is missing a valid path")
+        path_clean = path_str.strip()
+
+        blocks.append(
+            f"[[repos]]\nname = {_toml_str(name)}\npath = {_toml_str(path_clean)}"
+        )
+
+    return "\n\n".join(blocks) + "\n"
+
+
+def _is_linked_worktree(directory: Path) -> bool:
+    """Return True when ``directory`` is a linked git worktree, not a main repo."""
+    dot_git = directory / ".git"
+    if not dot_git.is_file():
+        return False
+    try:
+        lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    if not lines:
+        return False
+    first = lines[0].strip()
+    if not first.startswith("gitdir:"):
+        return False
+    gitdir = first[len("gitdir:"):].strip().replace("\\", "/")
+    return "/worktrees/" in gitdir
+
+
+def _is_initialized_repo(directory: Path) -> bool:
+    board_dir = directory / ".taskboard"
+    if board_dir.is_symlink() or not board_dir.is_dir():
+        return False
+    cfg_path = board_dir / "config.toml"
+    return not cfg_path.is_symlink() and cfg_path.is_file()
+
+
+def discover_repos(
+    roots: list[Path], *, max_depth: int = 2
+) -> list[tuple[str, Path]]:
+    """Walk ``roots`` up to ``max_depth`` to find initialized taskboard repos.
+
+    Skips ``.git``, ``node_modules``, ``.venv``, ``venv``, ``__pycache__``,
+    linked git worktrees, and symlinked subdirectories. Deduplicates shared
+    directory basenames by appending ``-2``, ``-3``, ... and returns sorted
+    ``(name, path)`` pairs.
+    """
+    if max_depth < 0:
+        raise ConfigError("max_depth must be non-negative")
+
+    found_paths: set[Path] = set()
+    visited_min_depth: dict[Path, int] = {}
+
+    for raw_root in roots:
+        try:
+            root = Path(raw_root).expanduser().resolve()
+        except OSError:
+            continue
+        if not root.is_dir():
+            continue
+
+        queue: deque[tuple[Path, int]] = deque([(root, 0)])
+        while queue:
+            current, depth = queue.popleft()
+            prev_depth = visited_min_depth.get(current)
+            if prev_depth is not None and prev_depth <= depth:
+                continue
+            visited_min_depth[current] = depth
+
+            if _is_linked_worktree(current):
+                continue
+
+            if _is_initialized_repo(current):
+                found_paths.add(current)
+                continue
+
+            if depth >= max_depth:
+                continue
+
+            try:
+                children = sorted(current.iterdir(), key=lambda p: p.name)
+            except OSError:
+                continue
+
+            for child in children:
+                if child.name in _DISCOVER_SKIP_DIRS:
+                    continue
+                if child.is_symlink():
+                    continue
+                try:
+                    if not child.is_dir():
+                        continue
+                except OSError:
+                    continue
+                queue.append((child, depth + 1))
+
+    sorted_paths = sorted(found_paths, key=lambda p: (p.name, str(p)))
+    counts: dict[str, int] = {}
+    for path in sorted_paths:
+        base = path.name or "repo"
+        counts[base] = counts.get(base, 0) + 1
+
+    used: set[str] = {name for name, count in counts.items() if count == 1}
+    assigned: list[tuple[str, Path]] = []
+    for path in sorted_paths:
+        base = path.name or "repo"
+        if counts[base] == 1:
+            assigned.append((base, path))
+            continue
+        if base not in used:
+            candidate = base
+        else:
+            suffix = 2
+            while f"{base}-{suffix}" in used:
+                suffix += 1
+            candidate = f"{base}-{suffix}"
+        used.add(candidate)
+        assigned.append((candidate, path))
+
+    assigned.sort(key=lambda item: (item[0], str(item[1])))
+    return assigned
+
+
+# --------------------------------------------------------------------------- #
+# Multi-repository workspace command-center summary
+# --------------------------------------------------------------------------- #
+
+def _format_idle(seconds: int) -> str:
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 86400:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def _format_file_list(files: list[str], *, limit: int = 3) -> str:
+    cleaned = [item for item in files if item]
+    if not cleaned:
+        return ""
+    if len(cleaned) <= limit:
+        return ", ".join(cleaned)
+    shown = ", ".join(cleaned[:limit])
+    return f"{shown} (+{len(cleaned) - limit} more)"
+
+
+def _load_repo_sheets(repo_root: Path) -> list[sheet_mod.Sheet]:
+    board_dir = repo_root / ".taskboard"
+    tasks_dir = board_dir / "tasks"
+    sheets: list[sheet_mod.Sheet] = []
+    if board_dir.is_symlink() or not tasks_dir.is_dir() or tasks_dir.is_symlink():
+        return sheets
+    try:
+        resolved_repo = repo_root.resolve()
+        resolved_root = tasks_dir.resolve()
+    except OSError:
+        return sheets
+    if not resolved_root.is_relative_to(resolved_repo):
+        return sheets
+    for path in sorted(tasks_dir.glob("*.md")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            if not path.resolve().is_relative_to(resolved_root):
+                continue
+            parsed = sheet_mod.parse(path.read_text(encoding="utf-8"))
+        except (AtbError, UnicodeDecodeError, OSError):
+            continue
+        sheets.append(parsed)
+    return sheets
+
+
+def _branch_snapshot(cfg: config.Config, repo_root: Path) -> dict[str, dict]:
+    try:
+        return gitops.branch_snapshot(cfg.target, cwd=repo_root, ahead_behind=True)
+    except gitops.GitError:
+        return gitops.branch_snapshot(cfg.target, cwd=repo_root, ahead_behind=False)
+
+
+def _file_activity_timestamp(
+    worktree: Path,
+    branch: str,
+    repo_root: Path,
+    uncommitted_paths: list[str],
+    *,
+    commit_ts: float | None = None,
+) -> float | None:
+    if commit_ts is None:
+        try:
+            commit_ts = gitops.commit_time(branch, cwd=repo_root)
+        except (gitops.GitError, OSError):
+            commit_ts = None
+    activity = commit_ts
+    latest = gitops.latest_mtime(worktree, uncommitted_paths)
+    if latest is not None:
+        activity = max(activity or 0.0, latest)
+    try:
+        git_mtime = (worktree / ".git").stat().st_mtime
+        activity = max(activity or 0.0, git_mtime)
+    except OSError:
+        pass
+    return activity
+
+
+def _empty_repo_summary(
+    name: str, *, available: bool, error: str | None
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "available": available,
+        "error": error,
+        "active": 0,
+        "doing": 0,
+        "review": 0,
+        "rework": 0,
+        "todo": 0,
+        "done": 0,
+        "dropped": 0,
+        "total": 0,
+        "ready": 0,
+        "blocked": 0,
+        "stale": 0,
+        "conflicts": 0,
+    }
+
+
+def _inspect_repo_summary(
+    repo: WorkspaceRepo, *, now: float
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not repo.path.is_dir():
+        return (
+            _empty_repo_summary(
+                repo.name, available=False, error="directory not found"
+            ),
+            [],
+        )
+    if not (repo.path / ".taskboard" / "config.toml").is_file():
+        return (
+            _empty_repo_summary(
+                repo.name,
+                available=False,
+                error="missing .taskboard/config.toml (run 'atb init')",
+            ),
+            [],
+        )
+
+    cfg = config.load_config(repo.path)
+    sheets = _load_repo_sheets(repo.path)
+    entry = _empty_repo_summary(repo.name, available=True, error=None)
+    entry["total"] = len(sheets)
+    for item in sheets:
+        if item.status in entry:
+            entry[item.status] += 1
+    entry["active"] = entry["doing"] + entry["review"] + entry["rework"]
+
+    active_sheets = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
+    if not active_sheets:
+        return entry, []
+
+    repo_attention: list[dict[str, Any]] = []
+    branches = _branch_snapshot(cfg, repo.path)
+
+    for item in active_sheets:
+        test_result = checks.last_test_result(repo.path, item.id)
+
+        if not item.branch:
+            if item.status == "review":
+                _, blockers, _ = render.evaluate_readiness(
+                    task_id=item.id,
+                    test_result=test_result,
+                    missing_reason="no branch set",
+                    lang="en",
+                )
+                entry["blocked"] += 1
+                repo_attention.append({
+                    "repo": repo.name,
+                    "kind": "blocked",
+                    "task": item.id,
+                    "peer": None,
+                    "title": item.title,
+                    "agent": item.agent,
+                    "detail": blockers[0]["code"] if blockers else "missing_branch",
+                })
+            continue
+
+        worktree = checks.resolve_worktree(cfg, item)
+        branch_entry = branches.get(item.branch)
+        if branch_entry is None or not worktree.exists():
+            if item.status == "review":
+                _, blockers, _ = render.evaluate_readiness(
+                    task_id=item.id,
+                    test_result=test_result,
+                    missing_reason="branch or worktree missing",
+                    lang="en",
+                )
+                entry["blocked"] += 1
+                repo_attention.append({
+                    "repo": repo.name,
+                    "kind": "blocked",
+                    "task": item.id,
+                    "peer": None,
+                    "title": item.title,
+                    "agent": item.agent,
+                    "detail": blockers[0]["code"] if blockers else "missing_branch",
+                })
+            continue
+
+        try:
+            if "ahead" in branch_entry:
+                ahead = int(branch_entry["ahead"])
+            else:
+                ahead, _behind = checks.task_ahead_behind(item, cfg, repo.path)
+
+            uncommitted_entries = gitops.uncommitted_entries(worktree)
+            uncommitted_paths = [
+                path for _st, paths in uncommitted_entries for path in paths
+            ]
+            committed = checks.task_committed(item, cfg, repo.path)
+            all_paths = list(dict.fromkeys(committed + uncommitted_paths))
+            denied, outside = checks.classify_violations(
+                all_paths, item.allow, item.deny
+            )
+
+            activity = _file_activity_timestamp(
+                worktree,
+                item.branch,
+                repo.path,
+                uncommitted_paths,
+                commit_ts=branch_entry.get("committer_time"),
+            )
+            stale_info = stale.stale_fields(
+                item,
+                cfg,
+                repo.path,
+                file_ts=activity,
+                session_info=None,
+                ahead=ahead,
+                test_result=test_result,
+                all_paths=all_paths,
+                uncommitted_paths=uncommitted_paths,
+                now=now,
+            )
+            if stale_info["stale"]:
+                entry["stale"] += 1
+                reason = stale_info.get("stale_reason")
+                if not reason:
+                    idle_sec = (
+                        max(0, int(now - activity)) if activity is not None else 0
+                    )
+                    reason = f"idle {_format_idle(idle_sec)}"
+                repo_attention.append({
+                    "repo": repo.name,
+                    "kind": "stale",
+                    "task": item.id,
+                    "peer": None,
+                    "title": item.title,
+                    "agent": item.agent,
+                    "detail": reason,
+                })
+
+            if item.status == "review":
+                target_conflicts: list[str] = []
+                target_merge_error: str | None = None
+                doctor_fails: list[str] = []
+                try:
+                    target_conflicts = gitops.merge_tree_conflicts(
+                        cfg.target, item.branch, cwd=repo.path
+                    )
+                except gitops.GitError as exc:
+                    target_merge_error = str(exc)
+                try:
+                    actual_branch = gitops.current_branch(cwd=worktree)
+                    if actual_branch != item.branch:
+                        doctor_fails.append(
+                            f"[active] {item.id} worktree is on {actual_branch!r} "
+                            f"instead of {item.branch!r}"
+                        )
+                except gitops.GitError as exc:
+                    doctor_fails.append(f"[active] {item.id} worktree error: {exc}")
+
+                ready, blockers, _warnings = render.evaluate_readiness(
+                    task_id=item.id,
+                    denied=denied,
+                    outside=outside,
+                    uncommitted=uncommitted_paths,
+                    test_result=test_result,
+                    target=cfg.target,
+                    target_conflicts=target_conflicts,
+                    target_merge_error=target_merge_error,
+                    doctor_fails=doctor_fails,
+                    lang="en",
+                )
+                if ready:
+                    entry["ready"] += 1
+                    repo_attention.append({
+                        "repo": repo.name,
+                        "kind": "ready",
+                        "task": item.id,
+                        "peer": None,
+                        "title": item.title,
+                        "agent": item.agent,
+                        "detail": "ready to merge",
+                    })
+                else:
+                    entry["blocked"] += 1
+                    first_code = blockers[0]["code"] if blockers else "blocked"
+                    repo_attention.append({
+                        "repo": repo.name,
+                        "kind": "blocked",
+                        "task": item.id,
+                        "peer": None,
+                        "title": item.title,
+                        "agent": item.agent,
+                        "detail": first_code,
+                    })
+        except (gitops.GitError, OSError):
+            if item.status == "review":
+                entry["blocked"] += 1
+                repo_attention.append({
+                    "repo": repo.name,
+                    "kind": "blocked",
+                    "task": item.id,
+                    "peer": None,
+                    "title": item.title,
+                    "agent": item.agent,
+                    "detail": "missing_branch",
+                })
+
+    conflict_info = checks.compute_conflicts(active_sheets, cfg, repo.path)
+    real_conflicts = conflict_info["conflicts"]
+    drift_entries = conflict_info["drift"]
+    entry["conflicts"] = len(real_conflicts) + len(drift_entries)
+    sheets_by_id = {s.id: s for s in sheets}
+
+    for conflict in real_conflicts:
+        task_id = conflict["a"]
+        peer_id = conflict["b"]
+        sheet_a = sheets_by_id.get(task_id)
+        files_text = _format_file_list(conflict.get("files") or [])
+        repo_attention.append({
+            "repo": repo.name,
+            "kind": "conflict",
+            "task": task_id,
+            "peer": peer_id,
+            "title": sheet_a.title if sheet_a else "",
+            "agent": sheet_a.agent if sheet_a else "",
+            "detail": files_text or "merge conflict",
+        })
+
+    for drift in drift_entries:
+        task_id = drift["task"]
+        sheet_t = sheets_by_id.get(task_id)
+        files_text = _format_file_list(drift.get("files") or [])
+        repo_attention.append({
+            "repo": repo.name,
+            "kind": "conflict",
+            "task": task_id,
+            "peer": None,
+            "title": sheet_t.title if sheet_t else "",
+            "agent": sheet_t.agent if sheet_t else "",
+            "detail": f"target drift: {files_text}" if files_text else "target drift",
+        })
+
+    return entry, repo_attention
+
+
+def collect_workspace_summary(
+    repos: list[WorkspaceRepo],
+    active_name: str | None = None,
+) -> dict[str, Any]:
+    """Collect a cross-repository command-center summary for ``repos``.
+
+    Per-repository errors are caught and isolated so a broken or unavailable
+    repository never breaks the workspace payload.
+    """
+    now = time.time()
+    items: list[dict[str, Any]] = []
+    attention: list[dict[str, Any]] = []
+
+    for repo in repos:
+        if not repo.available:
+            items.append(
+                _empty_repo_summary(repo.name, available=False, error=repo.error)
+            )
+            continue
+        try:
+            entry, repo_attention = _inspect_repo_summary(repo, now=now)
+        except Exception as exc:  # noqa: BLE001 — isolate broken repos cleanly
+            msg = (
+                str(exc)
+                if isinstance(exc, AtbError) and str(exc)
+                else "failed to inspect repository"
+            )
+            items.append(
+                _empty_repo_summary(repo.name, available=False, error=msg)
+            )
+            continue
+        items.append(entry)
+        if entry["available"]:
+            attention.extend(repo_attention)
+
+    attention.sort(
+        key=lambda item: (
+            _ATTENTION_PRIORITY.get(item["kind"], 99),
+            0 if item.get("peer") else 1,
+            item["repo"],
+            item["task"],
+            item.get("peer") or "",
+        )
+    )
+    attention = attention[:_ATTENTION_LIMIT]
+
+    totals = {
+        "repos": len(items),
+        "available": sum(1 for item in items if item["available"]),
+        "active": sum(item["active"] for item in items if item["available"]),
+        "review": sum(item["review"] for item in items if item["available"]),
+        "ready": sum(item["ready"] for item in items if item["available"]),
+        "blocked": sum(item["blocked"] for item in items if item["available"]),
+        "stale": sum(item["stale"] for item in items if item["available"]),
+        "conflicts": sum(item["conflicts"] for item in items if item["available"]),
+        "total": sum(item["total"] for item in items if item["available"]),
+    }
+
+    return {
+        "enabled": bool(repos),
+        "active": active_name,
+        "repos": items,
+        "attention": attention,
+        "totals": totals,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def render_workspace_status(
+    summary: dict[str, Any], *, lang: str = "en"
+) -> str:
+    """Render a crisp CLI summary table for ``atb workspace status``."""
+    zh = str(lang).lower().startswith("zh")
+    repos = list(summary.get("repos") or [])
+    totals = summary.get("totals") or {}
+    attention = list(summary.get("attention") or [])
+
+    if not repos:
+        return "工作区没有配置任何仓库" if zh else "no repositories configured in workspace"
+
+    lines: list[str] = []
+    if zh:
+        lines.append(
+            f"工作区概览：{totals.get('available', 0)}/{totals.get('repos', len(repos))} 仓库可用"
+            f" · 进行中 {totals.get('active', 0)} · 待验收 {totals.get('review', 0)}"
+            f" · 可合并 {totals.get('ready', 0)} · 阻塞 {totals.get('blocked', 0)}"
+            f" · 卡住 {totals.get('stale', 0)} · 冲突 {totals.get('conflicts', 0)}"
+        )
+    else:
+        lines.append(
+            f"Workspace: {totals.get('available', 0)}/{totals.get('repos', len(repos))} repos available"
+            f" · active {totals.get('active', 0)} · review {totals.get('review', 0)}"
+            f" · ready {totals.get('ready', 0)} · blocked {totals.get('blocked', 0)}"
+            f" · stale {totals.get('stale', 0)} · conflicts {totals.get('conflicts', 0)}"
+        )
+
+    for repo in repos:
+        name = repo.get("name", "?")
+        if not repo.get("available"):
+            err = repo.get("error") or ("不可用" if zh else "unavailable")
+            lines.append(f"  [!] {name}: {err}")
+            continue
+        flags: list[str] = []
+        if repo.get("conflicts"):
+            flags.append(f"conflicts={repo['conflicts']}")
+        if repo.get("stale"):
+            flags.append(f"stale={repo['stale']}")
+        if repo.get("blocked"):
+            flags.append(f"blocked={repo['blocked']}")
+        if repo.get("ready"):
+            flags.append(f"ready={repo['ready']}")
+        flag_str = f"  [{', '.join(flags)}]" if flags else ""
+        lines.append(
+            f"  {name}: active={repo.get('active', 0)} review={repo.get('review', 0)} "
+            f"todo={repo.get('todo', 0)} done={repo.get('done', 0)}{flag_str}"
+        )
+
+    if attention:
+        lines.append("")
+        lines.append("跨仓库关注队列：" if zh else "Cross-repo attention queue:")
+        for item in attention:
+            peer = f" ↔ {item['peer']}" if item.get("peer") else ""
+            detail = f" — {item['detail']}" if item.get("detail") else ""
+            title = f" {item['title']}" if item.get("title") else ""
+            lines.append(
+                f"  [{item.get('kind', '?').upper()}] {item.get('repo', '?')}:{item.get('task', '?')}"
+                f"{peer}{title}{detail}"
+            )
+    return "\n".join(lines)

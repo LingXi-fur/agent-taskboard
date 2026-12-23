@@ -1,7 +1,7 @@
 """Session-store adapters: read-only observers over local agent stores.
 
-The built-in adapters cover Antigravity, Claude Code, Codex, Gemini CLI and
-OpenCode.
+The built-in adapters cover Antigravity, Claude Code, Cline/Roo Code, Codex,
+Cursor, Gemini CLI, OpenCode, and Windsurf.
 Third parties register additional adapters under the
 ``agent_taskboard.adapters`` entry-point group::
 
@@ -36,18 +36,22 @@ def _builtins() -> list[Any]:
     # imported lazily so the base types never circle back through __init__
     from .antigravity import AntigravityAdapter
     from .claude_code import ClaudeCodeAdapter
+    from .cline import ClineAdapter
     from .codex import CodexAdapter
     from .cursor import CursorAdapter
     from .gemini_cli import GeminiCliAdapter
     from .opencode import OpenCodeAdapter
+    from .windsurf import WindsurfAdapter
 
     return [
         AntigravityAdapter(),
         ClaudeCodeAdapter(),
+        ClineAdapter(),
         CodexAdapter(),
         CursorAdapter(),
         GeminiCliAdapter(),
         OpenCodeAdapter(),
+        WindsurfAdapter(),
     ]
 
 

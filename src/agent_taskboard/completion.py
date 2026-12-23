@@ -44,6 +44,7 @@ TASK_ID_STATUS_FILTERS: dict[str, tuple[str, bool]] = {
     "run": ("todo,doing,rework", True),
     "edit": ("todo,doing,review,rework", True),
     "gc": ("done,dropped", True),
+    "archive": ("done,dropped", True),
 }
 
 _FILE_METAVARS = frozenset({"FILE", "@FILE|-"})

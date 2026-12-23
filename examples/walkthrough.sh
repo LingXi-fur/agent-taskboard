@@ -77,10 +77,12 @@ EMPTY_STORES="$TMP_ROOT/empty-stores"
 mkdir -p "$EMPTY_STORES"
 export ATB_ANTIGRAVITY_DIR="$EMPTY_STORES"
 export ATB_CLAUDE_HOME="$EMPTY_STORES"
+export ATB_CLINE_HOME="$EMPTY_STORES"
 export ATB_CODEX_HOME="$EMPTY_STORES"
 export ATB_CURSOR_HOME="$EMPTY_STORES"
 export ATB_GEMINI_HOME="$EMPTY_STORES"
 export ATB_OPENCODE_HOME="$EMPTY_STORES"
+export ATB_WINDSURF_HOME="$EMPTY_STORES"
 
 DEMO_REPO="$TMP_ROOT/demo-repo"
 mkdir -p "$DEMO_REPO"
@@ -356,13 +358,28 @@ assert_contains '[runners.claude]' "$RUN_PRESETS"
 assert_contains '[runners.codex]' "$RUN_PRESETS"
 assert_contains '{prompt_file}' "$RUN_PRESETS"
 
-step "24. offline help for serve, mcp, run, diff, pr, hooks and ci"
+step "23b. atb top --once --no-color & atb archive (dry-run preview on finished T002)"
+TOP_OUT="$(atb top --once --no-color)"
+printf '%s\n' "$TOP_OUT"
+assert_contains "T001" "$TOP_OUT"
+assert_contains "T002" "$TOP_OUT"
+ARCHIVE_OUT="$(atb archive)"
+printf '%s\n' "$ARCHIVE_OUT"
+assert_contains "T002" "$ARCHIVE_OUT"
+assert_contains "dry-run" "$ARCHIVE_OUT"
+test -f .taskboard/tasks/T002.md
+test ! -d .taskboard/archive
+
+step "24. offline help for serve, mcp, run, diff, pr, hooks, top, archive, workspace and ci"
 atb serve --help >/dev/null
 atb mcp --help >/dev/null
 atb run --help >/dev/null
 atb diff --help >/dev/null
 atb pr --help >/dev/null
 atb hooks --help >/dev/null
+atb top --help >/dev/null
+atb archive --help >/dev/null
+atb workspace --help >/dev/null
 atb ci --help >/dev/null
 atb completion bash >/dev/null
-echo "serve/mcp/run/diff/pr/hooks/ci/completion offline checks ok"
+echo "serve/mcp/run/diff/pr/hooks/top/archive/workspace/ci/completion offline checks ok"
