@@ -187,7 +187,8 @@ def _atb(*argv: str):
 def _git(repo: Path, *argv: str) -> None:
     subprocess.run(
         ["git", *argv], cwd=repo, check=True,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
     )
 
 
