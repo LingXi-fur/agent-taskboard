@@ -7,6 +7,7 @@ preserving unknown keys without complaining.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -59,6 +60,173 @@ isolate_home = false
 require_ready_for_done = true
 stale_hours = 3
 """
+
+AGENT_RULES_START = "<!-- atb:agent-rules:start -->"
+AGENT_RULES_END = "<!-- atb:agent-rules:end -->"
+
+AGENT_RULES_BODY = """\
+## Agent Taskboard (`atb`) Workflow Rules
+
+This repository coordinates parallel AI coding tasks with [`agent-taskboard`](https://github.com/LingXi-fur/agent-taskboard) (`atb`).
+
+1. **Work in your assigned worktree only**: use the absolute path and branch from `atb prompt <ID>`. Never edit in the main checkout unless instructed.
+2. **Respect file scope (`allow` / `deny`)**: before committing, verify your diff stays inside the task sheet's `allow` patterns and never touches `deny` paths (`atb check <ID>`).
+3. **Run tests before reporting ready**: execute `atb check <ID> --test` inside the task worktree so test evidence is recorded under `.taskboard/runs/`.
+4. **Post short milestone notes**: record progress or blockers with `atb note <ID> "<status>"`.
+5. **Never push or merge**: leave merging to the coordinator (`atb review` / `atb done --merge`).
+"""
+
+
+def render_config_toml(
+    *,
+    target: str = DEFAULTS["target"],
+    test: str = DEFAULTS["test"],
+) -> str:
+    """Render a starter ``.taskboard/config.toml`` with properly quoted values."""
+    return (
+        f'target = {json.dumps(target, ensure_ascii=False)}\n'
+        'worktree_root = "../{repo}-tasks"\n'
+        'branch_pattern = "{agent}/{slug}"\n'
+        f'test = {json.dumps(test, ensure_ascii=False)}\n'
+        'id_prefix = "T"\n'
+        'test_timeout = 1800\n'
+        'merge_message = "Merge {branch} ({id}: {title})"\n'
+        'isolate_home = false\n'
+        'require_ready_for_done = true\n'
+        'stale_hours = 3\n'
+    )
+
+
+def detect_target_branch(repo_root: str | os.PathLike) -> str:
+    """Detect the repository's default/current branch, falling back to ``main``."""
+    root = Path(repo_root)
+    try:
+        proc = subprocess.run(
+            ["git", "symbolic-ref", "--short", "HEAD"],
+            cwd=str(root),
+            env=gitops.git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode == 0:
+            name = proc.stdout.strip()
+            if name:
+                return name
+    except OSError:
+        pass
+    for candidate in ("main", "master"):
+        if gitops.branch_exists(candidate, cwd=root):
+            return candidate
+    return DEFAULTS["target"]
+
+
+def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
+    """Infer a sensible test command and stack label from repository files.
+
+    Falls back to ``python3 -m unittest discover -s tests`` so bare/empty repos
+    keep the historical default.
+    """
+    root = Path(repo_root)
+
+    if (root / "Cargo.toml").is_file():
+        return ("cargo test", "rust")
+
+    if (root / "go.mod").is_file():
+        return ("go test ./...", "go")
+
+    pkg_json = root / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        scripts = data.get("scripts") if isinstance(data, dict) else None
+        test_script = scripts.get("test") if isinstance(scripts, dict) else None
+        has_real_test = (
+            isinstance(test_script, str)
+            and test_script.strip()
+            and "no test specified" not in test_script.lower()
+        )
+        if (root / "bun.lock").is_file() or (root / "bun.lockb").is_file():
+            return ("bun test", "bun")
+        if has_real_test:
+            if (root / "pnpm-lock.yaml").is_file():
+                return ("pnpm test", "pnpm")
+            if (root / "yarn.lock").is_file():
+                return ("yarn test", "yarn")
+            return ("npm test", "node")
+
+    if (root / "pytest.ini").is_file() or (root / "conftest.py").is_file():
+        return ("pytest", "python-pytest")
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            text = pyproject.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        if "[tool.pytest" in text or re.search(r'["\']pytest\b', text):
+            return ("pytest", "python-pytest")
+    setup_cfg = root / "setup.cfg"
+    if setup_cfg.is_file():
+        try:
+            if "[tool:pytest]" in setup_cfg.read_text(encoding="utf-8", errors="replace"):
+                return ("pytest", "python-pytest")
+        except OSError:
+            pass
+
+    makefile = root / "Makefile"
+    if makefile.is_file() and not pyproject.is_file() and not (root / "setup.py").is_file():
+        try:
+            mk_text = makefile.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            mk_text = ""
+        if re.search(r"(?m)^test\s*:", mk_text):
+            return ("make test", "make")
+
+    return (DEFAULTS["test"], "python-unittest")
+
+
+def write_agent_rules(repo_root: Path, filename: str = "AGENTS.md") -> tuple[Path, str]:
+    """Create or idempotently update an agent rules snippet inside ``repo_root``.
+
+    Returns ``(resolved_path, action)`` where ``action`` is ``created``,
+    ``updated``, or ``appended``. Rejects paths that escape ``repo_root``.
+    """
+    raw = (filename or "AGENTS.md").strip()
+    if not raw:
+        raise ConfigError("agent rules path must not be empty")
+    root_resolved = repo_root.resolve()
+    target = (root_resolved / raw).resolve()
+    try:
+        target.relative_to(root_resolved)
+    except ValueError as exc:
+        raise ConfigError(f"agent rules path must stay inside repository: {filename!r}") from exc
+    if target.is_dir():
+        raise ConfigError(f"agent rules path is a directory: {filename!r}")
+
+    block = f"{AGENT_RULES_START}\n{AGENT_RULES_BODY.rstrip()}\n{AGENT_RULES_END}\n"
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(block, encoding="utf-8")
+        return target, "created"
+
+    existing = target.read_text(encoding="utf-8")
+    pattern = re.compile(
+        re.escape(AGENT_RULES_START) + r".*?" + re.escape(AGENT_RULES_END) + r"\n?",
+        flags=re.DOTALL,
+    )
+    if pattern.search(existing):
+        updated = pattern.sub(block, existing, count=1)
+        target.write_text(updated, encoding="utf-8")
+        return target, "updated"
+
+    sep = "" if not existing else ("\n" if existing.endswith("\n\n") else ("\n" if existing.endswith("\n") else "\n\n"))
+    target.write_text(existing + sep + block, encoding="utf-8")
+    return target, "appended"
 
 
 def find_repo_root(start: str | os.PathLike | None = None) -> Path:

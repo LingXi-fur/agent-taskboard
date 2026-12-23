@@ -33,6 +33,16 @@
     "reasonNoCheck": "Commits exist without a test check record",
     "reasonGeneric": "Inactive past the configured stale threshold"
   },
+  "conflicts": {
+    "heading": "{count} parallel conflict detected",
+    "headingPlural": "{count} parallel conflicts detected",
+    "sub": "Verified via read-only git merge-tree without modifying any worktree.",
+    "realTag": "Conflict",
+    "driftTag": "Baseline drift",
+    "mergeableTag": "Auto-mergeable",
+    "detailHeading": "Conflicts & drift",
+    "none": "No conflicts with other tasks or target branch."
+  },
   "upstream": "{target} · {state}",
   "upstreamNoUpstream": "local only",
   "upstreamToDate": "synced with {upstream}",
@@ -43,6 +53,7 @@
   "laneScale": "{start} — {end}",
   "sessions": "Agent sessions",
   "sessionsSub": "Active local sessions in the last 24 hours",
+  "sessionsLoading": "Scanning local sessions…",
   "sessionsEmpty": "No sessions found.",
   "sessionsError": "adapter {name}: error",
   "taskList": "Tasks",
@@ -50,7 +61,30 @@
   "taskFilterLabel": "Filtered by {status}",
   "clearFilter": "Show all",
   "taskEmpty": "No tasks registered yet.",
-  "taskFilterEmpty": "No tasks with status {status}.",
+  "taskFilterEmpty": "No tasks match the current filter.",
+  "recentCompleted": "Recent completed ({shown} of {total})",
+  "showAllCompleted": "Show all completed ({count})",
+  "hideExtraCompleted": "Show fewer completed",
+  "view": {
+    "list": "List",
+    "board": "Kanban"
+  },
+  "toolbar": {
+    "searchPlaceholder": "Search tasks by ID, title, agent, branch… (/)",
+    "allAgents": "All agents",
+    "onlyStale": "Stale",
+    "onlyReady": "Ready"
+  },
+  "modes": {
+    "demo": "Demo",
+    "readOnly": "Read-only"
+  },
+  "workspace": {
+    "heading": "Workspace repositories",
+    "sub": "{count} repositories configured · click to switch",
+    "activeSummary": "{active} active · {total} total",
+    "unavailable": "unavailable"
+  },
   "taskColumns": {
     "id": "ID",
     "status": "status",
@@ -86,13 +120,58 @@
     "deny": "Denied",
     "allowAll": "Unrestricted",
     "none": "None",
+    "diffFiles": "Changed files",
+    "diffFilesEmpty": "No committed file changes yet.",
     "sessions": "Session activity",
     "sessionsEmpty": "No local agent sessions mapped to this task.",
     "fileActivity": "File activity",
     "sessionActivity": "Session activity",
     "body": "Task sheet",
     "bodyEmpty": "No task sheet body recorded.",
-    "staleNotice": "Stale alert"
+    "staleNotice": "Stale alert",
+    "notes": "Progress notes",
+    "notesEmpty": "No progress notes yet.",
+    "notePlaceholder": "Add a short milestone note…"
+  },
+  "actions": {
+    "newTask": "New task",
+    "start": "Start worktree",
+    "resume": "Resume work",
+    "checkTest": "Run check & tests",
+    "markReview": "Move to review",
+    "rework": "Request rework",
+    "reworkPlaceholder": "Explain what needs to change (hoisted to top of next handoff)…",
+    "reworkSubmit": "Send to rework",
+    "cancel": "Cancel",
+    "mergeDone": "Merge & done",
+    "mergeDoneClean": "Merge, clean & done",
+    "addNote": "Add note",
+    "working": "Working…",
+    "startedOk": "Started worktree on {branch}.",
+    "checkOk": "Scope & tests passed ({files} files).",
+    "checkFail": "Check reported issues (exit {code}).",
+    "reviewOk": "Moved {id} to review.",
+    "reworkOk": "Sent {id} back for rework.",
+    "doneOk": "Merged and marked {id} done.",
+    "noteOk": "Note saved.",
+    "actionFailed": "Action failed: {error}"
+  },
+  "create": {
+    "heading": "Create task sheet",
+    "title": "Title",
+    "titlePlaceholder": "e.g. Add rate limiter for /api/v1/login",
+    "agent": "Agent",
+    "agentPlaceholder": "claude / codex / opencode / gemini / cursor / antigravity",
+    "allow": "Allowed paths (one glob per line)",
+    "allowPlaceholder": "src/api/**\ntests/**",
+    "deny": "Denied paths (one glob per line)",
+    "denyPlaceholder": "src/auth/tokens.py\npyproject.toml",
+    "depends": "Depends on task IDs (optional, comma-separated)",
+    "dependsPlaceholder": "T001, T002",
+    "body": "Task details & acceptance criteria (optional Markdown)",
+    "bodyPlaceholder": "## Context\n...\n\n## Acceptance\n- [ ] Unit tests pass",
+    "submit": "Create task",
+    "createdOk": "Created {id}"
   },
   "chips": {
     "scope": "Scope",
@@ -147,7 +226,7 @@
     "merge": "Merged",
     "note": "Note"
   },
-  "keyboardHint": "↑/↓ select · Enter open · Esc close · c copy · t theme",
+  "keyboardHint": "/ search · n new · ↑/↓ select · Enter open · Esc close · c copy · t theme",
   "laneEvents": "{count} event(s)",
   "laneRange": "{from} — {to} (last {days} days)",
   "completedToggle": "Completed ({count})",

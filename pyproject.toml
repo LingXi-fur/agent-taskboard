@@ -12,9 +12,9 @@ dependencies = []
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "LingXi-fur" }]
-keywords = ["ai-agents", "claude-code", "codex", "opencode", "git-worktree", "code-review", "local-first"]
+keywords = ["ai-agents", "claude-code", "codex", "cursor", "gemini-cli", "opencode", "antigravity", "mcp", "multi-agent", "git-worktree", "code-review", "local-first"]
 classifiers = [
-    "Development Status :: 2 - Pre-Alpha",
+    "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",

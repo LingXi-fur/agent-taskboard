@@ -37,6 +37,7 @@ def _builtins() -> list[Any]:
     from .antigravity import AntigravityAdapter
     from .claude_code import ClaudeCodeAdapter
     from .codex import CodexAdapter
+    from .cursor import CursorAdapter
     from .gemini_cli import GeminiCliAdapter
     from .opencode import OpenCodeAdapter
 
@@ -44,6 +45,7 @@ def _builtins() -> list[Any]:
         AntigravityAdapter(),
         ClaudeCodeAdapter(),
         CodexAdapter(),
+        CursorAdapter(),
         GeminiCliAdapter(),
         OpenCodeAdapter(),
     ]

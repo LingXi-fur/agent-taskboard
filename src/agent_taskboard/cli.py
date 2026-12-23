@@ -72,11 +72,13 @@ budgets = _LazyModule("budgets")
 checks = _LazyModule("checks")
 clipboard = _LazyModule("clipboard")
 ci = _LazyModule("ci")
+demo = _LazyModule("demo")
 doctor = _LazyModule("doctor")
 export = _LazyModule("export")
 gc = _LazyModule("gc")
 history = _LazyModule("history")
 lint = _LazyModule("lint")
+mcp_server = _LazyModule("mcp_server")
 next_cmd = _LazyModule("next_cmd")
 notes = _LazyModule("notes")
 peer_review = _LazyModule("peer_review")
@@ -90,6 +92,7 @@ stale = _LazyModule("stale")
 stats = _LazyModule("stats")
 usage = _LazyModule("usage")
 watch = _LazyModule("watch")
+workspace = _LazyModule("workspace")
 _sessions = _LazyModule("sessions", global_name="_sessions")
 
 
@@ -299,11 +302,30 @@ def cmd_init(args: argparse.Namespace) -> int:
     tb_dir.mkdir(parents=True, exist_ok=True)
     tasks_dir.mkdir(parents=True, exist_ok=True)
 
+    detected_test, detected_stack = config.detect_test_command(repo_root)
     if already_exists:
+        existing_cfg = config.load_config(repo_root)
+        target_branch = existing_cfg.target
+        test_cmd = existing_cfg.test
         message = f".taskboard already exists; nothing overwritten ({config_path})"
     else:
-        config_path.write_text(config.DEFAULT_CONFIG_TOML, encoding="utf-8")
-        message = f"initialized {config_path}"
+        target_branch = getattr(args, "target", None) or config.detect_target_branch(repo_root)
+        override_test = getattr(args, "test", None)
+        test_cmd = override_test if override_test is not None else detected_test
+        config_path.write_text(
+            config.render_config_toml(target=target_branch, test=test_cmd),
+            encoding="utf-8",
+        )
+        message = (
+            f"initialized {config_path} "
+            f"(target={target_branch}, test={test_cmd!r}, stack={detected_stack})"
+        )
+
+    rules_result: dict[str, str] | None = None
+    agent_rules_arg = getattr(args, "agent_rules", None)
+    if agent_rules_arg is not None:
+        rules_path, rules_action = config.write_agent_rules(repo_root, agent_rules_arg)
+        rules_result = {"path": str(rules_path), "action": rules_action}
 
     version = config.git_version()
     if version is not None and version < (2, 38):
@@ -321,9 +343,15 @@ def cmd_init(args: argparse.Namespace) -> int:
             "already_exists": already_exists,
             "config_path": str(config_path),
             "gitignore": str(gitignore_path),
+            "target": target_branch,
+            "test": test_cmd,
+            "detected_stack": detected_stack,
+            "agent_rules": rules_result,
         }, ensure_ascii=False))
     else:
         print(message)
+        if rules_result is not None:
+            print(f"agent rules {rules_result['action']}: {rules_result['path']}")
     return 0
 
 
@@ -3094,45 +3122,89 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 
 def cmd_serve(args: argparse.Namespace) -> int:
     observe = bool(args.observe)
+    use_demo = bool(getattr(args, "demo", False))
+    ws_arg = getattr(args, "workspace", None)
+    open_browser = bool(getattr(args, "open", False))
+
+    if use_demo and observe:
+        raise AtbError("--demo and --observe cannot be used together")
+    if use_demo and ws_arg:
+        raise AtbError("--demo and --workspace cannot be used together")
+
+    ws_repos = None
     repo_root = None
-    if not observe:
-        try:
-            candidate = config.find_repo_root()
-        except ConfigError as exc:
-            print(
-                f"hint: {exc}; starting in observe mode (local agent sessions "
-                "only). Pass --observe to silence this notice.",
-                file=sys.stderr,
-            )
-            observe = True
-        else:
-            if (candidate / ".taskboard" / "config.toml").exists():
-                repo_root = candidate
-            else:
+    demo_env = None
+    saved_env: dict[str, str | None] = {}
+
+    try:
+        if use_demo:
+            demo_env = demo.create_demo_env()
+            repo_root = demo_env.repo_root
+            for key, value in demo_env.sessions_env.items():
+                saved_env[key] = os.environ.get(key)
+                os.environ[key] = value
+        elif ws_arg:
+            ws_repos = workspace.load_workspace(ws_arg)
+            picked = workspace.resolve_repo(ws_repos, None)
+            repo_root = picked.path if (picked and picked.available) else None
+            if repo_root is None:
+                raise AtbError("no available repositories in workspace file")
+        elif not observe:
+            try:
+                candidate = config.find_repo_root()
+            except ConfigError as exc:
                 print(
-                    "hint: no .taskboard/ found here; starting in observe "
-                    "mode (local agent sessions only). Run 'atb init' for the "
-                    "full console, or pass --observe to silence this notice.",
+                    f"hint: {exc}; starting in observe mode (local agent sessions "
+                    "only). Pass --observe to silence this notice.",
                     file=sys.stderr,
                 )
                 observe = True
-    try:
+            else:
+                if (candidate / ".taskboard" / "config.toml").exists():
+                    repo_root = candidate
+                else:
+                    print(
+                        "hint: no .taskboard/ found here; starting in observe "
+                        "mode (local agent sessions only). Run 'atb init' for the "
+                        "full console, or pass --observe to silence this notice.",
+                        file=sys.stderr,
+                    )
+                    observe = True
+
         return serve.run(
             repo_root,
             host=args.host,
             port=args.port,
             poll=args.poll,
-            read_only=args.read_only,
+            read_only=bool(args.read_only),
             observe=observe,
             redact=args.redact,
+            open_browser=open_browser,
+            demo=use_demo,
+            workspace=ws_repos,
         )
     except OSError as exc:
         raise AtbError(f"cannot start server on {args.host}:{args.port}: {exc}") from exc
+    finally:
+        for key, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        if demo_env is not None:
+            demo_env.cleanup()
 
 
 def cmd_completion(args: argparse.Namespace) -> int:
     sys.stdout.write(completion.generate_completion(args.shell, build_parser()))
     return 0
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    start = Path(args.repo).expanduser() if getattr(args, "repo", None) else None
+    repo_root = config.find_repo_root(start)
+    _require_initialized(repo_root)
+    return mcp_server.serve_stdio(repo_root, read_only=bool(args.read_only))
 
 
 # --------------------------------------------------------------------------- #
@@ -3180,7 +3252,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="create .taskboard/ and default config")
+    p_init = sub.add_parser("init", help="create .taskboard/ and auto-detected config")
+    p_init.add_argument("--target", type=_nonempty_arg, help="merge target branch (default: auto-detected)")
+    p_init.add_argument("--test", type=_nonempty_arg, help="default test command (default: auto-detected from repo files)")
+    p_init.add_argument(
+        "--agent-rules",
+        nargs="?",
+        const="AGENTS.md",
+        default=None,
+        metavar="FILE",
+        help="write or update an idempotent atb workflow snippet in FILE (default: AGENTS.md)",
+    )
     p_init.add_argument("--json", action="store_true")
     p_init.set_defaults(func=cmd_init)
 
@@ -3516,7 +3598,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sessions.set_defaults(func=cmd_sessions)
 
     p_serve = sub.add_parser(
-        "serve", help="serve the local read-only console (stdlib only)"
+        "serve", help="serve the local live console and JSON API (stdlib only)"
     )
     p_serve.add_argument(
         "--port", type=_port_arg, default=8766, help="port to listen on (default 8766)"
@@ -3524,7 +3606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--host", default="127.0.0.1",
         help="address to bind (default 127.0.0.1; anything else prints a "
-             "warning because other machines can reach it)",
+             "warning and forces --read-only)",
     )
     p_serve.add_argument(
         "--poll", type=_positive_float_arg, default=5.0, metavar="SECONDS",
@@ -3533,8 +3615,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_serve.add_argument(
         "--read-only", action="store_true",
-        help="accepted for forward compatibility; phase 1 has no write "
-             "endpoints at all",
+        help="disable interactive write endpoints (GET-only console)",
     )
     p_serve.add_argument(
         "--observe", action="store_true",
@@ -3544,6 +3625,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--redact", action="store_true",
         help="hide message summaries entirely",
+    )
+    p_serve.add_argument(
+        "--open", action="store_true",
+        help="open the console URL in your default browser after startup",
+    )
+    p_serve.add_argument(
+        "--demo", action="store_true",
+        help="start a temporary showcase repository with sample tasks, conflicts, and sessions (auto-cleaned on exit)",
+    )
+    p_serve.add_argument(
+        "--workspace", metavar="FILE",
+        help="TOML workspace file listing multiple repositories to serve on one console",
     )
     p_serve.set_defaults(func=cmd_serve)
 
@@ -3571,6 +3664,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ci.add_argument("--json", action="store_true")
     p_ci.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
     p_ci.set_defaults(func=cmd_ci)
+
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="run the zero-dependency stdio MCP server for AI coding hosts",
+    )
+    p_mcp.add_argument(
+        "--repo",
+        metavar="PATH",
+        help="repository path (default: enclosing git repository)",
+    )
+    p_mcp.add_argument(
+        "--read-only",
+        action="store_true",
+        help="expose read-only MCP tools only (disable mutating tools)",
+    )
+    p_mcp.set_defaults(func=cmd_mcp)
 
     p_completion = sub.add_parser(
         "completion",

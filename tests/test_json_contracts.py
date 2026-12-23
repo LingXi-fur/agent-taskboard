@@ -218,6 +218,7 @@ def _scenario(base: Path):
         "HOME": str(home),
         "ATB_CLAUDE_HOME": str(home / "claude"),
         "ATB_CODEX_HOME": str(home / "codex"),
+        "ATB_CURSOR_HOME": str(home / "cursor"),
         "ATB_GEMINI_HOME": str(home / "gemini"),
         "ATB_OPENCODE_HOME": str(home / "opencode"),
         "GIT_CONFIG_NOSYSTEM": "1",

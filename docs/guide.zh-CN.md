@@ -17,6 +17,16 @@
 
 下面每一段示例输出，均来自临时仓库 `demo-repo` 中实际运行 `examples/walkthrough.sh` 与临时 watch/review 脚本得到的真实终端输出。
 
+### 0. 初始化仓库（`atb init`）
+
+```bash
+atb init
+atb init --target main --test "pytest -q" --agent-rules
+atb init --agent-rules CLAUDE.md
+```
+
+`atb init` 会自动探测仓库当前/默认分支以及常见项目栈的测试命令（`cargo test`、`go test ./...`、`bun`/`pnpm`/`yarn`/`npm test`、`pytest`、`make test`，默认回退到 `python3 -m unittest discover -s tests`）。首次初始化时可用 `--target` 与 `--test` 手动覆盖（已有 `.taskboard/config.toml` 时绝不覆盖）。传入 `--agent-rules [FILE]`（默认 `AGENTS.md`）可幂等写入或更新给 AI Agent 阅读的 `atb` 协作规则片段。
+
 ### 1. 写任务单（`atb new`）
 
 ```bash
@@ -670,3 +680,31 @@ atb lint --json       # 输出结构化 JSON
 error T058 id-mismatch: body references T057 instead of T058 (atb start T057)
 warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 ```
+
+## 交互式本地控制台、演示与多仓库工作区（`atb serve`）
+
+```bash
+atb serve --open                       # 启动本地交互式控制台并自动打开浏览器
+atb serve --demo --open                # 零配置体验临时演示仓库（退出自动清理）
+atb serve --workspace ~/.config/atb/workspace.toml --open
+atb serve --read-only                  # 关闭写操作接口（纯只读控制台）
+```
+
+- 在本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）上，`atb serve` 默认启用带一次性 CSRF Token 防护的交互操作（新建任务、开工建 worktree、运行 `check --test`、追加备注、提交审查、打回返工、本地 `done --merge`——绝不自动 push）。传入 `--read-only` 可关闭写接口；绑定非本机 `--host` 时会强制进入 `--read-only`。
+- `--open` 在服务就绪后自动用系统默认浏览器打开控制台。
+- `--demo` 创建一个完全隔离的临时演示仓库，内置全状态任务、卡住告警、越界阻塞、`git merge-tree` 真实冲突与演示会话，退出后自动清理。
+- `--workspace FILE` 读取 TOML 工作区配置（`[[repos]]` 的 `name` 与 `path`），在一个页面里聚合与切换多个本地仓库。
+
+## 零依赖原生 MCP 服务（`atb mcp`）
+
+`atb mcp` 提供纯 Python 标准库实现的 stdio MCP 服务，让 Claude Code、Cursor、Antigravity、Codex、OpenCode 等宿主原生调用 `atb`：
+
+```bash
+atb mcp
+atb mcp --repo /path/to/repo --read-only
+```
+
+- `--repo PATH` 显式指定仓库路径（默认定位当前所在 git 仓库）。
+- `--read-only` 仅暴露只读工具（`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`），关闭写工具（`atb_new`、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`）。
+- 同时暴露 MCP 资源：`atb://status`、`atb://conflicts`、`atb://tasks/<ID>`。
+

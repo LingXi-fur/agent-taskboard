@@ -78,6 +78,7 @@ mkdir -p "$EMPTY_STORES"
 export ATB_ANTIGRAVITY_DIR="$EMPTY_STORES"
 export ATB_CLAUDE_HOME="$EMPTY_STORES"
 export ATB_CODEX_HOME="$EMPTY_STORES"
+export ATB_CURSOR_HOME="$EMPTY_STORES"
 export ATB_GEMINI_HOME="$EMPTY_STORES"
 export ATB_OPENCODE_HOME="$EMPTY_STORES"
 
@@ -305,8 +306,9 @@ assert "T001" in by_id and by_id["T002"]["status"] == "done", sorted(by_id)
 print(f"export ok: schema={data['schema']} tasks={len(by_id)} T002={by_id['T002']['status']}")
 PY
 
-step "23. offline help for serve and ci"
+step "23. offline help for serve, mcp and ci"
 atb serve --help >/dev/null
+atb mcp --help >/dev/null
 atb ci --help >/dev/null
 atb completion bash >/dev/null
-echo "serve/ci/completion offline checks ok"
+echo "serve/mcp/ci/completion offline checks ok"

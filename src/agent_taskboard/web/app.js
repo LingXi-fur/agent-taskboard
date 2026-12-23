@@ -5,18 +5,35 @@ const state = {
   lang: null,
   texts: {},
   tasks: [],
+  conflicts: { conflicts: [], mergeable: [], drift: [] },
   overview: null,
+  workspace: null,
+  activeRepo: null,
+  readOnly: true,
+  demo: false,
+  actionToken: "",
   sessions: null,
+  sessionsLoading: false,
   events: [],
   eventsRange: null,
   selected: null,
   detail: null,
   statusFilter: null,
+  agentFilter: null,
+  quickFilter: null, // "stale" | "ready" | null
+  searchQuery: "",
+  viewMode: "list", // "list" | "board"
   showCompleted: false,
   lastFocus: null,
   lastFocusId: null,
+  stream: null,
+  actionBusy: false,
   themes: ["dark", "light", "auto"],
 };
+
+const AGENT_PRESETS = ["claude", "codex", "opencode", "gemini", "cursor", "antigravity"];
+const KANBAN_STATUSES = ["todo", "doing", "review", "rework", "done"];
+const RECENT_DONE_LIMIT = 6;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -37,14 +54,40 @@ function t(path, params) {
   return params ? fmt(node, params) : node;
 }
 
+function apiUrl(base, extraParams) {
+  const params = new URLSearchParams(extraParams || {});
+  if (state.activeRepo) params.set("repo", state.activeRepo);
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
 async function fetchJSON(url) {
   const response = await fetch(url);
   if (!response.ok) {
     let detail = "";
     try { detail = (await response.json()).error || ""; } catch (e) { /* ignore */ }
-    throw new Error(`${url} → ${response.status} ${detail}`);
+    throw new Error(detail || `${url} → ${response.status}`);
   }
   return response.json();
+}
+
+async function postJSON(url, body) {
+  const headers = { "Content-Type": "application/json" };
+  if (state.actionToken) headers["X-ATB-Token"] = state.actionToken;
+  const response = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body || {}),
+  });
+  let payload = {};
+  try { payload = await response.json(); } catch (e) { /* ignore */ }
+  if (!response.ok) {
+    const err = new Error(payload.error || `${url} → ${response.status}`);
+    err.payload = payload;
+    err.status = response.status;
+    throw err;
+  }
+  return payload;
 }
 
 function escapeHTML(text) {
@@ -75,6 +118,8 @@ function svgIcon(name, size) {
     check: `<path d="M3.5 8.3 6.6 11.2 12.5 5"/>`,
     close: `<path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/>`,
     copy: `<rect x="5.5" y="5.5" width="7.5" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5.5A1.5 1.5 0 0 0 4 11h1.5"/>`,
+    plus: `<path d="M8 3.2v9.6M3.2 8h9.6"/>`,
+    play: `<path d="M5 3.6 12.6 8 5 12.4V3.6Z" fill="currentColor" stroke="none"/>`,
     working: `<circle cx="8" cy="8" r="5"/><path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none"/>`,
     waiting: `<circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="2" fill="currentColor" stroke="none"/>`,
     idle: `<circle cx="8" cy="8" r="5"/>`,
@@ -250,6 +295,11 @@ function renderMarkdownSafe(body) {
 
 /* ------------------------------------------------------------------ boot */
 
+function readActionToken() {
+  const meta = document.querySelector('meta[name="atb-token"]');
+  state.actionToken = meta ? String(meta.getAttribute("content") || "") : "";
+}
+
 function applyUrlOverrides() {
   const params = new URLSearchParams(location.search);
   const theme = params.get("theme");
@@ -260,6 +310,16 @@ function applyUrlOverrides() {
   if (["zh", "en"].includes(lang)) {
     localStorage.setItem("atb-lang", lang);
   }
+  const view = params.get("view");
+  if (view === "board" || view === "list") {
+    state.viewMode = view;
+    localStorage.setItem("atb-view", view);
+  } else {
+    const savedView = localStorage.getItem("atb-view");
+    if (savedView === "board" || savedView === "list") state.viewMode = savedView;
+  }
+  const repo = params.get("repo");
+  if (repo) state.activeRepo = repo;
 }
 
 function detectLanguage() {
@@ -298,6 +358,14 @@ function cycleTheme() {
   renderThemeLabel();
 }
 
+function setViewMode(mode) {
+  state.viewMode = mode === "board" ? "board" : "list";
+  localStorage.setItem("atb-view", state.viewMode);
+  $("view-list-btn").setAttribute("aria-pressed", String(state.viewMode === "list"));
+  $("view-board-btn").setAttribute("aria-pressed", String(state.viewMode === "board"));
+  renderTaskList();
+}
+
 async function loadTexts() {
   state.lang = detectLanguage();
   state.texts = await fetchJSON(`/locales/${state.lang}.json`);
@@ -307,54 +375,234 @@ async function loadTexts() {
   $("swimlanes-heading").textContent = t("swimlanes");
   $("sessions-heading").textContent = t("sessions");
   $("sessions-sub").textContent = t("sessionsSub");
+  $("sessions-loading").textContent = t("sessionsLoading");
   $("task-list-heading").textContent = t("taskList");
   $("task-filter-clear").textContent = t("clearFilter");
+  $("view-list-btn").textContent = t("view.list");
+  $("view-board-btn").textContent = t("view.board");
+  $("view-list-btn").setAttribute("aria-pressed", String(state.viewMode === "list"));
+  $("view-board-btn").setAttribute("aria-pressed", String(state.viewMode === "board"));
+  $("task-search").placeholder = t("toolbar.searchPlaceholder");
   $("detail-heading").textContent = t("detail");
   $("detail-close").title = `${t("close")} (Esc)`;
   $("detail-close").setAttribute("aria-label", t("close"));
   $("copy-handoff").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("copyHandoff"))}</span>`;
+  $("new-task-btn").innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("actions.newTask"))}</span>`;
+  $("demo-badge").textContent = t("modes.demo");
+  $("readonly-badge").textContent = t("modes.readOnly");
+  $("rework-note-input").placeholder = t("actions.reworkPlaceholder");
+  $("rework-submit").textContent = t("actions.reworkSubmit");
+  $("rework-cancel").textContent = t("actions.cancel");
+  $("create-heading").textContent = t("create.heading");
+  $("create-close").setAttribute("aria-label", t("close"));
+  $("lbl-title").textContent = t("create.title");
+  $("inp-title").placeholder = t("create.titlePlaceholder");
+  $("lbl-agent").textContent = t("create.agent");
+  $("inp-agent").placeholder = t("create.agentPlaceholder");
+  $("lbl-allow").textContent = t("create.allow");
+  $("inp-allow").placeholder = t("create.allowPlaceholder");
+  $("lbl-deny").textContent = t("create.deny");
+  $("inp-deny").placeholder = t("create.denyPlaceholder");
+  $("lbl-depends").textContent = t("create.depends");
+  $("inp-depends").placeholder = t("create.dependsPlaceholder");
+  $("lbl-body").textContent = t("create.body");
+  $("inp-body").placeholder = t("create.bodyPlaceholder");
+  $("create-cancel").textContent = t("actions.cancel");
+  $("create-submit").textContent = t("create.submit");
   $("lang-toggle").textContent = t("language");
   $("lang-toggle").title = t("languageTooltip");
   renderThemeLabel();
+  renderAgentPresets();
+}
+
+function renderAgentPresets() {
+  const box = $("agent-presets");
+  if (!box) return;
+  box.textContent = "";
+  for (const name of AGENT_PRESETS) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "preset-chip";
+    chip.textContent = name;
+    chip.addEventListener("click", () => {
+      $("inp-agent").value = name;
+      $("inp-agent").focus();
+    });
+    box.append(chip);
+  }
+}
+
+async function fetchSessionsAsync() {
+  state.sessionsLoading = true;
+  renderSessionsLoading();
+  try {
+    state.sessions = await fetchJSON(apiUrl("/api/v1/sessions"));
+  } catch (error) {
+    /* non-fatal: sessions panel degrades softly */
+  } finally {
+    state.sessionsLoading = false;
+    renderSessionsLoading();
+    if (state.observe) {
+      renderObserveLanes();
+      const sessions = (state.sessions && state.sessions.sessions) || [];
+      $("status-line").textContent = fmt(t("statusLineObserve"), {
+        tasks: sessions.length,
+        time: new Date().toLocaleTimeString(),
+      }) + " · " + t("keyboardHint");
+    }
+    renderSessions();
+    if (!state.observe && state.detail && !$("detail-sec").hidden) {
+      renderDetail(state.detail.id, { preserveFocus: true });
+    }
+  }
+}
+
+function renderSessionsLoading() {
+  const el = $("sessions-loading");
+  if (!el) return;
+  el.hidden = !state.sessionsLoading;
+  if (state.sessionsLoading && !state.sessions) {
+    $("sessions-sec").hidden = false;
+  }
 }
 
 async function fetchAll() {
-  const overview = await fetchJSON("/api/v1/overview");
+  const [ws, overview] = await Promise.all([
+    fetchJSON(apiUrl("/api/v1/workspace")).catch(() => null),
+    fetchJSON(apiUrl("/api/v1/overview")),
+  ]);
+  state.workspace = ws;
+  if (ws) {
+    state.readOnly = Boolean(ws.read_only);
+    state.demo = Boolean(ws.demo);
+    if (ws.enabled && ws.active && !state.activeRepo) {
+      state.activeRepo = ws.active;
+    }
+  } else {
+    state.readOnly = !state.actionToken;
+  }
   state.overview = overview;
   state.observe = overview.mode === "observe";
-  state.sessions = await fetchJSON("/api/v1/sessions");
 
   if (state.observe) {
     state.tasks = [];
+    state.conflicts = { conflicts: [], mergeable: [], drift: [] };
     state.events = [];
     state.eventsRange = null;
-  } else {
-    const [tasks, today] = await Promise.all([
-      fetchJSON("/api/v1/tasks"),
-      fetchJSON(`/api/v1/events?day=${localDate()}`),
-    ]);
-    state.tasks = tasks.tasks || [];
-    let events = today;
-    if (!events.events.length) {
-      events = await fetchJSON("/api/v1/events?days=7");
-    }
-    state.events = events.events || [];
-    state.eventsRange = events.range || null;
+    renderAll();
+    fetchSessionsAsync();
+    return;
   }
 
+  // Fast path: render tasks + conflicts + swimlanes immediately without blocking on session scan.
+  const [tasksPayload, today] = await Promise.all([
+    fetchJSON(apiUrl("/api/v1/tasks")),
+    fetchJSON(apiUrl("/api/v1/events", { day: localDate() })),
+  ]);
+  state.tasks = tasksPayload.tasks || [];
+  state.conflicts = tasksPayload.conflicts || { conflicts: [], mergeable: [], drift: [] };
+  let events = today;
+  if (!events.events.length) {
+    events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }));
+  }
+  state.events = events.events || [];
+  state.eventsRange = events.range || null;
+
   renderAll();
-  if (!state.observe && state.detail && !$("detail-sec").hidden) {
+  if (state.detail && !$("detail-sec").hidden) {
     renderDetail(state.detail.id, { preserveFocus: true });
   }
+  // Hydrate local agent sessions asynchronously so first paint stays under 1s.
+  fetchSessionsAsync();
 }
 
 function startStream() {
-  const source = new EventSource("/api/v1/stream");
+  if (state.stream) {
+    try { state.stream.close(); } catch (e) { /* ignore */ }
+    state.stream = null;
+  }
+  const source = new EventSource(apiUrl("/api/v1/stream"));
   source.addEventListener("refresh", () => { fetchAll().catch(showError); });
   source.onerror = () => { /* EventSource retries on its own */ };
+  state.stream = source;
+}
+
+function switchRepo(repoName) {
+  state.activeRepo = repoName || null;
+  state.statusFilter = null;
+  state.agentFilter = null;
+  state.quickFilter = null;
+  state.searchQuery = "";
+  $("task-search").value = "";
+  closeDetail();
+  fetchAll().catch(showError);
+  const live = new URLSearchParams(location.search).get("live") !== "0";
+  if (live) startStream();
 }
 
 /* --------------------------------------------------------------- render */
+
+function renderModeBadges() {
+  const ws = state.workspace;
+  const repoBadge = $("repo-badge");
+  const wsSelect = $("workspace-select");
+  const demoBadge = $("demo-badge");
+  const roBadge = $("readonly-badge");
+  const newBtn = $("new-task-btn");
+
+  const multiRepo = Boolean(ws && ws.enabled && Array.isArray(ws.repos) && ws.repos.length > 0);
+  if (multiRepo) {
+    repoBadge.hidden = true;
+    wsSelect.hidden = false;
+    wsSelect.textContent = "";
+    for (const item of ws.repos) {
+      const opt = document.createElement("option");
+      opt.value = item.name;
+      opt.textContent = item.available ? item.name : `${item.name} (${t("workspace.unavailable")})`;
+      opt.disabled = !item.available;
+      opt.selected = item.name === (state.activeRepo || ws.active);
+      wsSelect.append(opt);
+    }
+  } else {
+    wsSelect.hidden = true;
+    const repoName = (ws && ws.repo_name) || "";
+    repoBadge.hidden = state.observe || !repoName;
+    repoBadge.textContent = repoName;
+  }
+
+  demoBadge.hidden = !state.demo;
+  roBadge.hidden = state.observe || !state.readOnly;
+  newBtn.hidden = state.observe || state.readOnly || !state.actionToken;
+}
+
+function renderWorkspaceStrip() {
+  const sec = $("workspace-strip");
+  const box = $("workspace-repos");
+  const ws = state.workspace;
+  if (!ws || !ws.enabled || !ws.repos || ws.repos.length < 2) {
+    sec.hidden = true;
+    return;
+  }
+  sec.hidden = false;
+  $("workspace-heading").textContent = t("workspace.heading");
+  $("workspace-sub").textContent = fmt(t("workspace.sub"), { count: ws.repos.length });
+  box.textContent = "";
+  const current = state.activeRepo || ws.active;
+  for (const repo of ws.repos) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "workspace-repo-btn" + (repo.name === current ? " is-active" : "");
+    btn.disabled = !repo.available;
+    const meta = repo.available
+      ? fmt(t("workspace.activeSummary"), { active: repo.active, total: repo.total })
+      : (repo.error || t("workspace.unavailable"));
+    btn.innerHTML =
+      `<span class="workspace-repo-name">${escapeHTML(repo.name)}</span>` +
+      `<span class="workspace-repo-meta num">${escapeHTML(meta)}</span>`;
+    btn.addEventListener("click", () => switchRepo(repo.name));
+    box.append(btn);
+  }
+}
 
 function renderAll() {
   const observe = Boolean(state.observe);
@@ -362,9 +610,13 @@ function renderAll() {
   $("observe-notice").hidden = !observe;
   if (observe) $("observe-notice").textContent = t("observeNotice");
   $("summary-sec").hidden = observe;
+  $("conflicts-sec").hidden = true;
   $("stale-sec").hidden = true;
   $("upstream").hidden = observe;
   $("task-list-sec").hidden = observe;
+
+  renderModeBadges();
+  renderWorkspaceStrip();
 
   if (observe) {
     $("detail-sec").hidden = true;
@@ -379,7 +631,9 @@ function renderAll() {
   }
 
   renderSummary();
+  renderConflictsBanner();
   renderStaleBanner();
+  renderQuickFilters();
   renderTaskList();
   renderSwimlanes();
   renderSessions();
@@ -412,34 +666,20 @@ function renderSummary() {
   const mergedToday = Number(overview.merged_today || 0);
 
   const cards = [
-    {
-      key: "todo",
-      count: counts.todo,
-      sub: t("overview.todoSub"),
-      subClass: "",
-    },
+    { key: "todo", count: counts.todo, sub: t("overview.todoSub"), subClass: "" },
     {
       key: "doing",
       count: counts.doing,
-      sub: staleCount > 0
-        ? fmt(t("overview.doingStale"), { count: staleCount })
-        : t("overview.doingSub"),
+      sub: staleCount > 0 ? fmt(t("overview.doingStale"), { count: staleCount }) : t("overview.doingSub"),
       subClass: staleCount > 0 ? "is-warn" : "",
     },
     {
       key: "review",
       count: counts.review,
-      sub: readyCount > 0
-        ? fmt(t("overview.reviewReady"), { count: readyCount })
-        : t("overview.reviewSub"),
+      sub: readyCount > 0 ? fmt(t("overview.reviewReady"), { count: readyCount }) : t("overview.reviewSub"),
       subClass: readyCount > 0 ? "is-ok" : "",
     },
-    {
-      key: "rework",
-      count: counts.rework,
-      sub: t("overview.reworkSub"),
-      subClass: "",
-    },
+    { key: "rework", count: counts.rework, sub: t("overview.reworkSub"), subClass: "" },
     {
       key: "done",
       count: counts.done,
@@ -487,6 +727,81 @@ function renderSummary() {
   });
 }
 
+function renderConflictsBanner() {
+  const sec = $("conflicts-sec");
+  const list = $("conflicts-list");
+  list.textContent = "";
+  const realConflicts = (state.conflicts && state.conflicts.conflicts) || [];
+  const drift = (state.conflicts && state.conflicts.drift) || [];
+  const total = realConflicts.length + drift.length;
+  if (!total) {
+    sec.hidden = true;
+    return;
+  }
+  sec.hidden = false;
+  const headingKey = total === 1 ? "conflicts.heading" : "conflicts.headingPlural";
+  $("conflicts-heading").textContent = fmt(t(headingKey), { count: total });
+  $("conflicts-sub").textContent = t("conflicts.sub");
+
+  for (const entry of realConflicts) {
+    const row = document.createElement("div");
+    row.className = "conflict-item";
+    const left = document.createElement("div");
+    left.className = "conflict-item-left";
+
+    const btnA = document.createElement("button");
+    btnA.type = "button";
+    btnA.className = "conflict-task-btn num";
+    btnA.textContent = entry.a;
+    btnA.addEventListener("click", () => openDetail(entry.a, btnA));
+
+    const sep = document.createElement("span");
+    sep.className = "muted";
+    sep.textContent = "↔";
+
+    const btnB = document.createElement("button");
+    btnB.type = "button";
+    btnB.className = "conflict-task-btn num";
+    btnB.textContent = entry.b;
+    btnB.addEventListener("click", () => openDetail(entry.b, btnB));
+
+    const files = document.createElement("span");
+    files.className = "conflict-files";
+    files.textContent = (entry.files || []).join(", ");
+
+    left.append(btnA, sep, btnB, files);
+    const tag = document.createElement("span");
+    tag.className = "conflict-tag";
+    tag.textContent = t("conflicts.realTag");
+    row.append(left, tag);
+    list.append(row);
+  }
+
+  for (const entry of drift) {
+    const row = document.createElement("div");
+    row.className = "conflict-item";
+    const left = document.createElement("div");
+    left.className = "conflict-item-left";
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "conflict-task-btn num";
+    btn.textContent = entry.task;
+    btn.addEventListener("click", () => openDetail(entry.task, btn));
+
+    const files = document.createElement("span");
+    files.className = "conflict-files";
+    files.textContent = (entry.files || []).join(", ");
+
+    left.append(btn, files);
+    const tag = document.createElement("span");
+    tag.className = "conflict-tag is-drift";
+    tag.textContent = t("conflicts.driftTag");
+    row.append(left, tag);
+    list.append(row);
+  }
+}
+
 function renderStaleBanner() {
   const section = $("stale-sec");
   const list = $("stale-list");
@@ -527,6 +842,52 @@ function renderStaleBanner() {
   }
 }
 
+function renderQuickFilters() {
+  const box = $("quick-filters");
+  if (!box) return;
+  box.textContent = "";
+  const agents = [...new Set(state.tasks.map((r) => r.agent).filter(Boolean))].sort();
+
+  const makePill = (label, pressed, onClick) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pill-filter";
+    btn.setAttribute("aria-pressed", String(pressed));
+    btn.textContent = label;
+    btn.addEventListener("click", onClick);
+    return btn;
+  };
+
+  if (state.tasks.some((r) => r.stale)) {
+    box.append(makePill(t("toolbar.onlyStale"), state.quickFilter === "stale", () => {
+      state.quickFilter = state.quickFilter === "stale" ? null : "stale";
+      renderQuickFilters();
+      renderTaskList();
+    }));
+  }
+  if (state.tasks.some((r) => r.ready === true)) {
+    box.append(makePill(t("toolbar.onlyReady"), state.quickFilter === "ready", () => {
+      state.quickFilter = state.quickFilter === "ready" ? null : "ready";
+      renderQuickFilters();
+      renderTaskList();
+    }));
+  }
+  if (agents.length > 1) {
+    box.append(makePill(t("toolbar.allAgents"), state.agentFilter == null, () => {
+      state.agentFilter = null;
+      renderQuickFilters();
+      renderTaskList();
+    }));
+    for (const agent of agents) {
+      box.append(makePill(agent, state.agentFilter === agent, () => {
+        state.agentFilter = state.agentFilter === agent ? null : agent;
+        renderQuickFilters();
+        renderTaskList();
+      }));
+    }
+  }
+}
+
 function readyBadge(row) {
   if (row.ready === true) {
     const span = document.createElement("span");
@@ -546,6 +907,19 @@ function readyBadge(row) {
 }
 
 const STATUS_RANK = { review: 0, doing: 1, rework: 1, todo: 2, done: 3, dropped: 4 };
+
+function matchesFilters(row) {
+  if (state.statusFilter && row.status !== state.statusFilter) return false;
+  if (state.agentFilter && row.agent !== state.agentFilter) return false;
+  if (state.quickFilter === "stale" && !row.stale) return false;
+  if (state.quickFilter === "ready" && row.ready !== true) return false;
+  const q = state.searchQuery.trim().toLowerCase();
+  if (q) {
+    const haystack = `${row.id || ""} ${row.title || ""} ${row.agent || ""} ${row.branch || ""}`.toLowerCase();
+    if (!haystack.includes(q)) return false;
+  }
+  return true;
+}
 
 function taskCard(row) {
   const btn = document.createElement("button");
@@ -623,6 +997,91 @@ function taskCard(row) {
   return btn;
 }
 
+function renderKanbanBoard(box, rows) {
+  const grid = document.createElement("div");
+  grid.className = "kanban-grid";
+
+  for (const status of KANBAN_STATUSES) {
+    const col = document.createElement("div");
+    col.className = "kanban-col";
+    const items = rows.filter((r) => r.status === status);
+    if (status === "done") {
+      items.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+    } else {
+      items.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    }
+
+    const head = document.createElement("div");
+    head.className = "kanban-col-head";
+    head.innerHTML =
+      `<span class="kanban-col-title">${svgIcon(status, 14)}<span>${escapeHTML(t(`summary.${status}`))}</span></span>` +
+      `<span class="kanban-col-count num">${escapeHTML(String(items.length))}</span>`;
+    col.append(head);
+
+    const visible = status === "done" && !state.showCompleted ? items.slice(0, RECENT_DONE_LIMIT) : items;
+    if (!visible.length) {
+      const empty = document.createElement("p");
+      empty.className = "kanban-empty";
+      empty.textContent = "—";
+      col.append(empty);
+    } else {
+      for (const row of visible) {
+        const card = document.createElement("button");
+        card.type = "button";
+        card.className = "kanban-card" + (row.stale ? " is-stale" : "");
+        card.dataset.id = row.id;
+        card.dataset.status = row.status;
+
+        const top = document.createElement("div");
+        top.className = "kanban-card-top";
+        const idSpan = document.createElement("span");
+        idSpan.className = "task-id num";
+        idSpan.textContent = row.id;
+        top.append(idSpan);
+        if (row.stale) {
+          const st = document.createElement("span");
+          st.className = "stale-badge";
+          st.innerHTML = `${svgIcon("warn", 11)}<span>${escapeHTML(t("stale.tag"))}</span>`;
+          top.append(st);
+        } else {
+          const rb = readyBadge(row);
+          if (rb) top.append(rb);
+        }
+
+        const title = document.createElement("div");
+        title.className = "kanban-card-title";
+        title.textContent = row.title;
+
+        const meta = document.createElement("div");
+        meta.className = "kanban-card-meta";
+        const delta = row.ahead == null ? "" : ` · +${row.ahead}/−${row.behind}`;
+        meta.innerHTML =
+          `<span>${escapeHTML(row.agent || t("taskMeta.noAgent"))}</span>` +
+          (delta ? `<span class="num">${escapeHTML(delta)}</span>` : "");
+
+        card.append(top, title, meta);
+        card.addEventListener("click", () => openDetail(row.id, card));
+        col.append(card);
+      }
+      if (status === "done" && items.length > RECENT_DONE_LIMIT) {
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "group-toggle-btn";
+        more.textContent = state.showCompleted
+          ? t("hideExtraCompleted")
+          : fmt(t("showAllCompleted"), { count: items.length });
+        more.addEventListener("click", () => {
+          state.showCompleted = !state.showCompleted;
+          renderTaskList();
+        });
+        col.append(more);
+      }
+    }
+    grid.append(col);
+  }
+  box.append(grid);
+}
+
 function renderTaskList() {
   const box = $("task-rows");
   box.textContent = "";
@@ -634,6 +1093,9 @@ function renderTaskList() {
   });
 
   const filterBar = $("task-filter-bar");
+  const hasExplicitFilter = Boolean(
+    state.statusFilter || state.agentFilter || state.quickFilter || state.searchQuery.trim()
+  );
   if (state.statusFilter) {
     filterBar.hidden = false;
     $("task-filter-label").textContent = fmt(t("taskFilterLabel"), {
@@ -651,35 +1113,66 @@ function renderTaskList() {
     return;
   }
 
-  if (state.statusFilter) {
-    const matched = state.tasks
-      .filter((row) => row.status === state.statusFilter)
-      .sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    if (!matched.length) {
-      const empty = document.createElement("p");
-      empty.className = "empty-state";
-      empty.textContent = fmt(t("taskFilterEmpty"), {
-        status: t(`summary.${state.statusFilter}`),
-      });
-      box.append(empty);
-      return;
-    }
+  const filtered = state.tasks.filter(matchesFilters);
+  if (!filtered.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty-state";
+    empty.textContent = t("taskFilterEmpty");
+    box.append(empty);
+    return;
+  }
+
+  if (state.viewMode === "board" && !state.statusFilter) {
+    renderKanbanBoard(box, filtered);
+    return;
+  }
+
+  if (hasExplicitFilter) {
+    const matched = [...filtered].sort((a, b) =>
+      (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) ||
+      String(b.id).localeCompare(String(a.id)));
     for (const row of matched) box.append(taskCard(row));
     return;
   }
 
-  const unfinished = state.tasks
+  const unfinished = filtered
     .filter((row) => !["done", "dropped"].includes(row.status))
     .sort((a, b) =>
       (STATUS_RANK[a.status] ?? 9) - (STATUS_RANK[b.status] ?? 9) ||
       String(a.id).localeCompare(String(b.id)));
-  const finished = state.tasks
+  const finished = filtered
     .filter((row) => ["done", "dropped"].includes(row.status))
     .sort((a, b) => String(b.id).localeCompare(String(a.id)));
 
   for (const row of unfinished) box.append(taskCard(row));
 
   if (finished.length) {
+    // When no active tasks exist, show the latest completed tasks right away so the page never looks empty.
+    if (!unfinished.length && !state.showCompleted) {
+      const preview = finished.slice(0, RECENT_DONE_LIMIT);
+      const header = document.createElement("div");
+      header.className = "recent-done-header";
+      header.textContent = fmt(t("recentCompleted"), {
+        shown: preview.length,
+        total: finished.length,
+      });
+      box.append(header);
+      for (const row of preview) box.append(taskCard(row));
+      if (finished.length > preview.length) {
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "group-toggle-btn";
+        toggle.setAttribute("aria-expanded", "false");
+        toggle.textContent = "▸ " + fmt(t("showAllCompleted"), { count: finished.length });
+        toggle.addEventListener("click", () => {
+          state.showCompleted = true;
+          renderTaskList();
+        });
+        box.append(toggle);
+      }
+      return;
+    }
+
     const toggle = document.createElement("button");
     toggle.type = "button";
     toggle.className = "group-toggle-btn";
@@ -711,13 +1204,127 @@ function openDetail(id, triggerEl) {
   state.lastFocus = triggerEl || document.activeElement;
   state.lastFocusId = id;
   updateSelectionHighlight(id);
+  $("rework-box").hidden = true;
   renderDetail(id, { preserveFocus: false });
+}
+
+function setActionStatus(message, isError) {
+  const el = $("copy-result");
+  el.textContent = message || "";
+  el.classList.toggle("error", Boolean(isError));
+}
+
+async function runTaskAction(labelFn, requestFn) {
+  if (state.actionBusy) return;
+  state.actionBusy = true;
+  setActionStatus(t("actions.working"), false);
+  renderDetailActions(state.detail);
+  try {
+    const result = await requestFn();
+    await fetchAll();
+    if (state.detail && state.detail.id) {
+      await renderDetail(state.detail.id, { preserveFocus: true });
+    }
+    setActionStatus(labelFn(result), false);
+  } catch (error) {
+    setActionStatus(fmt(t("actions.actionFailed"), { error: error.message || error }), true);
+  } finally {
+    state.actionBusy = false;
+    if (state.detail) renderDetailActions(state.detail);
+  }
+}
+
+function renderDetailActions(detail) {
+  const box = $("detail-actions");
+  if (!box) return;
+  box.textContent = "";
+  if (!detail || state.readOnly || !state.actionToken) return;
+
+  const id = detail.id;
+  const status = detail.status;
+  const makeBtn = (label, cls, onClick, disabled) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `ctrl-btn ${cls || ""}`.trim();
+    btn.textContent = label;
+    btn.disabled = Boolean(state.actionBusy || disabled);
+    btn.addEventListener("click", onClick);
+    return btn;
+  };
+
+  if (status === "todo" || status === "rework") {
+    box.append(makeBtn(
+      status === "todo" ? t("actions.start") : t("actions.resume"),
+      "ctrl-btn-accent",
+      () => runTaskAction(
+        (res) => fmt(t("actions.startedOk"), { branch: res.branch || "" }),
+        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`), {}),
+      ),
+    ));
+  }
+
+  if (["doing", "review", "rework"].includes(status) && detail.branch) {
+    box.append(makeBtn(
+      t("actions.checkTest"),
+      "",
+      () => runTaskAction(
+        (res) => res.ok
+          ? fmt(t("actions.checkOk"), { files: res.changed_files || 0 })
+          : fmt(t("actions.checkFail"), { code: (res.test && res.test.exit_code != null) ? res.test.exit_code : 1 }),
+        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/check`), { run_tests: true }),
+      ),
+    ));
+  }
+
+  if (status === "doing") {
+    box.append(makeBtn(
+      t("actions.markReview"),
+      "",
+      () => runTaskAction(
+        () => fmt(t("actions.reviewOk"), { id }),
+        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`), {}),
+      ),
+    ));
+  }
+
+  if (status === "review") {
+    const blocked = detail.ready === false;
+    box.append(makeBtn(
+      t("actions.mergeDone"),
+      "ctrl-btn-success",
+      () => runTaskAction(
+        () => fmt(t("actions.doneOk"), { id }),
+        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`), { merge: true, clean: false }),
+      ),
+      blocked,
+    ));
+    box.append(makeBtn(
+      t("actions.mergeDoneClean"),
+      "",
+      () => runTaskAction(
+        () => fmt(t("actions.doneOk"), { id }),
+        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`), { merge: true, clean: true }),
+      ),
+      blocked,
+    ));
+  }
+
+  if (status === "doing" || status === "review") {
+    box.append(makeBtn(
+      t("actions.rework"),
+      "ctrl-btn-warn",
+      () => {
+        $("rework-box").hidden = false;
+        $("rework-note-input").focus();
+      },
+    ));
+  }
 }
 
 async function renderDetail(id, options) {
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
-    state.detail = await fetchJSON(`/api/v1/tasks/${encodeURIComponent(id)}`);
+    state.detail = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`));
   } catch (error) {
     showError(error);
     return;
@@ -734,11 +1341,11 @@ async function renderDetail(id, options) {
   statusSlot.textContent = "";
   statusSlot.append(statusBadge(detail.status));
   $("detail-heading").textContent = detail.title;
-  $("copy-result").textContent = "";
+  if (!preserveFocus) setActionStatus("", false);
+  renderDetailActions(detail);
 
   const sections = [];
 
-  // Stale alert inside detail if stale
   if (row.stale) {
     const idleText = row.idle_seconds != null
       ? fmt(t("stale.idle"), { duration: formatDuration(row.idle_seconds) })
@@ -754,7 +1361,6 @@ async function renderDetail(id, options) {
     );
   }
 
-  // Meta grid: Agent, Branch, Latest activity
   const activity = relativeTimeLabel(row);
   const branchText = detail.branch || t("taskMeta.noBranch");
   sections.push(
@@ -846,7 +1452,55 @@ async function renderDetail(id, options) {
     `</div>`
   );
 
-  // Scope paths (allow & deny)
+  // Changed files (diffstat.files)
+  const diffFiles = (detail.diffstat && Array.isArray(detail.diffstat.files)) ? detail.diffstat.files : [];
+  if (diffFiles.length) {
+    sections.push(
+      `<div class="detail-section">` +
+        `<h3 class="detail-section-title">${escapeHTML(t("detailSections.diffFiles"))}</h3>` +
+        `<ul class="diff-file-list">` +
+          diffFiles.map((f) => {
+            const ins = f.insertions != null ? `<span class="diff-ins num">+${f.insertions}</span>` : "";
+            const del = f.deletions != null ? `<span class="diff-del num">−${f.deletions}</span>` : "";
+            return `<li class="diff-file-row"><span class="diff-file-path" title="${escapeHTML(f.path)}">${escapeHTML(f.path)}</span><span class="diff-file-stats">${ins}${del}</span></li>`;
+          }).join("") +
+        `</ul>` +
+      `</div>`
+    );
+  }
+
+  // Conflicts & drift inside detail drawer
+  const dConflicts = detail.conflicts || [];
+  const dMergeable = detail.mergeable || [];
+  const dDrift = detail.drift || [];
+  if (dConflicts.length || dMergeable.length || dDrift.length) {
+    const itemsHtml = [];
+    for (const c of dConflicts) {
+      const other = c.a === detail.id ? c.b : c.a;
+      itemsHtml.push(
+        `<div class="conflict-item"><span class="conflict-files">↔ ${escapeHTML(other)}: ${escapeHTML((c.files || []).join(", "))}</span><span class="conflict-tag">${escapeHTML(t("conflicts.realTag"))}</span></div>`
+      );
+    }
+    for (const m of dMergeable) {
+      const other = m.a === detail.id ? m.b : m.a;
+      itemsHtml.push(
+        `<div class="conflict-item"><span class="conflict-files">↔ ${escapeHTML(other)}: ${escapeHTML((m.files || []).join(", "))}</span><span class="conflict-tag is-drift">${escapeHTML(t("conflicts.mergeableTag"))}</span></div>`
+      );
+    }
+    for (const d of dDrift) {
+      itemsHtml.push(
+        `<div class="conflict-item"><span class="conflict-files">${escapeHTML((d.files || []).join(", "))}</span><span class="conflict-tag is-drift">${escapeHTML(t("conflicts.driftTag"))}</span></div>`
+      );
+    }
+    sections.push(
+      `<div class="detail-section">` +
+        `<h3 class="detail-section-title">${escapeHTML(t("conflicts.detailHeading"))}</h3>` +
+        `<div class="stale-list">${itemsHtml.join("")}</div>` +
+      `</div>`
+    );
+  }
+
+  // Scope paths
   const allowPaths = Array.isArray(detail.allow) ? detail.allow : [];
   const denyPaths = Array.isArray(detail.deny) ? detail.deny : [];
   const allowHTML = allowPaths.length
@@ -865,7 +1519,28 @@ async function renderDetail(id, options) {
     `</div>`
   );
 
-  // Linked session activity (respects --redact because redacted sessions have last_message: null)
+  // Progress notes + inline note composer
+  const taskNotes = Array.isArray(detail.notes) ? detail.notes : [];
+  const notesListHtml = taskNotes.length
+    ? `<ul class="history">` + taskNotes.map((n) =>
+        `<li><span class="history-time num">${escapeHTML(localDateTime(n.timestamp))}</span><span><strong>${escapeHTML(n.by || "—")}</strong>: ${escapeHTML(n.text || "")}</span></li>`
+      ).join("") + `</ul>`
+    : `<p class="muted">${escapeHTML(t("detailSections.notesEmpty"))}</p>`;
+  const noteFormHtml = (!state.readOnly && state.actionToken)
+    ? `<form id="detail-note-form" class="note-composer">` +
+        `<input id="detail-note-input" class="form-input" type="text" placeholder="${escapeHTML(t("detailSections.notePlaceholder"))}">` +
+        `<button class="ctrl-btn" type="submit">${escapeHTML(t("actions.addNote"))}</button>` +
+      `</form>`
+    : "";
+  sections.push(
+    `<div class="detail-section">` +
+      `<h3 class="detail-section-title">${escapeHTML(t("detailSections.notes"))}</h3>` +
+      notesListHtml +
+      noteFormHtml +
+    `</div>`
+  );
+
+  // Linked session activity
   const allSessions = (state.sessions && state.sessions.sessions) || [];
   const taskSessions = allSessions.filter((item) => item.task === detail.id);
   const actPoints = [];
@@ -946,6 +1621,21 @@ async function renderDetail(id, options) {
 
   $("detail").innerHTML = sections.join("");
 
+  const noteForm = $("detail-note-form");
+  if (noteForm) {
+    noteForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const input = $("detail-note-input");
+      const text = (input.value || "").trim();
+      if (!text) return;
+      input.value = "";
+      runTaskAction(
+        () => t("actions.noteOk"),
+        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text }),
+      );
+    });
+  }
+
   if (!preserveFocus) {
     $("detail-close").focus();
   }
@@ -954,13 +1644,14 @@ async function renderDetail(id, options) {
 async function copyHandoff() {
   const id = state.detail && state.detail.id;
   if (!id) return;
-  const result = $("copy-result");
   try {
-    const payload = await fetchJSON(`/api/v1/tasks/${encodeURIComponent(id)}/prompt`);
+    const payload = await fetchJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/prompt`, { lang: state.lang || "en" })
+    );
     await navigator.clipboard.writeText(payload.text);
-    result.textContent = t("copied");
+    setActionStatus(t("copied"), false);
   } catch (error) {
-    result.textContent = fmt(t("copyFailed"), { error });
+    setActionStatus(fmt(t("copyFailed"), { error: error.message || error }), true);
   }
 }
 
@@ -968,11 +1659,11 @@ function closeDetail() {
   const overlay = $("detail-sec");
   if (overlay.hidden) return;
   overlay.hidden = true;
+  $("rework-box").hidden = true;
   document.body.style.overflow = "";
   $("detail").textContent = "";
   state.detail = null;
 
-  // Restore focus to the exact trigger element (or re-rendered task card by id)
   let target = state.lastFocus;
   if (!target || !document.contains(target)) {
     if (state.lastFocusId) {
@@ -982,6 +1673,56 @@ function closeDetail() {
   state.lastFocus = null;
   if (target && typeof target.focus === "function") {
     target.focus();
+  }
+}
+
+/* ----------------------------------------------------------- create modal */
+
+function openCreateModal() {
+  if (state.readOnly || state.observe || !state.actionToken) return;
+  $("create-form").reset();
+  $("create-error").hidden = true;
+  $("create-modal").hidden = false;
+  document.body.style.overflow = "hidden";
+  $("inp-title").focus();
+}
+
+function closeCreateModal() {
+  const modal = $("create-modal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  document.body.style.overflow = "";
+  $("new-task-btn").focus();
+}
+
+async function submitCreateForm(event) {
+  event.preventDefault();
+  const errEl = $("create-error");
+  errEl.hidden = true;
+  const title = $("inp-title").value.trim();
+  const agent = $("inp-agent").value.trim();
+  const allow = $("inp-allow").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const deny = $("inp-deny").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const depends = $("inp-depends").value.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  const body = $("inp-body").value;
+
+  const submitBtn = $("create-submit");
+  submitBtn.disabled = true;
+  try {
+    const res = await postJSON(apiUrl("/api/v1/tasks"), {
+      title, agent, allow, deny, depends, body,
+    });
+    closeCreateModal();
+    await fetchAll();
+    if (res.task && res.task.id) {
+      openDetail(res.task.id, $("new-task-btn"));
+      setActionStatus(fmt(t("create.createdOk"), { id: res.task.id }), false);
+    }
+  } catch (error) {
+    errEl.textContent = error.message || String(error);
+    errEl.hidden = false;
+  } finally {
+    submitBtn.disabled = false;
   }
 }
 
@@ -1061,7 +1802,7 @@ function renderObserveLanes() {
   if (!sessions.length) {
     const empty = document.createElement("p");
     empty.className = "empty-state";
-    empty.textContent = t("lanesEmpty");
+    empty.textContent = state.sessionsLoading ? t("sessionsLoading") : t("lanesEmpty");
     box.append(empty);
     return;
   }
@@ -1289,7 +2030,13 @@ function renderSessions() {
   const payload = state.sessions;
   const rows = (payload && payload.sessions) || [];
   if (!rows.length) {
-    section.hidden = true;
+    section.hidden = !state.sessionsLoading && !state.observe;
+    if (state.observe && !state.sessionsLoading) {
+      const empty = document.createElement("p");
+      empty.className = "empty-state";
+      empty.textContent = t("sessionsEmpty");
+      box.append(empty);
+    }
     return;
   }
   section.hidden = false;
@@ -1389,7 +2136,19 @@ function trapDetailFocus(event) {
 }
 
 function onKeyDown(event) {
-  if (event.target && ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName)) return;
+  const createOpen = !$("create-modal").hidden;
+  if (createOpen) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeCreateModal();
+    }
+    return;
+  }
+
+  if (event.target && ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName)) {
+    if (event.key === "Escape") event.target.blur();
+    return;
+  }
 
   const detailOpen = !$("detail-sec").hidden;
   if (detailOpen) {
@@ -1417,6 +2176,23 @@ function onKeyDown(event) {
   }
 
   if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+  if (event.key === "/") {
+    const search = $("task-search");
+    if (search && !$("task-list-sec").hidden) {
+      event.preventDefault();
+      search.focus();
+    }
+    return;
+  }
+
+  if (event.key === "n" || event.key === "N") {
+    if (!state.readOnly && !state.observe && state.actionToken) {
+      event.preventDefault();
+      openCreateModal();
+    }
+    return;
+  }
 
   if (event.key === "t" || event.key === "T") {
     cycleTheme();
@@ -1447,6 +2223,7 @@ function showError(error) {
 /* ------------------------------------------------------------------- main */
 
 async function main() {
+  readActionToken();
   applyUrlOverrides();
   applyTheme();
   await loadTexts();
@@ -1460,17 +2237,50 @@ async function main() {
       }
     }).catch(showError);
   });
-  $("task-filter-clear").addEventListener("click", () => {
-    state.statusFilter = null;
-    renderSummary();
+  $("view-list-btn").addEventListener("click", () => setViewMode("list"));
+  $("view-board-btn").addEventListener("click", () => setViewMode("board"));
+  $("task-search").addEventListener("input", (event) => {
+    state.searchQuery = event.target.value || "";
     renderTaskList();
   });
+  $("task-filter-clear").addEventListener("click", () => {
+    state.statusFilter = null;
+    state.agentFilter = null;
+    state.quickFilter = null;
+    state.searchQuery = "";
+    $("task-search").value = "";
+    renderSummary();
+    renderQuickFilters();
+    renderTaskList();
+  });
+  $("workspace-select").addEventListener("change", (event) => {
+    switchRepo(event.target.value);
+  });
+  $("new-task-btn").addEventListener("click", openCreateModal);
+  $("create-close").addEventListener("click", closeCreateModal);
+  $("create-backdrop").addEventListener("click", closeCreateModal);
+  $("create-cancel").addEventListener("click", closeCreateModal);
+  $("create-form").addEventListener("submit", submitCreateForm);
   $("detail-close").addEventListener("click", closeDetail);
   $("detail-backdrop").addEventListener("click", closeDetail);
   $("copy-handoff").addEventListener("click", copyHandoff);
+  $("rework-cancel").addEventListener("click", () => {
+    $("rework-box").hidden = true;
+    $("rework-note-input").value = "";
+  });
+  $("rework-submit").addEventListener("click", () => {
+    const id = state.detail && state.detail.id;
+    const note = ($("rework-note-input").value || "").trim();
+    if (!id || !note) return;
+    $("rework-box").hidden = true;
+    $("rework-note-input").value = "";
+    runTaskAction(
+      () => fmt(t("actions.reworkOk"), { id }),
+      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`), { note }),
+    );
+  });
   document.addEventListener("keydown", onKeyDown);
   await fetchAll();
-  // ?live=0 turns off the SSE stream (screenshots, static previews)
   const live = new URLSearchParams(location.search).get("live") !== "0";
   if (live) startStream();
 }

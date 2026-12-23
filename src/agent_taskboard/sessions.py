@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import adapters, config
+from . import adapters, cache as cache_mod, config
 from .adapters import antigravity
 from .adapters.base import USAGE_KEYS
 from .paths import is_host_abs
@@ -24,6 +24,8 @@ from .sheet import Sheet
 
 if TYPE_CHECKING:
     from .cache import ParseCache
+
+_CACHE_UNSET: Any = object()
 
 
 def _iter_adapter_sessions(adapter, since, cache: ParseCache | None):
@@ -42,45 +44,60 @@ def collect_sessions(
     since,
     adapter_filter: str | None,
     *,
-    cache: ParseCache | None = None,
+    cache: ParseCache | None = _CACHE_UNSET,
 ) -> tuple[list, list[dict]]:
-    """Gather sessions from every adapter; one adapter failing never stops."""
+    """Gather sessions from every adapter; one adapter failing never stops.
+
+    When ``cache`` is omitted, opens the shared per-file parse cache (unless
+    ``ATB_NO_CACHE=1``) and flushes dirty records without pruning so windowed
+    queries like ``atb sessions`` and ``atb serve`` stay fast without erasing
+    older ``atb export`` cache entries. Passing ``cache=None`` explicitly
+    disables caching.
+    """
+    owned_cache = False
+    if cache is _CACHE_UNSET:
+        cache = cache_mod.open_cache(enabled=True)
+        owned_cache = cache is not None
     state = adapters.load_adapters()
     collected: list = []
     entries: list[dict] = []
-    for error in state.errors:
-        entries.append({
-            "name": error["adapter"],
-            "available": False,
-            "error": f"failed to load: {error['error']}",
-            "count": 0,
-        })
-    for adapter in state.adapters:
-        if adapter_filter and adapter.name != adapter_filter:
-            continue
-        entry = {
-            "name": adapter.name,
-            "available": False,
-            "error": None,
-            "count": 0,
-        }
-        try:
-            entry["available"] = bool(adapter.available())
-        except Exception as exc:  # adapter bugs must not break the page
-            entry["error"] = f"{type(exc).__name__}: {exc}"
-        if entry["available"] and entry["error"] is None:
+    try:
+        for error in state.errors:
+            entries.append({
+                "name": error["adapter"],
+                "available": False,
+                "error": f"failed to load: {error['error']}",
+                "count": 0,
+            })
+        for adapter in state.adapters:
+            if adapter_filter and adapter.name != adapter_filter:
+                continue
+            entry = {
+                "name": adapter.name,
+                "available": False,
+                "error": None,
+                "count": 0,
+            }
             try:
-                for session in _iter_adapter_sessions(adapter, since, cache):
-                    collected.append(session)
-                    entry["count"] += 1
-            except Exception as exc:
+                entry["available"] = bool(adapter.available())
+            except Exception as exc:  # adapter bugs must not break the page
                 entry["error"] = f"{type(exc).__name__}: {exc}"
-            else:
-                if cache is not None:
-                    cache.mark_adapter_complete(adapter.name)
-        elif entry["error"] is None and cache is not None:
-            cache.mark_adapter_complete(adapter.name)
-        entries.append(entry)
+            if entry["available"] and entry["error"] is None:
+                try:
+                    for session in _iter_adapter_sessions(adapter, since, cache):
+                        collected.append(session)
+                        entry["count"] += 1
+                except Exception as exc:
+                    entry["error"] = f"{type(exc).__name__}: {exc}"
+                else:
+                    if cache is not None and not owned_cache:
+                        cache.mark_adapter_complete(adapter.name)
+            elif entry["error"] is None and cache is not None and not owned_cache:
+                cache.mark_adapter_complete(adapter.name)
+            entries.append(entry)
+    finally:
+        if owned_cache and cache is not None:
+            cache.flush()
     return collected, entries
 
 

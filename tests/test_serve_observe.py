@@ -52,11 +52,11 @@ class ObserveModeTests(unittest.TestCase):
         cls._env_guard = {
             key: os.environ.get(key)
             for key in ("ATB_ANTIGRAVITY_DIR", "ATB_CLAUDE_HOME",
-                        "ATB_CODEX_HOME", "ATB_GEMINI_HOME",
+                        "ATB_CODEX_HOME", "ATB_CURSOR_HOME", "ATB_GEMINI_HOME",
                         "ATB_OPENCODE_HOME")
         }
         os.environ["ATB_CLAUDE_HOME"] = str(cls.claude_home)
-        for key in ("ATB_ANTIGRAVITY_DIR", "ATB_CODEX_HOME",
+        for key in ("ATB_ANTIGRAVITY_DIR", "ATB_CODEX_HOME", "ATB_CURSOR_HOME",
                     "ATB_GEMINI_HOME", "ATB_OPENCODE_HOME"):
             os.environ[key] = str(cls.base / f"empty-{key}")
         cls.server = serve.build_server(None, host="127.0.0.1", port=0, poll=0.2,
@@ -201,7 +201,7 @@ class ObserveAutoSwitchTests(unittest.TestCase):
         # ask the server to dump all thread stacks after 10s (test-only hook)
         env["ATB_TEST_FAULTHANDLER"] = "1"
         env["ATB_CLAUDE_HOME"] = str(self.base / "claude-home")
-        for key in ("ATB_CODEX_HOME", "ATB_GEMINI_HOME", "ATB_OPENCODE_HOME"):
+        for key in ("ATB_ANTIGRAVITY_DIR", "ATB_CODEX_HOME", "ATB_CURSOR_HOME", "ATB_GEMINI_HOME", "ATB_OPENCODE_HOME"):
             env[key] = str(self.base / f"empty-{key}")
         process = subprocess.Popen(
             [sys.executable, "-m", "agent_taskboard", "serve",

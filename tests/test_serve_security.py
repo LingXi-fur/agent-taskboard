@@ -43,6 +43,7 @@ class ServeSecurityTests(unittest.TestCase):
         "ATB_ANTIGRAVITY_DIR",
         "ATB_CLAUDE_HOME",
         "ATB_CODEX_HOME",
+        "ATB_CURSOR_HOME",
         "ATB_GEMINI_HOME",
         "ATB_OPENCODE_HOME",
     )

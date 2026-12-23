@@ -144,6 +144,40 @@ data: {"type": "refresh", "checksum": "…"}
 whenever anything changes (also once immediately on connect). Clients refetch
 the endpoints they care about; `EventSource` reconnects by itself.
 
+## `GET /api/v1/conflicts`
+
+Cross-task conflicts and baseline drift across active tasks (same payload as
+`atb conflicts --json` plus `generated_at`): `{"conflicts", "mergeable",
+"drift", "errors", "generated_at"}`.
+
+## `GET /api/v1/workspace`
+
+Server capabilities and multi-repository workspace summary: `{"enabled",
+"active", "read_only", "demo", "repo_name", "repos", "generated_at"}`. When
+`atb serve --workspace FILE` is active, any task/overview/events/conflicts or
+write endpoint accepts `?repo=<name>` to select one configured repository by
+name (unknown names return `404`; arbitrary filesystem paths are rejected).
+
+## Interactive write endpoints (`POST`, loopback only)
+
+Disabled when `--read-only`, `--observe`, or a non-loopback `--host` is active
+(returning `501`). When enabled, every `POST` requires the per-run CSRF token
+from `<meta name="atb-token">` in header `X-ATB-Token` alongside the existing
+Host, Origin, and `Sec-Fetch-Site` checks:
+
+- `POST /api/v1/tasks` — create a task sheet (`title`, `agent`, optional
+  `allow`, `deny`, `depends`, `body`); returns `201 {"task", "lint"}`.
+- `POST /api/v1/tasks/{id}/start` — start/resume worktree (`force?`).
+- `POST /api/v1/tasks/{id}/check` — scope check + optional tests
+  (`run_tests?`, `strict?`).
+- `POST /api/v1/tasks/{id}/note` — append a milestone note (`text`, `by?`).
+- `POST /api/v1/tasks/{id}/review` — move `doing`/`rework` into `review` and
+  return the refreshed review payload.
+- `POST /api/v1/tasks/{id}/rework` — move to `rework` with required `note`.
+- `POST /api/v1/tasks/{id}/done` — verify readiness and optionally `--merge`
+  / `--clean` locally (never pushes; returns `409` with `blockers` when not
+  ready).
+
 # CLI `--json` output contracts
 
 Every command that accepts `--json` has a machine-readable contract fixture in
@@ -161,7 +195,8 @@ Timestamps are ISO-8601 strings with offset; durations are seconds unless noted.
 ## `atb init --json`
 
 Object: `initialized` (true when this call created `.taskboard/`),
-`already_exists`, `config_path`, `gitignore` (paths written).
+`already_exists`, `config_path`, `gitignore` (paths written), plus `target`,
+`test`, `detected_stack`, and `agent_rules` (null or `{path, action}`).
 
 ## `atb new --json`
 

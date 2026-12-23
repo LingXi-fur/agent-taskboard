@@ -17,6 +17,16 @@ See also [README.md](../README.md) for installation, [guide.zh-CN.md](guide.zh-C
 
 All example outputs below were captured by running the commands in a temporary repository (`demo-repo`, via `examples/walkthrough.sh` and a temporary watch/review verification script).
 
+### 0. Initialize a repository (`atb init`)
+
+```bash
+atb init
+atb init --target main --test "pytest -q" --agent-rules
+atb init --agent-rules CLAUDE.md
+```
+
+`atb init` auto-detects the repository's default/current branch and common test commands (`cargo test`, `go test ./...`, `bun`/`pnpm`/`yarn`/`npm test`, `pytest`, `make test`, or `python3 -m unittest discover -s tests`). Use `--target` and `--test` to override the detected values on first initialization (an existing `.taskboard/config.toml` is never overwritten). Pass `--agent-rules [FILE]` (defaults to `AGENTS.md`) to write or idempotently update an `atb` workflow rules snippet that AI coding agents read automatically.
+
 ### 1. Write task sheets (`atb new`)
 
 ```bash
@@ -685,3 +695,31 @@ Example output:
 error T058 id-mismatch: body references T057 instead of T058 (atb start T057)
 warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 ```
+
+## Interactive local console, demo & multi-repo workspace (`atb serve`)
+
+```bash
+atb serve --open                       # start local interactive console and open in browser
+atb serve --demo --open                # try a self-contained showcase repo (auto-cleaned on exit)
+atb serve --workspace ~/.config/atb/workspace.toml --open
+atb serve --read-only                  # disable write endpoints (GET-only mode)
+```
+
+- On loopback (`127.0.0.1`, `localhost`, `[::1]`), `atb serve` enables CSRF-protected interactive task actions (create task, start worktree, run `check --test`, append notes, move to review, request rework, and local `done --merge` — never pushes). Pass `--read-only` to disable write actions; non-loopback `--host` values always force `--read-only`.
+- `--open` opens the console URL in your default browser right after binding.
+- `--demo` creates a throwaway showcase repository populated with sample tasks across every status, a stale alert, a scope violation, a real `git merge-tree` conflict, and isolated demo sessions so anyone can explore the console with zero setup.
+- `--workspace FILE` aggregates multiple local repositories from a TOML file (`[[repos]]` entries with `name` and `path`) and lets you switch repositories from the topbar.
+
+## Native MCP server (`atb mcp`)
+
+`atb mcp` runs a zero-dependency Model Context Protocol (MCP) server over stdio so Claude Code, Cursor, Antigravity, Codex, OpenCode, and other MCP hosts can call `atb` natively:
+
+```bash
+atb mcp
+atb mcp --repo /path/to/repo --read-only
+```
+
+- `--repo PATH` selects the repository explicitly (defaults to the enclosing git repository).
+- `--read-only` exposes read-only tools only (`atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`) and disables mutating tools (`atb_new`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`).
+- Also exposes MCP resources (`atb://status`, `atb://conflicts`, `atb://tasks/<ID>`).
+

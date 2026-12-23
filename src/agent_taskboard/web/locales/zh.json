@@ -33,6 +33,16 @@
     "reasonNoCheck": "已有提交但未跑 check --test",
     "reasonGeneric": "超过设定阈值无新活动"
   },
+  "conflicts": {
+    "heading": "检测到 {count} 处并行冲突",
+    "headingPlural": "检测到 {count} 处并行冲突",
+    "sub": "通过只读 git merge-tree 检测，不改动任何 worktree。",
+    "realTag": "真实冲突",
+    "driftTag": "基线漂移",
+    "mergeableTag": "可自动合并",
+    "detailHeading": "跨任务冲突与基线漂移",
+    "none": "与其他任务及目标分支均无冲突。"
+  },
   "upstream": "{target} · {state}",
   "upstreamNoUpstream": "仅本地分支",
   "upstreamToDate": "与 {upstream} 同步",
@@ -43,6 +53,7 @@
   "laneScale": "{start} — {end}",
   "sessions": "Agent 会话",
   "sessionsSub": "最近 24 小时本机活跃会话",
+  "sessionsLoading": "正在扫描本机会话…",
   "sessionsEmpty": "没有发现会话。",
   "sessionsError": "adapter {name}：报错",
   "taskList": "任务",
@@ -50,7 +61,30 @@
   "taskFilterLabel": "已按「{status}」筛选",
   "clearFilter": "显示全部",
   "taskEmpty": "当前还没有登记的任务。",
-  "taskFilterEmpty": "没有处于「{status}」状态的任务。",
+  "taskFilterEmpty": "没有符合当前筛选条件的任务。",
+  "recentCompleted": "最近完成（显示 {shown} / 共 {total}）",
+  "showAllCompleted": "展开全部已完成（{count}）",
+  "hideExtraCompleted": "收起更多已完成",
+  "view": {
+    "list": "列表",
+    "board": "看板"
+  },
+  "toolbar": {
+    "searchPlaceholder": "按编号、标题、Agent 或分支搜索… (/)",
+    "allAgents": "全部 Agent",
+    "onlyStale": "仅卡住",
+    "onlyReady": "仅可合并"
+  },
+  "modes": {
+    "demo": "演示模式",
+    "readOnly": "只读模式"
+  },
+  "workspace": {
+    "heading": "多仓库工作区",
+    "sub": "已配置 {count} 个仓库 · 点击切换",
+    "activeSummary": "{active} 个活跃 · 共 {total} 个",
+    "unavailable": "不可用"
+  },
   "taskColumns": {
     "id": "ID",
     "status": "状态",
@@ -86,13 +120,58 @@
     "deny": "禁止修改",
     "allowAll": "未限制",
     "none": "无",
+    "diffFiles": "修改文件明细",
+    "diffFilesEmpty": "暂无已提交的文件改动。",
     "sessions": "会话活动",
     "sessionsEmpty": "暂无关联到此任务的本机会话。",
     "fileActivity": "文件活动",
     "sessionActivity": "会话活动",
     "body": "任务单正文",
     "bodyEmpty": "此任务单暂无正文内容。",
-    "staleNotice": "卡住提醒"
+    "staleNotice": "卡住提醒",
+    "notes": "进度备注",
+    "notesEmpty": "暂无进度备注。",
+    "notePlaceholder": "追加一条简短进度备注…"
+  },
+  "actions": {
+    "newTask": "新建任务",
+    "start": "开工建 Worktree",
+    "resume": "继续返工",
+    "checkTest": "运行检查与测试",
+    "markReview": "提交审查",
+    "rework": "打回返工",
+    "reworkPlaceholder": "写明需要修改的问题（下次生成交接文本会自动置顶）…",
+    "reworkSubmit": "确认打回返工",
+    "cancel": "取消",
+    "mergeDone": "合并并完成",
+    "mergeDoneClean": "合并并清理完成",
+    "addNote": "添加备注",
+    "working": "处理中…",
+    "startedOk": "已开工并创建分支 {branch}。",
+    "checkOk": "范围校验与测试通过（改动 {files} 个文件）。",
+    "checkFail": "检查发现问题（退出码 {code}）。",
+    "reviewOk": "已将 {id} 转入审查中。",
+    "reworkOk": "已将 {id} 打回返工。",
+    "doneOk": "已合并并完成 {id}。",
+    "noteOk": "备注已保存。",
+    "actionFailed": "操作失败：{error}"
+  },
+  "create": {
+    "heading": "新建任务单",
+    "title": "任务标题",
+    "titlePlaceholder": "例如：为 /api/v1/login 增加限流中间件",
+    "agent": "执行 Agent",
+    "agentPlaceholder": "claude / codex / opencode / gemini / cursor / antigravity",
+    "allow": "允许修改路径（每行一条 glob）",
+    "allowPlaceholder": "src/api/**\ntests/**",
+    "deny": "禁止修改路径（每行一条 glob）",
+    "denyPlaceholder": "src/auth/tokens.py\npyproject.toml",
+    "depends": "前置依赖任务编号（可选，逗号分隔）",
+    "dependsPlaceholder": "T001, T002",
+    "body": "任务背景与验收标准（可选 Markdown）",
+    "bodyPlaceholder": "## 背景\n……\n\n## 验收\n- [ ] 单元测试通过",
+    "submit": "创建任务单",
+    "createdOk": "已创建 {id}"
   },
   "chips": {
     "scope": "范围",
@@ -147,7 +226,7 @@
     "merge": "已合并",
     "note": "备注"
   },
-  "keyboardHint": "↑/↓ 选择 · Enter 打开 · Esc 关闭 · c 复制 · t 主题",
+  "keyboardHint": "/ 搜索 · n 新建 · ↑/↓ 选择 · Enter 打开 · Esc 关闭 · c 复制 · t 主题",
   "laneEvents": "{count} 个事件",
   "laneRange": "{from} — {to}（最近 {days} 天）",
   "completedToggle": "已完成（{count}）",

@@ -1,27 +1,31 @@
-"""``atb serve``: a local, read-only console over ``.taskboard/``.
+"""``atb serve``: local live console and JSON API v1 over ``.taskboard/``.
 
 Standard library only (``http.server``), vanilla JS and CSS from
 ``agent_taskboard/web`` — no build step, no CDN, fully offline. The JSON API
-under ``/api/v1`` reuses the same payload builders as ``atb status``,
-``atb review --json``, ``atb log`` and ``atb sessions``; nothing here
-re-implements them.
+under ``/api/v1`` reuses the same payload builders and task operations as the
+CLI (``status``, ``conflicts``, ``review --json``, ``log``, ``sessions``,
+``new``, ``start``, ``check``, ``note``, ``rework``, ``done``).
 
-Phase 1 is read-only by design: no write endpoints exist, and the only
-frontend action ("copy handoff") just puts ``atb prompt`` output on the
-clipboard. ``--read-only`` is accepted for forward compatibility.
-
-Security posture: the server binds to ``127.0.0.1`` unless ``--host`` says
-otherwise (with a printed warning), and any request carrying a non-local
-``Origin`` header is rejected with 403.
+Security posture:
+- Binds to ``127.0.0.1`` unless ``--host`` says otherwise (with a printed
+  warning; non-loopback hosts force ``--read-only``).
+- Every request is Host-checked (DNS-rebinding guard), Origin-checked, and
+  ``Sec-Fetch-Site: cross-site`` rejected with 403.
+- Interactive write actions (``POST /api/v1/...``) are disabled when
+  ``read_only=True`` (returning 501) and, when enabled, require a per-run
+  cryptographic ``X-ATB-Token`` header delivered only in the same-origin HTML.
+- Never pushes to any git remote.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
 import select
 import socket
 import socketserver
@@ -29,15 +33,28 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import webbrowser
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import budgets, config, gitops, history, prompts
+from . import budgets, checks, config, gitops, history, lint, notes, prompts, scope
+from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
-from .errors import AtbError, ConfigError, GitError, SheetError
-from .sheet import STATUSES, Sheet
+from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
+from .sheet import (
+    STATUSES,
+    TEMPLATE_BODY,
+    Sheet,
+    append_rework_note,
+    dump,
+    next_id,
+    normalize_body,
+    parse,
+    slugify,
+    to_dict,
+)
 
 #: The static files served from agent_taskboard/web.
 STATIC_FILES: dict[str, tuple[str, str]] = {
@@ -58,6 +75,19 @@ _DEFAULT_REQUEST_TIMEOUT = 10.0
 _DEFAULT_MAX_CONNECTIONS = 32
 _DEFAULT_MAX_SSE_CONNECTIONS = 8
 _MAX_HEADER_BYTES = 64 * 1024
+_MAX_POST_BODY_BYTES = 64 * 1024
+_DEFAULT_SESSIONS_TTL = 15.0
+
+_ADAPTER_ENV_KEYS: tuple[str, ...] = (
+    "ATB_ANTIGRAVITY_DIR",
+    "ATB_CLAUDE_HOME",
+    "ATB_CODEX_HOME",
+    "ATB_CURSOR_HOME",
+    "ATB_GEMINI_HOME",
+    "ATB_OPENCODE_HOME",
+    "ATB_NO_CACHE",
+    "ATB_CACHE_DIR",
+)
 
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("Cross-Origin-Resource-Policy", "same-origin"),
@@ -126,7 +156,7 @@ def _merged_today(repo_root: Path, cfg: config.Config) -> int:
                 "git",
                 "log",
                 f"--since={int(midnight.timestamp())}",
-                f"--format=%s",
+                "--format=%s",
                 cfg.target,
             ],
             cwd=str(repo_root),
@@ -150,7 +180,7 @@ def _merged_today(repo_root: Path, cfg: config.Config) -> int:
 
 def _payload_tasks(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict:
     cli = _cli()
-    rows, _conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang="en")
+    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang="en")
     summary = {status: 0 for status in STATUSES}
     for row in rows:
         if row["status"] in summary:
@@ -158,7 +188,58 @@ def _payload_tasks(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> 
     return {
         "tasks": rows,
         "summary": summary,
+        "conflicts": conflicts,
         "upstream": gitops.upstream_status(cfg.target, cwd=repo_root),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _payload_conflicts(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict:
+    active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
+    result = checks.compute_conflicts(active, cfg, repo_root)
+    return {
+        "conflicts": result["conflicts"],
+        "mergeable": result["mergeable"],
+        "drift": result["drift"],
+        "errors": result["errors"],
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _payload_workspace(
+    repos: list[workspace_mod.WorkspaceRepo],
+    active_name: str | None,
+) -> dict:
+    items: list[dict[str, Any]] = []
+    for repo in repos:
+        entry: dict[str, Any] = {
+            "name": repo.name,
+            "available": repo.available,
+            "error": repo.error,
+            "active": 0,
+            "doing": 0,
+            "review": 0,
+            "rework": 0,
+            "todo": 0,
+            "done": 0,
+            "total": 0,
+        }
+        if repo.available:
+            try:
+                sheets = _sheets(repo.path)
+                entry["total"] = len(sheets)
+                for sheet in sheets:
+                    if sheet.status in entry:
+                        entry[sheet.status] += 1
+                entry["active"] = entry["doing"] + entry["review"] + entry["rework"]
+            except Exception:
+                entry["available"] = False
+                entry["error"] = "failed to inspect repository"
+        items.append(entry)
+    return {
+        "enabled": bool(repos),
+        "active": active_name,
+        "repos": items,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -173,19 +254,23 @@ def _payload_task(repo_root: Path, cfg: config.Config, task_id: str) -> dict:
     payload["body"] = sheet.body or ""
     payload["allow"] = list(sheet.allow or [])
     payload["deny"] = list(sheet.deny or [])
+    payload["depends"] = list(sheet.depends or [])
     return payload
 
 
-def _task_prompt(repo_root: Path, cfg: config.Config, task_id: str) -> dict:
+def _task_prompt(
+    repo_root: Path, cfg: config.Config, task_id: str, *, lang: str = "en"
+) -> dict:
     cli = _cli()
     sheet = cli._load_task(repo_root, task_id)
     if not sheet.branch:
         raise AtbError(f"task {task_id} has no branch; run 'atb start' first")
     worktree = config.resolve_worktree_root(cfg) / sheet.id
+    chosen = lang if lang in ("en", "zh") else "en"
     text = prompts.render_prompt(
-        sheet, str(worktree), sheet.branch, sheet.test or cfg.test, lang="en"
+        sheet, str(worktree), sheet.branch, sheet.test or cfg.test, lang=chosen
     )
-    return {"id": task_id, "text": text}
+    return {"id": task_id, "lang": chosen, "text": text}
 
 
 def _payload_events(
@@ -282,7 +367,7 @@ def _payload_sessions(
     *,
     redact: bool = False,
 ) -> dict:
-    """The same data ``atb sessions --json`` prints (phase 2 wired in)."""
+    """The same data ``atb sessions --json`` prints (accelerated via parse cache)."""
     cli = _cli()
     since, spec = cli._parse_sessions_since(since_spec)
     sessions, entries = cli._collect_sessions(since, adapter)
@@ -309,15 +394,316 @@ def _payload_sessions(
 
 
 # --------------------------------------------------------------------------- #
+# interactive write actions (loopback + CSRF token protected, never pushes)
+# --------------------------------------------------------------------------- #
+
+def _clean_str_list(value: Any, field: str) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [item.strip() for item in value.splitlines() if item.strip()]
+    if isinstance(value, list):
+        out: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise AtbError(f"{field} entries must be strings")
+            cleaned = item.strip()
+            if cleaned:
+                out.append(cleaned)
+        return out
+    raise AtbError(f"{field} must be a list of strings")
+
+
+def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any]) -> tuple[int, dict]:
+    cli = _cli()
+    title = str(data.get("title") or "").strip()
+    agent = str(data.get("agent") or "").strip()
+    if not title:
+        raise AtbError("title is required")
+    if not agent:
+        raise AtbError("agent is required")
+
+    allow = _clean_str_list(data.get("allow"), "allow")
+    deny = _clean_str_list(data.get("deny"), "deny")
+    depends = _clean_str_list(data.get("depends"), "depends")
+    raw_body = data.get("body")
+    body = normalize_body(str(raw_body)) if isinstance(raw_body, str) and raw_body.strip() else TEMPLATE_BODY
+
+    tasks_dir = cli._tasks_dir(repo_root)
+    tasks_dir.mkdir(parents=True, exist_ok=True)
+    for dep in depends:
+        if not cli._TASK_ID_RE.fullmatch(dep) or not (tasks_dir / f"{dep}.md").is_file():
+            raise AtbError(f"dependency task {dep!r} not found")
+
+    existing_ids = [s.id for s in cli._load_tasks(repo_root)]
+    task_id = next_id(tasks_dir, cfg.id_prefix)
+    sheet = Sheet(
+        id=task_id,
+        title=title,
+        agent=agent,
+        status="todo",
+        allow=allow,
+        deny=deny,
+        depends=depends,
+        created=datetime.now(timezone.utc),
+        body=body,
+    )
+    rendered = cli._dump_checked(sheet)
+    path = tasks_dir / f"{task_id}.md"
+    path.write_text(rendered, encoding="utf-8")
+
+    lint_issues = lint.lint_sheet(
+        sheet, repo_root, known_ids=set(existing_ids) | {task_id}, id_prefix=cfg.id_prefix
+    )
+    return 201, {
+        "task": to_dict(sheet),
+        "lint": {
+            "ok": not any(item.level == "error" for item in lint_issues),
+            "issues": [item.to_dict() for item in lint_issues],
+        },
+    }
+
+
+def _action_start_task(
+    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+) -> tuple[int, dict]:
+    cli = _cli()
+    cli._require_commits(repo_root)
+    sheet = cli._load_task(repo_root, task_id)
+    tasks_dir = cli._tasks_dir(repo_root)
+
+    if sheet.status not in ("todo", "rework"):
+        raise AtbError(
+            f"task {task_id} has status {sheet.status!r}; only 'todo' or 'rework' can start"
+        )
+
+    force = bool(data.get("force", False))
+    unmet: list[str] = []
+    for dep in sheet.depends:
+        dep_path = tasks_dir / f"{dep}.md"
+        if not dep_path.is_file() or parse(dep_path.read_text(encoding="utf-8")).status != "done":
+            unmet.append(dep)
+    if unmet and not force:
+        raise CheckError(f"task {task_id} depends on unfinished task(s): {', '.join(unmet)}")
+
+    base = sheet.base or gitops.rev_parse(cfg.target, cwd=repo_root)
+    branch = sheet.branch or cli._render_branch(
+        cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
+    )
+    worktree = config.resolve_worktree_root(cfg) / sheet.id
+
+    if sheet.status == "todo":
+        if gitops.branch_exists(branch, cwd=repo_root):
+            raise AtbError(f"branch {branch!r} already exists")
+        if worktree.exists():
+            raise AtbError(f"worktree path for {sheet.id} already exists")
+        gitops.worktree_add(worktree, branch, base, cwd=repo_root)
+    elif not worktree.exists():
+        raise AtbError(f"worktree for {sheet.id} does not exist (cannot rework)")
+
+    sheet.base = base
+    sheet.branch = branch
+    sheet.status = "doing"
+    (tasks_dir / f"{sheet.id}.md").write_text(dump(sheet), encoding="utf-8")
+    return 200, {
+        "id": sheet.id,
+        "status": sheet.status,
+        "base": base,
+        "branch": branch,
+    }
+
+
+def _action_check_task(
+    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+) -> tuple[int, dict]:
+    cli = _cli()
+    cli._require_commits(repo_root)
+    sheet = cli._load_task(repo_root, task_id)
+    if not sheet.base or not sheet.branch:
+        raise AtbError(f"task {task_id} is not started yet")
+
+    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    committed = checks.task_committed(sheet, cfg, repo_root)
+    uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
+    all_paths = cli._dedup(committed + uncommitted)
+    classification = scope.classify(all_paths, sheet.allow, sheet.deny)
+    denied = [p for p in all_paths if classification[p] == "denied"]
+    outside = [p for p in all_paths if classification[p] == "outside"]
+    ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
+
+    ok = not (denied or outside)
+    test_result: dict | None = None
+    if bool(data.get("run_tests", False)):
+        if not worktree.exists():
+            raise AtbError(f"worktree for {task_id} does not exist")
+        command = sheet.test or cfg.test
+        if cfg.isolate_home:
+            test_result, home_files = cli._run_test_isolated(
+                command, worktree, cfg.test_timeout
+            )
+            test_result["home_writes"] = bool(home_files)
+            test_result["home_files"] = home_files[:20]
+            test_result["home_files_more"] = max(0, len(home_files) - 20)
+        else:
+            test_result = cli._run_test(command, worktree, cfg.test_timeout)
+        cli._append_run(repo_root, sheet.id, command, test_result)
+        if test_result["exit_code"] != 0 or test_result.get("home_writes"):
+            ok = False
+
+    if uncommitted and bool(data.get("strict", False)):
+        ok = False
+
+    payload: dict[str, Any] = {
+        "id": sheet.id,
+        "ahead": ahead,
+        "behind": behind,
+        "changed_files": len(all_paths),
+        "denied": denied,
+        "outside": outside,
+        "uncommitted": uncommitted,
+        "ok": ok,
+    }
+    if test_result is not None:
+        payload["test"] = test_result
+    return 200, payload
+
+
+def _action_add_note(
+    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+) -> tuple[int, dict]:
+    cli = _cli()
+    sheet = cli._load_task(repo_root, task_id)
+    text = str(data.get("text") or "").strip()
+    if not text:
+        raise AtbError("note text is required")
+    by = str(data.get("by") or "").strip() or sheet.agent or "coordinator"
+    entry = notes.append_note(repo_root, sheet.id, text, by=by)
+    return 201, {"id": sheet.id, "note": entry}
+
+
+def _action_review_task(
+    repo_root: Path, cfg: config.Config, task_id: str
+) -> tuple[int, dict]:
+    cli = _cli()
+    cli._require_commits(repo_root)
+    sheet = cli._load_task(repo_root, task_id)
+    if not sheet.base or not sheet.branch:
+        raise AtbError(f"task {task_id} is not started yet")
+    if sheet.status in ("doing", "rework"):
+        cli._write_status(repo_root, sheet, "review")
+    return 200, _payload_task(repo_root, cfg, task_id)
+
+
+def _action_rework_task(
+    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+) -> tuple[int, dict]:
+    cli = _cli()
+    sheet = cli._load_task(repo_root, task_id)
+    if sheet.status not in ("doing", "review", "rework"):
+        raise AtbError(
+            f"task {task_id} has status {sheet.status!r}; "
+            "only doing/review/rework can be sent to rework"
+        )
+    note = str(data.get("note") or "").strip()
+    if not note:
+        raise AtbError("rework note is required")
+    timestamp = datetime.now(timezone.utc).isoformat()
+    sheet.status = "rework"
+    sheet.body = append_rework_note(sheet.body, note, timestamp)
+    (cli._tasks_dir(repo_root) / f"{sheet.id}.md").write_text(
+        dump(sheet), encoding="utf-8"
+    )
+    return 200, {"id": sheet.id, "status": "rework", "note": note}
+
+
+def _action_done_task(
+    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+) -> tuple[int, dict]:
+    cli = _cli()
+    cli._require_commits(repo_root)
+    sheet = cli._load_task(repo_root, task_id)
+    merge = bool(data.get("merge", True))
+    clean = bool(data.get("clean", False))
+    force = bool(data.get("force", False))
+
+    if clean and not merge:
+        raise AtbError("clean requires merge=true")
+    if sheet.status == "review":
+        pass
+    elif sheet.status == "doing" and force:
+        pass
+    else:
+        raise AtbError(
+            f"task {task_id} has status {sheet.status!r}; only 'review' can be finished"
+        )
+    if not sheet.base or not sheet.branch:
+        raise AtbError(f"task {task_id} has no base/branch")
+
+    if not merge:
+        blockers = cli._done_blockers(sheet, cfg, repo_root)
+        if blockers:
+            return 409, {
+                "error": "task is not ready to finish",
+                "blockers": [{"code": "check_failed", "message": b} for b in blockers],
+            }
+        cli._write_status(repo_root, sheet, "done")
+        return 200, {"id": sheet.id, "status": "done", "merged": False, "cleaned": False}
+
+    merge_blockers, merge_warnings = cli._done_readiness(sheet, cfg, repo_root)
+    if merge_blockers and not force and cfg.require_ready_for_done:
+        return 409, {
+            "error": f"task {task_id} is not ready; refusing to merge",
+            "blockers": merge_blockers,
+            "warnings": merge_warnings,
+        }
+
+    if not gitops.is_main_worktree(repo_root):
+        raise AtbError("merge must be run from the main worktree")
+    current = gitops.current_branch(cwd=repo_root)
+    if current != cfg.target:
+        raise AtbError(
+            f"merge requires current branch {cfg.target!r} (currently on {current!r})"
+        )
+    target_head = gitops.rev_parse(cfg.target, cwd=repo_root)
+    merge_files = gitops.changed_files(target_head, sheet.branch, cwd=repo_root)
+    dirty = gitops.uncommitted_files(repo_root)
+    overlap = sorted(set(merge_files) & set(dirty))
+    if overlap:
+        raise AtbError("merge would overwrite uncommitted files: " + ", ".join(overlap))
+
+    message = cfg.merge_message.format(
+        branch=sheet.branch, id=sheet.id, title=sheet.title
+    )
+    proc = gitops.merge_no_ff(sheet.branch, message, cwd=repo_root)
+    if proc.returncode != 0:
+        gitops.merge_abort(cwd=repo_root)
+        raise CheckError(f"merge of {sheet.branch!r} into {cfg.target!r} conflicted; aborted")
+
+    cleaned = False
+    if clean:
+        worktree = config.resolve_worktree_root(cfg) / sheet.id
+        if worktree.exists():
+            gitops.worktree_remove(worktree, cwd=repo_root)
+        if gitops.branch_exists(sheet.branch, cwd=repo_root):
+            gitops.branch_delete(sheet.branch, cwd=repo_root)
+        cleaned = True
+
+    cli._write_status(repo_root, sheet, "done")
+    return 200, {
+        "id": sheet.id,
+        "status": "done",
+        "merged": True,
+        "cleaned": cleaned,
+        "warnings": merge_warnings,
+    }
+
+
+# --------------------------------------------------------------------------- #
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
 
 def _state_checksum(repo_root: Path | None) -> str:
-    """A cheap fingerprint of .taskboard/ plus the target's HEAD.
-
-    In observe mode there is no repository; returning a fresh value on every
-    call makes the SSE stream refresh the page once per poll interval.
-    """
+    """A cheap fingerprint of .taskboard/ plus the target's HEAD."""
     if repo_root is None:
         return f"observe:{time.time_ns()}"
     parts: list[str] = []
@@ -351,12 +737,7 @@ def _parse_ip_address(
 
 
 def normalize_host(host: str) -> str:
-    """Normalize a ``--host`` value once for bind, Host allow-list and warnings.
-
-    Strips whitespace, lowercases, falls back to ``127.0.0.1`` when empty,
-    removes brackets around IPv6 literals, and canonicalizes IP literals via
-    ``ipaddress``.
-    """
+    """Normalize a ``--host`` value once for bind, Host allow-list and warnings."""
     normalized = (host or "").strip().lower()
     if not normalized:
         return _DEFAULT_HOST
@@ -386,19 +767,15 @@ def _format_host_token(normalized: str) -> str:
     return normalized
 
 
+def _adapter_env_fingerprint() -> tuple[tuple[str, str], ...]:
+    return tuple((key, os.environ.get(key, "")) for key in _ADAPTER_ENV_KEYS)
+
+
 class _ServeServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def server_bind(self) -> None:
-        """Bind without the reverse-DNS lookup ``HTTPServer`` performs.
-
-        ``HTTPServer.server_bind`` calls ``socket.getfqdn(host)``. On machines
-        without working DNS (GitHub's macOS runners) that lookup can hang for
-        minutes: the socket is already listening, so clients connect and then
-        time out while ``serve_forever`` has not started yet. atb only serves
-        loopback and never puts the host name in a response, so use the
-        address as-is.
-        """
+        """Bind without the reverse-DNS lookup ``HTTPServer`` performs."""
         socketserver.TCPServer.server_bind(self)
         host, port = self.server_address[:2]
         self.server_name = host
@@ -412,30 +789,79 @@ class _ServeServer(ThreadingHTTPServer):
         repo_root: Path | None,
         observe: bool = False,
         redact: bool = False,
+        read_only: bool = True,
+        demo: bool = False,
+        workspace: list[workspace_mod.WorkspaceRepo] | None = None,
         poll: float,
         allowed_hosts: set[str],
         max_connections: int = _DEFAULT_MAX_CONNECTIONS,
         max_sse_connections: int = _DEFAULT_MAX_SSE_CONNECTIONS,
         request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
         max_header_bytes: int = _MAX_HEADER_BYTES,
+        sessions_ttl: float = _DEFAULT_SESSIONS_TTL,
     ):
         if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
             self.address_family = socket.AF_INET6
         super().__init__(address, handler)
+        self.workspace: list[workspace_mod.WorkspaceRepo] = list(workspace or [])
+        if repo_root is None and self.workspace:
+            first = workspace_mod.resolve_repo(self.workspace, None)
+            if first is not None and first.available:
+                repo_root = first.path
         self.repo_root = repo_root
-        self.observe = bool(observe) or repo_root is None
+        self.observe = bool(observe) or (repo_root is None and not self.workspace)
         self.redact = bool(redact)
+        self.read_only = bool(read_only) or self.observe
+        self.demo = bool(demo)
+        self.csrf_token = "" if self.read_only else secrets.token_hex(32)
         self.poll = poll
-        #: Host headers we answer to. Everything else — including a name that
-        #: some DNS record points at 127.0.0.1 (DNS rebinding) — gets 403.
         self.allowed_hosts = allowed_hosts
         self.max_connections = max(1, int(max_connections))
         self.max_sse_connections = max(1, int(max_sse_connections))
         self.request_timeout = float(request_timeout)
         self.max_header_bytes = int(max_header_bytes)
+        self.sessions_ttl = max(0.0, float(sessions_ttl))
         self._conn_sem = threading.BoundedSemaphore(self.max_connections)
         self._sse_sem = threading.BoundedSemaphore(self.max_sse_connections)
         self._stop_event = threading.Event()
+        self._write_lock = threading.Lock()
+        self._sessions_cache_lock = threading.Lock()
+        self._sessions_cache: dict[tuple, tuple[float, dict]] = {}
+
+    def cached_sessions(
+        self,
+        repo_root: Path | None,
+        cfg: config.Config | None,
+        sheets: list[Sheet],
+        since_spec: str | None,
+        adapter: str | None,
+        *,
+        fresh: bool = False,
+    ) -> dict:
+        if self.sessions_ttl <= 0 or fresh:
+            return _payload_sessions(
+                repo_root, cfg, sheets, since_spec, adapter, redact=self.redact
+            )
+        key = (
+            str(repo_root) if repo_root else "",
+            since_spec or "",
+            adapter or "",
+            bool(self.redact),
+            _adapter_env_fingerprint(),
+        )
+        now = time.monotonic()
+        with self._sessions_cache_lock:
+            hit = self._sessions_cache.get(key)
+            if hit is not None and (now - hit[0]) < self.sessions_ttl:
+                return hit[1]
+        payload = _payload_sessions(
+            repo_root, cfg, sheets, since_spec, adapter, redact=self.redact
+        )
+        with self._sessions_cache_lock:
+            self._sessions_cache[key] = (time.monotonic(), payload)
+            if len(self._sessions_cache) > 16:
+                self._sessions_cache.clear()
+        return payload
 
     def _reject_too_many_connections(self, request) -> None:
         body = json.dumps(
@@ -518,19 +944,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
         self.timeout = self.server.request_timeout
         super().setup()
 
-    # silence the default stderr access log; errors still surface in tests
     def log_message(self, fmt: str, *args: Any) -> None:
         pass
 
     # -- security -------------------------------------------------------- #
 
     def _host_allowed(self) -> bool:
-        """Every request is Host-checked, Origin or not (DNS-rebinding guard).
-
-        A hostile page can point its own domain at 127.0.0.1 so the Origin
-        and Host headers agree; only an explicit allow-list of local host
-        names defeats that.
-        """
         hosts = self.headers.get_all("Host") or []
         if len(hosts) != 1:
             return False
@@ -540,7 +959,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def _origin_allowed(self) -> bool:
         origins = self.headers.get_all("Origin") or []
         if not origins:
-            return True  # curl, tests, EventSource on same origin all fine
+            return True
         if len(origins) != 1:
             return False
         origin = (origins[0] or "").strip()
@@ -634,10 +1053,53 @@ class _RequestHandler(BaseHTTPRequestHandler):
             status,
         )
 
-    def _context(self) -> tuple[Path, config.Config, list[Sheet]]:
-        repo_root = self.server.repo_root
+    def _resolve_repo(self, query: dict[str, list[str]]) -> tuple[Path, str | None]:
+        requested = (query.get("repo") or [None])[0]
+        if self.server.workspace:
+            resolved = workspace_mod.resolve_repo(self.server.workspace, requested)
+            if resolved is None:
+                raise AtbError("unknown workspace repository")
+            if not resolved.available:
+                raise AtbError(f"workspace repository unavailable: {resolved.error or 'missing'}")
+            return resolved.path, resolved.name
+        if requested is not None and self.server.repo_root is not None:
+            if requested != self.server.repo_root.name:
+                raise AtbError("unknown workspace repository")
+        assert self.server.repo_root is not None
+        return self.server.repo_root, self.server.repo_root.name
+
+    def _context(
+        self, query: dict[str, list[str]]
+    ) -> tuple[Path, config.Config, list[Sheet], str | None]:
+        repo_root, active_name = self._resolve_repo(query)
         cfg = config.load_config(repo_root)
-        return repo_root, cfg, _sheets(repo_root)
+        return repo_root, cfg, _sheets(repo_root), active_name
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return {}
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise AtbError("invalid Content-Length") from exc
+        if length < 0:
+            raise AtbError("invalid Content-Length")
+        if length > _MAX_POST_BODY_BYTES:
+            raise _PayloadTooLargeError("request body too large")
+        if length == 0:
+            return {}
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype and ctype != "application/json":
+            raise AtbError("Content-Type must be application/json")
+        raw = self.rfile.read(length)
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AtbError("invalid JSON body") from exc
+        if not isinstance(parsed, dict):
+            raise AtbError("JSON body must be an object")
+        return parsed
 
     # -- routing --------------------------------------------------------- #
 
@@ -649,6 +1111,19 @@ class _RequestHandler(BaseHTTPRequestHandler):
         try:
             if path in STATIC_FILES:
                 self._serve_static(path)
+            elif path == "/api/v1/workspace":
+                active = (query.get("repo") or [None])[0]
+                if not active and self.server.workspace:
+                    picked = workspace_mod.resolve_repo(self.server.workspace, None)
+                    active = picked.name if picked else None
+                ws_payload = _payload_workspace(self.server.workspace, active)
+                ws_payload["read_only"] = bool(self.server.read_only)
+                ws_payload["demo"] = bool(self.server.demo)
+                ws_payload["repo_name"] = (
+                    active
+                    or (self.server.repo_root.name if self.server.repo_root else None)
+                )
+                self._send_json(ws_payload)
             elif self.server.observe and path not in (
                 "/api/v1/overview",
                 "/api/v1/sessions",
@@ -665,13 +1140,16 @@ class _RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/overview" and self.server.observe:
                 self._send_json(_payload_observe_overview())
             elif path == "/api/v1/overview":
-                repo_root, cfg, sheets = self._context()
+                repo_root, cfg, sheets, _ = self._context(query)
                 payload = _payload_tasks(repo_root, cfg, sheets)
                 overview = _payload_overview(repo_root, cfg, payload["tasks"])
                 self._send_json(overview)
             elif path == "/api/v1/tasks":
-                repo_root, cfg, sheets = self._context()
+                repo_root, cfg, sheets, _ = self._context(query)
                 self._send_json(_payload_tasks(repo_root, cfg, sheets))
+            elif path == "/api/v1/conflicts":
+                repo_root, cfg, sheets, _ = self._context(query)
+                self._send_json(_payload_conflicts(repo_root, cfg, sheets))
             elif path.startswith("/api/v1/tasks/"):
                 rest = path[len("/api/v1/tasks/"):]
                 is_prompt = rest.endswith("/prompt")
@@ -679,9 +1157,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 if not _cli()._TASK_ID_RE.fullmatch(task_id):
                     self._send_json({"error": "invalid task id"}, status=400)
                     return
-                repo_root, cfg, sheets = self._context()
+                repo_root, cfg, sheets, _ = self._context(query)
                 if is_prompt:
-                    self._send_json(_task_prompt(repo_root, cfg, task_id))
+                    lang = (query.get("lang") or ["en"])[0]
+                    self._send_json(_task_prompt(repo_root, cfg, task_id, lang=lang))
                 else:
                     self._send_json(_payload_task(repo_root, cfg, task_id))
             elif path == "/api/v1/events":
@@ -717,7 +1196,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 if task_id is not None and not _cli()._TASK_ID_RE.fullmatch(task_id):
                     self._send_json({"error": "invalid task id"}, status=400)
                     return
-                repo_root, cfg, sheets = self._context()
+                repo_root, cfg, sheets, _ = self._context(query)
                 self._send_json(
                     _payload_events(
                         repo_root, cfg, sheets, day=day, days=days,
@@ -725,29 +1204,24 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     )
                 )
             elif path == "/api/v1/sessions":
+                fresh = (query.get("fresh") or ["0"])[0] == "1"
+                since_spec = (query.get("since") or [None])[0]
+                adapter_name = (query.get("adapter") or [None])[0]
                 if self.server.observe:
                     self._send_json(
-                        _payload_sessions(
-                            None, None, [],
-                            (query.get("since") or [None])[0],
-                            (query.get("adapter") or [None])[0],
-                            redact=self.server.redact,
+                        self.server.cached_sessions(
+                            None, None, [], since_spec, adapter_name, fresh=fresh
                         )
                     )
                 else:
-                    repo_root, cfg, sheets = self._context()
+                    repo_root, cfg, sheets, _ = self._context(query)
                     self._send_json(
-                        _payload_sessions(
-                            repo_root,
-                            cfg,
-                            sheets,
-                            (query.get("since") or [None])[0],
-                            (query.get("adapter") or [None])[0],
-                            redact=self.server.redact,
+                        self.server.cached_sessions(
+                            repo_root, cfg, sheets, since_spec, adapter_name, fresh=fresh
                         )
                     )
             elif path == "/api/v1/stream":
-                self._serve_stream()
+                self._serve_stream(query)
             else:
                 self._send_json({"error": "not found"}, status=404)
         except SheetError:
@@ -762,6 +1236,82 @@ class _RequestHandler(BaseHTTPRequestHandler):
         except Exception:  # one broken payload must never kill a request
             self._send_json({"error": "internal server error"}, status=500)
 
+    def do_POST(self) -> None:  # noqa: N802 - http.server API
+        if self.server.read_only or self.server.observe:
+            self._send_json(
+                {"error": "write endpoints are disabled in read-only mode"},
+                status=501,
+            )
+            return
+
+        provided = (self.headers.get("X-ATB-Token") or "").strip()
+        if not provided or not hmac.compare_digest(provided, self.server.csrf_token):
+            self._send_json({"error": "invalid or missing action token"}, status=403)
+            return
+
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            body = self._read_json_body()
+            repo_root, cfg, _sheets_list, _ = self._context(query)
+            with self.server._write_lock:
+                if path == "/api/v1/tasks":
+                    status, payload = _action_create_task(repo_root, cfg, body)
+                    self._send_json(payload, status=status)
+                    return
+
+                if path.startswith("/api/v1/tasks/"):
+                    rest = path[len("/api/v1/tasks/"):]
+                    parts = rest.split("/")
+                    if len(parts) == 2:
+                        task_id, action = parts
+                        if not _cli()._TASK_ID_RE.fullmatch(task_id):
+                            self._send_json({"error": "invalid task id"}, status=400)
+                            return
+                        if action == "start":
+                            status, payload = _action_start_task(repo_root, cfg, task_id, body)
+                        elif action == "check":
+                            status, payload = _action_check_task(repo_root, cfg, task_id, body)
+                        elif action == "note":
+                            status, payload = _action_add_note(repo_root, cfg, task_id, body)
+                        elif action == "review":
+                            status, payload = _action_review_task(repo_root, cfg, task_id)
+                        elif action == "rework":
+                            status, payload = _action_rework_task(repo_root, cfg, task_id, body)
+                        elif action == "done":
+                            status, payload = _action_done_task(repo_root, cfg, task_id, body)
+                        else:
+                            self._send_json({"error": "not found"}, status=404)
+                            return
+                        self._send_json(payload, status=status)
+                        return
+
+                self._send_json({"error": "not found"}, status=404)
+        except _PayloadTooLargeError as exc:
+            self._send_json({"error": str(exc)}, status=413)
+        except CheckError as exc:
+            msg = str(exc)
+            if os.sep in msg or (os.altsep and os.altsep in msg):
+                msg = "check failed"
+            self._send_json({"error": msg}, status=409)
+        except SheetError:
+            self._send_json({"error": "invalid task sheet"}, status=400)
+        except (ConfigError, GitError) as exc:
+            msg = str(exc)
+            if os.sep in msg or (os.altsep and os.altsep in msg):
+                msg = "repository error"
+            self._send_json({"error": msg}, status=500)
+        except AtbError as exc:
+            msg = str(exc)
+            if os.sep in msg or (os.altsep and os.altsep in msg):
+                msg = "request failed"
+            status_code = 404 if "not found" in msg.lower() else 400
+            self._send_json({"error": msg}, status=status_code)
+        except Exception:
+            self._send_json({"error": "internal server error"}, status=500)
+
     def _serve_static(self, path: str) -> None:
         filename, content_type = STATIC_FILES[path]
         try:
@@ -769,6 +1319,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
         except OSError:
             self._send_json({"error": "internal server error"}, status=500)
             return
+        if path == "/" and not self.server.read_only and self.server.csrf_token:
+            meta = f'  <meta name="atb-token" content="{self.server.csrf_token}">\n</head>'
+            body = body.decode("utf-8").replace("</head>", meta, 1).encode("utf-8")
         self._send(body, content_type)
 
     def _client_disconnected(self) -> bool:
@@ -780,7 +1333,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError):
             return True
 
-    def _serve_stream(self) -> None:
+    def _serve_stream(self, query: dict[str, list[str]]) -> None:
         """SSE: one ``refresh`` event whenever .taskboard/ or HEAD changes."""
         if not self.server._sse_sem.acquire(blocking=False):
             self._send_json(
@@ -788,12 +1341,20 @@ class _RequestHandler(BaseHTTPRequestHandler):
             )
             return
         try:
+            if self.server.observe:
+                repo_root = None
+            else:
+                try:
+                    repo_root, _ = self._resolve_repo(query)
+                except AtbError:
+                    self._send_json({"error": "unknown workspace repository"}, status=404)
+                    return
+
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self._send_security_headers()
             self.end_headers()
-            repo_root = self.server.repo_root
             poll = max(0.05, float(self.server.poll))
             stop_event = self.server._stop_event
             last = None
@@ -825,6 +1386,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self.server._sse_sem.release()
 
 
+class _PayloadTooLargeError(Exception):
+    pass
+
+
 def nonlocal_host_warning(host: str) -> str | None:
     """The warning printed when --host is not a loopback address."""
     normalized = normalize_host(host)
@@ -852,26 +1417,34 @@ def build_server(
     poll: float = 5.0,
     observe: bool = False,
     redact: bool = False,
+    read_only: bool = True,
+    demo: bool = False,
+    workspace: list[workspace_mod.WorkspaceRepo] | None = None,
     max_connections: int = _DEFAULT_MAX_CONNECTIONS,
     max_sse_connections: int = _DEFAULT_MAX_SSE_CONNECTIONS,
     request_timeout: float = _DEFAULT_REQUEST_TIMEOUT,
     max_header_bytes: int = _MAX_HEADER_BYTES,
+    sessions_ttl: float = _DEFAULT_SESSIONS_TTL,
 ) -> _ServeServer:
     normalized_host = normalize_host(host)
+    effective_read_only = bool(read_only) or not _is_loopback_host(normalized_host)
     server = _ServeServer(
         (normalized_host, port),
         _RequestHandler,
         repo_root=repo_root,
-        observe=observe or repo_root is None,
+        observe=observe or (repo_root is None and not workspace),
         redact=redact,
+        read_only=effective_read_only,
+        demo=demo,
+        workspace=workspace,
         poll=poll,
         allowed_hosts=set(),
         max_connections=max_connections,
         max_sse_connections=max_sse_connections,
         request_timeout=request_timeout,
         max_header_bytes=max_header_bytes,
+        sessions_ttl=sessions_ttl,
     )
-    # the real port is only known after bind (tests ask for an ephemeral one)
     server.allowed_hosts = _allowed_hosts(
         normalized_host, server.server_address[1]
     )
@@ -887,20 +1460,16 @@ def run(
     read_only: bool = True,
     observe: bool = False,
     redact: bool = False,
+    open_browser: bool = False,
+    demo: bool = False,
+    workspace: list[workspace_mod.WorkspaceRepo] | None = None,
 ) -> int:
-    """Serve the console until interrupted; returns the exit code.
-
-    ``observe=True`` (or ``repo_root=None``) serves sessions only: it works
-    in any directory, no git repository or ``.taskboard/`` needed.
-    """
-    # Test/diagnostic hook: when the test suite asks for it, dump every
-    # thread's stack to stderr after 10s so a hung request explains itself.
-    # Normal runs never set this variable.
+    """Serve the console until interrupted; returns the exit code."""
     if os.environ.get("ATB_TEST_FAULTHANDLER") == "1":
         import faulthandler
 
         faulthandler.dump_traceback_later(10, exit=False, repeat=False)
-    if repo_root is None:
+    if repo_root is None and not workspace:
         observe = True
     normalized_host = normalize_host(host)
     warning = nonlocal_host_warning(normalized_host)
@@ -909,24 +1478,49 @@ def run(
 
         print(warning, file=sys.stderr)
 
-    server = build_server(
-        repo_root, host=normalized_host, port=port, poll=poll, observe=observe,
-        redact=redact,
-    )
+    effective_read_only = bool(read_only) or observe or not _is_loopback_host(normalized_host)
+    build_kwargs: dict[str, Any] = {
+        "host": normalized_host,
+        "port": port,
+        "poll": poll,
+        "observe": observe,
+        "redact": redact,
+    }
+    if not effective_read_only:
+        build_kwargs["read_only"] = False
+    if demo:
+        build_kwargs["demo"] = True
+    if workspace is not None:
+        build_kwargs["workspace"] = workspace
+
+    server = build_server(repo_root, **build_kwargs)
     address = server.server_address
     bound_host = _format_host_token(address[0])
-    print(
-        f"atb serve: http://{bound_host}:{address[1]} "
-        f"(poll {poll:g}s, Ctrl-C to stop)"
-    )
+    url = f"http://{bound_host}:{address[1]}"
+    print(f"atb serve: {url} (poll {poll:g}s, Ctrl-C to stop)")
     if observe:
         print("observe mode: local agent sessions only (no .taskboard/)")
+    elif demo:
+        print("demo mode: temporary showcase repository (auto-cleaned on exit)")
+    elif effective_read_only:
+        print("read-only mode: write actions disabled")
     else:
-        print("read-only: no write endpoints in this phase")
+        print("interactive mode: local actions enabled (CSRF-protected; pass --read-only to disable)")
+    if workspace:
+        names = ", ".join(r.name for r in workspace)
+        print(f"workspace: {len(workspace)} repo(s) ({names})")
+
+    timer = None
+    if open_browser:
+        timer = threading.Timer(0.25, webbrowser.open, args=[url])
+        timer.daemon = True
+        timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if timer is not None:
+            timer.cancel()
         server.server_close()
     return 0
