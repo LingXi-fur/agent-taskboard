@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import budgets, checks, config, gitops, history, lint, notes, prompts, scope
+from . import budgets, checks, config, diffview, gitops, history, lint, notes, prompts, runner, scope, stats
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
@@ -181,6 +181,10 @@ def _merged_today(repo_root: Path, cfg: config.Config) -> int:
 def _payload_tasks(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict:
     cli = _cli()
     rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang="en")
+    by_id = {sheet.id: sheet for sheet in sheets}
+    for row in rows:
+        sheet = by_id.get(row["id"])
+        row["depends"] = list(sheet.depends or []) if sheet is not None else []
     summary = {status: 0 for status in STATUSES}
     for row in rows:
         if row["status"] in summary:
@@ -247,6 +251,7 @@ def _payload_workspace(
 def _payload_task(repo_root: Path, cfg: config.Config, task_id: str) -> dict:
     cli = _cli()
     sheet = cli._load_task(repo_root, task_id)
+    all_sheets = cli._load_tasks(repo_root)
     payload = json.loads(cli._build_review_json(sheet, cfg, repo_root, lang="en"))
     payload["events"] = history.collect_task_history(
         repo_root, cfg, sheet
@@ -255,7 +260,50 @@ def _payload_task(repo_root: Path, cfg: config.Config, task_id: str) -> dict:
     payload["allow"] = list(sheet.allow or [])
     payload["deny"] = list(sheet.deny or [])
     payload["depends"] = list(sheet.depends or [])
+    payload["blocks"] = sorted(
+        other.id for other in all_sheets if task_id in (other.depends or [])
+    )
+    runners_map, _errs = runner.configured_runners(cfg)
+    payload["has_runner"] = bool(runners_map.get(sheet.agent))
+    run_info = runner.read_last_run_log(repo_root, task_id)
+    payload["last_agent_run"] = run_info["last_run"]
     return payload
+
+
+def _payload_diff(
+    repo_root: Path, cfg: config.Config, task_id: str, *, file_path: str | None = None
+) -> dict:
+    sheet = _cli()._load_task(repo_root, task_id)
+    return diffview.task_diff(repo_root, cfg, sheet, file_path=file_path)
+
+
+def _payload_run_log(repo_root: Path, task_id: str) -> dict:
+    _cli()._load_task(repo_root, task_id)
+    return runner.read_last_run_log(repo_root, task_id)
+
+
+def _payload_stats(
+    repo_root: Path,
+    cfg: config.Config,
+    sheets: list[Sheet],
+    *,
+    since_raw: str | None = None,
+    agent: str | None = None,
+    include_tokens: bool = False,
+) -> dict:
+    since_ts = None
+    if since_raw:
+        since_ts = _cli()._parse_since(since_raw)
+    summary = stats.summarize(
+        repo_root,
+        sheets,
+        since=since_ts,
+        agent=agent or None,
+        cfg=cfg if include_tokens else None,
+    )
+    summary["budgets"] = budgets.compute(cfg)
+    summary["generated_at"] = datetime.now(timezone.utc).isoformat()
+    return summary
 
 
 def _task_prompt(
@@ -698,6 +746,177 @@ def _action_done_task(
     }
 
 
+def _has_dep_cycle(graph: dict[str, list[str]], start: str) -> bool:
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _dfs(node: str) -> bool:
+        if node in visiting:
+            return True
+        if node in visited:
+            return False
+        visiting.add(node)
+        for nxt in graph.get(node, ()):
+            if _dfs(nxt):
+                return True
+        visiting.remove(node)
+        visited.add(node)
+        return False
+
+    return _dfs(start)
+
+
+def _action_edit_task(
+    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+) -> tuple[int, dict]:
+    cli = _cli()
+    sheet = cli._load_task(repo_root, task_id)
+    if sheet.status in ("done", "dropped"):
+        raise AtbError(f"cannot edit task {task_id} in status {sheet.status!r}")
+
+    tasks_dir = cli._tasks_dir(repo_root)
+    all_sheets = cli._load_tasks(repo_root)
+    known_ids = {s.id for s in all_sheets}
+
+    if "title" in data:
+        title = str(data.get("title") or "").strip()
+        if not title:
+            raise AtbError("title must not be empty")
+        sheet.title = title
+    if "agent" in data:
+        agent = str(data.get("agent") or "").strip()
+        if not agent:
+            raise AtbError("agent must not be empty")
+        sheet.agent = agent
+    if "allow" in data:
+        sheet.allow = _clean_str_list(data.get("allow"), "allow")
+    if "deny" in data:
+        sheet.deny = _clean_str_list(data.get("deny"), "deny")
+    if "depends" in data:
+        depends = _clean_str_list(data.get("depends"), "depends")
+        for dep in depends:
+            if dep == task_id:
+                raise AtbError("task cannot depend on itself")
+            if not cli._TASK_ID_RE.fullmatch(dep) or dep not in known_ids:
+                raise AtbError(f"dependency task {dep!r} not found")
+        dep_graph = {s.id: list(s.depends or []) for s in all_sheets}
+        dep_graph[task_id] = depends
+        if _has_dep_cycle(dep_graph, task_id):
+            raise AtbError("dependency cycle detected")
+        sheet.depends = depends
+    if "body" in data and data.get("body") is not None:
+        raw_body = str(data.get("body"))
+        sheet.body = normalize_body(raw_body) if raw_body.strip() else TEMPLATE_BODY
+
+    rendered = cli._dump_checked(sheet)
+    (tasks_dir / f"{sheet.id}.md").write_text(rendered, encoding="utf-8")
+    lint_issues = lint.lint_sheet(
+        sheet, repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix
+    )
+    return 200, {
+        "task": to_dict(sheet),
+        "lint": {
+            "ok": not any(item.level == "error" for item in lint_issues),
+            "issues": [item.to_dict() for item in lint_issues],
+        },
+    }
+
+
+def _action_sync_task(
+    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+) -> tuple[int, dict]:
+    cli = _cli()
+    cli._require_commits(repo_root)
+    sheet = cli._load_task(repo_root, task_id)
+    if not sheet.branch:
+        raise AtbError(f"task {task_id} has no branch; run 'atb start {task_id}' first")
+    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    if not worktree.is_dir():
+        raise AtbError(f"worktree for {task_id} does not exist")
+
+    mode = str(data.get("mode") or "rebase").strip().lower()
+    if mode not in ("rebase", "merge"):
+        raise AtbError("mode must be 'rebase' or 'merge'")
+    dry_run = bool(data.get("dry_run", False))
+
+    ahead, behind = gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo_root)
+    if behind == 0:
+        return 200, {
+            "id": sheet.id,
+            "branch": sheet.branch,
+            "target": cfg.target,
+            "mode": mode,
+            "dry_run": dry_run,
+            "ahead": ahead,
+            "behind": 0,
+            "up_to_date": True,
+            "synced": False,
+            "clean": True,
+            "conflicts": [],
+        }
+
+    if dry_run:
+        conflicts = gitops.merge_tree_conflicts(sheet.branch, cfg.target, cwd=repo_root)
+        return 200, {
+            "id": sheet.id,
+            "branch": sheet.branch,
+            "target": cfg.target,
+            "mode": mode,
+            "dry_run": True,
+            "ahead": ahead,
+            "behind": behind,
+            "up_to_date": False,
+            "synced": False,
+            "clean": not conflicts,
+            "conflicts": conflicts,
+        }
+
+    uncommitted = gitops.uncommitted_files(worktree)
+    if uncommitted:
+        raise AtbError(
+            "worktree has uncommitted files; commit or stash before syncing: "
+            + ", ".join(uncommitted[:10])
+        )
+
+    before = gitops.rev_parse("HEAD", cwd=worktree)
+    proc = (
+        gitops.rebase(cfg.target, cwd=worktree)
+        if mode == "rebase"
+        else gitops.merge_branch(cfg.target, cwd=worktree)
+    )
+    if proc.returncode != 0:
+        conflicts = gitops.conflicted_files(cwd=worktree)
+        if mode == "rebase":
+            gitops.rebase_abort(cwd=worktree)
+        else:
+            gitops.merge_abort(cwd=worktree)
+        restored = gitops.rev_parse("HEAD", cwd=worktree) == before
+        return 409, {
+            "error": f"{mode} of {cfg.target!r} into {sheet.branch!r} conflicted; aborted",
+            "id": sheet.id,
+            "mode": mode,
+            "conflicts": conflicts,
+            "restored": restored,
+        }
+
+    after = gitops.rev_parse("HEAD", cwd=worktree)
+    return 200, {
+        "id": sheet.id,
+        "branch": sheet.branch,
+        "target": cfg.target,
+        "mode": mode,
+        "dry_run": False,
+        "ahead": ahead,
+        "behind": behind,
+        "up_to_date": False,
+        "synced": True,
+        "clean": True,
+        "before": before[:12],
+        "after": after[:12],
+        "conflicts": [],
+    }
+
+
 # --------------------------------------------------------------------------- #
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
@@ -829,6 +1048,45 @@ class _ServeServer(ThreadingHTTPServer):
         self._sessions_cache: dict[tuple, tuple[float, dict]] = {}
         self._events_cache_lock = threading.Lock()
         self._events_cache: dict[tuple, dict] = {}
+        self._stats_cache_lock = threading.Lock()
+        self._stats_cache: dict[tuple, dict] = {}
+
+    def cached_stats(
+        self,
+        repo_root: Path,
+        cfg: config.Config,
+        sheets: list[Sheet],
+        *,
+        since_raw: str | None = None,
+        agent: str | None = None,
+        include_tokens: bool = False,
+    ) -> dict:
+        checksum = _state_checksum(repo_root)
+        key = (
+            str(repo_root),
+            checksum,
+            since_raw or "",
+            agent or "",
+            bool(include_tokens),
+            _adapter_env_fingerprint() if include_tokens else (),
+        )
+        with self._stats_cache_lock:
+            hit = self._stats_cache.get(key)
+            if hit is not None:
+                return hit
+        payload = _payload_stats(
+            repo_root,
+            cfg,
+            sheets,
+            since_raw=since_raw,
+            agent=agent,
+            include_tokens=include_tokens,
+        )
+        with self._stats_cache_lock:
+            if len(self._stats_cache) > 16:
+                self._stats_cache.clear()
+            self._stats_cache[key] = payload
+        return payload
 
     def cached_events(
         self,
@@ -1138,6 +1396,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
         try:
             if path in STATIC_FILES:
                 self._serve_static(path)
+            elif path == "/favicon.ico":
+                self._send(b"", "image/x-icon", status=204)
             elif path == "/api/v1/workspace":
                 active = (query.get("repo") or [None])[0]
                 if not active and self.server.workspace:
@@ -1177,19 +1437,50 @@ class _RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/conflicts":
                 repo_root, cfg, sheets, _ = self._context(query)
                 self._send_json(_payload_conflicts(repo_root, cfg, sheets))
+            elif path == "/api/v1/stats":
+                repo_root, cfg, sheets, _ = self._context(query)
+                since_raw = (query.get("since") or [None])[0]
+                agent_filter = (query.get("agent") or [None])[0]
+                include_tokens = (query.get("tokens") or ["0"])[0] == "1"
+                self._send_json(
+                    self.server.cached_stats(
+                        repo_root,
+                        cfg,
+                        sheets,
+                        since_raw=since_raw,
+                        agent=agent_filter,
+                        include_tokens=include_tokens,
+                    )
+                )
             elif path.startswith("/api/v1/tasks/"):
                 rest = path[len("/api/v1/tasks/"):]
-                is_prompt = rest.endswith("/prompt")
-                task_id = rest[: -len("/prompt")] if is_prompt else rest
+                sub: str | None = None
+                task_id = rest
+                for suffix, sub_name in (
+                    ("/prompt", "prompt"),
+                    ("/diff", "diff"),
+                    ("/run-log", "run-log"),
+                ):
+                    if rest.endswith(suffix):
+                        task_id = rest[: -len(suffix)]
+                        sub = sub_name
+                        break
                 if not _cli()._TASK_ID_RE.fullmatch(task_id):
                     self._send_json({"error": "invalid task id"}, status=400)
                     return
                 repo_root, cfg, sheets, _ = self._context(query)
-                if is_prompt:
+                if sub is None:
+                    self._send_json(_payload_task(repo_root, cfg, task_id))
+                elif sub == "prompt":
                     lang = (query.get("lang") or ["en"])[0]
                     self._send_json(_task_prompt(repo_root, cfg, task_id, lang=lang))
-                else:
-                    self._send_json(_payload_task(repo_root, cfg, task_id))
+                elif sub == "diff":
+                    file_path = (query.get("file") or [None])[0]
+                    self._send_json(
+                        _payload_diff(repo_root, cfg, task_id, file_path=file_path)
+                    )
+                elif sub == "run-log":
+                    self._send_json(_payload_run_log(repo_root, task_id))
             elif path == "/api/v1/events":
                 day = (query.get("day") or [None])[0]
                 days_raw = (query.get("days") or [None])[0]
@@ -1257,9 +1548,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "repository error"}, status=500)
         except AtbError as exc:
             msg = str(exc)
+            is_invalid = msg.lower().startswith("invalid ")
             if os.sep in msg or (os.altsep and os.altsep in msg):
-                msg = "request failed"
-            self._send_json({"error": msg}, status=404)
+                msg = "invalid request" if is_invalid else "request failed"
+            self._send_json({"error": msg}, status=400 if is_invalid else 404)
         except Exception:  # one broken payload must never kill a request
             self._send_json({"error": "internal server error"}, status=500)
 
@@ -1309,6 +1601,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
                             status, payload = _action_rework_task(repo_root, cfg, task_id, body)
                         elif action == "done":
                             status, payload = _action_done_task(repo_root, cfg, task_id, body)
+                        elif action == "edit":
+                            status, payload = _action_edit_task(repo_root, cfg, task_id, body)
+                        elif action == "sync":
+                            status, payload = _action_sync_task(repo_root, cfg, task_id, body)
                         else:
                             self._send_json({"error": "not found"}, status=404)
                             return

@@ -73,6 +73,7 @@ checks = _LazyModule("checks")
 clipboard = _LazyModule("clipboard")
 ci = _LazyModule("ci")
 demo = _LazyModule("demo")
+diffview = _LazyModule("diffview")
 doctor = _LazyModule("doctor")
 export = _LazyModule("export")
 gc = _LazyModule("gc")
@@ -86,6 +87,7 @@ prompts = _LazyModule("prompts")
 render = _LazyModule("render")
 report = _LazyModule("report")
 review_verdict = _LazyModule("review_verdict")
+runner = _LazyModule("runner")
 scope = _LazyModule("scope")
 serve = _LazyModule("serve")
 stale = _LazyModule("stale")
@@ -269,7 +271,7 @@ def _dedup(paths: list[str]) -> list[str]:
 # init / new / list / show
 # --------------------------------------------------------------------------- #
 
-_GITIGNORE_ENTRIES = (".taskboard/runs/", ".taskboard/notes/")
+_GITIGNORE_ENTRIES = (".taskboard/runs/", ".taskboard/notes/", ".taskboard/agent-runs/")
 
 
 def _ensure_gitignore(repo_root: Path) -> Path:
@@ -3201,10 +3203,106 @@ def cmd_completion(args: argparse.Namespace) -> int:
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
+    if getattr(args, "print_config", None):
+        repo_root: Path | None = None
+        if getattr(args, "repo", None):
+            repo_root = Path(args.repo).expanduser().resolve()
+        else:
+            try:
+                repo_root = config.find_repo_root()
+            except AtbError:
+                repo_root = None
+        sys.stdout.write(
+            mcp_server.format_client_config(
+                args.print_config,
+                repo_root,
+                read_only=bool(args.read_only),
+            )
+        )
+        return 0
     start = Path(args.repo).expanduser() if getattr(args, "repo", None) else None
     repo_root = config.find_repo_root(start)
     _require_initialized(repo_root)
     return mcp_server.serve_stdio(repo_root, read_only=bool(args.read_only))
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if getattr(args, "list_presets", False):
+        if args.json:
+            print(json.dumps({"presets": runner.PRESETS}, ensure_ascii=False, indent=2))
+            return 0
+        print("# Opt-in agent runner presets for .taskboard/config.toml")
+        print("# Placeholders: {prompt_file}, {worktree}, {branch}, {id}, {title}\n")
+        for agent_name, entry in runner.PRESETS.items():
+            print(f"# {entry['note']}")
+            print(f"[runners.{agent_name}]")
+            print(f"command = {json.dumps(entry['command'])}")
+            print()
+        return 0
+
+    if not args.id:
+        raise AtbError("task id is required (or pass --list-presets)")
+
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    sheet = _load_task(repo_root, args.id)
+
+    started_now = False
+    if args.start and sheet.status in ("todo", "rework"):
+        serve._action_start_task(repo_root, cfg, sheet.id, {})
+        sheet = _load_task(repo_root, args.id)
+        started_now = True
+
+    result = runner.run_agent(
+        repo_root,
+        cfg,
+        sheet,
+        cmd_override=args.cmd,
+        lang=args.lang,
+        timeout=args.timeout,
+        dry_run=bool(args.dry_run),
+    )
+    result["started"] = started_now
+
+    check_payload = None
+    if args.check and not args.dry_run:
+        _status, check_payload = serve._action_check_task(
+            repo_root, cfg, sheet.id, {"run_tests": True}
+        )
+        result["check"] = check_payload
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result.get("dry_run"):
+        print(f"[dry-run] {sheet.id} ({sheet.agent})")
+        print(f"worktree:    {result['worktree']}")
+        print(f"prompt_file: {result['prompt_file']}")
+        print(f"command:     {result['command']}")
+        print(f"timeout:     {result['timeout']}s")
+    else:
+        status_word = "OK" if result["exit_code"] == 0 else f"EXIT {result['exit_code']}"
+        print(
+            f"atb run {sheet.id} ({sheet.agent}): {status_word} "
+            f"in {result['duration']}s (log: {result['log_file']})"
+        )
+        if result.get("output_tail"):
+            print(result["output_tail"].rstrip("\n"))
+        if check_payload is not None:
+            check_word = "OK" if check_payload.get("ok") else "FAIL"
+            print(
+                f"check: {check_word} (changed={check_payload['changed_files']}, "
+                f"denied={len(check_payload['denied'])}, "
+                f"outside={len(check_payload['outside'])})"
+            )
+
+    if result.get("dry_run"):
+        return 0
+    if result.get("exit_code", 0) != 0:
+        return 1
+    if check_payload is not None and not check_payload.get("ok"):
+        return 1
+    return 0
 
 
 # --------------------------------------------------------------------------- #
@@ -3679,7 +3777,64 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="expose read-only MCP tools only (disable mutating tools)",
     )
+    p_mcp.add_argument(
+        "--print-config",
+        nargs="?",
+        const="all",
+        choices=["claude", "cursor", "codex", "antigravity", "opencode", "all"],
+        metavar="CLIENT",
+        help="print ready-to-paste MCP host configuration (claude, cursor, codex, antigravity, opencode, all) and exit",
+    )
     p_mcp.set_defaults(func=cmd_mcp)
+
+    p_run = sub.add_parser(
+        "run",
+        help="opt-in headless agent runner inside a task's isolated worktree",
+    )
+    p_run.add_argument(
+        "id",
+        nargs="?",
+        help="task id, e.g. T001 (omit with --list-presets)",
+    )
+    p_run.add_argument(
+        "--cmd",
+        metavar="TEMPLATE",
+        help="override [runners.<agent>].command template for this run",
+    )
+    p_run.add_argument(
+        "--start",
+        action="store_true",
+        help="automatically run 'atb start <id>' first if the task is todo or rework",
+    )
+    p_run.add_argument(
+        "--check",
+        action="store_true",
+        help="run 'atb check --test' automatically after the agent exits",
+    )
+    p_run.add_argument(
+        "--lang",
+        choices=["zh", "en"],
+        default="en",
+        help="handoff prompt language written to {prompt_file} (default: en)",
+    )
+    p_run.add_argument(
+        "--timeout",
+        type=int,
+        metavar="SECONDS",
+        help="override runner timeout in seconds",
+    )
+    p_run.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="write prompt file and print the resolved command without executing",
+    )
+    p_run.add_argument(
+        "--list-presets",
+        action="store_true",
+        help="print opt-in [runners.<agent>] presets for .taskboard/config.toml and exit",
+    )
+    p_run.add_argument("--json", action="store_true")
+    p_run.set_defaults(func=cmd_run)
 
     p_completion = sub.add_parser(
         "completion",

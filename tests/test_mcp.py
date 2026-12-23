@@ -178,6 +178,78 @@ class McpServerTests(unittest.TestCase):
             self.assertTrue(resp2["result"]["isError"])
             self.assertIn("read-only", resp2["result"]["content"][0]["text"])
 
+    def test_print_config_and_new_tools_diff_stats_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+
+            # --print-config outputs ready-to-paste client configs without running stdio loop
+            for client, marker in (
+                ("claude", "mcpServers"),
+                ("cursor", ".cursor/mcp.json"),
+                ("codex", "[mcp_servers.agent-taskboard]"),
+                ("opencode", '"type": "local"'),
+                ("all", "Antigravity"),
+            ):
+                proc = subprocess.run(
+                    [
+                        sys.executable, "-m", "agent_taskboard",
+                        "mcp", "--repo", str(repo), "--print-config", client,
+                    ],
+                    env=self._env(base),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(marker, proc.stdout)
+
+            # Test atb_diff, atb_stats, atb_sync, and atb://stats resource
+            server = mcp_server.McpServer(repo, read_only=False)
+            server.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "atb_new",
+                    "arguments": {"title": "Diff & sync task", "agent": "claude", "allow": ["src/**"]},
+                },
+            })
+            server.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "atb_start", "arguments": {"id": "T001"}},
+            })
+            wt = base / "wts" / "T001"
+            (wt / "src" / "app.py").write_text("v = 2\n", encoding="utf-8")
+            env = self._env(base)
+            subprocess.run(["git", "add", "-A"], cwd=str(wt), env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "update v"], cwd=str(wt), env=env, check=True)
+
+            diff_resp = server.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "atb_diff", "arguments": {"id": "T001", "file": "src/app.py"}},
+            })
+            diff_data = json.loads(diff_resp["result"]["content"][0]["text"])
+            self.assertEqual(diff_data["files"][0]["additions"], 1)
+
+            stats_resp = server.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "atb_stats", "arguments": {}},
+            })
+            stats_data = json.loads(stats_resp["result"]["content"][0]["text"])
+            self.assertEqual(stats_data["agents"][0]["agent"], "claude")
+
+            sync_resp = server.handle_message({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "atb_sync", "arguments": {"id": "T001", "dry_run": True}},
+            })
+            sync_data = json.loads(sync_resp["result"]["content"][0]["text"])
+            self.assertTrue(sync_data["up_to_date"])
+
+            res_resp = server.handle_message({
+                "jsonrpc": "2.0", "id": 6, "method": "resources/read",
+                "params": {"uri": "atb://stats"},
+            })
+            self.assertIn("agents", json.loads(res_resp["result"]["contents"][0]["text"]))
+
 
 if __name__ == "__main__":
     unittest.main()

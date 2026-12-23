@@ -188,6 +188,60 @@ class ServeActionsAndWorkspaceTests(unittest.TestCase):
             self.assertEqual(status, 200, conf)
             self.assertEqual(conf["conflicts"], [])
 
+            # 9b. Diff, stats, run-log, edit, and sync endpoints work
+            status, diff_payload = self._req(port, "GET", f"/api/v1/tasks/{task_id}/diff?file=src/app.py")
+            self.assertEqual(status, 200, diff_payload)
+            self.assertEqual(diff_payload["files"][0]["additions"], 1)
+            self.assertEqual(diff_payload["files"][0]["deletions"], 1)
+
+            status, bad_diff = self._req(port, "GET", f"/api/v1/tasks/{task_id}/diff?file=../secret")
+            self.assertEqual(status, 400, bad_diff)
+
+            status, stats_payload = self._req(port, "GET", "/api/v1/stats")
+            self.assertEqual(status, 200, stats_payload)
+            self.assertEqual(stats_payload["agents"][0]["agent"], "claude")
+
+            status, run_log = self._req(port, "GET", f"/api/v1/tasks/{task_id}/run-log")
+            self.assertEqual(status, 200, run_log)
+            self.assertFalse(run_log["has_run"])
+
+            status, edited = self._req(
+                port,
+                "POST",
+                f"/api/v1/tasks/{task_id}/edit",
+                body={"title": "Updated app value title", "allow": ["src/**"], "deny": ["README.md", "LICENSE"]},
+                token=token,
+            )
+            self.assertEqual(status, 200, edited)
+            self.assertEqual(edited["task"]["title"], "Updated app value title")
+            self.assertIn("LICENSE", edited["task"]["deny"])
+
+            # Advance main by 1 non-conflicting commit so sync dry-run + actual rebase run
+            (repo / "README.md").write_text("# demo\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=str(repo), env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "docs: add readme"], cwd=str(repo), env=env, check=True)
+
+            status, dry_sync = self._req(
+                port,
+                "POST",
+                f"/api/v1/tasks/{task_id}/sync",
+                body={"mode": "rebase", "dry_run": True},
+                token=token,
+            )
+            self.assertEqual(status, 200, dry_sync)
+            self.assertTrue(dry_sync["clean"])
+            self.assertEqual(dry_sync["behind"], 1)
+
+            status, synced = self._req(
+                port,
+                "POST",
+                f"/api/v1/tasks/{task_id}/sync",
+                body={"mode": "rebase", "dry_run": False},
+                token=token,
+            )
+            self.assertEqual(status, 200, synced)
+            self.assertTrue(synced["synced"])
+
             # 10. Done --merge --clean succeeds
             status, done = self._req(
                 port,
@@ -200,6 +254,16 @@ class ServeActionsAndWorkspaceTests(unittest.TestCase):
             self.assertTrue(done["merged"])
             self.assertTrue(done["cleaned"])
             self.assertEqual((repo / "src" / "app.py").read_text(encoding="utf-8"), "x = 2\n")
+
+            # Editing a done task is refused cleanly
+            status, edit_done = self._req(
+                port,
+                "POST",
+                f"/api/v1/tasks/{task_id}/edit",
+                body={"title": "Should fail"},
+                token=token,
+            )
+            self.assertEqual(status, 400, edit_done)
         finally:
             server.shutdown()
             server.server_close()

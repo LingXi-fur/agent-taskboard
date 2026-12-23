@@ -146,8 +146,16 @@ class ObserveModeTests(unittest.TestCase):
             server.server_close()
 
     def test_task_endpoints_are_404_with_explanation(self):
-        for path in ("/api/v1/tasks", "/api/v1/tasks/T001",
-                     "/api/v1/tasks/T001/prompt", "/api/v1/events"):
+        for path in (
+            "/api/v1/tasks",
+            "/api/v1/tasks/T001",
+            "/api/v1/tasks/T001/prompt",
+            "/api/v1/tasks/T001/diff",
+            "/api/v1/tasks/T001/run-log",
+            "/api/v1/events",
+            "/api/v1/stats",
+            "/api/v1/conflicts",
+        ):
             status, payload = self._get(path)
             self.assertEqual(status, 404, path)
             self.assertIn("observe mode", payload["error"], path)

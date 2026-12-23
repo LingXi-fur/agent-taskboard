@@ -39,6 +39,7 @@ TASK_ID_STATUS_FILTERS: dict[str, tuple[str, bool]] = {
     "rework": ("doing,review,rework", True),
     "check": ("doing,review,rework", True),
     "sync": ("doing,review,rework", True),
+    "run": ("todo,doing,rework", True),
     "edit": ("todo,doing,review,rework", True),
     "gc": ("done,dropped", True),
 }

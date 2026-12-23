@@ -14,10 +14,18 @@ const state = {
   actionToken: "",
   sessions: null,
   sessionsLoading: false,
+  stats: null,
   events: [],
   eventsRange: null,
   selected: null,
   detail: null,
+  diffCache: {},
+  diffOpenFiles: new Set(),
+  editOpen: false,
+  runLogExpanded: false,
+  runLogText: null,
+  cmdkItems: [],
+  cmdkIndex: 0,
   statusFilter: null,
   agentFilter: null,
   quickFilter: null, // "stale" | "ready" | null
@@ -94,6 +102,18 @@ function escapeHTML(text) {
   return String(text == null ? "" : text).replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   })[ch]);
+}
+
+function showToast(message, kind) {
+  const stack = $("toast-stack");
+  if (!stack || !message) return;
+  const item = document.createElement("div");
+  item.className = "toast" + (kind === "ok" ? " is-ok" : (kind === "error" ? " is-error" : ""));
+  item.textContent = String(message);
+  stack.append(item);
+  setTimeout(() => {
+    if (item.parentNode) item.parentNode.removeChild(item);
+  }, 3400);
 }
 
 function svgIcon(name, size) {
@@ -388,6 +408,17 @@ async function loadTexts() {
   $("detail-close").setAttribute("aria-label", t("close"));
   $("copy-handoff").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("copyHandoff"))}</span>`;
   $("new-task-btn").innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("actions.newTask"))}</span>`;
+  $("cmdk-btn").textContent = t("cmdk.button");
+  $("cmdk-btn").title = t("cmdk.tooltip");
+  $("cmdk-btn").setAttribute("aria-label", t("cmdk.tooltip"));
+  $("cmdk-label").textContent = t("cmdk.tooltip");
+  $("cmdk-input").placeholder = t("cmdk.placeholder");
+  $("cmdk-foot").textContent = t("cmdk.hint");
+  $("help-heading").textContent = t("help.heading");
+  $("help-close").setAttribute("aria-label", t("close"));
+  $("dag-heading").textContent = t("dag.heading");
+  $("stats-heading").textContent = t("stats.heading");
+  $("stats-sub").textContent = t("stats.sub");
   $("demo-badge").textContent = t("modes.demo");
   $("readonly-badge").textContent = t("modes.readOnly");
   $("rework-note-input").placeholder = t("actions.reworkPlaceholder");
@@ -481,6 +512,16 @@ async function fetchEventsAsync() {
   }
 }
 
+async function fetchStatsAsync() {
+  if (state.observe) return;
+  try {
+    state.stats = await fetchJSON(apiUrl("/api/v1/stats"));
+    renderStats();
+  } catch (error) {
+    /* non-fatal: analytics panel degrades softly */
+  }
+}
+
 async function fetchAll() {
   const [ws, overview] = await Promise.all([
     fetchJSON(apiUrl("/api/v1/workspace")).catch(() => null),
@@ -520,6 +561,7 @@ async function fetchAll() {
     renderDetail(state.detail.id, { preserveFocus: true });
   }
   fetchEventsAsync();
+  fetchStatsAsync();
   fetchSessionsAsync();
 }
 
@@ -621,6 +663,8 @@ function renderAll() {
   $("stale-sec").hidden = true;
   $("upstream").hidden = observe;
   $("task-list-sec").hidden = observe;
+  $("dag-sec").hidden = true;
+  $("stats-sec").hidden = true;
 
   renderModeBadges();
   renderWorkspaceStrip();
@@ -642,6 +686,8 @@ function renderAll() {
   renderStaleBanner();
   renderQuickFilters();
   renderTaskList();
+  renderDag();
+  renderStats();
   renderSwimlanes();
   renderSessions();
   renderBudgets((state.overview && state.overview.budgets) || []);
@@ -895,7 +941,7 @@ function renderQuickFilters() {
   }
 }
 
-function readyBadge(row) {
+function readyBadge(row, compact) {
   if (row.ready === true) {
     const span = document.createElement("span");
     span.className = "ready-badge ready-yes";
@@ -906,7 +952,9 @@ function readyBadge(row) {
     const span = document.createElement("span");
     span.className = "ready-badge ready-no";
     const first = (row.blockers || [])[0];
-    const label = first ? `${t("readyNo")} (${first.code})` : t("readyNo");
+    const fullLabel = first ? `${t("readyNo")} (${first.code})` : t("readyNo");
+    const label = compact ? t("readyNo") : fullLabel;
+    span.title = fullLabel;
     span.innerHTML = `${svgIcon("close", 12)}<span>${escapeHTML(label)}</span>`;
     return span;
   }
@@ -1051,7 +1099,7 @@ function renderKanbanBoard(box, rows) {
           st.innerHTML = `${svgIcon("warn", 11)}<span>${escapeHTML(t("stale.tag"))}</span>`;
           top.append(st);
         } else {
-          const rb = readyBadge(row);
+          const rb = readyBadge(row, true);
           if (rb) top.append(rb);
         }
 
@@ -1208,6 +1256,13 @@ function updateSelectionHighlight(id) {
 }
 
 function openDetail(id, triggerEl) {
+  if (!state.detail || state.detail.id !== id) {
+    state.diffCache = {};
+    state.diffOpenFiles = new Set();
+    state.editOpen = false;
+    state.runLogExpanded = false;
+    state.runLogText = null;
+  }
   state.lastFocus = triggerEl || document.activeElement;
   state.lastFocusId = id;
   updateSelectionHighlight(id);
@@ -1232,9 +1287,13 @@ async function runTaskAction(labelFn, requestFn) {
     if (state.detail && state.detail.id) {
       await renderDetail(state.detail.id, { preserveFocus: true });
     }
-    setActionStatus(labelFn(result), false);
+    const msg = labelFn(result);
+    setActionStatus(msg, false);
+    showToast(msg, "ok");
   } catch (error) {
-    setActionStatus(fmt(t("actions.actionFailed"), { error: error.message || error }), true);
+    const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+    setActionStatus(msg, true);
+    showToast(msg, "error");
   } finally {
     state.actionBusy = false;
     if (state.detail) renderDetailActions(state.detail);
@@ -1249,6 +1308,7 @@ function renderDetailActions(detail) {
 
   const id = detail.id;
   const status = detail.status;
+  const row = state.tasks.find((item) => item.id === id) || {};
   const makeBtn = (label, cls, onClick, disabled) => {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -1281,6 +1341,49 @@ function renderDetailActions(detail) {
         () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/check`), { run_tests: true }),
       ),
     ));
+
+    if (row.behind && row.behind > 0) {
+      box.append(makeBtn(
+        fmt(t("actions.syncTarget"), { behind: row.behind }),
+        "",
+        () => runTaskAction(
+          (res) => res.up_to_date
+            ? t("actions.syncUpToDate")
+            : fmt(t("actions.syncOk"), { behind: res.behind || 0, branch: res.branch || "" }),
+          () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`), { mode: "rebase", dry_run: false }),
+        ),
+      ));
+      box.append(makeBtn(
+        t("actions.syncDryRun"),
+        "",
+        async () => {
+          if (state.actionBusy) return;
+          state.actionBusy = true;
+          setActionStatus(t("actions.working"), false);
+          renderDetailActions(state.detail);
+          try {
+            const res = await postJSON(
+              apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`),
+              { mode: "rebase", dry_run: true },
+            );
+            const msg = res.up_to_date
+              ? t("actions.syncUpToDate")
+              : (res.clean
+                ? fmt(t("actions.syncClean"), { behind: res.behind || 0 })
+                : fmt(t("actions.syncConflict"), { files: (res.conflicts || []).join(", ") }));
+            setActionStatus(msg, !res.clean);
+            showToast(msg, res.clean ? "ok" : "error");
+          } catch (error) {
+            const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+            setActionStatus(msg, true);
+            showToast(msg, "error");
+          } finally {
+            state.actionBusy = false;
+            if (state.detail) renderDetailActions(state.detail);
+          }
+        },
+      ));
+    }
   }
 
   if (status === "doing") {
@@ -1326,6 +1429,83 @@ function renderDetailActions(detail) {
       },
     ));
   }
+
+  if (status !== "done" && status !== "dropped") {
+    box.append(makeBtn(
+      t("actions.editSheet"),
+      "",
+      () => {
+        state.editOpen = !state.editOpen;
+        renderDetail(id, { preserveFocus: true });
+      },
+    ));
+  }
+}
+
+function renderDiffPayloadHTML(payload) {
+  const parts = [];
+  const renderFileEntries = (entries, heading) => {
+    if (!entries || !entries.length) return;
+    if (heading) {
+      parts.push(`<div class="diff-viewer-note"><strong>${escapeHTML(heading)}</strong></div>`);
+    }
+    for (const file of entries) {
+      if (file.binary) {
+        parts.push(`<div class="diff-viewer-note">${escapeHTML(t("detailSections.diffBinary"))}</div>`);
+        continue;
+      }
+      if (!file.hunks || !file.hunks.length) {
+        parts.push(`<div class="diff-viewer-note">${escapeHTML(t("detailSections.diffEmpty"))}</div>`);
+        continue;
+      }
+      for (const hunk of file.hunks) {
+        parts.push(`<div class="diff-hunk-head">${escapeHTML(hunk.header || "")}</div>`);
+        parts.push(`<div class="diff-lines">`);
+        for (const line of hunk.lines || []) {
+          const kind = line.kind || "ctx";
+          const sign = kind === "add" ? "+" : (kind === "del" ? "−" : " ");
+          const oldNo = line.old_no != null ? String(line.old_no) : "";
+          const newNo = line.new_no != null ? String(line.new_no) : "";
+          parts.push(
+            `<div class="diff-line kind-${escapeHTML(kind)}">` +
+              `<span class="diff-ln">${escapeHTML(oldNo)}</span>` +
+              `<span class="diff-ln">${escapeHTML(newNo)}</span>` +
+              `<span class="diff-sign">${sign}</span>` +
+              `<span class="diff-code">${escapeHTML(line.text || "")}</span>` +
+            `</div>`
+          );
+        }
+        parts.push(`</div>`);
+      }
+      if (file.truncated) {
+        parts.push(`<div class="diff-viewer-note">${escapeHTML(t("detailSections.diffTruncated"))}</div>`);
+      }
+    }
+  };
+  renderFileEntries(payload && payload.files, "");
+  renderFileEntries(payload && payload.uncommitted_files, t("detailSections.diffUncommitted"));
+  if (!parts.length) {
+    return `<div class="diff-viewer-note">${escapeHTML(t("detailSections.diffEmpty"))}</div>`;
+  }
+  return parts.join("");
+}
+
+async function loadFileDiff(taskId, filePath, viewerEl) {
+  const key = `${taskId}:${filePath}`;
+  if (state.diffCache[key]) {
+    viewerEl.innerHTML = renderDiffPayloadHTML(state.diffCache[key]);
+    return;
+  }
+  viewerEl.innerHTML = `<div class="diff-viewer-note">${escapeHTML(t("detailSections.diffLoading"))}</div>`;
+  try {
+    const payload = await fetchJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`, { file: filePath })
+    );
+    state.diffCache[key] = payload;
+    viewerEl.innerHTML = renderDiffPayloadHTML(payload);
+  } catch (error) {
+    viewerEl.innerHTML = `<div class="diff-viewer-note error">${escapeHTML(error.message || String(error))}</div>`;
+  }
 }
 
 async function renderDetail(id, options) {
@@ -1352,6 +1532,43 @@ async function renderDetail(id, options) {
   renderDetailActions(detail);
 
   const sections = [];
+
+  if (state.editOpen && !state.readOnly && state.actionToken && !["done", "dropped"].includes(detail.status)) {
+    sections.push(
+      `<form id="detail-edit-form" class="edit-sheet-form">` +
+        `<label class="form-field">` +
+          `<span class="form-label">${escapeHTML(t("create.title"))}</span>` +
+          `<input id="edit-title" class="form-input" type="text" value="${escapeHTML(detail.title || "")}" required>` +
+        `</label>` +
+        `<label class="form-field">` +
+          `<span class="form-label">${escapeHTML(t("create.agent"))}</span>` +
+          `<input id="edit-agent" class="form-input" type="text" value="${escapeHTML(detail.agent || "")}" required>` +
+        `</label>` +
+        `<div class="form-two-col">` +
+          `<label class="form-field">` +
+            `<span class="form-label">${escapeHTML(t("create.allow"))}</span>` +
+            `<textarea id="edit-allow" class="form-textarea" rows="3">${escapeHTML((detail.allow || []).join("\n"))}</textarea>` +
+          `</label>` +
+          `<label class="form-field">` +
+            `<span class="form-label">${escapeHTML(t("create.deny"))}</span>` +
+            `<textarea id="edit-deny" class="form-textarea" rows="3">${escapeHTML((detail.deny || []).join("\n"))}</textarea>` +
+          `</label>` +
+        `</div>` +
+        `<label class="form-field">` +
+          `<span class="form-label">${escapeHTML(t("create.depends"))}</span>` +
+          `<input id="edit-depends" class="form-input" type="text" value="${escapeHTML((detail.depends || []).join(", "))}">` +
+        `</label>` +
+        `<label class="form-field">` +
+          `<span class="form-label">${escapeHTML(t("create.body"))}</span>` +
+          `<textarea id="edit-body" class="form-textarea" rows="5">${escapeHTML(detail.body || "")}</textarea>` +
+        `</label>` +
+        `<div class="inline-form-row">` +
+          `<button class="ctrl-btn ctrl-btn-accent" type="submit">${escapeHTML(t("actions.saveSheet"))}</button>` +
+          `<button id="edit-cancel" class="ctrl-btn" type="button">${escapeHTML(t("actions.cancel"))}</button>` +
+        `</div>` +
+      `</form>`
+    );
+  }
 
   if (row.stale) {
     const idleText = row.idle_seconds != null
@@ -1459,19 +1676,99 @@ async function renderDetail(id, options) {
     `</div>`
   );
 
-  // Changed files (diffstat.files)
+  // Changed files (diffstat.files) with interactive inline git diff viewer
   const diffFiles = (detail.diffstat && Array.isArray(detail.diffstat.files)) ? detail.diffstat.files : [];
   if (diffFiles.length) {
+    const allOpen = diffFiles.every((f) => state.diffOpenFiles.has(f.path));
+    const toggleBtnHtml = diffFiles.length <= 8
+      ? `<button id="diff-toggle-all" class="text-action" type="button">${escapeHTML(allOpen ? t("detailSections.diffCollapseAll") : t("detailSections.diffExpandAll"))}</button>`
+      : `<span class="muted">${escapeHTML(t("detailSections.diffHint"))}</span>`;
     sections.push(
       `<div class="detail-section">` +
-        `<h3 class="detail-section-title">${escapeHTML(t("detailSections.diffFiles"))}</h3>` +
+        `<div class="section-head-inline">` +
+          `<h3 class="detail-section-title">${escapeHTML(t("detailSections.diffFiles"))}</h3>` +
+          toggleBtnHtml +
+        `</div>` +
         `<ul class="diff-file-list">` +
-          diffFiles.map((f) => {
+          diffFiles.map((f, idx) => {
             const ins = f.insertions != null ? `<span class="diff-ins num">+${f.insertions}</span>` : "";
             const del = f.deletions != null ? `<span class="diff-del num">−${f.deletions}</span>` : "";
-            return `<li class="diff-file-row"><span class="diff-file-path" title="${escapeHTML(f.path)}">${escapeHTML(f.path)}</span><span class="diff-file-stats">${ins}${del}</span></li>`;
+            const isOpen = state.diffOpenFiles.has(f.path);
+            return (
+              `<li class="diff-file-item ${isOpen ? "is-open" : ""}" data-diff-idx="${idx}" data-diff-path="${escapeHTML(f.path)}">` +
+                `<button type="button" class="diff-file-btn" aria-expanded="${isOpen ? "true" : "false"}">` +
+                  `<span class="diff-file-left">` +
+                    `<span class="diff-chevron" aria-hidden="true">${svgIcon("chevron", 13)}</span>` +
+                    `<span class="diff-file-path" title="${escapeHTML(f.path)}">${escapeHTML(f.path)}</span>` +
+                  `</span>` +
+                  `<span class="diff-file-stats">${ins}${del}</span>` +
+                `</button>` +
+                `<div class="diff-viewer" ${isOpen ? "" : "hidden"}></div>` +
+              `</li>`
+            );
           }).join("") +
         `</ul>` +
+      `</div>`
+    );
+  }
+
+  // Dependencies & downstream blocks
+  const depList = Array.isArray(detail.depends) ? detail.depends : [];
+  const blockList = Array.isArray(detail.blocks) ? detail.blocks : [];
+  if (depList.length || blockList.length) {
+    const taskById = new Map(state.tasks.map((item) => [item.id, item]));
+    const chipHtml = (tid) => {
+      const target = taskById.get(tid);
+      const st = target ? target.status : "todo";
+      const title = target ? `${tid}: ${target.title}` : tid;
+      return (
+        `<button type="button" class="dep-chip num" data-jump-task="${escapeHTML(tid)}" title="${escapeHTML(title)}">` +
+          `<span class="dep-dot status-${escapeHTML(st)}" aria-hidden="true"></span>` +
+          `<span>${escapeHTML(tid)}</span>` +
+        `</button>`
+      );
+    };
+    const rowsHtml = [];
+    if (depList.length) {
+      rowsHtml.push(
+        `<div class="path-row"><span class="path-kind">${escapeHTML(t("detailSections.dependsOn"))}</span><span class="dep-chip-list">${depList.map(chipHtml).join("")}</span></div>`
+      );
+    }
+    if (blockList.length) {
+      rowsHtml.push(
+        `<div class="path-row"><span class="path-kind">${escapeHTML(t("detailSections.blocks"))}</span><span class="dep-chip-list">${blockList.map(chipHtml).join("")}</span></div>`
+      );
+    }
+    sections.push(
+      `<div class="detail-section">` +
+        `<h3 class="detail-section-title">${escapeHTML(t("detailSections.dependencies"))}</h3>` +
+        `<div class="path-group">${rowsHtml.join("")}</div>` +
+      `</div>`
+    );
+  }
+
+  // Last agent run log (from `atb run`)
+  if (detail.last_agent_run) {
+    const run = detail.last_agent_run;
+    const okCls = run.exit_code === 0 ? "ok" : "bad";
+    const dur = run.duration != null ? `${run.duration}s` : "";
+    const runLogPre = state.runLogExpanded && state.runLogText != null
+      ? `<pre class="run-log-pre">${escapeHTML(state.runLogText)}</pre>`
+      : "";
+    sections.push(
+      `<div class="detail-section">` +
+        `<h3 class="detail-section-title">${escapeHTML(t("detailSections.agentRun"))}</h3>` +
+        `<div class="run-log-card">` +
+          `<div class="run-log-head">` +
+            `<span class="run-log-meta">` +
+              `<span class="chip ${okCls}"><span class="chip-dot" aria-hidden="true"></span><span class="num">${escapeHTML(fmt(t("detailSections.agentRunExit"), { code: run.exit_code }))}</span></span>` +
+              (dur ? `<span class="num">${escapeHTML(dur)}</span>` : "") +
+              `<span class="num">${escapeHTML(localDateTime(run.timestamp))}</span>` +
+            `</span>` +
+            `<button id="run-log-toggle" class="text-action" type="button">${escapeHTML(state.runLogExpanded ? t("detailSections.agentRunHide") : t("detailSections.agentRunExpand"))}</button>` +
+          `</div>` +
+          runLogPre +
+        `</div>` +
       `</div>`
     );
   }
@@ -1628,6 +1925,118 @@ async function renderDetail(id, options) {
 
   $("detail").innerHTML = sections.join("");
 
+  // Wire inline edit form
+  const editForm = $("detail-edit-form");
+  if (editForm) {
+    editForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const title = ($("edit-title").value || "").trim();
+      const agent = ($("edit-agent").value || "").trim();
+      const allow = ($("edit-allow").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const deny = ($("edit-deny").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      const depends = ($("edit-depends").value || "").split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+      const body = $("edit-body").value || "";
+      runTaskAction(
+        () => {
+          state.editOpen = false;
+          return fmt(t("actions.editOk"), { id: detail.id });
+        },
+        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`), {
+          title, agent, allow, deny, depends, body,
+        }),
+      );
+    });
+    const editCancel = $("edit-cancel");
+    if (editCancel) {
+      editCancel.addEventListener("click", () => {
+        state.editOpen = false;
+        renderDetail(detail.id, { preserveFocus: true });
+      });
+    }
+  }
+
+  // Wire inline file diff toggles
+  $("detail").querySelectorAll(".diff-file-item").forEach((item) => {
+    const filePath = item.dataset.diffPath;
+    const btn = item.querySelector(".diff-file-btn");
+    const viewer = item.querySelector(".diff-viewer");
+    if (!btn || !viewer || !filePath) return;
+    if (state.diffOpenFiles.has(filePath)) {
+      loadFileDiff(detail.id, filePath, viewer);
+    }
+    btn.addEventListener("click", () => {
+      const opening = !item.classList.contains("is-open");
+      item.classList.toggle("is-open", opening);
+      btn.setAttribute("aria-expanded", String(opening));
+      viewer.hidden = !opening;
+      if (opening) {
+        state.diffOpenFiles.add(filePath);
+        loadFileDiff(detail.id, filePath, viewer);
+      } else {
+        state.diffOpenFiles.delete(filePath);
+      }
+      const toggleAll = $("diff-toggle-all");
+      if (toggleAll) {
+        const allItems = [...$("detail").querySelectorAll(".diff-file-item")];
+        const nowAllOpen = allItems.every((el) => el.classList.contains("is-open"));
+        toggleAll.textContent = nowAllOpen ? t("detailSections.diffCollapseAll") : t("detailSections.diffExpandAll");
+      }
+    });
+  });
+
+  const toggleAllBtn = $("diff-toggle-all");
+  if (toggleAllBtn) {
+    toggleAllBtn.addEventListener("click", () => {
+      const allItems = [...$("detail").querySelectorAll(".diff-file-item")];
+      const shouldOpen = !allItems.every((el) => el.classList.contains("is-open"));
+      for (const item of allItems) {
+        const filePath = item.dataset.diffPath;
+        const btn = item.querySelector(".diff-file-btn");
+        const viewer = item.querySelector(".diff-viewer");
+        item.classList.toggle("is-open", shouldOpen);
+        if (btn) btn.setAttribute("aria-expanded", String(shouldOpen));
+        if (viewer) viewer.hidden = !shouldOpen;
+        if (shouldOpen) {
+          state.diffOpenFiles.add(filePath);
+          if (viewer) loadFileDiff(detail.id, filePath, viewer);
+        } else {
+          state.diffOpenFiles.delete(filePath);
+        }
+      }
+      toggleAllBtn.textContent = shouldOpen ? t("detailSections.diffCollapseAll") : t("detailSections.diffExpandAll");
+    });
+  }
+
+  // Wire dependency jump chips
+  $("detail").querySelectorAll("[data-jump-task]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.jumpTask;
+      if (targetId) openDetail(targetId, btn);
+    });
+  });
+
+  // Wire last agent run log toggle
+  const runLogToggle = $("run-log-toggle");
+  if (runLogToggle) {
+    runLogToggle.addEventListener("click", async () => {
+      if (state.runLogExpanded) {
+        state.runLogExpanded = false;
+        renderDetail(detail.id, { preserveFocus: true });
+        return;
+      }
+      state.runLogExpanded = true;
+      if (state.runLogText == null) {
+        try {
+          const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/run-log`));
+          state.runLogText = payload.log_tail || "";
+        } catch (error) {
+          state.runLogText = String(error.message || error);
+        }
+      }
+      renderDetail(detail.id, { preserveFocus: true });
+    });
+  }
+
   const noteForm = $("detail-note-form");
   if (noteForm) {
     noteForm.addEventListener("submit", (event) => {
@@ -1657,8 +2066,11 @@ async function copyHandoff() {
     );
     await navigator.clipboard.writeText(payload.text);
     setActionStatus(t("copied"), false);
+    showToast(t("copied"), "ok");
   } catch (error) {
-    setActionStatus(fmt(t("copyFailed"), { error: error.message || error }), true);
+    const msg = fmt(t("copyFailed"), { error: error.message || error });
+    setActionStatus(msg, true);
+    showToast(msg, "error");
   }
 }
 
@@ -1723,13 +2135,411 @@ async function submitCreateForm(event) {
     await fetchAll();
     if (res.task && res.task.id) {
       openDetail(res.task.id, $("new-task-btn"));
-      setActionStatus(fmt(t("create.createdOk"), { id: res.task.id }), false);
+      const msg = fmt(t("create.createdOk"), { id: res.task.id });
+      setActionStatus(msg, false);
+      showToast(msg, "ok");
     }
   } catch (error) {
     errEl.textContent = error.message || String(error);
     errEl.hidden = false;
   } finally {
     submitBtn.disabled = false;
+  }
+}
+
+/* -------------------------------------------------------- dependency DAG */
+
+function truncateLabel(text, maxLen) {
+  const str = String(text || "");
+  if (str.length <= maxLen) return str;
+  return str.slice(0, Math.max(1, maxLen - 1)) + "…";
+}
+
+function renderDag() {
+  const sec = $("dag-sec");
+  const canvas = $("dag-canvas");
+  if (!sec || !canvas) return;
+  canvas.textContent = "";
+
+  const byId = new Map(state.tasks.map((row) => [row.id, row]));
+  const edges = [];
+  const linked = new Set();
+  for (const row of state.tasks) {
+    const deps = Array.isArray(row.depends) ? row.depends : [];
+    for (const dep of deps) {
+      if (byId.has(dep)) {
+        edges.push([dep, row.id]);
+        linked.add(dep);
+        linked.add(row.id);
+      }
+    }
+  }
+  if (!edges.length) {
+    sec.hidden = true;
+    return;
+  }
+  sec.hidden = false;
+  $("dag-heading").textContent = t("dag.heading");
+  $("dag-sub").textContent = fmt(t("dag.sub"), { nodes: linked.size, edges: edges.length });
+
+  const parentsOf = new Map();
+  for (const id of linked) parentsOf.set(id, []);
+  for (const [fromId, toId] of edges) parentsOf.get(toId).push(fromId);
+
+  const depthCache = new Map();
+  const depthOf = (id, stack) => {
+    if (depthCache.has(id)) return depthCache.get(id);
+    if (stack.has(id)) return 0;
+    stack.add(id);
+    const parents = parentsOf.get(id) || [];
+    let best = 0;
+    for (const p of parents) {
+      best = Math.max(best, depthOf(p, stack) + 1);
+    }
+    stack.delete(id);
+    depthCache.set(id, best);
+    return best;
+  };
+
+  const columns = new Map();
+  for (const id of [...linked].sort()) {
+    const col = depthOf(id, new Set());
+    if (!columns.has(col)) columns.set(col, []);
+    columns.get(col).push(id);
+  }
+
+  const nodeW = 236;
+  const nodeH = 72;
+  const gapX = 64;
+  const gapY = 20;
+  const padX = 16;
+  const padY = 16;
+  const maxCol = Math.max(...columns.keys());
+  const maxRows = Math.max(...[...columns.values()].map((list) => list.length));
+  const width = padX * 2 + (maxCol + 1) * nodeW + maxCol * gapX;
+  const height = padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * gapY;
+
+  const coords = new Map();
+  for (const [col, ids] of columns.entries()) {
+    const colHeight = ids.length * nodeH + Math.max(0, ids.length - 1) * gapY;
+    const offsetY = padY + Math.round((height - padY * 2 - colHeight) / 2);
+    ids.forEach((id, idx) => {
+      coords.set(id, {
+        x: padX + col * (nodeW + gapX),
+        y: offsetY + idx * (nodeH + gapY),
+      });
+    });
+  }
+
+  const edgePaths = edges.map(([fromId, toId]) => {
+    const a = coords.get(fromId);
+    const b = coords.get(toId);
+    if (!a || !b) return "";
+    const x1 = a.x + nodeW;
+    const y1 = a.y + nodeH / 2;
+    const x2 = b.x - 4;
+    const y2 = b.y + nodeH / 2;
+    const mid = Math.round((x1 + x2) / 2);
+    const isDone = Boolean(byId.get(fromId) && byId.get(fromId).status === "done");
+    const doneCls = isDone ? " is-done" : "";
+    const markerId = isDone ? "dag-arrow-done" : "dag-arrow";
+    return `<path class="dag-edge${doneCls}" d="M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}" marker-end="url(#${markerId})" />`;
+  }).join("");
+
+  const nodeGroups = [...coords.entries()].map(([id, pos]) => {
+    const row = byId.get(id);
+    const st = row ? row.status : "todo";
+    const symbol = STATUS_SHORT_SYMBOL[st] || "○";
+    const statusLabel = `${symbol} ${t(`summary.${st}`)}`;
+    const title = truncateLabel(row ? row.title : id, 30);
+    const agent = truncateLabel(row ? (row.agent || t("taskMeta.noAgent")) : "", 26);
+    return (
+      `<g class="dag-node status-${escapeHTML(st)}" data-dag-id="${escapeHTML(id)}" role="button" tabindex="0" aria-label="${escapeHTML(id + " " + (row ? row.title : ""))}">` +
+        `<rect class="dag-node-rect" x="${pos.x}" y="${pos.y}" width="${nodeW}" height="${nodeH}" rx="12" ry="12" />` +
+        `<text class="dag-node-id" x="${pos.x + 12}" y="${pos.y + 21}">${escapeHTML(id)}</text>` +
+        `<text class="dag-node-status" x="${pos.x + nodeW - 12}" y="${pos.y + 21}" text-anchor="end">${escapeHTML(statusLabel)}</text>` +
+        `<text class="dag-node-title" x="${pos.x + 12}" y="${pos.y + 43}">${escapeHTML(title)}</text>` +
+        `<text class="dag-node-agent" x="${pos.x + 12}" y="${pos.y + 60}">${escapeHTML(agent)}</text>` +
+      `</g>`
+    );
+  }).join("");
+
+  canvas.innerHTML =
+    `<svg class="dag-svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${escapeHTML(t("dag.heading"))}">` +
+      `<defs>` +
+        `<marker id="dag-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">` +
+          `<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="currentColor" opacity="0.55" />` +
+        `</marker>` +
+        `<marker id="dag-arrow-done" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">` +
+          `<path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--status-success)" opacity="0.8" />` +
+        `</marker>` +
+      `</defs>` +
+      edgePaths +
+      nodeGroups +
+    `</svg>`;
+
+  canvas.querySelectorAll(".dag-node").forEach((node) => {
+    const tid = node.dataset.dagId;
+    const activate = () => openDetail(tid, node);
+    node.addEventListener("click", activate);
+    node.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        activate();
+      }
+    });
+  });
+}
+
+/* ------------------------------------------------------- agent analytics */
+
+function fmtPercent(rate) {
+  if (rate == null || Number.isNaN(Number(rate))) return "—";
+  return `${Math.round(Number(rate) * 100)}%`;
+}
+
+function renderStats() {
+  const sec = $("stats-sec");
+  const panel = $("stats-panel");
+  if (!sec || !panel) return;
+  panel.textContent = "";
+  const payload = state.stats;
+  const agents = (payload && Array.isArray(payload.agents)) ? payload.agents : [];
+  if (!agents.length || state.observe) {
+    sec.hidden = true;
+    return;
+  }
+  sec.hidden = false;
+  $("stats-heading").textContent = t("stats.heading");
+  $("stats-sub").textContent = t("stats.sub");
+
+  const maxTasks = Math.max(1, ...agents.map((a) => Number(a.tasks || 0)));
+  const rowsHtml = agents.map((entry) => {
+    const pct = Math.round((Number(entry.tasks || 0) / maxTasks) * 100);
+    const reworkCls = (entry.rework_rate != null && entry.rework_rate > 0.25) ? "stats-warn" : "";
+    const testCls = (entry.test_failure_rate != null && entry.test_failure_rate > 0)
+      ? "stats-warn"
+      : (entry.test_failure_rate === 0 ? "stats-ok" : "");
+    return (
+      `<tr>` +
+        `<td><span class="stats-agent-cell"><span>${escapeHTML(entry.agent)}</span><span class="stats-bar" aria-hidden="true"><span class="stats-bar-fill" style="width:${pct}%"></span></span></span></td>` +
+        `<td class="is-num">${escapeHTML(String(entry.done || 0))}</td>` +
+        `<td class="is-num">${escapeHTML(String(entry.active || 0))}</td>` +
+        `<td class="is-num ${reworkCls}">${escapeHTML(fmtPercent(entry.rework_rate))}</td>` +
+        `<td class="is-num">${escapeHTML(entry.cycle_median_seconds != null ? formatDuration(entry.cycle_median_seconds) : "—")}</td>` +
+        `<td class="is-num">${escapeHTML(entry.cycle_p90_seconds != null ? formatDuration(entry.cycle_p90_seconds) : "—")}</td>` +
+        `<td class="is-num ${testCls}">${escapeHTML(fmtPercent(entry.test_failure_rate))}</td>` +
+      `</tr>`
+    );
+  }).join("");
+
+  const missing = Number(payload.missing_history_total || 0);
+  const foot = missing > 0
+    ? `<p class="stats-foot">${escapeHTML(fmt(t("stats.missingFootnote"), { count: missing }))}</p>`
+    : "";
+
+  panel.innerHTML =
+    `<div class="stats-table-wrap">` +
+      `<table class="stats-table">` +
+        `<thead><tr>` +
+          `<th>${escapeHTML(t("stats.agent"))}</th>` +
+          `<th class="is-num">${escapeHTML(t("stats.done"))}</th>` +
+          `<th class="is-num">${escapeHTML(t("stats.active"))}</th>` +
+          `<th class="is-num">${escapeHTML(t("stats.reworkRate"))}</th>` +
+          `<th class="is-num">${escapeHTML(t("stats.cycleMedian"))}</th>` +
+          `<th class="is-num">${escapeHTML(t("stats.cycleP90"))}</th>` +
+          `<th class="is-num">${escapeHTML(t("stats.testFail"))}</th>` +
+        `</tr></thead>` +
+        `<tbody>${rowsHtml}</tbody>` +
+      `</table>` +
+    `</div>` +
+    foot;
+}
+
+/* ------------------------------------------------------- command palette */
+
+function buildCmdkItems(query) {
+  const q = String(query || "").trim().toLowerCase();
+  const items = [];
+
+  if (!state.observe) {
+    for (const row of state.tasks) {
+      const hay = `${row.id || ""} ${row.title || ""} ${row.agent || ""} ${row.status || ""} ${row.branch || ""}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        items.push({
+          group: "tasks",
+          title: `${row.id} · ${row.title}`,
+          meta: `${t(`summary.${row.status}`)} · ${row.agent || t("taskMeta.noAgent")}`,
+          run: () => openDetail(row.id, $("cmdk-btn")),
+        });
+      }
+    }
+  }
+
+  const actions = [];
+  if (!state.observe && !state.readOnly && state.actionToken) {
+    actions.push({
+      title: t("cmdk.actNewTask"),
+      meta: "n",
+      run: () => openCreateModal(),
+    });
+  }
+  if (!state.observe) {
+    actions.push(
+      { title: t("cmdk.actViewBoard"), meta: t("view.board"), run: () => setViewMode("board") },
+      { title: t("cmdk.actViewList"), meta: t("view.list"), run: () => setViewMode("list") },
+    );
+  }
+  actions.push(
+    { title: t("cmdk.actTheme"), meta: "t", run: () => cycleTheme() },
+    {
+      title: t("cmdk.actLang"),
+      meta: t("language"),
+      run: () => $("lang-toggle").click(),
+    },
+    {
+      title: t("cmdk.actRefresh"),
+      meta: "↻",
+      run: () => fetchAll().catch(showError),
+    },
+    { title: t("cmdk.actHelp"), meta: "?", run: () => openHelp() },
+  );
+
+  for (const act of actions) {
+    if (!q || act.title.toLowerCase().includes(q) || act.meta.toLowerCase().includes(q)) {
+      items.push({ group: "actions", ...act });
+    }
+  }
+
+  const ws = state.workspace;
+  if (ws && ws.enabled && Array.isArray(ws.repos)) {
+    for (const repo of ws.repos) {
+      if (!repo.available) continue;
+      if (!q || repo.name.toLowerCase().includes(q)) {
+        items.push({
+          group: "repos",
+          title: repo.name,
+          meta: fmt(t("workspace.activeSummary"), { active: repo.active, total: repo.total }),
+          run: () => switchRepo(repo.name),
+        });
+      }
+    }
+  }
+
+  return items.slice(0, 18);
+}
+
+function renderCmdkResults() {
+  const box = $("cmdk-results");
+  if (!box) return;
+  box.textContent = "";
+  const items = state.cmdkItems;
+  if (!items.length) {
+    const empty = document.createElement("p");
+    empty.className = "empty-state";
+    empty.textContent = t("cmdk.empty");
+    box.append(empty);
+    return;
+  }
+
+  const groupLabels = {
+    tasks: t("cmdk.groupTasks"),
+    actions: t("cmdk.groupActions"),
+    repos: t("cmdk.groupRepos"),
+  };
+  let lastGroup = null;
+  items.forEach((item, idx) => {
+    if (item.group !== lastGroup) {
+      lastGroup = item.group;
+      const lbl = document.createElement("div");
+      lbl.className = "cmdk-group-label";
+      lbl.textContent = groupLabels[item.group] || item.group;
+      box.append(lbl);
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "cmdk-item" + (idx === state.cmdkIndex ? " is-active" : "");
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", String(idx === state.cmdkIndex));
+    btn.innerHTML =
+      `<span class="cmdk-item-main"><span class="cmdk-item-title">${escapeHTML(item.title)}</span></span>` +
+      `<span class="cmdk-item-meta num">${escapeHTML(item.meta || "")}</span>`;
+    btn.addEventListener("click", () => {
+      closeCmdk();
+      item.run();
+    });
+    box.append(btn);
+  });
+}
+
+function openCmdk() {
+  const modal = $("cmdk-modal");
+  if (!modal) return;
+  state.cmdkReturnFocus = document.activeElement;
+  modal.hidden = false;
+  document.body.style.overflow = "hidden";
+  const input = $("cmdk-input");
+  input.value = "";
+  state.cmdkItems = buildCmdkItems("");
+  state.cmdkIndex = 0;
+  renderCmdkResults();
+  input.focus();
+}
+
+function closeCmdk() {
+  const modal = $("cmdk-modal");
+  if (!modal || modal.hidden) return;
+  const input = $("cmdk-input");
+  if (input) input.blur();
+  modal.hidden = true;
+  if ($("detail-sec").hidden && $("create-modal").hidden && $("help-modal").hidden) {
+    document.body.style.overflow = "";
+  }
+  const prev = state.cmdkReturnFocus;
+  state.cmdkReturnFocus = null;
+  if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body) {
+    prev.focus();
+  }
+}
+
+function openHelp() {
+  const modal = $("help-modal");
+  const body = $("help-body");
+  if (!modal || !body) return;
+  state.helpReturnFocus = document.activeElement;
+  const rows = [
+    ["⌘K / Ctrl+K", t("help.cmdk")],
+    ["/", t("help.search")],
+    ["n", t("help.newTask")],
+    ["↑ / ↓", t("help.arrows")],
+    ["Enter", t("help.open")],
+    ["Esc", t("help.close")],
+    ["c", t("help.copy")],
+    ["t", t("help.theme")],
+    ["?", t("help.help")],
+  ];
+  body.innerHTML =
+    `<div class="help-list">` +
+      rows.map(([keys, desc]) =>
+        `<div class="help-row"><span>${escapeHTML(desc)}</span><kbd class="kbd-hint">${escapeHTML(keys)}</kbd></div>`
+      ).join("") +
+    `</div>`;
+  modal.hidden = false;
+  document.body.style.overflow = "hidden";
+  $("help-close").focus();
+}
+
+function closeHelp() {
+  const modal = $("help-modal");
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  if ($("detail-sec").hidden && $("create-modal").hidden && $("cmdk-modal").hidden) {
+    document.body.style.overflow = "";
+  }
+  const prev = state.helpReturnFocus;
+  state.helpReturnFocus = null;
+  if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body) {
+    prev.focus();
   }
 }
 
@@ -2143,6 +2953,55 @@ function trapDetailFocus(event) {
 }
 
 function onKeyDown(event) {
+  if ((event.metaKey || event.ctrlKey) && (event.key === "k" || event.key === "K")) {
+    event.preventDefault();
+    if ($("cmdk-modal").hidden) openCmdk();
+    else closeCmdk();
+    return;
+  }
+
+  if (!$("cmdk-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeCmdk();
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (state.cmdkItems.length) {
+        state.cmdkIndex = (state.cmdkIndex + 1) % state.cmdkItems.length;
+        renderCmdkResults();
+      }
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (state.cmdkItems.length) {
+        state.cmdkIndex = (state.cmdkIndex - 1 + state.cmdkItems.length) % state.cmdkItems.length;
+        renderCmdkResults();
+      }
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const chosen = state.cmdkItems[state.cmdkIndex];
+      if (chosen) {
+        closeCmdk();
+        chosen.run();
+      }
+      return;
+    }
+    return;
+  }
+
+  if (!$("help-modal").hidden) {
+    if (event.key === "Escape" || event.key === "?") {
+      event.preventDefault();
+      closeHelp();
+    }
+    return;
+  }
+
   const createOpen = !$("create-modal").hidden;
   if (createOpen) {
     if (event.key === "Escape") {
@@ -2154,6 +3013,12 @@ function onKeyDown(event) {
 
   if (event.target && ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName)) {
     if (event.key === "Escape") event.target.blur();
+    return;
+  }
+
+  if (event.key === "?" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.preventDefault();
+    openHelp();
     return;
   }
 
@@ -2264,6 +3129,15 @@ async function main() {
     switchRepo(event.target.value);
   });
   $("new-task-btn").addEventListener("click", openCreateModal);
+  $("cmdk-btn").addEventListener("click", openCmdk);
+  $("cmdk-backdrop").addEventListener("click", closeCmdk);
+  $("cmdk-input").addEventListener("input", (event) => {
+    state.cmdkItems = buildCmdkItems(event.target.value || "");
+    state.cmdkIndex = 0;
+    renderCmdkResults();
+  });
+  $("help-close").addEventListener("click", closeHelp);
+  $("help-backdrop").addEventListener("click", closeHelp);
   $("create-close").addEventListener("click", closeCreateModal);
   $("create-backdrop").addEventListener("click", closeCreateModal);
   $("create-cancel").addEventListener("click", closeCreateModal);

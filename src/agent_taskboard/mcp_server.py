@@ -110,6 +110,38 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
             "required": ["id"],
         },
     },
+    {
+        "name": "atb_diff",
+        "description": "Inspect bounded structured unified git diff (committed + uncommitted) for a task or single file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Task ID, e.g. T001."},
+                "file": {
+                    "type": "string",
+                    "description": "Optional repository-relative file path to narrow the diff.",
+                },
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "atb_stats",
+        "description": "Per-agent throughput, rework rate, median/P90 cycle time, test failure rate, and token budgets.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "string",
+                    "description": "Optional start date YYYY-MM-DD.",
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Optional agent name filter.",
+                },
+            },
+        },
+    },
 )
 
 _WRITE_TOOLS: tuple[dict[str, Any], ...] = (
@@ -188,6 +220,26 @@ _WRITE_TOOLS: tuple[dict[str, Any], ...] = (
                 "note": {"type": "string", "description": "Rework feedback note."},
             },
             "required": ["id", "note"],
+        },
+    },
+    {
+        "name": "atb_sync",
+        "description": "Preview (dry_run=true by default) or sync a task branch with the target branch via rebase or merge.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Task ID, e.g. T001."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["rebase", "merge"],
+                    "description": "Sync strategy (default: rebase).",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "When true (default), predict conflicts via git merge-tree without modifying the worktree.",
+                },
+            },
+            "required": ["id"],
         },
     },
 )
@@ -280,6 +332,18 @@ class McpServer:
             sheet = cli._load_task(self.repo_root, tid)
             return history.collect_task_history(self.repo_root, cfg, sheet)
 
+        if name == "atb_diff":
+            tid = self._validate_id(args.get("id"))
+            file_path = str(args.get("file") or "").strip() or None
+            return serve._payload_diff(self.repo_root, cfg, tid, file_path=file_path)
+
+        if name == "atb_stats":
+            since_raw = str(args.get("since") or "").strip() or None
+            agent_filter = str(args.get("agent") or "").strip() or None
+            return serve._payload_stats(
+                self.repo_root, cfg, sheets, since_raw=since_raw, agent=agent_filter
+            )
+
         if self.read_only:
             raise AtbError(f"tool {name!r} is disabled in --read-only mode")
 
@@ -316,6 +380,19 @@ class McpServer:
             _status, payload = serve._action_rework_task(self.repo_root, cfg, tid, args)
             return payload
 
+        if name == "atb_sync":
+            tid = self._validate_id(args.get("id"))
+            sync_args = {
+                "mode": args.get("mode", "rebase"),
+                "dry_run": args.get("dry_run", True),
+            }
+            status_code, payload = serve._action_sync_task(
+                self.repo_root, cfg, tid, sync_args
+            )
+            if status_code >= 400:
+                raise CheckError(str(payload.get("error") or "sync failed"))
+            return payload
+
         raise KeyError(f"unknown tool: {name}")
 
     def _list_resources(self) -> list[dict[str, Any]]:
@@ -331,6 +408,12 @@ class McpServer:
                 "uri": "atb://conflicts",
                 "name": "Cross-task conflicts",
                 "description": "git merge-tree conflict and drift report across active tasks.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "atb://stats",
+                "name": "Per-agent statistics",
+                "description": "Throughput, rework rate, cycle time, and token budgets per agent.",
                 "mimeType": "application/json",
             },
         ]
@@ -352,6 +435,8 @@ class McpServer:
             data = serve._payload_tasks(self.repo_root, cfg, sheets)
         elif uri == "atb://conflicts":
             data = serve._payload_conflicts(self.repo_root, cfg, sheets)
+        elif uri == "atb://stats":
+            data = serve._payload_stats(self.repo_root, cfg, sheets)
         elif uri.startswith("atb://tasks/"):
             tid = self._validate_id(uri[len("atb://tasks/"):])
             sheet = _cli()._load_task(self.repo_root, tid)
@@ -524,3 +609,94 @@ def serve_stdio(
         response = server.handle_message(msg)
         if response is not None:
             _write_framed_message(out_stream, response, framing)
+
+
+PRINT_CONFIG_CLIENTS: tuple[str, ...] = (
+    "claude",
+    "cursor",
+    "codex",
+    "antigravity",
+    "opencode",
+    "all",
+)
+
+
+def _mcp_args(repo_root: Path | None, *, read_only: bool = False) -> list[str]:
+    args = ["mcp"]
+    if repo_root is not None:
+        args.extend(["--repo", str(repo_root)])
+    if read_only:
+        args.append("--read-only")
+    return args
+
+
+def format_client_config(
+    client: str,
+    repo_root: Path | None = None,
+    *,
+    read_only: bool = False,
+) -> str:
+    """Render ready-to-paste MCP client configuration snippet(s)."""
+    chosen = (client or "all").strip().lower()
+    if chosen not in PRINT_CONFIG_CLIENTS:
+        allowed = ", ".join(PRINT_CONFIG_CLIENTS)
+        raise AtbError(f"unknown MCP client {client!r} (expected one of: {allowed})")
+
+    args = _mcp_args(repo_root, read_only=read_only)
+    json_entry = {
+        "mcpServers": {
+            "agent-taskboard": {
+                "command": "atb",
+                "args": args,
+            }
+        }
+    }
+    opencode_entry = {
+        "mcp": {
+            "agent-taskboard": {
+                "type": "local",
+                "command": ["atb", *args],
+            }
+        }
+    }
+    toml_args = ", ".join(json.dumps(item) for item in args)
+    codex_snippet = (
+        "# ~/.codex/config.toml\n"
+        "[mcp_servers.agent-taskboard]\n"
+        'command = "atb"\n'
+        f"args = [{toml_args}]\n"
+    )
+    cli_args = " ".join(json.dumps(item) if " " in item else item for item in args)
+    claude_snippet = (
+        f"# Claude Code CLI one-liner:\n"
+        f"#   claude mcp add agent-taskboard -- atb {cli_args}\n"
+        "# Or add to .mcp.json / ~/.claude.json:\n"
+        + json.dumps(json_entry, ensure_ascii=False, indent=2)
+        + "\n"
+    )
+    cursor_snippet = (
+        "# .cursor/mcp.json (project) or ~/.cursor/mcp.json (global)\n"
+        + json.dumps(json_entry, ensure_ascii=False, indent=2)
+        + "\n"
+    )
+    antigravity_snippet = (
+        "# Antigravity MCP config (mcp_config.json)\n"
+        + json.dumps(json_entry, ensure_ascii=False, indent=2)
+        + "\n"
+    )
+    opencode_snippet = (
+        "# opencode.json\n"
+        + json.dumps(opencode_entry, ensure_ascii=False, indent=2)
+        + "\n"
+    )
+
+    snippets = {
+        "claude": claude_snippet,
+        "cursor": cursor_snippet,
+        "codex": codex_snippet,
+        "antigravity": antigravity_snippet,
+        "opencode": opencode_snippet,
+    }
+    if chosen != "all":
+        return snippets[chosen]
+    return "\n".join(snippets[name] for name in ("claude", "cursor", "codex", "antigravity", "opencode"))

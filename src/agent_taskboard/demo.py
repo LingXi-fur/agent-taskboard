@@ -184,7 +184,10 @@ def create_demo_env() -> DemoEnv:
     (repo / "src" / "auth").mkdir(parents=True)
     (repo / "src" / "cache").mkdir(parents=True)
     (repo / "tests").mkdir(parents=True)
-    (repo / ".gitignore").write_text("__pycache__/\n.taskboard/notes/\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(
+        "__pycache__/\n.taskboard/runs/\n.taskboard/notes/\n.taskboard/agent-runs/\n",
+        encoding="utf-8",
+    )
     (repo / "src" / "__init__.py").write_text("", encoding="utf-8")
     (repo / "src" / "api" / "routes.py").write_text(
         'ROUTES = [\n    "/health",\n    "/api/v1/login",\n    "/api/v1/profile",\n]\n',
@@ -219,12 +222,15 @@ def create_demo_env() -> DemoEnv:
 
     base_sha = _git(repo, env, "rev-parse", "HEAD")
 
-    # T001: done (merged today)
+    # T001: done (merged today, with full status transitions for stats cycle time)
+    t_7h = (now - timedelta(hours=7)).isoformat().replace("+00:00", "Z")
+    t_6h = (now - timedelta(hours=6)).isoformat().replace("+00:00", "Z")
+    t_3h = (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
     t001 = sheet_mod.Sheet(
         id="T001",
         title="Add JWT session middleware",
         agent="claude",
-        status="done",
+        status="todo",
         base=base_sha,
         branch="claude/add-jwt-session-middleware",
         allow=["src/auth/**", "tests/**"],
@@ -232,6 +238,21 @@ def create_demo_env() -> DemoEnv:
         created=now - timedelta(hours=7),
         body="\n## Context\n\nVerify bearer tokens on protected endpoints.\n\n## Acceptance\n\n- [x] Reject expired JWTs with 401\n- [x] Unit tests pass\n",
     )
+    _write_sheet(repo, t001)
+    _git(repo, env, "add", ".taskboard/tasks/T001.md")
+    _git(repo, env, "commit", "-qm", "chore: queue T001", date_iso=t_7h)
+
+    t001.status = "doing"
+    _write_sheet(repo, t001)
+    _git(repo, env, "add", ".taskboard/tasks/T001.md")
+    _git(repo, env, "commit", "-qm", "chore: start T001", date_iso=t_6h)
+
+    t001.status = "review"
+    _write_sheet(repo, t001)
+    _git(repo, env, "add", ".taskboard/tasks/T001.md")
+    _git(repo, env, "commit", "-qm", "chore: review T001", date_iso=t_3h)
+
+    t001.status = "done"
     _write_sheet(repo, t001)
     _write_run(repo, "T001", 0, 0.35, now - timedelta(hours=2))
     _git(repo, env, "add", ".taskboard/tasks/T001.md")
@@ -264,12 +285,39 @@ def create_demo_env() -> DemoEnv:
         branch=t002_branch,
         allow=["src/api/ratelimit.py", "tests/**"],
         deny=["src/auth/tokens.py"],
+        depends=["T001"],
         created=now - timedelta(hours=3),
         body="\n## Context\n\nProtect `/api/v1/login` against brute-force bursts.\n\n## Acceptance\n\n- [x] Configurable RPM cap in `src/api/ratelimit.py`\n- [x] Unit tests cover boundary values\n- [x] No edits outside allowed scope\n",
     )
     _write_sheet(repo, t002)
     _write_run(repo, "T002", 0, 0.42, now - timedelta(minutes=12))
     notes.append_note(repo, "T002", "Implemented configurable RPM cap; all 18 tests green.", by="opencode")
+    agent_runs = repo / ".taskboard" / "agent-runs"
+    agent_runs.mkdir(parents=True, exist_ok=True)
+    run_log_path = agent_runs / "T002-agent.log"
+    run_log_path.write_text(
+        "[opencode] Reading src/api/ratelimit.py and tests/test_api.py\n"
+        "[opencode] Updated allow_request() with configurable limit parameter (default 120 RPM)\n"
+        "[opencode] Added unit tests in tests/test_ratelimit.py\n"
+        "[opencode] Ran: python3 -m unittest discover -s tests -> Ran 18 tests in 0.42s OK\n",
+        encoding="utf-8",
+    )
+    (agent_runs / "T002-agent.jsonl").write_text(
+        json.dumps(
+            {
+                "timestamp": (now - timedelta(minutes=14)).isoformat().replace("+00:00", "Z"),
+                "id": "T002",
+                "agent": "opencode",
+                "command": 'opencode run "$(cat T002-prompt.md)"',
+                "exit_code": 0,
+                "duration": 48.6,
+                "timed_out": False,
+                "log_file": str(run_log_path),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     # T003: review & BLOCKED (scope_violation on denied src/auth/tokens.py + conflict with T004)
     t003_wt = wt_root / "T003"
@@ -293,6 +341,7 @@ def create_demo_env() -> DemoEnv:
         branch=t003_branch,
         allow=["src/api/routes.py", "tests/**"],
         deny=["src/auth/tokens.py"],
+        depends=["T001"],
         created=now - timedelta(hours=3),
         body="\n## Context\n\nMove profile response to v2 schema without touching auth signing.\n\n## Acceptance\n\n- [ ] Profile route updated cleanly\n- [ ] `src/auth/tokens.py` untouched\n",
     )
