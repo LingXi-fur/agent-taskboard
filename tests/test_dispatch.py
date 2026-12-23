@@ -127,7 +127,7 @@ class DispatchTests(unittest.TestCase):
             result = self._atb(repo, "dispatch", "--json")
             self.assertEqual(result.returncode, 0, result.stderr)
             data = json.loads(result.stdout)
-            self.assertEqual(set(data), {"project", "groups"})
+            self.assertEqual(set(data), {"project", "groups", "lint"})
             self.assertEqual(data["project"], "myproj")
             for group in data["groups"]:
                 self.assertEqual(set(group), {"name", "tasks"})

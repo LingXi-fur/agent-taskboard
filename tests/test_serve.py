@@ -247,9 +247,13 @@ class ServeTests(unittest.TestCase):
         for key in (
             "id", "title", "status", "scope", "test", "activity", "diffstat",
             "conflicts", "acceptance", "ready", "blockers", "events",
+            "body", "allow", "deny",
         ):
             self.assertIn(key, payload)
         self.assertEqual(payload["id"], "T001")
+        self.assertEqual(payload["allow"], ["src/**"])
+        self.assertEqual(payload["deny"], [])
+        self.assertIn("item one", payload["body"])
         self.assertEqual(payload["test"]["result"], "ok")
         self.assertEqual(payload["acceptance"][0]["text"], "item one")
         self.assertFalse(payload["acceptance"][0]["checked"])

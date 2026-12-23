@@ -243,6 +243,25 @@ class BudgetComputeTests(unittest.TestCase):
             self.assertEqual(budgets.compute(cfg, collected=[]), [])
 
 
+    def test_midnight_boundaries_are_deterministic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._cfg(Path(tmp))
+            session = _session("opencode", datetime(
+                2026, 11, 22, 23, 59, 59, 900000, tzinfo=UTC), 100)
+            before = budgets.compute(
+                cfg, now=datetime(2026, 11, 22, 23, 59, 59, 900000,
+                                  tzinfo=UTC),
+                tz=UTC, collected=[session])[0]
+            after = budgets.compute(
+                cfg, now=datetime(2026, 11, 23, 0, 0, 0, 100000,
+                                  tzinfo=UTC),
+                tz=UTC, collected=[session])[0]
+            self.assertEqual(before["used_today"], 100)
+            self.assertIsNone(after["used_today"])
+            self.assertEqual(before["used_week"], 100)  # Sunday week
+            self.assertIsNone(after["used_week"])       # Monday starts a new week
+
+
 class BudgetStatsTests(unittest.TestCase):
     def _env(self, base: Path) -> dict[str, str]:
         env = os.environ.copy()

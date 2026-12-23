@@ -170,6 +170,9 @@ def _payload_task(repo_root: Path, cfg: config.Config, task_id: str) -> dict:
     payload["events"] = history.collect_task_history(
         repo_root, cfg, sheet
     )["events"]
+    payload["body"] = sheet.body or ""
+    payload["allow"] = list(sheet.allow or [])
+    payload["deny"] = list(sheet.deny or [])
     return payload
 
 

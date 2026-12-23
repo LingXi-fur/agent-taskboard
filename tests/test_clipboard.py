@@ -307,7 +307,7 @@ class PromptDispatchCopyCliTests(unittest.TestCase):
             agent="claude",
             status="todo",
             allow=["src/**"],
-            body="\n## 背景\n\n第二单。\n",
+            body="\n## 背景\n\n第二单。\n\n## 验收\n\n- [ ] 完成\n",
         )
         (repo / ".taskboard" / "tasks" / "T001.md").write_text(
             sheet_mod.dump(sheet1), encoding="utf-8"

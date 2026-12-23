@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -623,6 +624,23 @@ def cmd_show(args: argparse.Namespace) -> int:
 # start
 # --------------------------------------------------------------------------- #
 
+def _preflight_lint(
+    repo_root: Path, cfg: config.Config, sheets: list[Sheet], args
+) -> tuple[dict | None, bool]:
+    """Run lint before start/dispatch; return (payload, blocked_by_strict)."""
+    if getattr(args, "no_lint", False):
+        return None, False
+    known = {sheet.id for sheet in _load_tasks(repo_root)}
+    result, _code = lint.run_lint(
+        repo_root, sheets, all_known_ids=known, id_prefix=cfg.id_prefix,
+    )
+    findings = result.get("findings", [])
+    if findings:
+        print(lint.render_findings(findings), file=sys.stderr)
+    blocked = bool(getattr(args, "strict", False) and findings)
+    return result, blocked
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
@@ -635,6 +653,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         raise AtbError(
             f"task {args.id} has status {sheet.status!r}; only 'todo' or 'rework' can start"
         )
+
+    lint_result, lint_blocked = _preflight_lint(repo_root, cfg, [sheet], args)
+    if lint_blocked:
+        return 1
 
     # dependency check: all depends must be done (--force skips with a warning)
     unmet: list[str] = []
@@ -689,6 +711,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "base": base,
             "branch": branch,
             "worktree": str(worktree),
+            "lint": lint_result,
         }, ensure_ascii=False))
     else:
         print(f"started {sheet.id}: branch={branch}")
@@ -1013,7 +1036,10 @@ def cmd_report(args: argparse.Namespace) -> int:
         text = report.render_markdown(data)
     if args.output:
         path = Path(args.output).expanduser()
-        report.write_output(path, text + ("" if text.endswith("\n") else "\n"))
+        try:
+            report.write_output(path, text + ("" if text.endswith("\n") else "\n"))
+        except OSError as exc:
+            raise AtbError(f"cannot write report to {path}: {exc}") from exc
         print(f"report written to {path}")
     else:
         print(text)
@@ -2158,7 +2184,10 @@ def cmd_board(args: argparse.Namespace) -> int:
         rows, summary, conflicts, stall_minutes=args.stall, lang=args.lang,
         upstream_text=upstream_text,
     )
-    Path(args.html).write_text(html_text, encoding="utf-8")
+    try:
+        Path(args.html).write_text(html_text, encoding="utf-8")
+    except OSError as exc:
+        raise AtbError(f"cannot write board to {args.html}: {exc}") from exc
     print(f"board written to {args.html}")
     return 0
 
@@ -2215,6 +2244,10 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
     _require_initialized(repo_root)
     sheets = _load_tasks(repo_root)
     active = [s for s in sheets if s.status in DISPATCH_STATUSES]
+    cfg = config.load_config(repo_root)
+    lint_result, lint_blocked = _preflight_lint(repo_root, cfg, active, args)
+    if lint_blocked:
+        return 1
 
     grouped: dict[str, list[dict]] = {}
     for sheet in active:
@@ -2233,7 +2266,8 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 
     if args.json:
         output = json.dumps(
-            {"project": project, "groups": groups}, ensure_ascii=False, indent=2
+            {"project": project, "groups": groups, "lint": lint_result},
+            ensure_ascii=False, indent=2,
         )
     else:
         output = render.render_dispatch(project, groups, lang=args.lang)
@@ -3082,15 +3116,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 observe = True
-    return serve.run(
-        repo_root,
-        host=args.host,
-        port=args.port,
-        poll=args.poll,
-        read_only=args.read_only,
-        observe=observe,
-        redact=args.redact,
-    )
+    try:
+        return serve.run(
+            repo_root,
+            host=args.host,
+            port=args.port,
+            poll=args.poll,
+            read_only=args.read_only,
+            observe=observe,
+            redact=args.redact,
+        )
+    except OSError as exc:
+        raise AtbError(f"cannot start server on {args.host}:{args.port}: {exc}") from exc
 
 
 def cmd_completion(args: argparse.Namespace) -> int:
@@ -3104,6 +3141,33 @@ def cmd_completion(args: argparse.Namespace) -> int:
 
 def cmd_ci(args: argparse.Namespace) -> int:
     return ci.cmd_ci(args)
+
+
+def _nonempty_arg(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return cleaned
+
+
+def _positive_float_arg(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+    if not (math.isfinite(number) and number > 0):
+        raise argparse.ArgumentTypeError("must be a finite number greater than 0")
+    return number
+
+
+def _port_arg(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if not (0 <= number <= 65535):
+        raise argparse.ArgumentTypeError("must be between 0 and 65535")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3122,7 +3186,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_new = sub.add_parser("new", help="create a task sheet")
     p_new.add_argument("title", help="task title")
-    p_new.add_argument("--agent", help="agent name (opencode/claude/...); required unless --like supplies one")
+    p_new.add_argument("--agent", type=_nonempty_arg, help="agent name (opencode/claude/...); required unless --like supplies one")
     p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable; replaces --like values)")
     p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable; replaces --like values)")
     p_new.add_argument("--add-allow", action="append", default=[], metavar="GLOB", help="add an allowed glob on top of --like (repeatable)")
@@ -3156,7 +3220,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="replace the body; @FILE reads a UTF-8 file, - reads stdin",
     )
     p_edit.add_argument("--title", help="replace the title")
-    p_edit.add_argument("--agent", help="replace the agent name")
+    p_edit.add_argument("--agent", type=_nonempty_arg, help="replace the agent name")
     p_edit.add_argument(
         "--add-allow", action="append", default=[], metavar="GLOB",
         help="add an allowed glob (repeatable)",
@@ -3181,7 +3245,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_edit.set_defaults(func=cmd_edit)
 
     p_list = sub.add_parser("list", help="list task sheets")
-    p_list.add_argument("--status", help="only show tasks with this status")
+    p_list.add_argument("--status", choices=STATUSES, help="only show tasks with this status")
     p_list.add_argument("--json", action="store_true")
     p_list.set_defaults(func=cmd_list)
 
@@ -3194,6 +3258,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("id", help="task id, e.g. T001")
     p_start.add_argument("--base", help="baseline commit for the worktree")
     p_start.add_argument("--force", action="store_true", help="skip the dependency check")
+    p_start_lint = p_start.add_mutually_exclusive_group()
+    p_start_lint.add_argument("--strict", action="store_true", help="refuse to start if lint reports any issue")
+    p_start_lint.add_argument("--no-lint", action="store_true", help="skip the pre-start lint check")
     p_start.add_argument("--json", action="store_true")
     p_start.set_defaults(func=cmd_start)
 
@@ -3248,7 +3315,7 @@ def build_parser() -> argparse.ArgumentParser:
         "next",
         help="show what awaits review, what is in progress, and what can be dispatched",
     )
-    p_next.add_argument("--agent", help="only show tasks for this agent")
+    p_next.add_argument("--agent", type=_nonempty_arg, help="only show tasks for this agent")
     p_next.add_argument("--json", action="store_true")
     p_next.set_defaults(func=lambda args: next_cmd.cmd_next(args))
 
@@ -3329,6 +3396,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--copy", action="store_true",
         help="copy the checklist to the clipboard instead of printing",
     )
+    p_dispatch_lint = p_dispatch.add_mutually_exclusive_group()
+    p_dispatch_lint.add_argument("--strict", action="store_true", help="refuse to dispatch if lint reports any issue")
+    p_dispatch_lint.add_argument("--no-lint", action="store_true", help="skip the pre-dispatch lint check")
     p_dispatch.set_defaults(func=cmd_dispatch)
 
     p_report = sub.add_parser("report", help="generate a fill-in Markdown report skeleton")
@@ -3349,9 +3419,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_gc.set_defaults(func=cmd_gc)
 
     p_watch = sub.add_parser("watch", help="wait until a task changes, then exit")
-    p_watch.add_argument("--interval", type=float, default=30.0, help="poll interval in seconds")
-    p_watch.add_argument("--timeout", type=float, default=None, help="give up after SECONDS (exit 3)")
-    p_watch.add_argument("--stall", type=float, default=None, help="alert when a doing/rework task has been idle for MINUTES")
+    p_watch.add_argument("--interval", type=_positive_float_arg, default=30.0, help="poll interval in seconds")
+    p_watch.add_argument("--timeout", type=_positive_float_arg, default=None, help="give up after SECONDS (exit 3)")
+    p_watch.add_argument("--stall", type=_positive_float_arg, default=None, help="alert when a doing/rework task has been idle for MINUTES")
     p_watch.add_argument("--activity", action="store_true", help="alert when a task's uncommitted file count changes")
     p_watch.add_argument("--notify", action="store_true", help="send a system notification in addition to printing")
     p_watch.add_argument(
@@ -3399,7 +3469,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--since", metavar="YYYY-MM-DD",
         help="only count tasks with recorded activity on or after this date",
     )
-    p_stats.add_argument("--agent", help="only show this agent")
+    p_stats.add_argument("--agent", type=_nonempty_arg, help="only show this agent")
     p_stats.add_argument("--json", action="store_true")
     p_stats.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
     p_stats.set_defaults(func=cmd_stats)
@@ -3449,7 +3519,7 @@ def build_parser() -> argparse.ArgumentParser:
         "serve", help="serve the local read-only console (stdlib only)"
     )
     p_serve.add_argument(
-        "--port", type=int, default=8766, help="port to listen on (default 8766)"
+        "--port", type=_port_arg, default=8766, help="port to listen on (default 8766)"
     )
     p_serve.add_argument(
         "--host", default="127.0.0.1",
@@ -3457,7 +3527,7 @@ def build_parser() -> argparse.ArgumentParser:
              "warning because other machines can reach it)",
     )
     p_serve.add_argument(
-        "--poll", type=float, default=5.0, metavar="SECONDS",
+        "--poll", type=_positive_float_arg, default=5.0, metavar="SECONDS",
         help="how often to re-check .taskboard/ for live updates "
              "(default 5 seconds)",
     )

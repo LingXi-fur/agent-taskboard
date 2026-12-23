@@ -11,7 +11,19 @@ All notable changes to `atb` are documented in this file.
 
 - Add read-only `atb lint [ID ...]` (with `--json`) to catch broken task sheets before dispatch (wrong task ID, missing or out-of-scope paths, overlapping allow/deny rules, missing acceptance items or dependencies, empty allow list), and run it automatically on `atb new` unless `--no-lint` is passed (T057). / 新增只读命令 `atb lint [ID ...]`（支持 `--json`），在派单前检查任务单常见问题（任务号写错、路径缺失或越界、allow/deny 重叠、缺验收项或依赖、allow 为空），并在 `atb new` 创建后默认自动检查（传 `--no-lint` 可关闭）（T057）。
 
+### Changed / 变更
+
+- Redesign the `atb serve` web console with an Apple-style dark-first Bento layout, glare-free soft-light theme, 3-state theme switcher, status overview cards, stale task alerts, and a keyboard-accessible task detail drawer showing sheet body, scope paths, and session activity while preserving all T064/T065/T067 security guards (T069). / 重做 `atb serve` 网页控制台为苹果风暗色主设计 Bento 界面，新增柔和浅色与三态主题切换、按状态数量概览卡、卡住任务提醒及支持键盘与 Esc 归还焦点的任务详情抽屉（含任务单正文、允许路径与会话活动），完整保留 T064/T065/T067 安全防护（T069）。
+
+- `atb start` and `atb dispatch` now run task-sheet lint via `lint.py` before work begins: issues print as warnings by default, `--strict` blocks with exit code 1, `--no-lint` skips the check (mutually exclusive with `--strict`), and `--json` includes a `lint` field (T070). / `atb start` 与 `atb dispatch` 开工前自动调用 `lint.py` 检查任务单：默认输出警告并继续，`--strict` 发现问题时退出码 1 并拒绝开工，`--no-lint` 跳过检查（与 `--strict` 互斥），`--json` 输出新增 `lint` 字段（T070）。
+
+- Added Python 3.14 support in Ubuntu CI and package metadata (with `DeprecationWarning` checked as errors) while keeping Python 3.11+ compatibility unchanged (T072). / 新增 Python 3.14 的 Ubuntu CI 验证与打包元数据声明（在开启 `DeprecationWarning` 视为错误下全量通过），继续保持 Python 3.11+ 兼容不变（T072）。
+
 ### Fixed / 修复
+
+- Validate bad CLI inputs with clear one-line errors and exit code 2 instead of hanging or raising tracebacks: invalid `--status`, empty `--agent`, non-positive or non-finite watch/serve intervals (`0`, negative, `inf`, `nan`), out-of-range serve ports, and unwritable `report`/`board` output paths (T075). / CLI 坏参数统一给出一行清晰报错和退出码 2，不再挂起或输出 Python 堆栈：覆盖非法 `--status`、空 `--agent`、非正数或非有限的 watch/serve 间隔（`0`、负数、`inf`、`nan`）、越界端口及不可写的 `report`/`board` 输出路径（T075）。
+
+- Made clock-sensitive tests deterministic with fixed clocks and pinned fixture timestamps, and added cross-midnight coverage for usage, budgets, and checkup windows (T071). / 依赖当前时间的测试改为使用固定时钟并锁定测试文件时间戳，同时补齐用量、预算与体检窗口的跨午夜测试，消除午夜和时区导致的偶发失败（T071）。
 
 - Fixed cross-platform path handling so POSIX and Windows paths recorded by agents are recognized on any host, fixing Gemini `projects.json` matching, session cwd/worktree matching (including drive-letter case), off-repo checks, and `file:///` drive-letter normalization (T068). / 修复跨平台路径处理，在任意系统上统一识别记录中的 POSIX 与 Windows 路径，解决 Gemini `projects.json` 匹配、会话 cwd 与 worktree 匹配（含盘符大小写）、仓库外路径判断及 `file:///` 盘符归一化问题（T068）。
 
@@ -20,6 +32,8 @@ All notable changes to `atb` are documented in this file.
 - Security: `atb serve --host` is now normalized once (trimming whitespace, lowercasing, falling back empty values to `127.0.0.1` instead of `0.0.0.0`, and handling IPv6 brackets and loopback ranges) so socket binding, the Host allow-list (`[addr]:port` for IPv6), and non-loopback warnings always agree (T067). / 安全修复：`atb serve --host` 改为统一规范化一次（去首尾空白、转小写、空值回退至 `127.0.0.1` 而非全网卡、正确处理 IPv6 方括号与回环地址段），使端口绑定、Host 白名单（IPv6 统一使用 `[addr]:port`）与非本机告警三者始终一致（T067）。
 
 ### Documentation / 文档
+
+- Extended `examples/walkthrough.sh` to exercise `atb lint` (including a deliberately broken sheet), `atb status` stale markers and `--stale`, `atb done --merge --reviewed`, `atb next`/`board`/`stats`/`sessions`/`export`, and offline `serve`/`ci`/`completion` checks in an isolated temporary directory (T073). / 扩展端到端示例脚本 `examples/walkthrough.sh`，在隔离临时目录中完整覆盖 `atb lint`（含故意写坏的任务单报错）、`atb status` 卡住标记与 `--stale`、`atb done --merge --reviewed`、`atb next`/`board`/`stats`/`sessions`/`export` 及 `serve`/`ci`/`completion` 离线检查（T073）。
 
 - Synced English and Chinese guides and README command tables with all current CLI subcommands and options, and added a test that catches missing subcommands or options in either guide. / 将中英文使用指南与 README 命令表同步到当前全部 CLI 子命令及选项，并新增测试在任一指南遗漏子命令或选项时报错。
 
