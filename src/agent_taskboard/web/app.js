@@ -466,6 +466,21 @@ function renderSessionsLoading() {
   }
 }
 
+async function fetchEventsAsync() {
+  if (state.observe) return;
+  try {
+    let events = await fetchJSON(apiUrl("/api/v1/events", { day: localDate() }));
+    if (!events.events.length) {
+      events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }));
+    }
+    state.events = events.events || [];
+    state.eventsRange = events.range || null;
+    renderSwimlanes();
+  } catch (error) {
+    /* non-fatal: swimlanes degrade softly */
+  }
+}
+
 async function fetchAll() {
   const [ws, overview] = await Promise.all([
     fetchJSON(apiUrl("/api/v1/workspace")).catch(() => null),
@@ -494,25 +509,17 @@ async function fetchAll() {
     return;
   }
 
-  // Fast path: render tasks + conflicts + swimlanes immediately without blocking on session scan.
-  const [tasksPayload, today] = await Promise.all([
-    fetchJSON(apiUrl("/api/v1/tasks")),
-    fetchJSON(apiUrl("/api/v1/events", { day: localDate() })),
-  ]);
+  // Fast path: render overview + tasks + conflicts immediately (<0.5s), then
+  // hydrate swimlane events and local agent sessions in the background.
+  const tasksPayload = await fetchJSON(apiUrl("/api/v1/tasks"));
   state.tasks = tasksPayload.tasks || [];
   state.conflicts = tasksPayload.conflicts || { conflicts: [], mergeable: [], drift: [] };
-  let events = today;
-  if (!events.events.length) {
-    events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }));
-  }
-  state.events = events.events || [];
-  state.eventsRange = events.range || null;
 
   renderAll();
   if (state.detail && !$("detail-sec").hidden) {
     renderDetail(state.detail.id, { preserveFocus: true });
   }
-  // Hydrate local agent sessions asynchronously so first paint stays under 1s.
+  fetchEventsAsync();
   fetchSessionsAsync();
 }
 

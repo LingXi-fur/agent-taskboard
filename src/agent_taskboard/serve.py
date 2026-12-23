@@ -827,6 +827,33 @@ class _ServeServer(ThreadingHTTPServer):
         self._write_lock = threading.Lock()
         self._sessions_cache_lock = threading.Lock()
         self._sessions_cache: dict[tuple, tuple[float, dict]] = {}
+        self._events_cache_lock = threading.Lock()
+        self._events_cache: dict[tuple, dict] = {}
+
+    def cached_events(
+        self,
+        repo_root: Path,
+        cfg: config.Config,
+        sheets: list[Sheet],
+        *,
+        day: str | None,
+        days: int | None,
+        task_id: str | None,
+    ) -> dict:
+        checksum = _state_checksum(repo_root)
+        key = (str(repo_root), checksum, day or "", days if days is not None else -1, task_id or "")
+        with self._events_cache_lock:
+            hit = self._events_cache.get(key)
+            if hit is not None:
+                return hit
+        payload = _payload_events(
+            repo_root, cfg, sheets, day=day, days=days, task_id=task_id
+        )
+        with self._events_cache_lock:
+            if len(self._events_cache) > 16:
+                self._events_cache.clear()
+            self._events_cache[key] = payload
+        return payload
 
     def cached_sessions(
         self,
@@ -1198,7 +1225,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     return
                 repo_root, cfg, sheets, _ = self._context(query)
                 self._send_json(
-                    _payload_events(
+                    self.server.cached_events(
                         repo_root, cfg, sheets, day=day, days=days,
                         task_id=task_id,
                     )
