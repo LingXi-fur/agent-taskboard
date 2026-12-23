@@ -1,0 +1,196 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Publish built distributions to PyPI via Trusted Publishing"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Configure git identity
+        run: |
+          git config --global user.name "Release Runner"
+          git config --global user.email "release@example.com"
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          sys.path.insert(0, "src")
+          from agent_taskboard import __version__
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          tag_version = tag.removeprefix("v")
+          pyproject_version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          if pyproject_version != __version__ or pyproject_version != tag_version:
+              print(
+                  f"version mismatch: tag={tag_version!r}, "
+                  f"pyproject.toml={pyproject_version!r}, __version__={__version__!r}",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          print(f"version check ok: {tag_version}")
+          PY
+
+      - name: Run unit tests (TZ=UTC)
+        env:
+          TZ: UTC
+        run: PYTHONPATH=src python -m unittest discover -s tests -v
+
+      - name: Run unit tests (TZ=Asia/Shanghai)
+        env:
+          TZ: Asia/Shanghai
+        run: PYTHONPATH=src python -m unittest discover -s tests -v
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip "setuptools>=77.0" build twine
+          rm -rf dist
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Smoke-test installed wheel
+        run: |
+          python -m venv .pkg-venv
+          .pkg-venv/bin/python -m pip install --no-deps dist/*.whl
+          EXPECTED=$(python - <<'PY'
+          import tomllib
+          print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])
+          PY
+          )
+          ACTUAL=$(.pkg-venv/bin/atb --version)
+          echo "expected: atb $EXPECTED"
+          echo "actual:   $ACTUAL"
+          test "$ACTUAL" = "atb $EXPECTED"
+          rm -rf .pkg-venv
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish-pypi:
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+    environment:
+      name: pypi
+      url: https://pypi.org/p/agent-taskboard
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Remove non-distribution checksum file before PyPI upload
+        run: rm -f dist/SHA256SUMS.txt
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+  github-release:
+    needs: verify-and-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tag.removeprefix("v")
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          header_re = re.compile(rf"^## \[{re.escape(version)}\][^\n]*$", re.MULTILINE)
+          match = header_re.search(changelog)
+          if match:
+              rest = changelog[match.end():]
+              stop = re.search(
+                  r"^(?:## \[|\[[^\]]+\]:\s+https?://)", rest, re.MULTILINE
+              )
+              section = rest[:stop.start()] if stop else rest
+              notes = section.strip()
+          else:
+              notes = ""
+          if not notes:
+              notes = f"Release {tag}"
+          Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/*.whl \
+            dist/*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --title "${GITHUB_REF_NAME}" \
+            --notes-file release-notes.md
