@@ -10,7 +10,7 @@
 
 **Coordinate multiple AI coding agents (Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Antigravity, …) in parallel without losing control.**
 
-Write plain-text task sheets with `allow`/`deny` file scopes, hand each task its own `git worktree`, catch out-of-scope edits and cross-task `git merge-tree` conflicts before merging, track local sessions & token budgets, manage everything from an offline Apple-style local Web Console, or connect your agents natively via `atb mcp` — with **zero third-party Python dependencies**.
+Write plain-text task sheets with `allow`/`deny` file scopes, hand each task its own `git worktree`, catch out-of-scope edits and cross-task `git merge-tree` conflicts before merging, inspect inline git diffs, dependency DAGs, and live agent analytics in an offline Apple-style local Web Console, optionally launch agents headlessly with `atb run`, or connect your agents natively via `atb mcp` — with **zero third-party Python dependencies**.
 
 ![agent-taskboard dark mode Kanban console with conflict and stale alerts](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
 
@@ -54,13 +54,13 @@ Most multi-agent tools try to **replace** your terminal or IDE and launch agents
 
 | Capability | `atb` (agent-taskboard) | Terminal multiplexers / Kanban launchers | Ad-hoc multiple terminals |
 |---|---|---|---|
-| **Agent lock-in** | None — works with any CLI/IDE agent | Often tied to specific CLIs or wrappers | None |
+| **Agent lock-in** | None — works with any CLI/IDE agent (plus opt-in `atb run` presets) | Often tied to specific CLIs or wrappers | None |
 | **Observes existing sessions** | Built-in read-only adapters for 6 tools + plugins | Only tracks sessions it launched | Manual |
 | **File scope contract (`allow`/`deny`)** | Enforced on committed + uncommitted diffs | Rarely | Manual diff review |
 | **Pre-merge conflict detection** | Read-only `git merge-tree` across all active tasks | Usually discovered at merge time | Discovered at merge time |
 | **Merge readiness gate** | Blocks merge on scope/dirty/test/conflict failures | Manual | Manual |
-| **Local Web Console + Kanban** | Built-in stdlib server, Dark & Soft-Light, offline | Electron / Node / Docker stack | None |
-| **Native MCP Server** | Built-in zero-dependency `atb mcp` | Separate setup | None |
+| **Local Web Console + Kanban** | Built-in stdlib server: Kanban, inline git diff, DAG, analytics, `⌘K` | Electron / Node / Docker stack | None |
+| **Native MCP Server** | Built-in zero-dependency `atb mcp` (17 tools, 4 resources) | Separate setup | None |
 | **Runtime dependencies** | **0** (Python 3.11+ stdlib + `git`) | Heavy | 0 |
 
 ## How It Works
@@ -88,10 +88,11 @@ atb serve --observe --open                              # sessions-only view (no
 atb serve --read-only                                   # disable write endpoints (GET-only)
 ```
 
-- **Kanban + List Views**: Switch between a 5-column Kanban board (`Todo / Doing / Review / Rework / Done`) and a dense list view, with instant search (`/`), agent pills, and `Stale` / `Ready` quick filters.
-- **Interactive Actions (CSRF-Protected)**: Create tasks (`n`), start worktrees, run `check --test`, add milestone notes, move to review, request rework, and merge locally (`--no-ff`, never pushes). Non-loopback `--host` bindings automatically force `--read-only`.
-- **Rich Task Inspector**: Evidence chips, changed-file diffstat list, cross-task conflicts, `allow`/`deny` scope pills, linked agent sessions, rendered Markdown sheet, acceptance checklist, and timeline.
-- **Apple-Style Themes & Bilingual UI**: Dark-first, glare-free Soft-Light, System Auto, and High-Contrast (`t` to cycle), with instant English / 中文 toggle and zero CDN calls.
+- **Kanban + List Views & Dependency DAG**: Switch between a 5-column Kanban board (`Todo / Doing / Review / Rework / Done`) and a dense list view with instant search (`/`), agent pills, and `Stale` / `Ready` quick filters. Whenever tasks declare `depends`, a pure-SVG **Dependency Graph (DAG)** card renders topological columns with clickable status-colored nodes.
+- **Interactive Actions (CSRF-Protected)**: Create and edit task sheets in-drawer (title, agent, `allow`/`deny`, `depends`, body), start worktrees, preview (`dry_run`) or sync behind-target branches (auto-aborts cleanly on conflict), run `check --test`, add milestone notes, move to review, request rework, and merge locally (`--no-ff`, never pushes). Non-loopback `--host` bindings automatically force `--read-only`.
+- **Rich Task Inspector & Inline Git Diff Viewer**: Evidence chips, clickable changed files that open an **inline structured unified diff viewer** (`+` / `−` with line numbers for committed + uncommitted changes, plus binary & truncation guards), cross-task conflicts, `allow`/`deny` scope pills, clickable upstream `depends` / downstream `blocks` chips, expandable **Last agent run log**, linked agent sessions, rendered Markdown sheet, acceptance checklist, and timeline.
+- **Live Agent Performance Analytics**: Async non-blocking analytics card showing per-agent Done, Active, Rework rate, Median/P90 cycle time, and Test failure rate alongside token budgets.
+- **Spotlight Command Palette, Shortcuts & Themes**: Press `⌘K` / `Ctrl+K` to jump to tasks or run actions, `?` for keyboard shortcuts help, floating toast notifications, Apple-style Dark / Soft-Light / System Auto / High-Contrast themes (`t`), instant English / 中文 toggle, and zero CDN calls.
 
 ![Interactive task detail drawer with evidence chips, changed files, notes, and merge actions](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-detail-drawer.png)
 
@@ -130,14 +131,45 @@ Run a full end-to-end executable demo in a temporary git repository (touches not
 bash examples/walkthrough.sh
 ```
 
+## Opt-In Headless Agent Runner (`atb run`)
+
+`atb` stays manual by default (`atb prompt --copy`). When you want `atb` to invoke an agent CLI headlessly inside the task's isolated worktree — capturing logs under `.taskboard/agent-runs/` (gitignored, also viewable in the Web Console drawer) and optionally running scope & test checks right after exit — configure `[runners.<agent>]` in `.taskboard/config.toml` or pass `--cmd`:
+
+```bash
+# Print ready-to-paste [runners.<agent>] presets (Claude Code, Codex, OpenCode, Gemini CLI, Aider)
+atb run --list-presets
+
+# Start worktree if needed, write the handoff prompt file, and preview the resolved command
+atb run T001 --start --dry-run
+
+# Run the configured agent inside T001's worktree, then automatically run 'atb check --test'
+atb run T001 --start --check --lang en --timeout 1800
+```
+
+Example `.taskboard/config.toml` entry (supported shell-quoted placeholders: `{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`):
+
+```toml
+[runners.claude]
+command = 'claude -p "$(cat {prompt_file})"'
+timeout = 1800
+```
+
+Pass `--cmd TEMPLATE` for one-off overrides and `--json` for structured machine output (command, exit code, duration, log path, output tail, and optional `check` result).
+
 ## Native MCP Server (`atb mcp`)
 
-`atb mcp` exposes a zero-dependency stdio **Model Context Protocol** server so your AI coding agents can query board status, check scope violations, detect conflicts, add progress notes, and manage tasks natively.
+`atb mcp` exposes a zero-dependency stdio **Model Context Protocol** server (**17 tools** and **4 resources**) so your AI coding agents can inspect status, review inline diffs, check scope violations and conflicts, read performance stats, sync branches safely, add progress notes, and manage tasks natively.
+
+**Print ready-to-paste client configs for your editor or CLI:**
+
+```bash
+atb mcp --print-config claude     # also supports: cursor, codex, antigravity, opencode, all
+```
 
 **Claude Code:**
 
 ```bash
-claude mcp add atb -- atb mcp --repo /path/to/your-repo
+claude mcp add agent-taskboard -- atb mcp --repo /path/to/your-repo
 ```
 
 **Cursor / Antigravity / Codex / OpenCode (`mcp.json`):**
@@ -153,7 +185,9 @@ claude mcp add atb -- atb mcp --repo /path/to/your-repo
 }
 ```
 
-Pass `--read-only` to restrict MCP clients to read-only tools (`atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`) and resources (`atb://status`, `atb://conflicts`, `atb://tasks/<ID>`).
+- **10 read-only tools** (always available, including with `--read-only`): `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`.
+- **7 write tools** (disabled under `--read-only`): `atb_new`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync` (defaults to `dry_run: true`).
+- **4 resources**: `atb://status`, `atb://conflicts`, `atb://stats`, `atb://tasks/<ID>`.
 
 ## Built-in Local Session Observers
 
@@ -242,8 +276,9 @@ created = 2026-11-14T08:00:00Z
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` / `atb review --peer ...` | Generate single-task review sheet/JSON (`ready`/`blockers`) or bundled cross-review sheet |
 | `atb rework ID --note "..."` | Set status to `rework` and append feedback hoisted on next `atb prompt` |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | Verify readiness gate, merge locally with `--no-ff`, optionally clean worktree/branch |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | Local live Web Console (Kanban + List, interactive CSRF-protected actions) & JSON API v1 |
-| `atb mcp [--repo PATH] [--read-only]` | Zero-dependency stdio MCP server for Claude Code, Cursor, Antigravity, Codex, OpenCode |
+| `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`) |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | Local live Web Console (Kanban + List, inline git diff, DAG, analytics, `⌘K`, CSRF-protected actions) & JSON API v1 |
+| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | Zero-dependency stdio MCP server (17 tools, 4 resources) + ready-to-paste client config printer |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | Export standalone offline static HTML board |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--notify] [--notify-on LIST] [--json]` | Block until status/commit/stall/activity changes, with optional desktop notifications |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json]` / `atb log ID [--verbose] [--json]` | Append/list milestone notes and view chronological task history |

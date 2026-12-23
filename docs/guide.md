@@ -705,9 +705,10 @@ atb serve --workspace ~/.config/atb/workspace.toml --open
 atb serve --read-only                  # disable write endpoints (GET-only mode)
 ```
 
-- On loopback (`127.0.0.1`, `localhost`, `[::1]`), `atb serve` enables CSRF-protected interactive task actions (create task, start worktree, run `check --test`, append notes, move to review, request rework, and local `done --merge` — never pushes). Pass `--read-only` to disable write actions; non-loopback `--host` values always force `--read-only`.
+- On loopback (`127.0.0.1`, `localhost`, `[::1]`), `atb serve` enables CSRF-protected interactive task actions (create/edit task sheet, start worktree, sync with target / dry-run preview, run `check --test`, append notes, move to review, request rework, and local `done --merge` — never pushes). Pass `--read-only` to disable write actions; non-loopback `--host` values always force `--read-only`.
+- The live console includes a 5-column Kanban / List switcher, clickable inline unified git diff viewer inside the task drawer, pure-SVG Dependency Graph (DAG) when tasks declare `depends`, live Agent Analytics table, `⌘K` / `Ctrl+K` Spotlight Command Palette, and `?` keyboard shortcuts help.
 - `--open` opens the console URL in your default browser right after binding.
-- `--demo` creates a throwaway showcase repository populated with sample tasks across every status, a stale alert, a scope violation, a real `git merge-tree` conflict, and isolated demo sessions so anyone can explore the console with zero setup.
+- `--demo` creates a throwaway showcase repository populated with sample tasks across every status, a stale alert, a scope violation, a real `git merge-tree` conflict, a dependency chain, and isolated demo sessions so anyone can explore the console with zero setup.
 - `--workspace FILE` aggregates multiple local repositories from a TOML file (`[[repos]]` entries with `name` and `path`) and lets you switch repositories from the topbar.
 
 ## Native MCP server (`atb mcp`)
@@ -717,9 +718,32 @@ atb serve --read-only                  # disable write endpoints (GET-only mode)
 ```bash
 atb mcp
 atb mcp --repo /path/to/repo --read-only
+atb mcp --print-config claude          # print ready-to-paste config (claude|cursor|codex|antigravity|opencode|all)
 ```
 
 - `--repo PATH` selects the repository explicitly (defaults to the enclosing git repository).
-- `--read-only` exposes read-only tools only (`atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`) and disables mutating tools (`atb_new`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`).
-- Also exposes MCP resources (`atb://status`, `atb://conflicts`, `atb://tasks/<ID>`).
+- `--read-only` exposes read-only tools only (`atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`) and disables mutating tools (`atb_new`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync`).
+- `--print-config [CLIENT]` prints ready-to-paste JSON/TOML MCP config snippets for `claude`, `cursor`, `codex`, `antigravity`, `opencode`, or `all`, and exits without starting the stdio loop.
+- Also exposes MCP resources (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://tasks/<ID>`).
+
+## Opt-in headless agent runner (`atb run`)
+
+By default `atb` stays manual (copy handoff text via `atb prompt`). If you prefer to launch an agent CLI headlessly inside a task's isolated worktree and capture its log under `.taskboard/agent-runs/` (gitignored), configure `[runners.<agent>]` in `.taskboard/config.toml` or pass `--cmd`:
+
+```bash
+atb run --list-presets                 # print ready-to-paste [runners.<agent>] presets
+atb run T001 --start --dry-run         # start worktree, write prompt file, print resolved command
+atb run T001 --start --check           # run configured agent inside worktree, then run check --test
+atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang en --timeout 1800 --json
+```
+
+- `--list-presets` prints example `[runners.<agent>]` entries for Claude Code, Codex, OpenCode, Gemini CLI, and Aider (opt-in only).
+- `--cmd TEMPLATE` overrides `[runners.<agent>].command` for one run. Allowed shell-quoted placeholders: `{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`.
+- `--start` automatically creates/resumes the task's worktree first if status is `todo` or `rework`.
+- `--check` automatically runs scope verification + configured tests (`atb check --test`) after the agent exits.
+- `--lang zh|en` selects the handoff prompt language written to `{prompt_file}` (default: `en`).
+- `--timeout SECONDS` overrides the per-runner timeout (default: `1800`).
+- `--dry-run` writes `{prompt_file}` and prints the resolved command without executing anything.
+- `--json` outputs structured JSON (command, exit code, duration, log file path, output tail, and optional `check` result).
+
 

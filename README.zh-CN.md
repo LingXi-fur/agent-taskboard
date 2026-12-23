@@ -10,7 +10,7 @@
 
 **多个 AI 编程 Agent（Claude Code、Codex、Cursor、OpenCode、Gemini CLI、Antigravity 等）并行协作时的工程化任务看板与审查门禁。**
 
-用纯文本任务单定义 `allow`/`deny` 修改范围，为每个任务自动开独立 `git worktree`，合并前校验越界改动、实跑测试并用 `git merge-tree` 提前抓住跨任务冲突；自带离线苹果风本地实时 Web 控制台（支持看板与列表双视图、交互式操作、多仓库工作区）以及零依赖原生 MCP 服务 `atb mcp`——**全程仅使用 Python 标准库与 `git`，零第三方依赖**。
+用纯文本任务单定义 `allow`/`deny` 修改范围，为每个任务自动开独立 `git worktree`，合并前校验越界改动、实跑测试并用 `git merge-tree` 提前抓住跨任务冲突；自带离线苹果风本地实时 Web 控制台（看板与列表双视图、抽屉内联 Git Diff、纯 SVG 依赖 DAG、实时 Agent 效能分析、`⌘K` 命令面板与多仓库工作区）、可选无头启动器 `atb run` 以及零依赖原生 MCP 服务 `atb mcp`——**全程仅使用 Python 标准库与 `git`，零第三方依赖**。
 
 ![agent-taskboard 暗色看板控制台：冲突告警、卡住提醒与 5 列看板](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
 
@@ -54,13 +54,13 @@ PYTHONPATH=src python3 -m agent_taskboard serve --demo --open
 
 | 能力 | `atb` (agent-taskboard) | 多终端启动器 / 托管式看板 | 手动开多个终端 |
 |---|---|---|---|
-| **工具绑定** | 零绑定，任意 CLI / IDE Agent 通用 | 常绑定特定 Agent 或包装器 | 无 |
+| **工具绑定** | 零绑定，任意 CLI / IDE Agent 通用（另附可选 `atb run` 预设） | 常绑定特定 Agent 或包装器 | 无 |
 | **观察本机已有会话** | 内置 6 大工具只读适配器 + 插件扩展 | 仅可见由它启动的会话 | 手动切窗口 |
 | **文件范围契约（allow/deny）** | 已提交 + 未提交改动自动校验 | 少见 | 肉眼看 diff |
 | **合并前冲突预测** | 只读 `git merge-tree` 全量两两检测 | 合并时才发现 | 合并时才发现 |
 | **合并证据门禁** | 越界 / 脏工作区 / 测试未过 / 冲突自动拦停 | 手动判断 | 手动判断 |
-| **本地实时控制台 + 看板** | 标准库内置，暗色/柔和浅色，完全离线 | Electron / Node / Docker | 无 |
-| **原生 MCP 服务** | 零依赖内置 `atb mcp` | 需额外配置 | 无 |
+| **本地实时控制台 + 看板** | 标准库内置：看板、内联 Diff、依赖 DAG、效能分析、`⌘K` | Electron / Node / Docker | 无 |
+| **原生 MCP 服务** | 零依赖内置 `atb mcp`（17 工具、4 资源） | 需额外配置 | 无 |
 | **运行时依赖** | **0**（Python 3.11+ 标准库 + `git`） | 较重 | 0 |
 
 ## 工作流一览
@@ -88,10 +88,11 @@ atb serve --observe --open                              # 纯观察模式（无�
 atb serve --read-only                                   # 只读模式（关闭写接口）
 ```
 
-- **看板 + 列表双视图**：一键切换 5 列看板（待办 / 进行中 / 审查中 / 返工 / 完成）与高密度列表视图，支持实时搜索（`/`）、按 Agent 筛选以及「仅卡住 / 仅可合并」快捷过滤。
-- **网页内安全交互（CSRF Token 防护）**：支持在控制台直接新建任务（`n`）、开工建 worktree、运行 `check --test`、写进度备注、提交审查、打回返工、本地合并完成（绝不自动 push）。绑定非本机 `--host` 时自动强制 `--read-only`。
-- **任务详情抽屉**：展示检查证据芯片、逐文件改动统计（`+ins / −del`）、跨任务冲突详情、`allow`/`deny` 范围、关联本机会话、Markdown 正文、验收清单与状态时间线。
-- **苹果风双主题与双语**：暗色优先、柔和无刺眼纯白的浅色、跟随系统与高对比度（按 `t` 切换），中英一键切换，零外部 CDN。
+- **看板 + 列表双视图与依赖 DAG**：一键切换 5 列看板（待办 / 进行中 / 审查中 / 返工 / 完成）与高密度列表视图，支持实时搜索（`/`）、按 Agent 筛选以及「仅卡住 / 仅可合并」快捷过滤；当任务声明了 `depends` 时，主面板自动呈现纯 SVG **依赖关系图（DAG）**（按拓扑分列、按状态着色的可点击节点）。
+- **网页内安全交互（CSRF Token 防护）**：支持在控制台直接新建或抽屉内编辑任务单（标题、Agent、`allow`/`deny`、`depends` 与正文）、开工建 worktree、对落后分支做同步预演（`dry_run`）或安全同步（遇冲突自动撤回）、运行 `check --test`、写进度备注、提交审查、打回返工、本地合并完成（绝不自动 push）。绑定非本机 `--host` 时自动强制 `--read-only`。
+- **任务详情抽屉与内联 Git Diff 阅读器**：展示检查证据芯片、点击任一变更文件即可展开**结构化 unified git diff**（带行号与 `+`/`−` 高亮，覆盖已提交 + 未提交 worktree 改动，内置二进制与截断保护）、跨任务冲突详情、`allow`/`deny` 范围、可点击跳转的上游 `depends` / 下游 `blocks` 依赖芯片、可展开的最近一次 Agent 运行日志（**Last agent run log**）、关联本机会话、Markdown 正文、验收清单与状态时间线。
+- **实时 Agent 效能分析卡**：异步非阻塞展示各 Agent 的已完成数、进行中、返工率、周期中位/P90 时长、测试失败率及 Token 预算。
+- **Spotlight 命令面板、快捷键与双主题**：`⌘K` / `Ctrl+K` 全局命令面板一键跳转任务或触发动作，`?` 打开快捷键速查表，搭配浮动 Toast 反馈、苹果风暗色/柔和浅色/跟随系统/高对比度（按 `t` 切换）、中英一键切换与零外部 CDN。
 
 ![任务详情抽屉：检查证据、逐文件变更明细、进度备注与合并操作](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-detail-drawer.png)
 
@@ -130,14 +131,45 @@ atb done T001 --merge --clean
 bash examples/walkthrough.sh
 ```
 
+## 可选无头 Agent 启动器（`atb run`）
+
+`atb` 默认保持手动复制交接文本（`atb prompt --copy`）。如果你想让 `atb` 直接在任务的独立 worktree 中无头调用本机 Agent CLI，将输出自动落盘至 `.taskboard/agent-runs/`（已写入 `.gitignore`，同时可在 Web 控制台抽屉展开查看）并在结束后自动跑范围与测试校验，只需在 `.taskboard/config.toml` 配置 `[runners.<agent>]` 或传入 `--cmd`：
+
+```bash
+# 查看可直接粘贴的 [runners.<agent>] 预设模板（Claude Code / Codex / OpenCode / Gemini CLI / Aider）
+atb run --list-presets
+
+# 自动开工、生成交接文件并预览解析后的命令（不实际执行）
+atb run T001 --start --dry-run
+
+# 在 T001 独立 worktree 中运行已配置的 Agent，并在退出后自动执行 atb check --test
+atb run T001 --start --check --lang zh --timeout 1800
+```
+
+`.taskboard/config.toml` 配置示例（支持安全 shell 转义占位符：`{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}`）：
+
+```toml
+[runners.claude]
+command = 'claude -p "$(cat {prompt_file})"'
+timeout = 1800
+```
+
+支持通过 `--cmd TEMPLATE` 临时覆盖命令模板，或传 `--json` 获取结构化结果（命令、退出码、耗时、日志路径、日志尾部及可选 `check` 结果）。
+
 ## 零依赖原生 MCP 服务（`atb mcp`）
 
-`atb mcp` 内置纯标准库 stdio **Model Context Protocol** 服务，让各家 AI 编程工具直接调用 `atb` 查询看板、跑范围校验、查冲突、记进度备注和创建任务。
+`atb mcp` 内置纯标准库 stdio **Model Context Protocol** 服务（**17 个工具**、**4 个资源**），让各家 AI 编程工具直接调用 `atb` 查询看板、查看结构化 Git Diff、做范围与冲突检查、读取 Agent 效能统计、安全同步分支、记进度备注及管理任务。
+
+**一键输出各宿主可直接粘贴的 MCP 配置：**
+
+```bash
+atb mcp --print-config claude     # 同时支持：cursor、codex、antigravity、opencode、all
+```
 
 **Claude Code：**
 
 ```bash
-claude mcp add atb -- atb mcp --repo /path/to/your-repo
+claude mcp add agent-taskboard -- atb mcp --repo /path/to/your-repo
 ```
 
 **Cursor / Antigravity / Codex / OpenCode（`mcp.json`）：**
@@ -153,7 +185,9 @@ claude mcp add atb -- atb mcp --repo /path/to/your-repo
 }
 ```
 
-加上 `--read-only` 可仅开放只读工具（`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`）与资源（`atb://status`、`atb://conflicts`、`atb://tasks/<ID>`）。
+- **10 个只读工具**（加 `--read-only` 时同样可用）：`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`。
+- **7 个写工具**（`--read-only` 下关闭）：`atb_new`、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）。
+- **4 个资源**：`atb://status`、`atb://conflicts`、`atb://stats`、`atb://tasks/<ID>`。
 
 ## 内置 6 大本机会话适配器
 
@@ -242,8 +276,9 @@ created = 2026-11-14T08:00:00Z
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` / `atb review --peer ...` | 生成单任务审查表/结构化 JSON 或多任务交叉互审单 |
 | `atb rework ID --note "..."` | 标记返工并追加意见（下次 `atb prompt` 自动置顶） |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 通过就绪门禁后本地 `--no-ff` 合并，可选清理 worktree/分支 |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地实时交互 Web 控制台（看板+列表、CSRF 防护写操作）与 JSON API v1 |
-| `atb mcp [--repo PATH] [--read-only]` | 零依赖 stdio MCP 服务（支持 Claude Code / Cursor / Antigravity / Codex / OpenCode） |
+| `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test` |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地实时交互 Web 控制台（看板+列表、内联 Diff、依赖 DAG、效能分析、`⌘K`、CSRF 防护写操作）与 JSON API v1 |
+| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（17 工具、4 资源），支持一键打印各宿主配置片段 |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | 导出离线单文件静态 HTML 看板 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--notify] [--notify-on LIST] [--json]` | 阻塞等待任务进展/卡住/活动变化并支持桌面系统通知 |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json]` / `atb log ID [--verbose] [--json]` | 追加/查看里程碑备注与完整任务时间线 |

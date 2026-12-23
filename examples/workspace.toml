@@ -1,0 +1,23 @@
+# Example multi-repo workspace file for `atb serve --workspace`.
+#
+# Copy to ~/.config/atb/workspace.toml (or pass any path explicitly):
+#   atb serve --workspace ~/.config/atb/workspace.toml --open
+#
+# Notes:
+# - Each repository should already be initialized with `atb init`.
+# - `~` is expanded to your home directory; relative paths resolve from this file's directory.
+# - `name` is optional (defaults to the directory basename) and must be unique.
+# - The console switches repos via `?repo=<name>` strictly by declared `name`
+#   (arbitrary filesystem paths are never accepted over HTTP).
+
+[[repos]]
+name = "agent-taskboard"
+path = "~/code/agent-taskboard"
+
+[[repos]]
+name = "api-service"
+path = "~/code/api-service"
+
+[[repos]]
+name = "web-app"
+path = "/absolute/path/to/web-app"

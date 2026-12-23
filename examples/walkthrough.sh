@@ -306,9 +306,21 @@ assert "T001" in by_id and by_id["T002"]["status"] == "done", sorted(by_id)
 print(f"export ok: schema={data['schema']} tasks={len(by_id)} T002={by_id['T002']['status']}")
 PY
 
-step "23. offline help for serve, mcp and ci"
+step "23. atb mcp --print-config & atb run --list-presets (non-destructive)"
+MCP_CFG="$(atb mcp --print-config claude)"
+printf '%s\n' "$MCP_CFG"
+assert_contains '"mcpServers"' "$MCP_CFG"
+assert_contains '"agent-taskboard"' "$MCP_CFG"
+RUN_PRESETS="$(atb run --list-presets)"
+printf '%s\n' "$RUN_PRESETS"
+assert_contains '[runners.claude]' "$RUN_PRESETS"
+assert_contains '[runners.codex]' "$RUN_PRESETS"
+assert_contains '{prompt_file}' "$RUN_PRESETS"
+
+step "24. offline help for serve, mcp, run and ci"
 atb serve --help >/dev/null
 atb mcp --help >/dev/null
+atb run --help >/dev/null
 atb ci --help >/dev/null
 atb completion bash >/dev/null
-echo "serve/mcp/ci/completion offline checks ok"
+echo "serve/mcp/run/ci/completion offline checks ok"

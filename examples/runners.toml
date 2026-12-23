@@ -1,0 +1,45 @@
+# Example opt-in `[runners.<agent>]` configuration for `.taskboard/config.toml`.
+#
+# By default `atb` is strictly manual (copy handoff prompts via `atb prompt`).
+# Paste only the `[runners.<agent>]` sections you want into `.taskboard/config.toml`
+# to enable `atb run <ID>` inside each task's isolated git worktree.
+#
+# Usage:
+#   atb run T001 --dry-run      # preview the rendered command without running it
+#   atb run T001                # execute the configured runner in T001's worktree
+#   atb run --list-presets      # print built-in preset examples
+#
+# Allowed placeholders (automatically shell-quoted):
+#   {prompt_file}  Path to the rendered handoff prompt under .taskboard/agent-runs/
+#   {worktree}     Absolute path to the task's isolated git worktree
+#   {branch}       Task git branch name
+#   {id}           Task ID (e.g. T001)
+#   {title}        Task title
+#
+# Captured logs are saved under `.taskboard/agent-runs/` (gitignored).
+# `timeout` is in seconds (default: 1800).
+
+[runners.claude]
+# Claude Code headless prompt (add --allowedTools or permission flags as desired)
+command = 'claude -p "$(cat {prompt_file})"'
+timeout = 1800
+
+[runners.codex]
+# Codex CLI non-interactive execution from stdin
+command = "codex exec - < {prompt_file}"
+timeout = 1800
+
+[runners.opencode]
+# OpenCode headless run inside the task worktree
+command = 'opencode run "$(cat {prompt_file})"'
+timeout = 1800
+
+[runners.gemini]
+# Gemini CLI prompt mode
+command = 'gemini -p "$(cat {prompt_file})"'
+timeout = 1800
+
+[runners.aider]
+# Aider non-interactive run using the generated prompt file
+command = "aider --message-file {prompt_file} --yes"
+timeout = 1800

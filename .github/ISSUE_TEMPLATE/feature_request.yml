@@ -1,25 +1,48 @@
 name: Feature request
-description: Suggest an idea or improvement for atb.
+description: Propose a new workflow, CLI option, Web Console feature, or MCP capability for atb.
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        We keep `atb` small, local-first, and zero-dependency (Python 3.11+ stdlib + `git` CLI only).
+        我们坚持 `atb` 小巧、纯本地、零第三方依赖的原则（仅使用 Python 3.11+ 标准库与 `git` CLI）。
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: "Which part of `atb` does this proposal touch?（该提议主要涉及哪一部分？）"
+      options:
+        - CLI workflow
+        - Web Console (`atb serve`)
+        - MCP server (`atb mcp`)
+        - Session adapters & analytics
+        - Docs / Developer experience
+        - Other
+    validations:
+      required: true
+
   - type: textarea
     id: problem
     attributes:
-      label: Problem to solve
-      description: "What problem are you trying to solve? Which part of your workflow is missing or painful?（请说明要解决什么问题，目前工作流中哪一步缺失或不顺手。）"
+      label: Problem statement
+      description: "What problem are you trying to solve? Which step in coordinating parallel AI coding agents is missing or painful?（要解决什么问题？当前并行协作工作流中哪一步缺失或不顺手？）"
     validations:
       required: true
+
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed solution
-      description: "What should happen instead? Keep atb small, local and dependency-free.（请描述建议的做法，注意保持 atb 小巧、纯本地、零依赖。）"
+      label: Proposed workflow / CLI / UI
+      description: "Describe the ideal UX, command flags, JSON schema, or UI interaction. Include a short example if possible.（描述期望的工作流、CLI 参数、JSON 字段或控制台交互，欢迎附上示例。）"
     validations:
       required: true
+
   - type: textarea
     id: alternatives
     attributes:
       label: Alternatives considered
-      description: "Other approaches, tools or workarounds you have considered, and why they do not fit.（请列出考虑过的替代方案，以及它们为何不满足需求。）"
+      description: "Other tools, flags, or workarounds you considered, and why they don't fit.（列出考虑过的替代方案或临时绕过方式，以及它们为何不满足需求。）"
     validations:
       required: false

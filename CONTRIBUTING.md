@@ -1,79 +1,129 @@
-# Contributing / 贡献指南
+# Contributing to `agent-taskboard` (`atb`)
 
-Chinese version: [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md).
+> 中文版：[`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md)
 
-Thanks for helping improve `atb`! Keep it small, local and dependency-free.
-感谢你改进 `atb`！请保持它小巧、纯本地、零依赖。
+Thanks for helping improve `atb`! Keep it small, local-first, safe by default, and dependency-free.
 
-## Zero dependencies / 零依赖原则
+## Quick Setup
 
-Only the Python standard library and the `git` CLI may be used. Do not add
-third-party Python dependencies, and do not call model APIs at runtime.
-只使用 Python 标准库与 `git` 命令行。不要引入第三方 Python 依赖，也不要在运行时调用模型 API。
-
-## Run the tests / 运行测试
+Requires **Python 3.11+** and **Git 2.38+**.
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests
+git clone https://github.com/LingXi-fur/agent-taskboard.git
+cd agent-taskboard
+pip install -e .
 ```
 
-Please make sure the suite passes under both time zones:
-请确保测试在两个时区下都通过：
+You can also run directly from the checkout without installing:
+
+```bash
+PYTHONPATH=src python3 -m agent_taskboard --version
+```
+
+Try the interactive console or the end-to-end CLI walkthrough in a throwaway temp repository (touches nothing in your checkout):
+
+```bash
+atb serve --demo --open
+bash examples/walkthrough.sh
+```
+
+## Running Tests
+
+Run the full `unittest` suite under **both** time zones before opening a PR:
 
 ```bash
 TZ=UTC PYTHONPATH=src python3 -m unittest discover -s tests
 TZ=Asia/Shanghai PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-## Try the walkthrough / 试用端到端演示
+Useful targeted guardrail tests:
 
 ```bash
-bash examples/walkthrough.sh
+PYTHONPATH=src python3 -m unittest \
+  tests/test_docs_commands.py \
+  tests/test_web_theme.py \
+  tests/test_web_locales.py \
+  tests/test_serve_security.py \
+  tests/test_packaging.py
 ```
 
-This creates a throwaway git repository under a temp directory and exercises
-the main commands without touching this repo.
-该脚本会在临时目录中创建一个一次性 git 仓库，跑一遍主要命令，不会改动本仓库。
+## Architecture Overview (`src/agent_taskboard/`)
 
-## `atb` manages its own tasks / `atb` 自己管理自己的任务
+| Area | Modules | Responsibility |
+|---|---|---|
+| **CLI & Task Sheets** | `cli.py`, `sheet.py`, `config.py`, `paths.py`, `errors.py`, `prompts.py`, `notes.py`, `history.py`, `lint.py`, `next_cmd.py`, `completion.py`, `clipboard.py` | Subcommand dispatch, `.taskboard/tasks/<ID>.md` TOML+Markdown parsing, `.taskboard/config.toml` defaults, handoff prompts, notes, preflight lint, and shell completion. |
+| **Git & Verification** | `gitops.py`, `scope.py`, `checks.py`, `diffview.py`, `review_verdict.py`, `peer_review.py`, `report.py`, `stale.py`, `watch.py`, `gc.py`, `doctor.py`, `ci.py` | Single `git` subprocess boundary (`GIT_OPTIONAL_LOCKS=0`), `allow`/`deny` scope glob matching, read-only `git merge-tree` conflict detection, structured diffs, readiness gates, stall watching, and cleanup. |
+| **Web Console & API** | `serve.py`, `demo.py`, `workspace.py`, `render.py`, `web/` (`index.html`, `app.js`, `style.css`, `locales/*.json`) | Stdlib `ThreadingHTTPServer`, JSON API v1 + SSE `/api/v1/stream`, CSRF-protected local actions, multi-repo workspaces, `--demo` sandbox, static HTML export, and offline vanilla JS/CSS UI. |
+| **MCP & Runners** | `mcp_server.py`, `runner.py` | Zero-dependency JSON-RPC 2.0 stdio MCP server (`atb mcp`) and opt-in `[runners.<agent>]` launcher (`atb run`). |
+| **Session Adapters & Analytics** | `adapters/` (`base.py`, `antigravity.py`, `claude_code.py`, `codex.py`, `cursor.py`, `gemini_cli.py`, `opencode.py`), `sessions.py`, `cache.py`, `usage.py`, `budgets.py`, `stats.py`, `export.py` | Read-only local session observers, entry-point plugin loader, per-file parse cache, token usage/budgets, metrics, and JSON export. |
 
-Development of `atb` is tracked with `atb` itself: every task lives under
-`.taskboard/tasks/` as a task sheet (TOML header + Markdown body). Read a few of
-them for real examples of `allow`/`deny` scopes, dependencies and acceptance
-checklists.
-`atb` 的开发任务本身就用 `atb` 管理：每个任务都是 `.taskboard/tasks/` 下的一份任务单
-（TOML 头部 + Markdown 正文）。可以直接翻阅这些任务单，作为 `allow`/`deny` 范围、
-依赖与验收清单的真实示例。
+## Strict Repository Invariants
 
-## Reading a red CI run / CI 红了怎么判断与重跑
+1. **Zero third-party runtime dependencies**: only the Python 3.11+ standard library and the `git` CLI may be used at runtime. Never call model APIs or external network services from core commands (only `atb ci` talks to GitHub via `gh`).
+2. **Read-only commands never mutate worktrees**: route all `git` invocations through `gitops.py` (which sets `GIT_OPTIONAL_LOCKS=0`) so polling (`status`, `conflicts`, `watch`, `serve`) never collides with an agent's `index.lock`.
+3. **Never auto-push or run destructive git operations**: never use `git push --force` or `git reset --hard`. `atb done --merge` merges locally with `--no-ff` and pushes only with an explicit `--push`; `atb serve` never pushes.
+4. **Local-first Web Console security**: `atb serve` binds to `127.0.0.1` by default, enforces `Host`, `Origin`, and `Sec-Fetch-Site` checks, requires a per-run `X-ATB-Token` CSRF header on `POST` actions, and forces `--read-only` on any non-loopback `--host`. See [`SECURITY.md`](SECURITY.md).
+5. **Offline UI & palette guardrails**: `src/agent_taskboard/web/` must contain zero external URLs, zero CSS gradients, and zero monospace font declarations, and must keep `locales/en.json` and `locales/zh.json` in lockstep (`test_web_theme.py`, `test_web_locales.py`).
+6. **Docs parity**: every CLI subcommand and `--long-option` must be documented in both `docs/guide.md` and `docs/guide.zh-CN.md` (`test_docs_commands.py`).
+7. **Dogfooded tasks**: `atb` tracks its own development under `.taskboard/tasks/`. Browse existing task sheets for real examples of `allow`/`deny` scopes and acceptance checklists.
 
-CI runs Python 3.11–3.14 on Ubuntu plus Python 3.13 on `macos-15` and
-`windows-latest` (`timeout-minutes: 30`, with `concurrency` cancelling older
-runs of the same pull request; pushes to `main` are never cancelled). When a run turns red, inspect its jobs before
-rerunning:
-CI 在 Ubuntu 上跑 Python 3.11–3.14，并在 `macos-15` 和 `windows-latest` 上各跑一个
-Python 3.13 job（单 job 超时 30 分钟；同一个 PR 有新提交时自动取消旧运行，推送到 `main` 的运行从不取消）。CI 变红时，先检查各 job 状态再决定是否重跑：
+## Publishing a Third-Party Session Adapter Plugin
+
+You can add support for another coding agent as a standalone package without modifying `agent-taskboard` by registering an entry point in the `agent_taskboard.adapters` group.
+
+### 1. Implement the `Adapter` protocol
+
+```python
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Iterator
+
+from agent_taskboard.adapters.base import AdapterError, Session, classify_state
+
+
+class MyAgentAdapter:
+    name = "my-agent"
+
+    def available(self) -> bool:
+        """Return True if this tool's local session store exists."""
+        ...
+
+    def sessions(self, since: datetime) -> Iterator[Session]:
+        """Yield read-only Session objects active on or after `since` (UTC)."""
+        try:
+            ...
+        except OSError as exc:
+            raise AdapterError(f"cannot read my-agent store: {exc}") from exc
+```
+
+Adapter rules:
+- **Strictly read-only**: never write to or lock the tool's store (open SQLite databases with `file:...?mode=ro` and `uri=True`).
+- **Fail soft**: raise `AdapterError` on unreadable or unexpected store formats so other adapters continue working.
+- **Normalize timestamps & state**: return timezone-aware UTC datetimes and use `classify_state(...)`, `usage_bucket()`, `add_usage()`, and `finish_usage()` from `agent_taskboard.adapters.base` (record only tokens the store actually emits — never fabricate zeros or prices).
+
+### 2. Register the entry point in `pyproject.toml`
+
+```toml
+[project.entry-points."agent_taskboard.adapters"]
+my-agent = "my_atb_adapter.plugin:MyAgentAdapter"
+```
+
+Once installed in the same Python environment as `atb`, `load_adapters()` discovers it automatically. Verify with:
+
+```bash
+atb doctor --json
+atb sessions --adapter my-agent --json
+```
+
+## Reading a Red CI Run
+
+CI runs Python 3.11–3.14 on Ubuntu plus Python 3.13 on `macos-15` and `windows-latest` (`timeout-minutes: 30`; newer commits cancel older PR runs, while pushes to `main` are never cancelled). When a run turns red, inspect its jobs before rerunning:
 
 ```bash
 gh run view <run-id> --json jobs
 gh run view <run-id> --log-failed
 ```
 
-- **Runner-capacity cancellation (infrastructure)** — a job is `cancelled` with
-  zero steps executed (`steps: []`, empty runner name) and `--log-failed` is
-  empty (annotations show *"not acquired by Runner"*). `.github/workflows/ci-retry-infra.yml`
-  automatically retries such first-attempt runs once; if the retry still hits
-  capacity, rerun only the cancelled jobs manually:
-  **Runner 容量不足导致的取消（基础设施问题）**——job 状态为 `cancelled`、未执行任何步骤
-  （`steps: []`、未分配 runner）且 `--log-failed` 为空（注释提示 *"not acquired by Runner"*）。
-  `.github/workflows/ci-retry-infra.yml` 会在首次遇到此类问题时自动重跑一次；若重跑仍遇容量不足，可手动只重跑失败/取消的 job：
-
-  ```bash
-  gh run rerun <run-id> --failed
-  ```
-
-- **Real failure or timeout** — any job is `failure`, has a failed step, or ran
-  steps before timing out or being cancelled. Do not mask it by rerunning
-  blindly; inspect `--log-failed` and reproduce locally under both `TZ=UTC` and
-  `TZ=Asia/Shanghai`.
-  **真实失败或超时**——任意 job 状态为 `failure`、存在失败步骤，或已开始执行步骤后才超时/取消。不要盲目重跑掩盖问题，先看 `--log-failed` 并在本地同时用 `TZ=UTC` 和 `TZ=Asia/Shanghai` 复现排查。
+- **Runner-capacity cancellation (infrastructure)**: a job is `cancelled` with zero steps executed (`steps: []`, empty runner name) and empty `--log-failed` (*"not acquired by Runner"*). `.github/workflows/ci-retry-infra.yml` automatically retries first-attempt infrastructure cancellations once; if a retry still hits capacity, rerun only failed/cancelled jobs with `gh run rerun <run-id> --failed`.
+- **Real failure or timeout**: any job with `failure`, a failed step, or executed steps before timing out. Do not mask it by rerunning blindly; reproduce locally under both `TZ=UTC` and `TZ=Asia/Shanghai`.

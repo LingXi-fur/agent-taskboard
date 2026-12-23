@@ -1,53 +1,62 @@
 name: Bug report
-description: Report a problem with atb.
+description: Report a bug or unexpected behavior in atb.
 labels: ["bug"]
 body:
-  - type: input
-    id: version
+  - type: markdown
     attributes:
-      label: atb version
-      description: "Output of `atb --version`.（请粘贴 `atb --version` 的输出。）"
+      value: |
+        Thanks for reporting an issue! Please include the command output below so we can reproduce it quickly.
+        感谢反馈问题！请尽量附上以下信息以便快速复现与定位。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Bug description
+      description: "Clear summary of what went wrong, including expected vs. actual behavior and any error messages.（简要说明发生了什么，以及期望结果与实际结果的差异，附上报错输出。）"
+      placeholder: |
+        Expected: ...
+        Actual: ...
     validations:
       required: true
-  - type: input
-    id: os
-    attributes:
-      label: Operating system
-      description: "OS and version, e.g. Windows 11, macOS 15.2 or Ubuntu 24.04.（请填写操作系统及版本。）"
-    validations:
-      required: true
-  - type: input
-    id: python_version
-    attributes:
-      label: Python version
-      description: "Output of `python3 --version`.（请粘贴 `python3 --version` 的输出。）"
-    validations:
-      required: true
+
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
-      description: "Minimal commands and what happened, in order.（请按顺序列出最小复现命令与现象。）"
+      label: Reproduction steps
+      description: "Minimal commands to reproduce the issue, in order.（按顺序列出最小复现步骤与命令。）"
+      placeholder: |
+        1. atb init
+        2. atb new "..." --agent claude --allow "src/**"
+        3. atb ...
     validations:
       required: true
-  - type: textarea
-    id: expected
+
+  - type: input
+    id: atb_version
     attributes:
-      label: Expected result
-      description: "What you expected to happen.（请描述期望的结果。）"
+      label: "`atb --version`"
+      description: "Output of `atb --version`.（粘贴 `atb --version` 的输出。）"
+      placeholder: "atb 0.2.0"
     validations:
       required: true
+
   - type: textarea
-    id: actual
+    id: environment
     attributes:
-      label: Actual result
-      description: "What actually happened, including error output.（请描述实际结果，并附上相关报错输出。）"
+      label: OS, Python & Git version
+      description: "Operating system, `python3 --version`, and `git --version`.（操作系统版本、`python3 --version` 与 `git --version` 输出。）"
+      placeholder: |
+        OS: macOS 15.2 / Ubuntu 24.04 / Windows 11
+        Python: Python 3.13.x
+        Git: git version 2.47.x
     validations:
       required: true
+
   - type: textarea
-    id: doctor
+    id: doctor_json
     attributes:
-      label: atb doctor output
-      description: "Run `atb doctor` and paste the output. Redact anything sensitive first.（请运行 `atb doctor` 并粘贴输出，粘贴前请先脱敏。）"
+      label: "`atb doctor --json` output"
+      description: "Run `atb doctor --json` inside the affected repo (or omit if outside a repo) and paste the output. Redact any private paths or tokens first.（在受影响仓库中运行 `atb doctor --json` 并粘贴输出；粘贴前请先脱敏敏感路径或信息。）"
+      render: json
     validations:
       required: false

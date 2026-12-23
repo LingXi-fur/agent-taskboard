@@ -150,6 +150,27 @@ Cross-task conflicts and baseline drift across active tasks (same payload as
 `atb conflicts --json` plus `generated_at`): `{"conflicts", "mergeable",
 "drift", "errors", "generated_at"}`.
 
+## `GET /api/v1/stats?since=YYYY-MM-DD&agent=NAME&tokens=0|1`
+
+Per-agent throughput, rework rate, median/P90 cycle time, test failure rate,
+and configured token budgets (checksum-cached on the server; `tokens=0` by
+default to avoid extra session-store scans): `{"since", "agent_filter",
+"agents", "missing_history_total", "budgets", "generated_at"}`.
+
+## `GET /api/v1/tasks/{id}/diff?file=PATH`
+
+Structured bounded unified git diff for a started task against its effective
+merge-base (`base...branch`), plus any uncommitted worktree diff: `{"id",
+"base", "branch", "truncated", "files", "uncommitted_files"}`. Each file entry
+includes `{path, old_path, status, binary, additions, deletions, truncated,
+hunks[{header, lines[{kind, old_no, new_no, text}]}]}`. Invalid or traversal
+`file` parameters return `400`.
+
+## `GET /api/v1/tasks/{id}/run-log`
+
+Read-only metadata and captured log tail of the most recent `atb run` execution
+for a task: `{"id", "has_run", "last_run", "log_tail"}`.
+
 ## `GET /api/v1/workspace`
 
 Server capabilities and multi-repository workspace summary: `{"enabled",
@@ -167,7 +188,13 @@ Host, Origin, and `Sec-Fetch-Site` checks:
 
 - `POST /api/v1/tasks` — create a task sheet (`title`, `agent`, optional
   `allow`, `deny`, `depends`, `body`); returns `201 {"task", "lint"}`.
+- `POST /api/v1/tasks/{id}/edit` — edit an unfinished task sheet (`title?`,
+  `agent?`, `allow?`, `deny?`, `depends?`, `body?`; refuses `done`/`dropped`
+  and rejects dependency cycles); returns `200 {"task", "lint"}`.
 - `POST /api/v1/tasks/{id}/start` — start/resume worktree (`force?`).
+- `POST /api/v1/tasks/{id}/sync` — preview (`dry_run: true`, read-only
+  `git merge-tree`) or sync a task branch onto target (`mode: "rebase"|"merge"`;
+  automatically aborts and returns `409` with `conflicts` on merge/rebase conflict).
 - `POST /api/v1/tasks/{id}/check` — scope check + optional tests
   (`run_tests?`, `strict?`).
 - `POST /api/v1/tasks/{id}/note` — append a milestone note (`text`, `by?`).

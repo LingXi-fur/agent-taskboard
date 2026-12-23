@@ -1,23 +1,18 @@
-## What changed / 改了什么
+## Summary / 变更摘要
 
-<!-- A short summary of the changes. 简要说明本次改动。 -->
+<!-- What changed and why? 简述改动内容与动机。 -->
 
-## Why / 为什么改
-
-<!-- The problem or motivation behind the change. 对应的问题或动机。 -->
-
-## How tested / 怎么测试的
-
-Ran the test suite (please also run it under both time zones):
-已运行测试（请同时保证两个时区下通过）：
+## Verification / 测试验证
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests
 TZ=UTC PYTHONPATH=src python3 -m unittest discover -s tests
 TZ=Asia/Shanghai PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
-## Docs & CHANGELOG / 文档与变更日志
+## Checklist / 提交前检查
 
-- [ ] Docs updated if needed（如涉及文档，已同步更新）
-- [ ] CHANGELOG updated if needed（如需记入 CHANGELOG，已更新）
+- [ ] **Zero third-party runtime dependencies**: uses Python 3.11+ standard library and `git` CLI only; no runtime model API calls.
+- [ ] **Tests pass across time zones**: full `unittest` suite passes under both `TZ=UTC` and `TZ=Asia/Shanghai`.
+- [ ] **Docs synced**: `PYTHONPATH=src python3 -m unittest tests/test_docs_commands.py` passes; updated `docs/guide.md`, `docs/guide.zh-CN.md`, `docs/api.md`, and `CHANGELOG.md` where applicable.
+- [ ] **Web Console guardrails** (if touching `src/agent_taskboard/web/`): `test_web_theme.py` and `test_web_locales.py` pass (no CDN URLs, no gradients/monospace, `en.json`/`zh.json` keys complete).
+- [ ] **Safety invariants preserved**: no auto-push (never `git push --force` or `git reset --hard`), read-only commands never mutate worktrees or acquire git index locks (`GIT_OPTIONAL_LOCKS=0`), and `atb serve` write endpoints remain CSRF-protected and loopback-only.

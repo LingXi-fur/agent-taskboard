@@ -690,9 +690,10 @@ atb serve --workspace ~/.config/atb/workspace.toml --open
 atb serve --read-only                  # 关闭写操作接口（纯只读控制台）
 ```
 
-- 在本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）上，`atb serve` 默认启用带一次性 CSRF Token 防护的交互操作（新建任务、开工建 worktree、运行 `check --test`、追加备注、提交审查、打回返工、本地 `done --merge`——绝不自动 push）。传入 `--read-only` 可关闭写接口；绑定非本机 `--host` 时会强制进入 `--read-only`。
+- 在本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）上，`atb serve` 默认启用带一次性 CSRF Token 防护的交互操作（新建/编辑任务单、开工建 worktree、同步目标分支与预演、运行 `check --test`、追加备注、提交审查、打回返工、本地 `done --merge`——绝不自动 push）。传入 `--read-only` 可关闭写接口；绑定非本机 `--host` 时会强制进入 `--read-only`。
+- 控制台内置 5 列看板 / 列表切换、任务抽屉内嵌可点击展开的 unified git diff 阅读器、纯 SVG 依赖关系图（DAG）、按 Agent 效能分析表、`⌘K` / `Ctrl+K` 命令面板以及 `?` 快捷键帮助。
 - `--open` 在服务就绪后自动用系统默认浏览器打开控制台。
-- `--demo` 创建一个完全隔离的临时演示仓库，内置全状态任务、卡住告警、越界阻塞、`git merge-tree` 真实冲突与演示会话，退出后自动清理。
+- `--demo` 创建一个完全隔离的临时演示仓库，内置全状态任务、依赖链路、卡住告警、越界阻塞、`git merge-tree` 真实冲突与演示会话，退出后自动清理。
 - `--workspace FILE` 读取 TOML 工作区配置（`[[repos]]` 的 `name` 与 `path`），在一个页面里聚合与切换多个本地仓库。
 
 ## 零依赖原生 MCP 服务（`atb mcp`）
@@ -702,9 +703,32 @@ atb serve --read-only                  # 关闭写操作接口（纯只读控制
 ```bash
 atb mcp
 atb mcp --repo /path/to/repo --read-only
+atb mcp --print-config claude          # 输出可直接粘贴的宿主配置（claude|cursor|codex|antigravity|opencode|all）
 ```
 
 - `--repo PATH` 显式指定仓库路径（默认定位当前所在 git 仓库）。
-- `--read-only` 仅暴露只读工具（`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`），关闭写工具（`atb_new`、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`）。
-- 同时暴露 MCP 资源：`atb://status`、`atb://conflicts`、`atb://tasks/<ID>`。
+- `--read-only` 仅暴露只读工具（`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`），关闭写工具（`atb_new`、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`）。
+- `--print-config [CLIENT]` 为 `claude`、`cursor`、`codex`、`antigravity`、`opencode` 或 `all` 打印开箱即用的 JSON/TOML MCP 配置片段并直接退出。
+- 同时暴露 MCP 资源：`atb://status`、`atb://conflicts`、`atb://stats`、`atb://tasks/<ID>`。
+
+## 可选无头 Agent 启动器（`atb run`）
+
+`atb` 默认保持手动复制交接文本（`atb prompt`）。如果你想让 `atb` 直接在任务的独立 worktree 中调用本机 Agent CLI 并将运行日志自动记录到 `.taskboard/agent-runs/`（已写入 `.gitignore`），可在 `.taskboard/config.toml` 中按需配置 `[runners.<agent>]` 或通过 `--cmd` 显式传入命令模板：
+
+```bash
+atb run --list-presets                 # 查看可直接粘贴的 [runners.<agent>] 预设模板
+atb run T001 --start --dry-run         # 自动开工、生成交接文件并预览解析后的命令
+atb run T001 --start --check           # 在隔离 worktree 执行 Agent 并在结束后自动跑 check --test
+atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang zh --timeout 1800 --json
+```
+
+- `--list-presets` 打印 Claude Code、Codex、OpenCode、Gemini CLI 与 Aider 的 `[runners.<agent>]` 示例配置（纯可选，默认不自动执行任何外部命令）。
+- `--cmd TEMPLATE` 临时覆盖本次运行的命令模板；支持安全 shell 转义占位符 `{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}`。
+- `--start` 当任务处于 `todo` 或 `rework` 时先自动建好 / 恢复独立 worktree。
+- `--check` 在 Agent 进程结束后自动运行范围校验与配置好的测试命令（`atb check --test`）。
+- `--lang zh|en` 指定写入 `{prompt_file}` 的交接文本语言（默认 `en`）。
+- `--timeout SECONDS` 覆盖单次运行的超时时间（默认 `1800` 秒）。
+- `--dry-run` 只写入 `{prompt_file}` 并打印解析后的命令，不实际执行。
+- `--json` 输出结构化 JSON（包含最终命令、退出码、耗时、日志路径、日志尾部及可选 `check` 结果）。
+
 
