@@ -1,0 +1,37 @@
+{
+  "keys": {
+    "agent_filter": "null",
+    "agents": {
+      "items": {
+        "keys": {
+          "active": "number",
+          "agent": "string",
+          "avg_rework_count": "number",
+          "avg_tokens_per_done_task": "null",
+          "cycle_median_seconds": "null",
+          "cycle_p90_seconds": "null",
+          "cycle_samples": "number",
+          "done": "number",
+          "dropped": "number",
+          "missing_history": "number",
+          "review_wait_median_seconds": "null",
+          "review_wait_samples": "number",
+          "rework_rate": "number",
+          "tasks": "number",
+          "test_failure_rate": "null",
+          "test_samples": "number",
+          "token_samples": "number"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "budgets": {
+      "items": null,
+      "type": "array"
+    },
+    "missing_history_total": "number",
+    "since": "null"
+  },
+  "type": "object"
+}

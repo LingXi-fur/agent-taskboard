@@ -1,0 +1,19 @@
+{
+  "keys": {
+    "checks": {
+      "items": {
+        "keys": {
+          "hint": "any",
+          "message": "string",
+          "name": "string",
+          "status": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "exit_code": "number",
+    "status": "string"
+  },
+  "type": "object"
+}

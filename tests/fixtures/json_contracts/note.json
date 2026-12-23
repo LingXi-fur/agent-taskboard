@@ -1,0 +1,17 @@
+{
+  "keys": {
+    "id": "string",
+    "notes": {
+      "items": {
+        "keys": {
+          "by": "string",
+          "text": "string",
+          "timestamp": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

@@ -1,0 +1,26 @@
+{
+  "keys": {
+    "agent": "string",
+    "allow": {
+      "items": "string",
+      "type": "array"
+    },
+    "base": "string",
+    "body": "string",
+    "branch": "string",
+    "created": "string",
+    "deny": {
+      "items": null,
+      "type": "array"
+    },
+    "depends": {
+      "items": null,
+      "type": "array"
+    },
+    "id": "string",
+    "status": "string",
+    "test": "string",
+    "title": "string"
+  },
+  "type": "object"
+}

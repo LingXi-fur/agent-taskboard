@@ -1,0 +1,65 @@
+{
+  "keys": {
+    "acceptance": {
+      "items": "string",
+      "type": "array"
+    },
+    "acceptance_hint": "null",
+    "branch": "string",
+    "commits": {
+      "items": {
+        "keys": {
+          "hash": "string",
+          "subject": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "decisions": {
+      "items": null,
+      "type": "array"
+    },
+    "diffstat": {
+      "keys": {
+        "deletions": "number",
+        "files": "number",
+        "insertions": "number"
+      },
+      "type": "object"
+    },
+    "id": "string",
+    "scope": {
+      "keys": {
+        "changed_files": "number",
+        "denied": {
+          "items": null,
+          "type": "array"
+        },
+        "ok": "boolean",
+        "outside": {
+          "items": null,
+          "type": "array"
+        },
+        "uncommitted": {
+          "items": null,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "status": "string",
+    "test": {
+      "keys": {
+        "command": "string",
+        "duration": "number",
+        "exit_code": "number",
+        "output": "string",
+        "timestamp": "string"
+      },
+      "type": "object"
+    },
+    "title": "string"
+  },
+  "type": "object"
+}

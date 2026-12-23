@@ -1,0 +1,35 @@
+{
+  "keys": {
+    "base": "string",
+    "branch": "string",
+    "id": "string",
+    "lint": {
+      "keys": {
+        "checked": {
+          "items": "string",
+          "type": "array"
+        },
+        "errors": "number",
+        "exit_code": "number",
+        "findings": {
+          "items": {
+            "keys": {
+              "id": "string",
+              "level": "string",
+              "message": "string",
+              "rule": "string"
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "ok": "boolean",
+        "warnings": "number"
+      },
+      "type": "object"
+    },
+    "status": "string",
+    "worktree": "string"
+  },
+  "type": "object"
+}

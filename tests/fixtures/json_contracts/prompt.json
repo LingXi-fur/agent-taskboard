@@ -1,0 +1,8 @@
+{
+  "keys": {
+    "branch": "string",
+    "text": "string",
+    "worktree": "string"
+  },
+  "type": "object"
+}

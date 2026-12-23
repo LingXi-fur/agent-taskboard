@@ -1,0 +1,26 @@
+{
+  "keys": {
+    "adapters": {
+      "items": {
+        "keys": {
+          "available": "boolean",
+          "count": "number",
+          "error": "null",
+          "name": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "off_repo_evidence": "number",
+    "redacted": "boolean",
+    "sessions": {
+      "items": null,
+      "type": "array"
+    },
+    "since": "string",
+    "since_spec": "string",
+    "unmapped": "number"
+  },
+  "type": "object"
+}

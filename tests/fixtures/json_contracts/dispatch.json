@@ -1,0 +1,46 @@
+{
+  "keys": {
+    "groups": {
+      "items": {
+        "keys": {
+          "name": "string",
+          "tasks": {
+            "items": {
+              "keys": {
+                "agent": "string",
+                "id": "string",
+                "message": "string",
+                "status": "string",
+                "title": "string",
+                "window": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "lint": {
+      "keys": {
+        "checked": {
+          "items": "string",
+          "type": "array"
+        },
+        "errors": "number",
+        "exit_code": "number",
+        "findings": {
+          "items": null,
+          "type": "array"
+        },
+        "ok": "boolean",
+        "warnings": "number"
+      },
+      "type": "object"
+    },
+    "project": "string"
+  },
+  "type": "object"
+}

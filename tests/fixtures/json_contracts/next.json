@@ -1,0 +1,73 @@
+{
+  "keys": {
+    "agent": "null",
+    "agent_doing": {
+      "keys": {
+        "claude": "number",
+        "gemini": "number",
+        "zcode": "number"
+      },
+      "type": "object"
+    },
+    "awaiting_review": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "branch": "string",
+          "commits": "number",
+          "id": "string",
+          "last_commit_at": "number",
+          "status": "string",
+          "title": "string",
+          "violations": "number",
+          "wait": "string",
+          "wait_seconds": "number"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "counts": {
+      "keys": {
+        "awaiting_review": "number",
+        "dispatchable": "number",
+        "in_progress": "number"
+      },
+      "type": "object"
+    },
+    "dispatchable": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "depends": {
+            "items": null,
+            "type": "array"
+          },
+          "id": "string",
+          "status": "string",
+          "title": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "in_progress": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "branch": "string",
+          "commits": "number",
+          "dirty": "number",
+          "id": "string",
+          "idle": "string",
+          "idle_seconds": "number",
+          "status": "string",
+          "title": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

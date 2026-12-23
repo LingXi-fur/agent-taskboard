@@ -1,0 +1,71 @@
+{
+  "keys": {
+    "summary": {
+      "keys": {
+        "doing": "number",
+        "done": "number",
+        "dropped": "number",
+        "review": "number",
+        "rework": "number",
+        "todo": "number",
+        "upstream": {
+          "keys": {
+            "ahead": "null",
+            "behind": "null",
+            "target": "string",
+            "upstream": "null"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "tasks": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "ahead": "any",
+          "behind": "any",
+          "blockers": {
+            "items": {
+              "keys": {
+                "code": "string",
+                "message": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "branch": "string",
+          "changed_files": "any",
+          "dirty": "any",
+          "file_activity_at": "any",
+          "id": "string",
+          "idle_seconds": "any",
+          "missing": "boolean",
+          "ready": "any",
+          "session_activity_at": "null",
+          "stale": "boolean",
+          "stale_reason": "null",
+          "status": "string",
+          "test": "any",
+          "title": "string",
+          "violations": "any",
+          "warnings": {
+            "items": {
+              "keys": {
+                "code": "string",
+                "message": "string"
+              },
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

@@ -1,0 +1,15 @@
+{
+  "keys": {
+    "apply": "boolean",
+    "candidates": {
+      "items": null,
+      "type": "array"
+    },
+    "errors": {
+      "items": null,
+      "type": "array"
+    },
+    "include_unmerged": "boolean"
+  },
+  "type": "object"
+}

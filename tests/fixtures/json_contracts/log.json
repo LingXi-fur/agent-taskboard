@@ -1,0 +1,29 @@
+{
+  "keys": {
+    "branch": "string",
+    "events": {
+      "items": {
+        "keys": {
+          "duration": "number",
+          "exit_code": "number",
+          "kind": "string",
+          "text": "string",
+          "time_local": "string",
+          "timestamp": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "id": "string",
+    "parse_errors": "number",
+    "rework_count": "number",
+    "rework_notes": {
+      "items": null,
+      "type": "array"
+    },
+    "status": "string",
+    "title": "string"
+  },
+  "type": "object"
+}
