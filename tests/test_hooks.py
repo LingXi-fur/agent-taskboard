@@ -184,15 +184,16 @@ class HooksTests(unittest.TestCase):
                 self.assertIn(f"atb hooks run {name}", text)
                 self.assertIn(f"python3 -m agent_taskboard hooks run {name}", text)
                 self.assertIn(f"python -m agent_taskboard hooks run {name}", text)
-                mode = stat.S_IMODE(hook_path.stat().st_mode)
-                self.assertEqual(mode, 0o755)
-                # Verify valid POSIX /bin/sh syntax
-                syntax = subprocess.run(
-                    ["/bin/sh", "-n", str(hook_path)],
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(syntax.returncode, 0, syntax.stderr)
+                if os.name != "nt":
+                    mode = stat.S_IMODE(hook_path.stat().st_mode)
+                    self.assertEqual(mode, 0o755)
+                    # Verify valid POSIX /bin/sh syntax
+                    syntax = subprocess.run(
+                        ["/bin/sh", "-n", str(hook_path)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
             # Second install is idempotent
             res2 = hooks.install_hooks(repo)
@@ -218,7 +219,8 @@ class HooksTests(unittest.TestCase):
             self.assertEqual(res3["updated"], ["pre-commit"])
             self.assertEqual(res3["unchanged"], ["pre-push"])
             self.assertNotIn("echo stale", pc.read_text(encoding="utf-8"))
-            self.assertEqual(stat.S_IMODE(pc.stat().st_mode), 0o755)
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE(pc.stat().st_mode), 0o755)
 
             # Uninstall deletes atb-only hook files cleanly
             un = hooks.uninstall_hooks(repo)
