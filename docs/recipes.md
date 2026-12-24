@@ -241,6 +241,8 @@ atb mcp --repo /path/to/your-repo --read-only
 
 ### 4. Copy-pasteable agent prompts using MCP tools
 
+In a client with MCP prompts, select `atb_review_file` with `file=src/cart.ts` for a guided review. Otherwise try this request.
+
 > Before I edit `src/cart.ts`, use `atb_scan` with that file and `details=true`. Look at `edits` even if I haven't started. If `findings` contains an overlap, pass that record's `file` and `id` to `atb_handoff` as `file` and `finding`. Show a joint review draft. Keep both versions. Don't send anything. If the reference is stale, scan again.
 
 - **Pre-flight board & conflict check**:

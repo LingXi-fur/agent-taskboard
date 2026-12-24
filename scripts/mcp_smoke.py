@@ -37,6 +37,13 @@ async def exercise(repo: Path, a: Path, b: Path, env: dict, mode: str) -> None:
         tools = (await client.list_tools()).tools
         assert {t.name for t in tools} == {"atb_scan", "atb_handoff"}
         assert all(t.annotations.read_only_hint for t in tools)
+        assert all("current_only" in t.input_schema["properties"] for t in tools)
+        prompt, = (await client.list_prompts()).prompts
+        assert prompt.name == "atb_review_file" and prompt.arguments[0].required
+        rendered = await client.get_prompt(prompt.name, {"file": FILE, "lang": "zh"})
+        message, = rendered.messages
+        assert message.role == "user" and FILE in message.content.text
+        assert "atb_handoff" in message.content.text and "不发送" in message.content.text
         resources = (await client.list_resources()).resources
         assert [str(r.uri) for r in resources] == ["atb://scan"]
         assert not (await client.list_resource_templates()).resource_templates
@@ -53,7 +60,7 @@ async def exercise(repo: Path, a: Path, b: Path, env: dict, mode: str) -> None:
         row, = result["findings"]
         assert row["position"] == "overlap" and row["shared"] == [[2, 1]]
         owner = next(w["id"] for w in result["worktrees"] if w["current"])
-        args = {"finding": row["id"], "file": FILE, "owner": owner, "lang": "zh"}
+        args = {"finding": row["id"], "file": FILE, "owner": owner, "lang": "zh", "current_only": True}
         draft = await client.call_tool("atb_handoff", args)
         assert not draft.is_error
         assert draft.structured_content["sent"] is False
@@ -69,13 +76,15 @@ async def exercise(repo: Path, a: Path, b: Path, env: dict, mode: str) -> None:
             assert denied.is_error
         finally:
             (b / FILE).write_bytes(original)
-        print(f"{mode} {client.protocol_version}: discovery, counts, line hints, draft, stale and read-only checks OK")
+        print(f"{mode} {client.protocol_version}: discovery, prompt, counts, line hints, draft, stale and read-only checks OK")
 
 
 async def sample_check(cwd: Path, env: dict) -> None:
     params = StdioServerParameters(command=sys.executable, cwd=cwd, env=env,
                                    args=["-B", "-m", "agent_taskboard", "mcp", "--demo"])
     async with Client(params, read_timeout_seconds=60) as client:
+        rendered = await client.get_prompt("atb_review_file")
+        assert "src/cart.ts" in rendered.messages[0].content.text
         sample = await client.call_tool("atb_scan", {"file": "src/cart.ts", "details": True})
         assert sample.structured_content["demo"] and sample.structured_content["exit_code"] == 0
         finding, = sample.structured_content["findings"]

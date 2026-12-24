@@ -954,9 +954,10 @@ atb mcp --repo /path/to/repo --read-only --print-config cursor
 
 - `--print-config [CLIENT]` 输出配置后退出，支持 `claude`、`cursor`、`codex`、`antigravity`、`opencode`、`all`。不加这个参数时，由客户端启动 `atb mcp` 服务。
 - `--demo` 为这个服务创建 5 个临时工作树。试着用 `{"file":"src/cart.ts","details":true}` 调用 `atb_scan`。将返回的 `file` 和 `id` 作为 `file` 和 `finding` 交给 `atb_handoff`。结果会标明示例，服务退出时清理。演示时不要同时指定 `--repo`。
-- `--repo PATH` 选择本地工作树，默认使用当前所在工作树。`--scan-only` 仅开放 `atb_scan`、`atb_handoff` 和统计资源 `atb://scan`。尚未初始化看板时自动进入该模式，权限在本次启动期间固定。显式指定后，即使执行 `atb init` 再重启也只开放扫描。
+- `--repo PATH` 选择本地工作树，默认使用当前所在工作树。`--scan-only` 将仓库访问限定在 `atb_scan`、`atb_handoff` 和统计资源 `atb://scan`。尚未初始化看板时自动进入该模式，权限在本次启动期间固定。显式指定后，即使执行 `atb init` 再重启也只开放扫描。
 - 在已有看板的工作树，`--read-only` 只开放 15 个只读工具，禁用 8 个写工具。看板默认开放 23 个工具。两种看板模式都支持 5 个固定资源及各任务单对应的资源。详见[工具清单和返回值](api.md#native-mcp-server-atb-mcp)。
-- `atb_scan` 默认只返回统计。确认允许客户端查看名称和路径后，再设置 `details=true`。需要关联任务时，两次调用都加 `with_tasks=true`。名称与草稿都属于仓库数据，转发前请核对范围和分工。`atb` 不会写入客户端设置。
+- 如果客户端支持 MCP 提示词，选择 `atb_review_file`，将 `file` 设为仓库相对路径，中文用 `lang=zh`。演示仓库默认使用 `src/cart.ts`。预览模板不会扫描，使用模板时会请助手请求该文件的详细结果。
+- `atb_scan` 默认只返回统计。确认允许客户端查看名称和路径后，再设置 `details=true`。如果多处同时改同一文件，想聚焦当前工作树，在 `atb_scan` 和 `atb_handoff` 两次调用中都加 `current_only=true`。需要关联任务时，两次调用都加 `with_tasks=true`。名称与草稿都属于仓库数据，转发前请核对范围和分工。`atb` 不会写入客户端设置。
 
 ## 可选无头 Agent 启动器（`atb run`）
 

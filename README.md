@@ -222,7 +222,7 @@ atb mcp --demo --print-config codex
 atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 ```
 
-Try this request in the connected client.
+In clients that support MCP prompts, select `atb_review_file` and enter a repository-relative path. The demo defaults to `src/cart.ts`. You can also paste this request.
 
 > Before I edit `src/cart.ts`, call `atb_scan` with `file` set to that path and `details` set to true. Show who else has changes. For a shared range, use its finding ID with `atb_handoff` to draft a joint review. Keep both edits and show me the draft.
 

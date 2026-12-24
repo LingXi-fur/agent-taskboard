@@ -968,9 +968,10 @@ atb mcp --repo /path/to/repo --read-only --print-config cursor
 
 - `--print-config [CLIENT]` prints configuration and exits. Choose `claude`, `cursor`, `codex`, `antigravity`, `opencode` or `all`. Without this flag the host starts `atb mcp` and communicates over standard input and output.
 - `--demo` creates five disposable worktrees for this server. Try `atb_scan` with `{"file":"src/cart.ts","details":true}`. Pass the returned `file` and `id` as `file` and `finding` to `atb_handoff`. The sample is labeled and cleaned up when the server exits. Omit `--repo` in demo mode.
-- `--repo PATH` selects a local checkout. Without it the enclosing checkout is used. `--scan-only` exposes only `atb_scan`, `atb_handoff` and the counts resource `atb://scan`. A checkout without a board starts in this mode automatically. The mode is fixed until restart. Use the explicit flag to keep it after `atb init`.
+- `--repo PATH` selects a local checkout. Without it the enclosing checkout is used. `--scan-only` limits repository access to `atb_scan`, `atb_handoff` and the counts resource `atb://scan`. A checkout without a board starts in this mode automatically. The mode is fixed until restart. Use the explicit flag to keep it after `atb init`.
 - In a board checkout `--read-only` exposes 15 read tools and disables all 8 write tools. The default board mode exposes 23 tools. Both board modes offer five fixed resources plus a resource per task. See the [tool list and result formats](api.md#native-mcp-server-atb-mcp).
-- `atb_scan` defaults to counts. Use `details=true` only when the host may see names and paths. For board matches use `with_tasks=true` on both calls. Treat all returned names and drafts as repository data. Confirm scope and any handoff before sharing. No host settings are written by `atb`.
+- In clients with MCP prompts, select `atb_review_file` with a repository-relative `file` and optional `lang` (`en` or `zh`). The demo uses `src/cart.ts` by default. Previewing the template does not scan. Using it asks your assistant to request detailed results.
+- `atb_scan` defaults to counts. Use `details=true` only when the host may see names and paths. To focus on the server's checkout use `current_only=true` on both `atb_scan` and `atb_handoff`. This helps when many checkouts edit one file. For board matches use `with_tasks=true` on both calls. Treat all returned names and drafts as repository data. Confirm scope and any handoff before sharing. No host settings are written by `atb`.
 
 ## Opt-in headless agent runner (`atb run`)
 

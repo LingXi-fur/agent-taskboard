@@ -242,6 +242,8 @@ atb mcp --repo /path/to/your-repo --read-only
 
 ### 4. 即拷即用的 MCP Agent 提示词
 
+如果客户端支持 MCP 提示词，选择 `atb_review_file`，设置 `file=src/cart.ts` 和 `lang=zh`。也可直接使用下面的请求。
+
 > 动手修改 `src/cart.ts` 前，请用 `atb_scan` 检查这个文件并设置 `details=true`。先看 `edits`，即使我还没动手也能知道哪些工作树已改过它。若 `findings` 有重叠，把该条的 `file` 和 `id` 分别传给 `atb_handoff` 的 `file` 和 `finding`，加 `lang=zh`。显示共同复核草稿，保留两边改动，不要发送。若编号过期，重新扫描。
 
 - **开工前看板与冲突雷达巡检**：

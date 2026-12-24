@@ -270,6 +270,7 @@ body:has(#review[open]) { overflow: hidden }
       <div>
         <div class="top"><h3 id="promptLabel"></h3><button id="copyPrompt"></button></div>
         <p id="prompt"></p>
+        <p class="fine" id="templateTip"></p>
       </div>
     </div>
   </section>
@@ -677,6 +678,9 @@ function renderSetup() {
   $("promptLabel").textContent = t("2. Ask your assistant","2. 连接后试问助手");
   $("copyConfig").textContent = t("Copy command","复制命令");
   $("copyPrompt").textContent = t("Copy prompt","复制提示词");
+  $("templateTip").textContent = t(
+    "If your client lists MCP prompts, choose atb_review_file to try this example.",
+    "客户端支持 MCP 提示词时，也可以选择 atb_review_file，设置 lang=zh 试用。");
   $("configCommand").textContent = (demo ? "pipx install " + $("install").dataset.spec + "\n" : "") +
     "atb mcp --demo --print-config " + $("host").value;
   $("prompt").textContent = t(

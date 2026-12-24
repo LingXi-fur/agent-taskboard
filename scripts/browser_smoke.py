@@ -97,6 +97,8 @@ def preview_check(browser, preview: Path) -> None:
         assert command.startswith("pipx install ") and command.endswith("atb mcp --demo --print-config claude")
         page.locator("#copyPrompt").click()
         prompt = page.evaluate("window.lastCopy")
+        expect(page.locator("#templateTip")).to_contain_text("atb_review_file")
+        assert "atb_review_file" not in prompt
         assert all(word in prompt for word in ("atb_scan", "src/cart.ts", "atb_handoff"))
         assert ("lang=zh" in prompt) != locale.startswith("zh")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")

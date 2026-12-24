@@ -38,7 +38,7 @@ SUPPORTED_PROTOCOLS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025
 _MODERN = "2026-07-28"
 _META = "io.modelcontextprotocol/"
 _INFO = {"name": "agent-taskboard", "version": __version__}
-_CAPABILITIES = {"tools": {}, "resources": {}}
+_CAPABILITIES = {"tools": {}, "resources": {}, "prompts": {}}
 
 _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
     {
@@ -813,7 +813,7 @@ class McpServer:
         if modern and "result" in reply:
             result = reply["result"]
             result["resultType"] = "complete"
-            if method in ("server/discover", "tools/list", "resources/list",
+            if method in ("server/discover", "tools/list", "prompts/list", "resources/list",
                           "resources/templates/list", "resources/read"):
                 result.update(ttlMs=0, cacheScope="private")
         return reply
@@ -839,6 +839,10 @@ class McpServer:
                 )
             if method == "ping" and not modern:
                 return _jsonrpc_result(req_id, {})
+            if method == "prompts/list":
+                return _jsonrpc_result(req_id, {"prompts": [mcp_scan.review_prompt(self.sample)]})
+            if method == "prompts/get":
+                return _jsonrpc_result(req_id, mcp_scan.get_prompt(params, sample=self.sample))
             if method == "tools/list":
                 return _jsonrpc_result(req_id, {"tools": self._tools()})
             if method == "tools/call":

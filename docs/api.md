@@ -397,6 +397,22 @@ legacy `Content-Length` framing. Clients can use the `initialize` handshake
 and `server/discover` (2026-07-28). Discovery and resource reads in the latter
 mode return `ttlMs=0` and `cacheScope="private"`.
 
+### File review prompt
+
+All server modes advertise `prompts`. Clients can discover `atb_review_file`
+with `prompts/list` and request one text message with `prompts/get`.
+
+```json
+{"name":"atb_review_file","arguments":{"file":"src/cart.ts","lang":"zh"}}
+```
+
+`file` must be a printable, repository-relative path. Only `--demo` supplies
+a default (`src/cart.ts`). `lang` accepts `en` (default) or `zh`. Bad arguments
+and unknown templates return `-32602`. Fetching a template reads no checkout
+data and runs no tools. Using the message asks the host for a detailed file
+scan, an explanation of partial results, and a joint draft when there is
+one eligible finding. Review the message and the host's access before use.
+
 ### Scan tools
 
 `atb mcp --repo PATH --scan-only` exposes just two read-only tools and one
@@ -408,7 +424,7 @@ use `--print-config CLIENT` with either mode. It does not edit host settings.
 | Call | Arguments | Result |
 |---|---|---|
 | `atb_scan` | `{file?, current_only?, details?, offset?, with_tasks?}` | `{counts, exit_code}` plus the fields below when `details=true` |
-| `atb_handoff` | `{file, finding, owner?, lang?, with_tasks?}` | A freshly checked [draft](#atb-scan---file-path---handoff-id---json) |
+| `atb_handoff` | `{file, finding, owner?, lang?, current_only?, with_tasks?}` | A freshly checked [draft](#atb-scan---file-path---handoff-id---json) |
 | `resources/read` | `{"uri":"atb://scan"}` | The default scan result as JSON text |
 
 Both tools return the same JSON object as `structuredContent` and as JSON
@@ -417,11 +433,12 @@ A committed conflict is a successful scan with `exit_code=1`. An incomplete
 scan reports `exit_code=2` and cannot produce a draft.
 
 Boolean options default to false. `current_only` restricts pairs to those
-involving the server's checkout. `file` is an exact relative Git path. A
-detailed result adds the following fields.
+involving the server's checkout. Reuse it on both calls to keep the same
+line budget for that checkout, especially when many worktrees touch one file.
+`file` is an exact relative Git path. A detailed result adds the following fields.
 
 - `edits[]` contains `{id, pending, committed}` for checkouts touching the requested file, including single-sided edits.
-- `findings[]` pages all pair/file matches with confirmed conflicts first. Analyzed files follow the [review schema](#atb-scan---lines---json). `unreviewed` counts comparisons beyond the line budget. Their records retain `kind`, `a`, `b` and `file` with `position: "unknown"`, `reason: "budget"`, `action: "scan_file"`, empty `owners` and no draft ID. Retry with the exact file to focus the scan.
+- `findings[]` pages all pair/file matches with confirmed conflicts first. Analyzed files follow the [review schema](#atb-scan---lines---json). `unreviewed` counts comparisons beyond the line budget. Their records retain `kind`, `a`, `b` and `file` with `position: "unknown"`, `reason: "budget"`, `action: "scan_file"`, empty `owners` and no draft ID. Retry with the exact file. If many pairs still share that file, use `current_only=true` for pairs involving the server's checkout. Other pairs can still require manual review.
 - `unmerged[]` lists `{id, file}` index conflicts. `errors[]` contains unique error codes.
 - `worktrees[]` includes `{id, branch, current, task?}` for this page and the server checkout. A detached checkout has `branch: null`. Absolute directories, commit IDs and code are omitted.
 - `next_offset` is null or the next nonnegative integer to send as `offset` with identical filters. Each of `edits`, `findings` and `unmerged` returns up to ten entries per call. Each page rescans, so recheck after concurrent changes.

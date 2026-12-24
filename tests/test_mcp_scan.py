@@ -160,17 +160,19 @@ class McpScanTests(WorktreeFixture):
 
     def test_stateless_discovery_and_legacy_handshake_can_alternate(self):
         server = mcp_server.McpServer(self.repo)
-        for method in ("server/discover", "resources/list", "resources/templates/list", "tools/list"):
+        for method in ("server/discover", "resources/list", "resources/templates/list", "tools/list", "prompts/list"):
             reply = server.handle_message(request(method, _meta=MODERN))["result"]
             self.assertEqual(reply["resultType"], "complete")
             self.assertEqual((reply["ttlMs"], reply["cacheScope"]), (0, "private"))
             if method == "server/discover":
                 self.assertIn("2026-07-28", reply["supportedVersions"])
                 self.assertIn("tools", reply["capabilities"])
+                self.assertIn("prompts", reply["capabilities"])
                 self.assertEqual(reply["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "agent-taskboard")
         for version in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"):
             reply = server.handle_message(request("initialize", protocolVersion=version))["result"]
             self.assertEqual(reply["protocolVersion"], version)
+            self.assertIn("prompts", reply["capabilities"])
             self.assertNotIn("resultType", server.handle_message(request("tools/list"))["result"])
         response = server.handle_message(request("tools/call", _meta=MODERN, name="atb_scan"))["result"]
         self.assertEqual(response["resultType"], "complete")
@@ -181,6 +183,51 @@ class McpScanTests(WorktreeFixture):
             self.assertEqual(error["code"], -32022 if isinstance(version, str) else -32602)
         invalid = {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
         self.assertEqual(server.handle_message(request("tools/list", _meta=invalid))["error"]["code"], -32602)
+
+    def test_review_prompt_is_opt_in_bilingual_and_never_scans(self):
+        self.task("T001", "feature/checkout")
+        before = self.indexes()
+        name = "atb_review_file"
+        with patch.object(scan, "collect_scan", side_effect=AssertionError), \
+                patch.object(cli, "_load_tasks", side_effect=AssertionError):
+            for mode in ({"scan_only": True}, {"read_only": True}, {}):
+                server = mcp_server.McpServer(self.repo, **mode)
+                spec, = server.handle_message(request("prompts/list"))["result"]["prompts"]
+                self.assertEqual(spec["name"], name)
+                self.assertTrue(spec["arguments"][0]["required"])
+                path = 'src/"quoted" ' + self.file
+                for lang in ("zh", "en"):
+                    args = {"file": path, "lang": lang}
+                    msg = request("prompts/get", name=name, arguments=args, _meta=MODERN)
+                    reply = server.handle_message(msg)["result"]
+                    self.assertEqual(reply["resultType"], "complete")
+                    item, = reply["messages"]
+                    self.assertEqual((item["role"], item["content"]["type"]), ("user", "text"))
+                    text = item["content"]["text"]
+                    self.assertIn(json.dumps({"file": path, "details": True}, ensure_ascii=False), text)
+                    for token in ("atb_scan", "atb_handoff", "不发送" if lang == "zh" else "Never edit"):
+                        self.assertIn(token, text)
+                    for token in ("private", "T001", str(self.home), "atb_start"):
+                        self.assertNotIn(token, text)
+            demo = mcp_server.McpServer(self.repo, sample=True)
+            spec, = demo.handle_message(request("prompts/list"))["result"]["prompts"]
+            self.assertFalse(spec["arguments"][0]["required"])
+            msg = demo.handle_message(request("prompts/get", name=name))["result"]["messages"][0]
+            self.assertIn("src/cart.ts", msg["content"]["text"])
+        self.assertEqual(self.indexes(), before)
+
+    def test_invalid_prompt_does_not_return_user_supplied_content(self):
+        server = mcp_server.McpServer(self.repo)
+        name = "atb_review_file"
+        for args in (None, {}, [], {"file": True}, {"file": "../private"}, {"file": "private\n.ts"},
+                     {"file": "private\u202e.ts"}, {"file": "private", "lang": "fr"},
+                     {"file": "private", "owner": "W1"}):
+            err = server.handle_message(request("prompts/get", name=name, arguments=args))["error"]
+            self.assertEqual(err["code"], -32602)
+            self.assertNotIn("private", str(err))
+        err = server.handle_message(request("prompts/get", name="private"))["error"]
+        self.assertEqual(err["code"], -32602)
+        self.assertNotIn("private", str(err))
 
     def test_file_lookup_before_edit_excludes_other_paths_and_contents(self):
         self.edit(self.b, 5)
@@ -214,6 +261,7 @@ class McpScanTests(WorktreeFixture):
                 self.assertTrue(invoke(server, "atb_scan", **args)["isError"], args)
             required = {"file": self.file, "finding": "f" * 20}
             for args in ({}, {"file": self.file}, {**required, "finding": "wrong"},
+                         {**required, "current_only": "false"},
                          {**required, "lang": "fr"}, {**required, "owner": "W00"},
                          {**required, "owner": True}, {**required, "send": True}):
                 self.assertTrue(invoke(server, "atb_handoff", **args)["isError"], args)
@@ -295,6 +343,24 @@ class McpScanTests(WorktreeFixture):
         self.assertEqual(first["counts"]["unknown"], 13)
         self.assertEqual(len({i["file"] for i in first["findings"] + second["findings"]}), 13)
         self.assertNotIn("private", str(first))
+
+    def test_handoff_preserves_current_checkout_filter_under_line_budget(self):
+        for tree in (self.repo, self.a, self.b):
+            self.edit(tree, 28)
+        server = mcp_server.McpServer(self.b, scan_only=True)
+        self.assertTrue(all("current_only" in t["inputSchema"]["properties"] for t in server._tools()))
+        args = {"file": self.file, "current_only": True}
+        with patch.object(handoff, "REVIEW_LIMIT", 2):
+            full = success(invoke(server, "atb_scan", details=True, file=self.file))
+            self.assertEqual(full["findings"][-1]["reason"], "budget")
+            filtered = success(invoke(server, "atb_scan", details=True, **args))
+            self.assertEqual(filtered["counts"]["pending_pairs"], 2)
+            row = filtered["findings"][-1]
+            self.assertEqual((row["a"], row["b"]), ("W2", "W3"))
+            draft = success(invoke(server, "atb_handoff", finding=row["id"], **args))
+            self.assertFalse(draft["sent"])
+            self.edit(self.b, 28, text="changed again")
+            self.assertTrue(invoke(server, "atb_handoff", finding=row["id"], **args)["isError"])
 
     def test_budget_keeps_conflicts_discoverable_and_focused_scan_gets_a_draft(self):
         for tree in (self.a, self.b):
