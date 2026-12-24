@@ -610,6 +610,7 @@ All original pair lists are retained. A line hint never replaces the merge verdi
 | `pair_conflict`, `index_blocked` | Committed conflict in this pair or unresolved index on either endpoint, including outside the file filter |
 | `file_conflict?`, `local_edits?` | A pending comparison can also have a confirmed conflict on that file. A committed finding with newer local edits loses its draft ID. Recheck the pending version for a single up-to-date proposal. |
 | `owners`, `suggested_owner?`, `tasks?` | Eligible checkout IDs, optional scope-based suggestion and task matches keyed by checkout ID (`id`, `agent`, `scope`) |
+| `scope_blocked?` | Both matched tasks exclude the file. Pause edits and review together. Neither checkout can be proposed as lead. |
 | `id?` | Opaque 20-character reference for revalidation. Missing for incomplete scans, unresolved indexes and pending changes without reliable positions. |
 
 `--file PATH` adds `file` and restricts path lists. `--current` adds

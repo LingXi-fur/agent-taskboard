@@ -60,7 +60,7 @@ atb scan --file src/cart.ts --with-tasks --handoff ID --owner W2
 
 Replace `ID` and `W2` with the finding ID and an eligible worktree from the first scan. Omit `--owner` for joint review. In a plain Git repository omit `--with-tasks` from both commands. Add `--lang zh` for a Chinese draft. For the sample, use `--demo` on both calls. Keep any `--target`, `--current` and task settings the same.
 
-`--with-tasks` uses the board in the current checkout. A unique active task (`doing`, `review` or `rework`) must match the checkout branch. Denied or out-of-scope matches are excluded from the lead choices. A suggestion appears only if both sides match and just one is in scope. Missing or ambiguous matches never establish ownership. Check branch names and task assignments yourself.
+`--with-tasks` uses the board in the current checkout. A unique active task (`doing`, `review` or `rework`) must match the checkout branch. Denied or out-of-scope matches are excluded from the lead choices. A suggestion appears only if both sides match and just one is in scope. If neither task covers the file, pause edits and review the scope together. Only a joint draft is available when the scan permits one. Missing or ambiguous matches never establish ownership. Check branch names and task assignments yourself.
 
 `--handoff` rescans before drafting. Changed evidence, an incomplete scan or an ineligible lead can invalidate the request. Scan again for a fresh ID. Unresolved indexes and uncertain pending positions have no draft. Use the original exit policy, including exit 1 for a successful draft about a confirmed conflict. A draft never sends messages, assigns tasks, runs tests or edits code. The offline report only previews the original snapshot. Recheck before sharing it.
 

@@ -15,6 +15,10 @@ from .errors import AtbError, GitError
 REVIEW_LIMIT = 80
 POSITIONS = ("overlap", "adjacent", "identical", "separate", "unknown")
 PAIR_TYPES = ("pending", "conflicts", "mergeable")
+SCOPE_BLOCKED = (
+    "This file is out of scope for both tasks. Pause edits here until responsibilities are confirmed.",
+    "两项任务都不允许修改这个文件。请暂停编辑此文件，先确认分工。",
+)
 LABELS = {
     "overlap": ("Overlapping edits", "修改位置重叠"),
     "adjacent": ("Adjacent edits", "改动相邻"),
@@ -49,6 +53,8 @@ def _assignment(row: dict, tasks: dict, endpoints: dict) -> None:
             matched[key] = _task_info(task, row["file"])
     if matched:
         row["tasks"] = matched
+    if len(matched) == 2 and all(task["scope"] != "ok" for task in matched.values()):
+        row["scope_blocked"] = True
     row["owners"] = []
     if (row["action"] in ("resolve_index", "compare", "test") or "BASE" in ids
             or row.get("local_edits") or (row["kind"] == "pending" and row["position"] == "unknown")):
@@ -200,7 +206,9 @@ def render_reviews(data: dict, lang: str) -> list[str]:
                          "    Working positions. These commits still conflict on this file.")
         for key, task in item.get("tasks", {}).items():
             lines.append(f"    {key} · {_literal(task['id'])} · {_literal(task['agent'])} · {task['scope']}")
-        if item.get("suggested_owner"):
+        if item.get("scope_blocked"):
+            lines.append("    " + SCOPE_BLOCKED[zh])
+        elif item.get("suggested_owner"):
             lines.append(("    按任务范围建议由 " if zh else "    In scope for ") + item["suggested_owner"])
         if "id" in item:
             owners = " / ".join(item["owners"])
@@ -244,6 +252,8 @@ def draft(data: dict, row: dict, owner: str | None, lang: str) -> dict:
         _literal(row["file"]) + "  ·  " + location(row, lang),
         " ↔ ".join(endpoint(i) for i in ids),
     ]
+    if row.get("scope_blocked"):
+        parts.insert(0, SCOPE_BLOCKED[zh])
     if data.get("demo"):
         parts.insert(0, "示例仓库 · 仅供演示" if zh else "Sample repository · demo only")
     if row.get("file_conflict"):
@@ -253,6 +263,11 @@ def draft(data: dict, row: dict, owner: str | None, lang: str) -> dict:
     elif action == "resolve_conflict":
         parts.append("Git 已确认提交冲突。合并前一起核对两边的意图，再决定如何整合。" if zh else
                      "Git found a conflict in the committed tips. Compare both intentions before merging.")
+    elif row.get("scope_blocked") and row["kind"] == "pending":
+        # The location is still useful. Do not encourage choosing a submitter
+        # or continuing parallel edits before either task covers this path.
+        parts.append(LABELS[row["position"]][zh] + ("。请共同复核两边的意图。" if zh else
+                                                   ". Review the intent of both edits together."))
     elif action == "coordinate":
         parts.append("两边都在改同一处。先协调重叠部分，其他位置可以继续。" if zh else
                      "Coordinate the shared lines before editing them further. Other work can continue.")
@@ -272,8 +287,8 @@ def draft(data: dict, row: dict, owner: str | None, lang: str) -> dict:
         parts.append("这两个工作树另有已确认的提交冲突，合并前请先处理。" if zh else
                      "These checkouts also have a confirmed commit conflict. Resolve it before merging.")
     restricted = [key for key, item in row.get("tasks", {}).items() if item["scope"] != "ok"]
-    if restricted:
-        parts.append(", ".join(restricted) + (" 的任务范围不含此文件，继续前请核对分工。" if zh else
+    if len(restricted) == 1:
+        parts.append(restricted[0] + (" 的任务范围不含此文件，继续前请核对分工。" if zh else
                      " is out of scope for this file. Confirm responsibilities before continuing."))
     if owner:
         parts.append(f"建议由 {owner} 负责上述部分，请 {recipient} 保留现有修改并与对方复核。" if zh else

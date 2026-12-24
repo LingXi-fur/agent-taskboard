@@ -122,6 +122,10 @@ def restricted_report_check(browser, report: Path) -> None:
     expect(page.locator("#reviewTitle")).to_contain_text("</script>")
     expect(page.locator("#compose")).to_be_hidden()
     expect(page.locator("#baseLabel")).to_have_text("Binary file")
+    expect(page.locator("#suggestion.blocked")).to_be_visible()
+    expect(page.locator("#suggestion")).to_contain_text("Pause edits")
+    page.locator("#reviewLang").click()
+    expect(page.locator("#suggestion")).to_contain_text("暂停编辑")
     assert page.locator("#review").evaluate("e => e.scrollWidth <= e.clientWidth")
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.locator("#reviewClose").click()
@@ -130,6 +134,7 @@ def restricted_report_check(browser, report: Path) -> None:
     expect(page.locator("#compose")).to_be_visible()
     expect(page.locator("#ownerOptions button")).to_have_count(2)
     expect(page.locator("#suggestion")).to_contain_text("Only one")
+    expect(page.locator("#suggestion.blocked")).to_have_count(0)
     assert not errors and not network, (errors, network)
     page.close()
 
@@ -140,6 +145,10 @@ def restricted_report() -> str:
     pending, conflict, _ = data["reviews"]
     path = "long/" * 40 + "</script><script>throw Error('unsafe')</script>"
     pending.update(file=path, position="unknown", reason="binary", owners=[], action="compare")
+    pending.update(scope_blocked=True, tasks={
+        pending["a"]: {"id": "T003", "agent": "third", "scope": "outside"},
+        pending["b"]: {"id": "T004", "agent": "fourth", "scope": "denied"},
+    })
     data["pending"][0]["files"] = [path]
     for key in ("id", "a_ranges", "b_ranges", "shared"):
         pending.pop(key)

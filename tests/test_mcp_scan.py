@@ -321,6 +321,29 @@ class McpScanTests(WorktreeFixture):
         self.assertNotIn("W2", duplicate["tasks"])
         self.assertNotIn("suggested_owner", duplicate)
 
+    def test_neither_task_covers_file_only_joint_review_is_available(self):
+        self.task("T001", "feature/checkout", allow=["docs/**"])
+        self.task("T002", "feature/coupons", allow=["src/**"], deny=[self.file])
+        self.edit(self.a, 11)
+        self.edit(self.b, 11)
+        server = mcp_server.McpServer(self.repo, read_only=True)
+        query = {"file": self.file, "with_tasks": True}
+        row, = success(invoke(server, "atb_scan", details=True, **query))["findings"]
+        self.assertTrue(row["scope_blocked"])
+        self.assertEqual(row["owners"], [])
+        self.assertNotIn("suggested_owner", row)
+        args = {**query, "finding": row["id"]}
+        for owner in ("W2", "W3"):
+            self.assertTrue(invoke(server, "atb_handoff", **args, owner=owner)["isError"])
+        for lang, warning in [("en", "Pause edits"), ("zh", "暂停编辑")]:
+            result = success(invoke(server, "atb_handoff", **args, lang=lang))
+            self.assertIn(warning, result["draft"].splitlines()[0])
+            self.assertFalse(result["sent"])
+            self.assertIsNone(result["owner"])
+            self.assertNotIn("Other work can continue" if lang == "en" else "其他位置可以继续", result["draft"])
+        output = self.cli("scan", "--file", self.file, "--with-tasks", cwd=self.repo)
+        self.assertIn("Pause edits", output.stdout)
+
     def test_irrelevant_tasks_and_mismatched_filenames_are_excluded(self):
         self.task("T001", "main")
         path = self.task("T002", "feature/checkout")

@@ -154,6 +154,7 @@ details .path { font-size: 12px }
   line-height: 1.55; font-size: 14px; overflow-wrap: anywhere; min-height: 120px }
 #suggestion:not(:empty),#snapshot { margin-top: 8px }
 #suggestion { font-weight: 570; color: var(--green) }
+#suggestion.blocked { color: var(--amber) }
 .draft-footer { justify-content: space-between; gap: 8px }
 #copyDraft { flex-shrink: 0 }
 #draftStatus { color: var(--blue); font-weight: 580 }
@@ -293,9 +294,9 @@ body:has(#review[open]) { overflow: hidden }
       <div id="coordinates"></div>
     </div>
     <p id="context" class="fine"></p>
+    <p class="fine" id="suggestion"></p>
     <section id="compose" hidden>
       <h3 id="draftLabel"></h3>
-      <p class="fine" id="suggestion"></p>
       <div id="ownerOptions" role="group"></div>
       <textarea id="draft" rows="8" aria-labelledby="draftLabel" readonly></textarea>
       <div class="draft-footer">
@@ -463,8 +464,13 @@ function renderReview() {
       "位置包含本地改动。Git 已确认此文件的提交仍有冲突。")
     : row.kind === "pending" ? (row.id
       ? t("Uncommitted edits. Positions are estimates relative to the common ancestor.","存在未提交改动。位置按共同基准估算，仅供参考。")
-      : t("Compare both versions manually before choosing an owner.","请先手动核对两边版本，再决定由谁负责。"))
+      : t("Compare both versions manually before proceeding.","请先手动核对两边版本。"))
     : advice({kind:row.kind, ids:[row.a,row.b]});
+  $("suggestion").classList.toggle("blocked",Boolean(row.scope_blocked));
+  $("suggestion").textContent = row.scope_blocked
+    ? t("Neither task covers this file. Pause edits and review together.","两项任务均不允许修改此文件，请暂停编辑并共同复核。")
+    : row.suggested_owner
+      ? t("Only one matching task allows this file · ","按任务范围，仅此工作树可以改这个文件 · ") + row.suggested_owner : "";
   $("compose").hidden = !row.id || !drafts[row.id];
   if ($("compose").hidden) {
     $("draft").value = "";
@@ -472,8 +478,6 @@ function renderReview() {
     return;
   }
   $("draftLabel").textContent = t("Handoff draft","交接草稿");
-  $("suggestion").textContent = row.suggested_owner
-    ? t("Only one matching task allows this file · ","按任务范围，仅此工作树可以改这个文件 · ") + row.suggested_owner : "";
   const options = $("ownerOptions");
   options.setAttribute("aria-label",t("Proposed lead","建议负责人"));
   options.replaceChildren();
