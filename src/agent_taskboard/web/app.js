@@ -589,9 +589,7 @@ async function fetchSessionsAsync() {
       }) + " · " + t("keyboardHint");
     }
     renderSessions();
-    if (!state.observe && state.detail && !$("detail-sec").hidden) {
-      renderDetail(state.detail.id, { preserveFocus: true });
-    }
+    refreshOpenDetail();
   }
 }
 
@@ -734,9 +732,7 @@ async function fetchAll() {
   state.conflicts = tasksPayload.conflicts || { conflicts: [], mergeable: [], drift: [] };
 
   renderAll();
-  if (state.detail && !$("detail-sec").hidden && !hasDetailDraft()) {
-    renderDetail(state.detail.id, { preserveFocus: true, background: true });
-  }
+  refreshOpenDetail();
   fetchEventsAsync();
   fetchStatsAsync();
   fetchTemplatesAsync();
@@ -2027,6 +2023,7 @@ function openDetail(id, triggerEl) {
   closeArchiveModal();
   closePrModal({ skipFocus: true });
   if (!state.detail || state.detail.id !== id) {
+    $("rework-note-input").value = "";
     stopRunLogPolling();
     state.diffCache = {};
     state.diffOpenFiles = new Set();
@@ -2491,6 +2488,7 @@ function setActionStatus(message, isError) {
 
 async function runTaskAction(labelFn, requestFn) {
   if (state.actionBusy) return;
+  const taskId = state.detail?.id;
   state.actionBusy = true;
   syncKanbanDraggable();
   setActionStatus(t("actions.working"), false);
@@ -2498,8 +2496,8 @@ async function runTaskAction(labelFn, requestFn) {
   try {
     const result = await requestFn();
     await fetchAll();
-    if (state.detail && state.detail.id) {
-      await renderDetail(state.detail.id, { preserveFocus: true });
+    if (taskId && state.detail?.id === taskId && state.selected === taskId && !state.editOpen) {
+      await renderDetail(taskId, { preserveFocus: true });
     }
     const msg = labelFn(result);
     setActionStatus(msg, false);
@@ -2804,15 +2802,25 @@ async function loadFileDiff(taskId, filePath, viewerEl) {
 }
 
 function hasDetailDraft() {
-  return state.editOpen || !$("rework-box").hidden || Boolean($("detail-note-input")?.value);
+  const note = $("detail-note-input");
+  return state.editOpen || !$("rework-box").hidden || Boolean(note && (note.value || note === document.activeElement));
+}
+
+function refreshOpenDetail() {
+  // Tasks and sessions finish independently. Never replace an editor, including
+  // when the user starts typing between requesting and receiving a refresh.
+  if (state.observe || !state.detail || $("detail-sec").hidden || state.actionBusy) return;
+  if (state.selected !== state.detail.id || hasDetailDraft()) return;
+  return renderDetail(state.detail.id, { preserveFocus: true, background: true });
 }
 
 async function renderDetail(id, options) {
+  const sameTask = state.detail?.id === id;
   const request = ++state.detailRequest;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
     const data = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`));
-    if (request !== state.detailRequest || (options?.background && hasDetailDraft())) return;
+    if (request !== state.detailRequest || (options?.background && (state.actionBusy || hasDetailDraft()))) return;
     state.detail = data;
   } catch (error) {
     if (request === state.detailRequest) showError(error);
@@ -3254,7 +3262,17 @@ async function renderDetail(id, options) {
     `</div>`
   );
 
+  const previousNote = sameTask ? $("detail-note-input") : null;
+  const noteFocused = previousNote && previousNote === document.activeElement;
   $("detail").innerHTML = sections.join("");
+  const currentNote = $("detail-note-input");
+  if (previousNote && currentNote) {
+    currentNote.value = previousNote.value;
+    if (noteFocused) {
+      currentNote.focus({ preventScroll: true });
+      currentNote.setSelectionRange(previousNote.selectionStart, previousNote.selectionEnd);
+    }
+  }
 
   // Wire click-to-copy branch tile
   const copyBranchBtn = $("detail-copy-branch");
@@ -3287,13 +3305,14 @@ async function renderDetail(id, options) {
       const depends = ($("edit-depends").value || "").split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
       const body = $("edit-body").value || "";
       runTaskAction(
-        () => {
-          state.editOpen = false;
-          return fmt(t("actions.editOk"), { id: detail.id });
+        () => fmt(t("actions.editOk"), { id: detail.id }),
+        async () => {
+          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`), {
+            title, agent, allow, deny, depends, body,
+          });
+          if (editForm.isConnected) state.editOpen = false;
+          return result;
         },
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`), {
-          title, agent, allow, deny, depends, body,
-        }),
       );
     });
     const editCancel = $("edit-cancel");
@@ -3385,10 +3404,14 @@ async function renderDetail(id, options) {
       const input = $("detail-note-input");
       const text = (input.value || "").trim();
       if (!text) return;
-      input.value = "";
+      const draft = input.value;
       runTaskAction(
         () => t("actions.noteOk"),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text }),
+        async () => {
+          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text });
+          if (input.value === draft) input.value = "";
+          return result;
+        },
       );
     });
   }
@@ -6009,9 +6032,7 @@ async function main() {
     localStorage.setItem("atb-lang", state.lang === "zh" ? "en" : "zh");
     loadTexts().then(() => {
       renderAll();
-      if (!state.observe && state.detail && !$("detail-sec").hidden && !hasDetailDraft()) {
-        renderDetail(state.detail.id, { preserveFocus: true, background: true });
-      }
+      refreshOpenDetail();
       if (!state.observe && !$("standup-modal").hidden) {
         fetchStandup(state.standupWindow);
       } else {
@@ -6116,11 +6137,16 @@ async function main() {
     const id = state.detail && state.detail.id;
     const note = ($("rework-note-input").value || "").trim();
     if (!id || !note) return;
-    $("rework-box").hidden = true;
-    $("rework-note-input").value = "";
     runTaskAction(
       () => fmt(t("actions.reworkOk"), { id }),
-      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`), { note }),
+      async () => {
+        const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`), { note });
+        if (state.detail?.id === id && $("rework-note-input").value.trim() === note) {
+          $("rework-box").hidden = true;
+          $("rework-note-input").value = "";
+        }
+        return result;
+      },
     );
   });
   document.addEventListener("keydown", onKeyDown);

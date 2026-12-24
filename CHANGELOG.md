@@ -10,6 +10,8 @@ All notable changes to `atb` are documented in this file.
 - `atb scan` checks existing worktrees and detached heads without initialization. Use `--target`, `--json`, `--lang`, `--fail-on` and `--html FILE` for automation and local review. / `atb scan` 无需初始化即可检查现有工作树与分离头，支持指定目标、JSON、双语、退出码策略与独立 HTML 报告。
 - The console, terminal and review outputs now distinguish pending edits from clean merges. Live updates include active branch tips and dirty paths, including before review. / 控制台、终端和审查结果区分未提交重叠和可自动合并的改动，进入审核前也会跟踪活跃分支与未提交路径。
 - Batched merge probes and shared status snapshots reduce repeated Git calls. Worktree and conflict paths preserve spaces and non-ASCII names. / 批量合并预检与复用状态快照减少重复 Git 调用，正确处理带空格和非 ASCII 字符的路径。
+- Pending notes and edits survive delayed session updates. A failed note or rework request keeps its text for retry. / 会话延迟刷新时保留未保存的备注和编辑内容，备注或返工提交失败后可直接重试。
+- Scans use each checkout’s own Git index. The temporary demo ignores inherited Git repository and configuration overrides during setup and use. / 扫描使用各工作树自己的索引，临时演示在创建和运行期间会隔离继承的 Git 仓库及配置变量。
 
 ### Added / 新增
 

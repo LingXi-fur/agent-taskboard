@@ -24,6 +24,7 @@ def preview_check(browser, preview: Path) -> None:
         page.goto(preview.as_uri())
         expect(page.locator(".tree")).to_have_count(5)
         expect(page.locator(".finding")).to_have_count(3)
+        assert ("--lang zh" in page.locator("#command").inner_text()) == locale.startswith("zh")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.locator('[data-kind="pending"]').click()
         expect(page.locator(".path")).to_have_text("src/cart.ts")
@@ -34,6 +35,7 @@ def preview_check(browser, preview: Path) -> None:
         expect(page.locator(".path")).to_have_text("src/routes.ts")
         page.locator("#method").select_option(label="uvx")
         expect(page.locator("#command")).to_contain_text("uvx")
+        assert ("--lang zh" in page.locator("#command").inner_text()) != locale.startswith("zh")
         assert not errors and not network, (errors, network)
         page.close()
 
@@ -41,7 +43,7 @@ def preview_check(browser, preview: Path) -> None:
 def console_check(browser) -> None:
     env = demo.create_demo_env()
     try:
-        with patch.dict(os.environ, env.sessions_env):
+        with demo.isolated_git_environment(), patch.dict(os.environ, env.sessions_env):
             server = serve.build_server(
                 env.repo_root, host="127.0.0.1", port=0, poll=0.5, read_only=False, demo=True
             )
@@ -77,10 +79,32 @@ def run_console(browser, port: int, root: Path) -> None:
     file.write_text("# draft\n", encoding="utf-8")
     pending = page.locator("#conflicts-list .conflict-item").filter(has_text="Uncommitted overlap")
     pending.get_by_text("T005").click()
-    page.locator("#detail-note-input").fill("preserve this draft")
+    note = page.locator("#detail-note-input")
+    note.fill("preserve this draft")
     file.unlink()
     pending.wait_for(state="detached")
-    expect(page.locator("#detail-note-input")).to_have_value("preserve this draft")
+    # Sessions can finish after the task refresh. Exercise this order explicitly.
+    page.evaluate("fetchSessionsAsync()")
+    expect(note).to_have_value("preserve this draft")
+
+    # Fail one save, exercise an edit alongside the draft, then retry for real.
+    page.route("**/api/v1/tasks/T005/note*", lambda route: route.fulfill(
+        status=503, json={"error": "test unavailable"}
+    ), times=1)
+    note.press("Enter")
+    expect(page.locator("#copy-result")).to_contain_text("test unavailable")
+    expect(note).to_have_value("preserve this draft")
+    page.locator("#detail-actions").get_by_text("Edit sheet", exact=True).click()
+    page.locator("#edit-title").fill("unsaved task title")
+    page.evaluate("fetchSessionsAsync()")
+    expect(page.locator("#edit-title")).to_have_value("unsaved task title")
+    page.locator("#edit-cancel").click()
+    expect(page.locator("#edit-title")).to_have_count(0)
+    expect(note).to_have_value("preserve this draft")
+    note.press("Enter")
+    expect(page.locator("#copy-result")).to_have_text("Note saved.", timeout=20000)
+    expect(note).to_have_value("")
+    expect(page.locator("#detail")).to_contain_text("preserve this draft")
     page.locator("#detail-close").click()
     page.set_viewport_size({"width": 390, "height": 844})
     page.locator("#lang-toggle").click()

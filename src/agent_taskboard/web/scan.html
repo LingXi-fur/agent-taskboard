@@ -364,7 +364,7 @@ function render() {
   renderResults();
 }
 function updateCommand() {
-  $("command").textContent = $("method").selectedOptions[0].value;
+  $("command").textContent = $("method").selectedOptions[0].value + t("", " --lang zh");
 }
 let toastTimer;
 async function copyText(text) {
