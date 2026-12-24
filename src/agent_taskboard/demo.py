@@ -177,6 +177,48 @@ def isolated_git_environment() -> Iterator[None]:
         os.environ.update(saved)
 
 
+@contextmanager
+def scan_repository() -> Iterator[Path]:
+    """Five synthetic checkouts for the CLI, MCP and the standalone preview."""
+    with tempfile.TemporaryDirectory(prefix="atb-sample-") as tmp, isolated_git_environment():
+        root = Path(tmp).resolve()
+        repo = root / "storefront"
+        repo.mkdir()
+        # Ignore the user's global attributes and excludes as well as Git config.
+        os.environ.update(
+            GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z",
+            GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="core.attributesFile", GIT_CONFIG_VALUE_0=os.devnull,
+            GIT_CONFIG_KEY_1="core.excludesFile", GIT_CONFIG_VALUE_1=os.devnull,
+        )
+        git = gitops._run
+        git(["init", "-q", "-b", "main"], repo)
+        git(["config", "user.name", "Example"], repo)
+        git(["config", "user.email", "example@example.org"], repo)
+        git(["config", "core.autocrlf", "false"], repo)
+        (repo / "src").mkdir()
+        (repo / "src/routes.ts").write_bytes(b"export const routes = []\n")
+        cart = [f"export const price{i} = {i * 50}\n" for i in range(1, 41)]
+        (repo / "src/cart.ts").write_bytes("".join(cart).encode())
+        (repo / "CHANGELOG.md").write_bytes(b"initial\n" + b"line\n" * 12 + b"last\n")
+        git(["add", "-A"], repo)
+        git(["commit", "-qm", "Initial catalog"], repo)
+        for i, branch in enumerate(("claude/checkout", "codex/payments", "cursor/cart", "docs/setup")):
+            wt = root / branch.split("/")[1]
+            gitops.worktree_add(wt, branch, "main", repo)
+            if i < 2:
+                (wt / "src/routes.ts").write_bytes(f"export const routes = ['/{wt.name}']\n".encode())
+            if i >= 2:
+                path = wt / "CHANGELOG.md"
+                path.write_bytes(path.read_bytes().replace(b"initial" if i == 2 else b"last", b"updated"))
+            git(["commit", "-qam", branch], wt)
+            if i in (0, 2):
+                edited = cart.copy()
+                for n in range(9 + i, 13 + i):
+                    edited[n - 1] = f"export const price{n} = {n * (45 + i)}\n"
+                (wt / "src/cart.ts").write_bytes("".join(edited).encode())
+        yield repo
+
+
 def create_demo_env() -> DemoEnv:
     """Build a disposable showcase even when started inside a Git hook."""
     directory = tempfile.TemporaryDirectory(prefix="atb-demo-", ignore_cleanup_errors=True)

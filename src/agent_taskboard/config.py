@@ -257,7 +257,9 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
         raise ConfigError(
             f"could not locate repository root: {detail or 'unknown error'}"
         )
-    return Path(proc.stdout.strip()).resolve()
+    # Preserve directory names with trailing spaces. Stripping them can
+    # redirect a scan or MCP server to a different, adjacent checkout.
+    return Path(proc.stdout.removesuffix("\n")).resolve()
 
 
 @dataclass

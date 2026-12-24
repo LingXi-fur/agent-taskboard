@@ -122,6 +122,13 @@ jobs:
           echo "actual:   $ACTUAL"
           test "$ACTUAL" = "atb $EXPECTED"
 
+      - name: Exercise installed MCP tools over stdio
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        timeout-minutes: 5
+        run: |
+          .pkg-venv/bin/python -m pip install "mcp==2.4.1"
+          .pkg-venv/bin/python scripts/mcp_smoke.py --installed
+
       - name: Smoke-test offline reports and the live console
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
         timeout-minutes: 6

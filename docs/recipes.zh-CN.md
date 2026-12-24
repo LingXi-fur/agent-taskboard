@@ -169,13 +169,15 @@ atb prompt T002 --lang zh --copy
 
 ## 配方 3 — 为 Claude Code、Cursor、Windsurf、Codex、OpenCode 与 Antigravity 接入零依赖原生 MCP
 
-**目标**：通过 `agent-taskboard` 内置的零依赖 stdio **Model Context Protocol（MCP）** 服务（`atb mcp`——共 **21 个工具**与 **5 个只读资源**）直连编程 Agent，让 Agent 原生查询看板状态、校验范围与测试、记录进度备注、起草 PR、拉取站会摘要和检查归档，告别脆弱的命令行输出解析。
+先用临时仓库试一次交接，再为客户端选择合适的访问范围。准备好 `atb` 可执行文件，确保客户端能在 PATH 中找到它。
 
 ### 1. 一键生成目标客户端的配置片段
 
 ```bash
 # 打印所有内置客户端配置（claude, cursor, codex, antigravity, opencode）
 atb mcp --print-config all
+atb mcp --demo --print-config codex
+atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 
 # 或仅生成单个客户端并绑定具体仓库路径（可选 --read-only）
 atb mcp --print-config claude --repo /path/to/your-repo
@@ -234,10 +236,13 @@ atb mcp --repo /path/to/your-repo --read-only
 
 | 运行模式 | 暴露能力清单 |
 |---|---|
-| **`--read-only`（只读）** | **13 个只读工具**：`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list` + **5 个只读资源**（`atb://status`、`atb://conflicts`、`atb://stats`、`atb://standup`、`atb://tasks/<ID>`）。 |
-| **默认模式（读 + 写）** | 上述 13 个只读工具 + **8 个写工具**（共 **21 个工具**）：`atb_new`（支持 `template` 与 `from_issue`）、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）、`atb_archive_apply`。本地合并（`done --merge`）与 `git push` **永不**通过 MCP 暴露。 |
+| `--demo` 或 `--scan-only` | `atb_scan`、`atb_handoff` 和统计资源 `atb://scan`。未初始化看板时自动限制为扫描模式。 |
+| 看板加 `--read-only` | 15 个只读工具，包括 `atb_scan`、`atb_handoff`、`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`。固定资源为 `atb://scan`、`atb://status`、`atb://conflicts`、`atb://stats` 和 `atb://standup`，另有 `atb://tasks/<ID>`。 |
+| **看板默认模式（读 + 写）** | 上述 15 个只读工具 + **8 个写工具**（共 **23 个工具**）：`atb_new`（支持 `template` 与 `from_issue`）、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）、`atb_archive_apply`。本地合并（`done --merge`）与 `git push` **永不**通过 MCP 暴露。 |
 
 ### 4. 即拷即用的 MCP Agent 提示词
+
+> 动手修改 `src/cart.ts` 前，请用 `atb_scan` 检查这个文件并设置 `details=true`。先看 `edits`，即使我还没动手也能知道哪些工作树已改过它。若 `findings` 有重叠，把该条的 `file` 和 `id` 分别传给 `atb_handoff` 的 `file` 和 `finding`，加 `lang=zh`。显示共同复核草稿，保留两边改动，不要发送。若编号过期，重新扫描。
 
 - **开工前看板与冲突雷达巡检**：
   > “先调用 `atb_status` 和 `atb_conflicts` 查看当前并行活跃任务及是否存在文件重叠，再用 `atb_show` 读取 `T001` 的范围契约与验收清单，确认无误后再改代码。”

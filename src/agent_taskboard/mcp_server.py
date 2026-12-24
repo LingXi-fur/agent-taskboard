@@ -10,6 +10,7 @@ scraping or third-party dependencies.
 from __future__ import annotations
 
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -17,12 +18,12 @@ from typing import Any, BinaryIO
 from . import (
     __version__,
     archive,
-    checks,
     config,
     doctor,
     history,
     issues,
     lint,
+    mcp_scan,
     next_cmd,
     notes,
     pr,
@@ -33,7 +34,11 @@ from .errors import AtbError, CheckError
 from .sheet import to_dict
 
 PROTOCOL_VERSION = "2024-11-05"
-SUPPORTED_PROTOCOLS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
+SUPPORTED_PROTOCOLS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
+_MODERN = "2026-07-28"
+_META = "io.modelcontextprotocol/"
+_INFO = {"name": "agent-taskboard", "version": __version__}
+_CAPABILITIES = {"tools": {}, "resources": {}}
 
 _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
     {
@@ -405,16 +410,24 @@ def _parse_archive_filters(args: dict[str, Any]) -> tuple[Any, int | None, int]:
 
 
 class McpServer:
-    """In-process JSON-RPC 2.0 MCP handler over one initialized atb repository."""
+    """One local checkout. Keep the selected tool boundary fixed until restart."""
 
-    def __init__(self, repo_root: Path, *, read_only: bool = False) -> None:
+    def __init__(
+        self, repo_root: Path, *, read_only: bool = False, scan_only: bool = False,
+        sample: bool = False,
+    ) -> None:
         self.repo_root = Path(repo_root).resolve()
-        self.read_only = bool(read_only)
+        self.sample = sample
+        self.scan_only = sample or scan_only or not (self.repo_root / ".taskboard" / "config.toml").is_file()
+        self.read_only = read_only or self.scan_only
 
     def _tools(self) -> list[dict[str, Any]]:
-        if self.read_only:
-            return list(_READ_ONLY_TOOLS)
-        return list(_READ_ONLY_TOOLS) + list(_WRITE_TOOLS)
+        tools = mcp_scan.tools(self.scan_only)
+        if not self.scan_only:
+            tools.extend(_READ_ONLY_TOOLS)
+        if not self.read_only:
+            tools.extend(_WRITE_TOOLS)
+        return tools
 
     def _validate_id(self, task_id: Any) -> str:
         tid = str(task_id or "").strip()
@@ -423,6 +436,10 @@ class McpServer:
         return tid
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> Any:
+        if name in ("atb_scan", "atb_handoff"):
+            return mcp_scan.call(self.repo_root, name, args, scan_only=self.scan_only, sample=self.sample)
+        if self.scan_only:
+            raise AtbError("Only atb_scan and atb_handoff are available in read-only scan mode.")
         cli = _cli()
         cfg = config.load_config(self.repo_root)
         sheets = cli._load_tasks(self.repo_root)
@@ -679,8 +696,11 @@ class McpServer:
         raise KeyError(f"unknown tool: {name}")
 
     def _list_resources(self) -> list[dict[str, Any]]:
+        if self.scan_only:
+            return [mcp_scan.RESOURCE]
         sheets = _cli()._load_tasks(self.repo_root)
         resources = [
+            mcp_scan.RESOURCE,
             {
                 "uri": "atb://status",
                 "name": "Taskboard status",
@@ -718,6 +738,11 @@ class McpServer:
         return resources
 
     def _read_resource(self, uri: str) -> dict[str, Any]:
+        if uri == mcp_scan.RESOURCE["uri"]:
+            data = self._call_tool("atb_scan", {})
+            return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data)}]}
+        if self.scan_only:
+            raise AtbError("Only atb://scan is available in read-only scan mode.")
         cfg = config.load_config(self.repo_root)
         sheets = _cli()._load_tasks(self.repo_root)
         if uri == "atb://status":
@@ -756,33 +781,63 @@ class McpServer:
             return _jsonrpc_error(None, -32600, "Invalid Request")
         method = msg.get("method")
         req_id = msg.get("id")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        params = msg.get("params", {})
 
-        # Notifications carry no id and must never produce a response.
-        if req_id is None and isinstance(method, str) and method.startswith("notifications/"):
-            return None
         if not isinstance(method, str):
             return _jsonrpc_error(req_id, -32600, "Invalid Request")
+        # Never dispatch an unacknowledged notification as a tool call.
+        if req_id is None:
+            return None
+        if not isinstance(params, dict):
+            return _jsonrpc_error(req_id, -32602, "params must be an object")
 
+        # Newer stdio clients send the revision and capabilities on every request.
+        # Never infer a modern request's identity or permissions from a prior call.
+        meta = params.get("_meta", {})
+        if not isinstance(meta, dict):
+            return _jsonrpc_error(req_id, -32602, "Invalid request metadata")
+        modern = _META + "protocolVersion" in meta
+        if modern:
+            version = meta[_META + "protocolVersion"]
+            if not isinstance(version, str):
+                return _jsonrpc_error(req_id, -32602, "Invalid protocol version")
+            if version != _MODERN:
+                err = _jsonrpc_error(req_id, -32022, "Unsupported protocol version")
+                err["error"]["data"] = {"requested": version, "supported": [_MODERN]}
+                return err
+            if not isinstance(meta.get(_META + "clientCapabilities"), dict):
+                return _jsonrpc_error(req_id, -32602, "Client capabilities required")
+        if method == "server/discover" and not modern:
+            return _jsonrpc_error(req_id, -32602, "Request metadata required for server/discover")
+        reply = self._respond(req_id, method, params, modern)
+        if modern and "result" in reply:
+            result = reply["result"]
+            result["resultType"] = "complete"
+            if method in ("server/discover", "tools/list", "resources/list",
+                          "resources/templates/list", "resources/read"):
+                result.update(ttlMs=0, cacheScope="private")
+        return reply
+
+    def _respond(self, req_id: Any, method: str, params: dict, modern: bool) -> dict:
         try:
-            if method == "initialize":
+            if method == "server/discover":
+                return _jsonrpc_result(req_id, {
+                    "supportedVersions": [_MODERN],
+                    "capabilities": _CAPABILITIES,
+                    "_meta": {_META + "serverInfo": _INFO},
+                })
+            if method == "initialize" and not modern:
                 requested = params.get("protocolVersion")
-                version = requested if requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION
+                version = requested if isinstance(requested, str) and requested in SUPPORTED_PROTOCOLS else PROTOCOL_VERSION
                 return _jsonrpc_result(
                     req_id,
                     {
                         "protocolVersion": version,
-                        "capabilities": {
-                            "tools": {},
-                            "resources": {},
-                        },
-                        "serverInfo": {
-                            "name": "agent-taskboard",
-                            "version": __version__,
-                        },
+                        "capabilities": _CAPABILITIES,
+                        "serverInfo": _INFO,
                     },
                 )
-            if method == "ping":
+            if method == "ping" and not modern:
                 return _jsonrpc_result(req_id, {})
             if method == "tools/list":
                 return _jsonrpc_result(req_id, {"tools": self._tools()})
@@ -795,16 +850,18 @@ class McpServer:
                     return _jsonrpc_error(req_id, -32602, "arguments must be an object")
                 try:
                     result = self._call_tool(tool_name, tool_args)
+                    structured = tool_name in ("atb_scan", "atb_handoff")
                     return _jsonrpc_result(
                         req_id,
                         {
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": json.dumps(result, ensure_ascii=False, indent=2),
+                                    "text": json.dumps(result, ensure_ascii=False, indent=None if structured else 2),
                                 }
                             ],
                             "isError": False,
+                            **({"structuredContent": result} if structured else {}),
                         },
                     )
                 except KeyError as exc:
@@ -819,6 +876,8 @@ class McpServer:
                     )
             if method == "resources/list":
                 return _jsonrpc_result(req_id, {"resources": self._list_resources()})
+            if method == "resources/templates/list":
+                return _jsonrpc_result(req_id, {"resourceTemplates": []})
             if method == "resources/read":
                 uri = str(params.get("uri") or "")
                 return _jsonrpc_result(req_id, self._read_resource(uri))
@@ -837,6 +896,23 @@ def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+class _ParseError(ValueError):
+    """Remember how to reply without echoing potentially sensitive input."""
+
+    def __init__(self, framing: str) -> None:
+        super().__init__("Parse error")
+        self.framing = framing
+
+
+def _decode_message(data: bytes, framing: str) -> tuple[dict, str]:
+    try:
+        msg = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise _ParseError(framing) from None
+    # Reserve None for EOF. Non-object messages get an Invalid Request reply.
+    return (msg if isinstance(msg, dict) else {}), framing
+
+
 def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
     """Read one JSON-RPC message; returns ``(msg, framing)`` where framing is ``line`` or ``header``."""
     while True:
@@ -846,8 +922,8 @@ def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
         stripped = raw_line.strip()
         if not stripped:
             continue
-        if stripped.startswith(b"{") or stripped.startswith(b"["):
-            return json.loads(stripped.decode("utf-8")), "line"
+        if not stripped.lower().startswith((b"content-length:", b"content-type:")):
+            return _decode_message(stripped, "line")
         # Header-framed (Content-Length: N)
         headers: dict[str, str] = {}
         line = raw_line.decode("latin-1", "replace").strip()
@@ -859,17 +935,18 @@ def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
             if not next_raw:
                 return None, "header"
             line = next_raw.decode("latin-1", "replace").strip()
-        length = int(headers.get("content-length", "0"))
-        if length <= 0:
-            continue
-        body = stream.read(length)
-        if not body:
-            return None, "header"
-        return json.loads(body.decode("utf-8")), "header"
+        try:
+            length = int(headers.get("content-length", "0"))
+            if length <= 0:
+                raise ValueError
+            body = stream.read(length)
+        except (ValueError, OverflowError):
+            raise _ParseError("header") from None
+        return _decode_message(body, "header")
 
 
 def _write_framed_message(stream: BinaryIO, payload: dict[str, Any], framing: str) -> None:
-    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
     if framing == "header":
         header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
         stream.write(header + encoded)
@@ -882,19 +959,21 @@ def serve_stdio(
     repo_root: Path,
     *,
     read_only: bool = False,
+    scan_only: bool = False,
+    sample: bool = False,
     stdin: BinaryIO | None = None,
     stdout: BinaryIO | None = None,
 ) -> int:
     """Run the MCP JSON-RPC loop over stdio until EOF."""
-    server = McpServer(repo_root, read_only=read_only)
+    server = McpServer(repo_root, read_only=read_only, scan_only=scan_only, sample=sample)
     in_stream = stdin if stdin is not None else sys.stdin.buffer
     out_stream = stdout if stdout is not None else sys.stdout.buffer
     while True:
         try:
             msg, framing = _read_framed_message(in_stream)
-        except json.JSONDecodeError:
+        except _ParseError as exc:
             _write_framed_message(
-                out_stream, _jsonrpc_error(None, -32700, "Parse error"), "line"
+                out_stream, _jsonrpc_error(None, -32700, "Parse error"), exc.framing
             )
             continue
         if msg is None:
@@ -914,12 +993,14 @@ PRINT_CONFIG_CLIENTS: tuple[str, ...] = (
 )
 
 
-def _mcp_args(repo_root: Path | None, *, read_only: bool = False) -> list[str]:
+def _mcp_args(repo_root: Path | None, *, read_only: bool = False, scan_only: bool = False) -> list[str]:
     args = ["mcp"]
     if repo_root is not None:
         args.extend(["--repo", str(repo_root)])
     if read_only:
         args.append("--read-only")
+    if scan_only:
+        args.append("--scan-only")
     return args
 
 
@@ -928,6 +1009,8 @@ def format_client_config(
     repo_root: Path | None = None,
     *,
     read_only: bool = False,
+    scan_only: bool = False,
+    sample: bool = False,
 ) -> str:
     """Render ready-to-paste MCP client configuration snippet(s)."""
     chosen = (client or "all").strip().lower()
@@ -935,7 +1018,7 @@ def format_client_config(
         allowed = ", ".join(PRINT_CONFIG_CLIENTS)
         raise AtbError(f"unknown MCP client {client!r} (expected one of: {allowed})")
 
-    args = _mcp_args(repo_root, read_only=read_only)
+    args = ["mcp", "--demo"] if sample else _mcp_args(repo_root, read_only=read_only, scan_only=scan_only)
     json_entry = {
         "mcpServers": {
             "agent-taskboard": {
@@ -952,14 +1035,14 @@ def format_client_config(
             }
         }
     }
-    toml_args = ", ".join(json.dumps(item) for item in args)
+    toml_args = ", ".join(json.dumps(item, ensure_ascii=False) for item in args)
     codex_snippet = (
         "# ~/.codex/config.toml\n"
         "[mcp_servers.agent-taskboard]\n"
         'command = "atb"\n'
         f"args = [{toml_args}]\n"
     )
-    cli_args = " ".join(json.dumps(item) if " " in item else item for item in args)
+    cli_args = shlex.join(args)
     claude_snippet = (
         f"# Claude Code CLI one-liner:\n"
         f"#   claude mcp add agent-taskboard -- atb {cli_args}\n"

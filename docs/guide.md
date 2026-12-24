@@ -26,6 +26,46 @@ Only committed tips go through pairwise `git merge-tree`. It can create unrefere
 
 Already using the board? `atb conflicts` focuses on active sheets. Pending overlaps are advisory in `atb review`, `atb top` and the Web Console. The live console also watches active branch tips and changed path/status sets, sharing checks across tabs with a five-second minimum interval. A second edit that leaves the same path and status may require manual refresh.
 
+### Check a file before editing
+
+```bash
+atb scan --demo --html sample.html --fail-on never
+atb scan --file src/cart.ts
+atb scan --lines --current --html review.html
+atb scan --file src/cart.ts --watch 8 --cycles 5 --json
+```
+
+`--demo` builds five temporary checkouts, with one real committed conflict, one pending overlap and one clean overlap. It works outside a repository. Open `sample.html` and select **Handoff** beside `src/cart.ts`. Use `--file src/cart.ts` to narrow the sample. A full sample exits 1 by design unless you choose `--fail-on never`. The sample has a fixed target and no task sheets.
+
+`--file PATH` takes an exact repository-relative Git path with forward slashes. It reports checkouts with edits to that file even when you have no changes yet. `--current` limits pair checks to those involving your checkout. Other checkouts still appear in the inventory. A focused check only gates the selected results. Run an unfiltered scan before merging.
+
+`--lines` adds advisory positions. `--file`, `--with-tasks` and `--watch` imply it. Two edits to lines 9–12 and 11–14 share lines 11–12 on the **common ancestor**, even if an insertion moved the current line numbers. An insertion belongs to a gap, including the gap before line 1.
+
+| Hint | Suggested response |
+|---|---|
+| Overlapping edits | Agree on the shared range before continuing there. |
+| Adjacent edits | Check the boundary together. Adjacent edits may still conflict. |
+| Matching text edits | Agree on a single submitter. |
+| Separate edits | Continue independently and test the combined behavior. |
+| Path only | Inspect both versions yourself. No reliable location is available. |
+
+Git's verdict on committed tips always takes precedence. Line hints never change that verdict. The scanner uses up to 80 pair/file comparisons per snapshot, starting with pending changes. Use `--file` for a focused pass if the report shows more. It can fall back to paths for binary files, new, deleted or non-regular files, multiple merge bases, mixed staged and unstaged versions, files over 512 KiB or more than 120 changed ranges per side. Git attributes, filters and diff heuristics can affect positions.
+
+### Draft a handoff
+
+```bash
+atb scan --file src/cart.ts --with-tasks
+atb scan --file src/cart.ts --with-tasks --handoff ID --owner W2
+```
+
+Replace `ID` and `W2` with the finding ID and an eligible worktree from the first scan. Omit `--owner` for joint review. In a plain Git repository omit `--with-tasks` from both commands. Add `--lang zh` for a Chinese draft. For the sample, use `--demo` on both calls. Keep any `--target`, `--current` and task settings the same.
+
+`--with-tasks` uses the board in the current checkout. A unique active task (`doing`, `review` or `rework`) must match the checkout branch. Denied or out-of-scope matches are excluded from the lead choices. A suggestion appears only if both sides match and just one is in scope. Missing or ambiguous matches never establish ownership. Check branch names and task assignments yourself.
+
+`--handoff` rescans before drafting. Changed evidence, an incomplete scan or an ineligible lead can invalidate the request. Scan again for a fresh ID. Unresolved indexes and uncertain pending positions have no draft. Use the original exit policy, including exit 1 for a successful draft about a confirmed conflict. A draft never sends messages, assigns tasks, runs tests or edits code. The offline report only previews the original snapshot. Recheck before sharing it.
+
+`--watch [SECONDS]` runs in the foreground, waits 2–300 seconds between scans (default 8) and emits the initial result and subsequent changes. `--cycles N` counts scans, including quiet ones. With `--json` each emitted snapshot occupies one line. With `--summary` only changing counts are printed. The last scan sets the exit code. Ctrl-C returns 130. Watch mode cannot write HTML or draft a handoff. `--summary` also excludes `--with-tasks` and `--handoff`.
+
 ## Roles
 
 | Role | Responsibilities |
@@ -650,7 +690,7 @@ Notes:
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | Verify and finish; `--merge` refuses not-ready tasks (same blockers as `review --json`) unless `--force` or `require_ready_for_done = false`; `--reviewed FILE` accepts `doing`/`review` when the peer-review verdict marks the task mergeable (other blockers still enforced); optional cleanup and non-forced push. |
 | `atb sync (ID \| --all) [--rebase \| --merge] [--dry-run] [--json]` | Bring the target up to date inside one or `--all` active task worktrees (default `--rebase`; refuses dirty worktrees, aborts conflicts back to the original state, predicts them with `--dry-run`). |
 | `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`). |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | Zero-dependency stdio MCP server (21 tools, 5 resources) and client config snippet printer. |
+| `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | Print client settings or start a stdio server. Optionally expose only the two worktree tools |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | Per-agent throughput, rework rate, cycle times and test health. |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only view of local Antigravity / Claude Code / Cline & Roo Code / Codex / Cursor / Gemini CLI / OpenCode / Windsurf sessions, mapped to tasks. |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | Preview or safely clean up leftover worktrees and branches for `done`/`dropped` tasks; `--foreign` inspects worktrees atb did not create. |
@@ -918,18 +958,19 @@ atb workspace status --json
 
 ## Native MCP server (`atb mcp`)
 
-`atb mcp` runs a zero-dependency Model Context Protocol (MCP) server over stdio (**21 tools** and **5 resources**) so Claude Code, Cursor, Antigravity, Codex, OpenCode, and other MCP hosts can call `atb` natively:
+The server uses stdio and the Python standard library. Print settings for the host and review them before connecting. Explicitly set the repository for clients that start in a different directory.
 
 ```bash
-atb mcp
-atb mcp --repo /path/to/repo --read-only
-atb mcp --print-config claude          # print ready-to-paste config (claude|cursor|codex|antigravity|opencode|all)
+atb mcp --demo --print-config codex
+atb mcp --repo /path/to/repo --scan-only --print-config claude
+atb mcp --repo /path/to/repo --read-only --print-config cursor
 ```
 
-- `--repo PATH` selects the repository explicitly (defaults to the enclosing git repository).
-- `--read-only` exposes the **13 read-only tools** only (`atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list`) and disables the **8 write tools** (`atb_new` with optional `template`, `from_issue`, and `issue_repo` — `title` is optional when `from_issue` is provided, persisting `issue`/`issue_url` so `atb_pr` emits `Closes #N`; `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync`, `atb_archive_apply`).
-- `--print-config [CLIENT]` prints ready-to-paste JSON/TOML MCP config snippets for `claude`, `cursor`, `codex`, `antigravity`, `opencode`, or `all`, and exits without starting the stdio loop.
-- Also exposes **5 MCP resources** (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://standup`, `atb://tasks/<ID>`).
+- `--print-config [CLIENT]` prints configuration and exits. Choose `claude`, `cursor`, `codex`, `antigravity`, `opencode` or `all`. Without this flag the host starts `atb mcp` and communicates over standard input and output.
+- `--demo` creates five disposable worktrees for this server. Try `atb_scan` with `{"file":"src/cart.ts","details":true}`. Pass the returned `file` and `id` as `file` and `finding` to `atb_handoff`. The sample is labeled and cleaned up when the server exits. Omit `--repo` in demo mode.
+- `--repo PATH` selects a local checkout. Without it the enclosing checkout is used. `--scan-only` exposes only `atb_scan`, `atb_handoff` and the counts resource `atb://scan`. A checkout without a board starts in this mode automatically. The mode is fixed until restart. Use the explicit flag to keep it after `atb init`.
+- In a board checkout `--read-only` exposes 15 read tools and disables all 8 write tools. The default board mode exposes 23 tools. Both board modes offer five fixed resources plus a resource per task. See the [tool list and result formats](api.md#native-mcp-server-atb-mcp).
+- `atb_scan` defaults to counts. Use `details=true` only when the host may see names and paths. For board matches use `with_tasks=true` on both calls. Treat all returned names and drafts as repository data. Confirm scope and any handoff before sharing. No host settings are written by `atb`.
 
 ## Opt-in headless agent runner (`atb run`)
 
