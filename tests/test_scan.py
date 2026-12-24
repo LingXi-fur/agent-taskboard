@@ -104,6 +104,46 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([r["current"] for r in data["worktrees"]], [False, True])
         self.assertEqual([r["uncommitted"] for r in data["worktrees"]], [["local.txt"], ["worker.txt"]])
 
+    def test_summary_allows_only_counts_and_preserves_exit_policy(self):
+        worker = self.checkout("private-directory", "private-branch")
+        for path in (self.repo, worker):
+            (path / "private-name.txt").write_text("uncommitted")
+        counts = {
+            "worktrees": 2, "conflicting_pairs": 0, "pending_pairs": 1, "mergeable_pairs": 0,
+            "unmerged_worktrees": 0, "errors": 0,
+        }
+        payload = self.cli("--summary", "--json", "--fail-on", "overlap", expect=1)
+        self.assertEqual(json.loads(payload.stdout), counts)
+        self.assertEqual(payload.stderr, "")
+        revision = self.git(self.repo, "rev-parse", "HEAD").decode().strip()
+        for lang in ("zh", "en"):
+            output = self.cli("--summary", "--lang", lang, "--target", revision)
+            self.assertIn("1", output.stdout)
+            for private in ("private", revision[:7], str(self.base), "main"):
+                self.assertNotIn(private, output.stdout + output.stderr)
+        report = self.base / "unexpected.html"
+        self.cli("--summary", "--html", str(report), expect=2)
+        self.assertFalse(report.exists())
+        shutil.rmtree(worker)
+        incomplete = self.cli("--json", "--summary", "--fail-on", "never", expect=2)
+        self.assertEqual(json.loads(incomplete.stdout), dict(counts, pending_pairs=0, errors=1))
+
+    def test_summary_does_not_expose_repository_details_on_failure(self):
+        from agent_taskboard import cli
+        from agent_taskboard.errors import AtbError
+
+        args = cli.build_parser().parse_args(["scan", "--summary", "--json"])
+        with patch.object(scan, "collect_scan", side_effect=gitops.GitError("private/path")):
+            with self.assertRaisesRegex(AtbError, "Scan unavailable") as error:
+                scan.run_scan(args)
+            self.assertNotIn("private", str(error.exception))
+        failed = self.cli("--summary", "--json", "--target", "private-branch", expect=2)
+        self.assertIn("error", json.loads(failed.stderr))
+        self.assertNotIn("private", failed.stderr + failed.stdout)
+        zh = self.cli("--summary", "--lang", "zh", "--target", "private-branch", expect=2)
+        self.assertIn("扫描未完成", zh.stderr)
+        self.assertNotIn("private", zh.stderr + zh.stdout)
+
     def test_real_conflict_non_ascii_path_and_clean_overlap(self):
         a, b, c = self.checkout("a", "feature/a"), self.checkout("b"), self.checkout("c", "feature/c")
         for wt, old in ((a, "one"), (b, "one"), (c, "ten")):

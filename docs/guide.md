@@ -11,12 +11,14 @@ Run `atb scan` in any checkout of a trusted repository. No `atb init`, task shee
 ```bash
 atb scan
 atb scan --target origin/main --lang en
+atb scan --summary --json
 atb scan --html worktrees.html
 atb scan --json --fail-on overlap
 ```
 
 - `--target REF` selects a local revision. Defaults to the local `main`, then `master`, then the primary checkout tip. Verify the target printed at the top, especially for projects using `develop`. Refresh remote-tracking refs yourself when needed.
 - `--lang en|zh` controls terminal text and the initial language of the offline report. `--json` returns a [structured snapshot](api.md#atb-scan---json). `--html FILE` additionally creates a new file. Existing files are never overwritten. Use a location outside the repository if you want to keep its untracked set unchanged.
+- To share counts, use `--summary` (with or without `--json`) or select **Copy counts only** in the report. These counts cover the whole scan, regardless of filters. No worktree names, paths, refs or commit IDs are included. **Copy details** includes names and file paths for your current selection. The HTML file contains the entire scan, so `--summary` and `--html` cannot be used together.
 - `--fail-on conflict` (default) returns 1 for a committed merge conflict or unmerged index entries. `--fail-on overlap` also returns 1 for pending edits and clean overlaps. `--fail-on never` suppresses exit 1. Incomplete checks always return 2. Otherwise the status is 0.
 - `CONFLICT` means Git found conflicting commits or the index has unresolved entries. `PENDING` identifies overlapping paths with at least one local change (staged, unstaged or untracked). Coordinate before committing. `CLEAN OVERLAP` means Git can combine those commits, which still need integration tests.
 

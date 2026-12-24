@@ -11,12 +11,14 @@
 ```bash
 atb scan --lang zh
 atb scan --target origin/main --lang zh
+atb scan --summary --lang zh
 atb scan --html worktrees.html --lang zh
 atb scan --json --fail-on overlap
 ```
 
 - `--target REF` 指定本地已有的比较目标。默认依次使用本地 `main`、`master` 和主工作树的当前提交。使用 `develop` 等分支的项目请核对输出首行。远端跟踪引用需要自行更新。
 - `--lang en|zh` 设置终端和离线报告的初始语言。`--json` 输出[结构化快照](api.md#atb-scan---json)。`--html FILE` 同时新建报告，不覆盖已有文件。将报告保存在仓库外可以避免引入未跟踪文件。
+- 公开反馈可以使用 `--summary`（可配合 `--json`）或在报告里点 **只复制统计**。两者都统计全部结果，不受筛选影响，省略工作树名、路径、分支和提交编号。**复制详情** 会包含当前筛选结果的名称与路径。HTML 内含完整数据，因此 `--summary` 不能与 `--html` 同用。
 - 默认 `--fail-on conflict` 在提交冲突或索引包含未解决条目时返回 1。`--fail-on overlap` 还会在未提交重叠和可自动合并的重叠出现时返回 1。`--fail-on never` 抑制退出码 1。检查不完整始终返回 2，其他情况为 0。
 - `CONFLICT` 表示 Git 确认存在提交冲突或索引中有尚未解决的冲突。`PENDING` 表示至少一方的改动仍处于暂存、未暂存或未跟踪状态。先协调文件归属。`CLEAN OVERLAP` 表示 Git 能自动合并相应提交，仍需验证合并后的功能。
 

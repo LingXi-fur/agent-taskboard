@@ -533,6 +533,16 @@ Independent of `.taskboard`. Output includes `generated_at` (UTC),
 - `errors[]` contains `{tasks: [id, ...], code}`. Missing checkouts remain in `worktrees`. A changed checkout list invalidates the snapshot. Incomplete results exit 2 even with `--fail-on never`. Setup errors such as invalid targets instead return `{"error": "..."}` on stderr and exit 2.
 - With no errors, the default `--fail-on conflict` exits 1 on merge conflicts or unmerged entries. `overlap` also includes pending and clean overlaps. `never` always exits 0 on complete results. `--html FILE` can be combined with `--json` without adding text to stdout.
 
+### `atb scan --summary --json`
+
+A counts-only alternative for sharing results. It preserves the exit policy and excludes names, paths, issues, commit IDs, and timestamps. It cannot be combined with `--html`. Example output for a scan of five worktrees follows.
+
+```json
+{"worktrees": 5, "conflicting_pairs": 1, "pending_pairs": 1, "mergeable_pairs": 1, "unmerged_worktrees": 0, "errors": 0}
+```
+
+The three pair counts refer to the corresponding lists in the detailed output. A pair can appear in multiple categories. `unmerged_worktrees` counts checkouts with unresolved index entries. `errors` counts incomplete checks. A setup failure still exits 2 and produces a generic JSON error on stderr.
+
 ## `atb conflicts --json`
 
 Object: `conflicts` (`[{a, b, files}]` — branches that would conflict),

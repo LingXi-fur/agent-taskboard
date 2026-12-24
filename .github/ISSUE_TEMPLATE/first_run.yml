@@ -4,8 +4,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        This is public. Please leave out source code, private names, paths, logs and credentials.
-        这是公开反馈。请勿上传源码、私有项目名、路径、日志或凭据。
+        This is public. Optional counts from `atb scan --summary` are enough. Leave out reports, source code, private names, paths, logs and credentials.
+        公开反馈可选填 `atb scan --summary` 的统计。请勿上传完整报告、源码、私有项目名、路径、日志或凭据。
   - type: dropdown
     id: step
     attributes:

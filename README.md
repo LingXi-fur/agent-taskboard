@@ -37,7 +37,8 @@ atb serve --demo --open
 | `INCOMPLETE` | Check for missing worktrees or refs. The scan could not verify everything. |
 
 ```bash
-atb scan --html review.html       # new, standalone report with filters and copyable summary
+atb scan --summary                # counts only, without paths, branches or commit IDs
+atb scan --html review.html       # filter findings and copy counts or details
 atb scan --target main --json      # machine-readable snapshot
 atb scan --fail-on overlap         # also flag pending edits and clean overlaps
 ```
@@ -331,7 +332,7 @@ created = 2026-11-14T08:00:00Z
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | Terminal unified diff or `--stat` table with `[ok]` / `[OUTSIDE]` / `[DENIED]` scope badges |
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | Read-only evidence-backed GitHub PR Markdown description (strips rework notes, auto-emits `Closes #N` for issue-linked sheets, warns on blockers, prints `gh pr create` hint; never pushes) |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | Opt-in worktree-aware git `pre-commit` scope guard & `pre-push` protection (no-op on main worktree) |
-| `atb scan [--target REF] [--lang en/zh] [--json] [--html FILE] [--fail-on MODE]` | Inspect existing worktrees, including detached heads, without initializing a board |
+| `atb scan [--target REF] [--lang en/zh] [--json] [--summary \| --html FILE] [--fail-on MODE]` | Inspect existing worktrees, including detached heads, without initializing a board |
 | `atb status [--stale] [--json]` | Show board with ahead/behind, dirty count, violations, idle/stale flags, test result, and `READY` gate |
 | `atb top [--interval S] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (read-only; `↑/↓`/`j/k` select, `d`/`Enter` task detail inspector with scopes/depends/issue/test/blockers/notes, `u` live 24h daily standup overlay, `s` stale-only, `r` refresh, `l` zh/en, `?` help, `q` quit; `--once` / non-TTY snapshot) |
 | `atb next [--agent NAME] [--json]` | Fast read-only triage: awaiting review, in progress, dispatchable |

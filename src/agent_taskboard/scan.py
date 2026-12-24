@@ -10,7 +10,7 @@ from itertools import combinations
 from pathlib import Path
 
 from . import checks, config, gitops
-from .errors import GitError
+from .errors import AtbError, GitError
 
 
 def _target(root: Path, entries: list[dict], ref: str | None) -> tuple[str, str]:
@@ -201,8 +201,54 @@ def render_text(data: dict, lang: str) -> str:
     return "\n".join(lines)
 
 
+def summary_counts(data: dict) -> dict[str, int]:
+    """An allowlist of aggregate counts for sharing, never raw repository data."""
+    return {
+        "worktrees": len(data["worktrees"]),
+        "conflicting_pairs": len(data["conflicts"]),
+        "pending_pairs": len(data["pending"]),
+        "mergeable_pairs": len(data["mergeable"]),
+        "unmerged_worktrees": sum(bool(w["unmerged"]) for w in data["worktrees"]),
+        "errors": len(data["errors"]),
+    }
+
+
+def render_summary(counts: dict[str, int], lang: str) -> str:
+    if lang == "zh":
+        return (
+            "atb scan · {worktrees} 个工作树\n"
+            "提交冲突 {conflicting_pairs} 对 · 未提交重叠 {pending_pairs} 对 · 可自动合并重叠 {mergeable_pairs} 对\n"
+            "存在未解决冲突的工作树 {unmerged_worktrees} · 未完成检查 {errors}"
+        ).format(**counts)
+    return (
+        "atb scan · Worktrees {worktrees}\n"
+        "Conflicting pairs {conflicting_pairs} · Pending pairs {pending_pairs} · Clean overlaps {mergeable_pairs}\n"
+        "Checkouts with unresolved conflicts {unmerged_worktrees} · Incomplete checks {errors}"
+    ).format(**counts)
+
+
 def run_scan(args: argparse.Namespace) -> int:
-    data = collect_scan(target=args.target)
+    if args.summary and args.html:
+        raise AtbError(
+            "HTML 报告包含名称和路径，--summary 不能与 --html 同用。" if args.lang == "zh" else
+            "--summary cannot be combined with --html because reports contain names and paths."
+        )
+    try:
+        data = collect_scan(target=args.target)
+    except (AtbError, OSError) as exc:
+        # Git errors can contain a local path, branch or commit ID.
+        if args.summary:
+            raise AtbError(
+                "扫描未完成。请检查仓库、目标分支和 Git 安装。" if args.lang == "zh" else
+                "Scan unavailable. Check the repository, target and Git installation."
+            ) from None
+        if isinstance(exc, AtbError):
+            raise
+        raise AtbError(f"cannot scan repository: {exc.strerror}") from exc
+    if args.summary:
+        counts = summary_counts(data)
+        print(json.dumps(counts) if args.json else render_summary(counts, args.lang))
+        return exit_code(data, args.fail_on)
     if args.html:
         from .scan_report import write_report
 

@@ -37,7 +37,8 @@ atb serve --demo --open
 | 未完成 | 检查工作树是否丢失、分支是否存在，补齐后重新扫描。 |
 
 ```bash
-atb scan --lang zh --html review.html  # 生成能筛选、能复制摘要的独立离线报告
+atb scan --lang zh --summary          # 只看统计，不含分支、路径和提交编号
+atb scan --lang zh --html review.html  # 筛选离线报告，复制统计或当前详情
 atb scan --target main --json          # 在脚本中读取结果
 atb scan --fail-on overlap             # 未提交重叠、自动合并重叠也返回 1
 ```
@@ -330,7 +331,7 @@ created = 2026-11-14T08:00:00Z
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | 终端彩色 unified diff 或 `--stat` 汇总表，自动标注 `[ok]` / `[OUTSIDE]` / `[DENIED]` 范围徽章 |
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | 严格只读生成带验证证据的 GitHub PR Markdown 描述（剥离返工、为关联 Issue 任务单自动附加 `Closes #N`、阻塞警示、`gh pr create` 提示，绝不 push） |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 直通） |
-| `atb scan [--target REF] [--lang en/zh] [--json] [--html FILE] [--fail-on MODE]` | 直接检查已有工作树，支持 detached HEAD 和独立离线报告 |
+| `atb scan [--target REF] [--lang en/zh] [--json] [--summary \| --html FILE] [--fail-on MODE]` | 直接检查已有工作树，支持 detached HEAD 和独立离线报告 |
 | `atb status [--stale] [--json]` | 终端看板：领先/落后、脏文件、越界、空闲/卡住提醒、最近测试与 `READY` 门禁 |
 | `atb top [--interval S] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`d`/`Enter` 任务详情面板（范围/依赖/Issue/测试/阻塞/备注）、`u` 实时 24h 每日站会摘要浮层、`s` 仅卡住、`r` 刷新、`l` 中/英、`?` 帮助、`q` 退出；支持 `--once` / 非 TTY 快照） |
 | `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务 |

@@ -4048,6 +4048,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--target", type=_nonempty_arg, help="local comparison ref (default: main, master or primary checkout)")
     p_scan.add_argument("--lang", choices=("en", "zh"), default="en")
     p_scan.add_argument("--json", action="store_true", help="emit machine-readable results")
+    p_scan.add_argument("--summary", action="store_true", help="only show counts, without names, paths or commit IDs")
     p_scan.add_argument("--html", metavar="FILE", type=_nonempty_arg, help="also write a new standalone HTML report")
     p_scan.add_argument("--fail-on", choices=("conflict", "overlap", "never"), default="conflict",
                         help="exit 1 on conflicts (default), any overlap, or neither. Incomplete checks always exit 2")

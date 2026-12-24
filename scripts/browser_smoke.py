@@ -33,6 +33,15 @@ def preview_check(browser, preview: Path) -> None:
         page.locator("#clear").click()
         page.locator(".tree").filter(has_text="codex/payments").click()
         expect(page.locator(".path")).to_have_text("src/routes.ts")
+        page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+          value: {writeText: async value => window.lastCopy = value}
+        })""")
+        page.locator("#copy").click()
+        assert "src/routes.ts" in page.evaluate("window.lastCopy")
+        page.locator("#counts").click()
+        counts = page.evaluate("window.lastCopy")
+        assert not any(s in counts for s in ("src/", "payments", "claude", "main", "W1"))
+        assert [line.split()[-1] for line in counts.splitlines()[1:]] == ["5","1","1","1","0","0"]
         page.locator("#method").select_option(label="uvx")
         expect(page.locator("#command")).to_contain_text("uvx")
         assert ("--lang zh" in page.locator("#command").inner_text()) != locale.startswith("zh")

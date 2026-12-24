@@ -55,6 +55,9 @@ h1 em { color: var(--blue); font-style: normal }
 .action { background: var(--solid); border-color: var(--solid); color: white }
 .action:hover { background: #254bc0; color: white }
 .copy { gap: 6px; flex-shrink: 0 }
+#sharing { flex-wrap: wrap; flex-shrink: 0; max-width: 100%; gap: 7px }
+#counts { color: var(--blue) }
+.bar > :first-child { min-width: 0 }
 .copy svg { width: 15px; height: 15px }
 #board { border: 1px solid var(--line); border-radius: 20px; background: var(--paper); overflow: hidden; box-shadow: 0 9px 30px rgba(24,35,60,.05) }
 .bar { padding: 18px 22px; gap: 16px; border-bottom: 1px solid var(--line) }
@@ -167,7 +170,10 @@ details .path { font-size: 12px }
   <section id="board">
     <div class="bar">
       <div><h2 id="heading"></h2><p class="meta" id="meta"></p></div>
-      <button class="copy" id="copy"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h2"/></svg><span id="copyLabel"></span></button>
+      <div id="sharing" class="inline">
+        <button id="counts"></button>
+        <button class="copy" id="copy"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h2"/></svg><span id="copyLabel"></span></button>
+      </div>
     </div>
     <div class="split">
       <aside>
@@ -334,7 +340,11 @@ function render() {
     (data.errors.length ? "  ·  " + t("Incomplete checks","存在未完成检查") : "");
   $("treesLabel").textContent = t("Filter by worktree","按工作树筛选");
   $("clear").textContent = t("Reset","重置");
-  $("copyLabel").textContent = t("Copy summary","复制摘要");
+  $("counts").textContent = t("Copy counts only","只复制统计");
+  $("counts").title = t("All checks, without names, paths or commits","全量统计，不含名称、路径或提交编号");
+  $("copyLabel").textContent = t("Copy details","复制详情");
+  $("copy").title = t("Filtered findings, including names and paths","当前筛选结果，包含名称和路径");
+  $("fallback").setAttribute("aria-label",t("Text to copy","待复制的文字"));
   $("limits").textContent = t("Git checks committed tips in pairs. Pending edits are compared by path. A clean merge can still break tests.",
     "Git 逐对检查提交，未提交改动按文件路径比对。自动合并成功仍可能导致测试失败。");
   $("privacy").textContent = demo ? t("This example uses a temporary Git fixture. The page never reads your files.",
@@ -372,6 +382,7 @@ async function copyText(text) {
     await navigator.clipboard.writeText(text);
     $("notice").textContent = t("Copied to clipboard.","已复制到剪贴板。");
     $("fallback").hidden = true;
+    $("fallback").value = "";
   } catch {
     $("notice").textContent = t("Select and copy the text below.","请手动复制下方文字。");
     $("fallback").hidden = false;
@@ -382,6 +393,18 @@ async function copyText(text) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { $("notice").textContent = ""; }, 2800);
 }
+$("counts").onclick = () => {
+  // This is always the complete scan. Never include identifiers or filenames.
+  const count = rows.filter(row => row.unmerged.length).length;
+  const lines = [demo ? t("atb scan · Sample repository","atb scan · 示例仓库") : "atb scan"];
+  lines.push(t("Worktrees ","工作树 ") + rows.length);
+  lines.push(t("Conflicting pairs ","提交冲突对数 ") + data.conflicts.length);
+  lines.push(t("Pending pairs ","未提交重叠对数 ") + data.pending.length);
+  lines.push(t("Clean overlaps ","可自动合并重叠对数 ") + data.mergeable.length);
+  lines.push(t("Checkouts with unresolved conflicts ","存在未解决冲突的工作树 ") + count);
+  lines.push(t("Incomplete checks ","未完成检查 ") + data.errors.length);
+  copyText(lines.join("\n"));
+};
 $("copy").onclick = () => {
   const lines = ["atb scan · " + target.ref + " @ " + target.head.slice(0,8)];
   if (demo) lines.push(t("Sample repository","示例仓库"));
