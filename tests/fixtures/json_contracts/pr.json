@@ -1,0 +1,133 @@
+{
+  "keys": {
+    "acceptance": {
+      "items": {
+        "keys": {
+          "checked": "boolean",
+          "text": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "agent": "string",
+    "base": "string",
+    "base_ref": "string",
+    "blockers": {
+      "items": null,
+      "type": "array"
+    },
+    "branch": "string",
+    "commits": {
+      "items": {
+        "keys": {
+          "hash": "string",
+          "subject": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "diffstat": {
+      "keys": {
+        "files": {
+          "items": {
+            "keys": {
+              "binary": "boolean",
+              "deletions": "number",
+              "insertions": "number",
+              "path": "string"
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "totals": {
+          "keys": {
+            "deletions": "number",
+            "files": "number",
+            "insertions": "number"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "gh_command": "string",
+    "id": "string",
+    "markdown": "string",
+    "merge": {
+      "keys": {
+        "clean": "boolean",
+        "conflicts": {
+          "items": null,
+          "type": "array"
+        },
+        "error": "null",
+        "target": "string"
+      },
+      "type": "object"
+    },
+    "notes": {
+      "items": null,
+      "type": "array"
+    },
+    "pr_title": "string",
+    "ready": "boolean",
+    "scope": {
+      "keys": {
+        "allow": {
+          "items": "string",
+          "type": "array"
+        },
+        "committed": {
+          "items": "string",
+          "type": "array"
+        },
+        "denied": {
+          "items": null,
+          "type": "array"
+        },
+        "deny": {
+          "items": null,
+          "type": "array"
+        },
+        "ok": "boolean",
+        "outside": {
+          "items": null,
+          "type": "array"
+        },
+        "uncommitted": {
+          "items": null,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "status": "string",
+    "summary": "string",
+    "target": "string",
+    "target_conflicts": {
+      "items": null,
+      "type": "array"
+    },
+    "test": {
+      "keys": {
+        "last_run": {
+          "keys": {
+            "command": "string",
+            "duration": "number",
+            "exit_code": "number",
+            "timestamp": "string"
+          },
+          "type": "object"
+        },
+        "ok": "boolean",
+        "result": "string"
+      },
+      "type": "object"
+    },
+    "title": "string"
+  },
+  "type": "object"
+}

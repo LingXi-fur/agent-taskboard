@@ -1,0 +1,50 @@
+{
+  "keys": {
+    "base": "string",
+    "branch": "string",
+    "files": {
+      "items": {
+        "keys": {
+          "additions": "number",
+          "binary": "boolean",
+          "deletions": "number",
+          "hunks": {
+            "items": {
+              "keys": {
+                "header": "string",
+                "lines": {
+                  "items": {
+                    "keys": {
+                      "kind": "string",
+                      "new_no": "number",
+                      "old_no": "null",
+                      "text": "string"
+                    },
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "old_path": "string",
+          "path": "string",
+          "scope": "string",
+          "status": "string",
+          "truncated": "boolean"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "id": "string",
+    "truncated": "boolean",
+    "uncommitted_files": {
+      "items": null,
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

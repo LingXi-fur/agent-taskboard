@@ -370,7 +370,16 @@ assert_contains "dry-run" "$ARCHIVE_OUT"
 test -f .taskboard/tasks/T002.md
 test ! -d .taskboard/archive
 
-step "24. offline help for serve, mcp, run, diff, pr, hooks, top, archive, workspace and ci"
+step "23c. atb standup (daily multi-agent standup digest, read-only)"
+STANDUP_OUT="$(atb standup --format markdown --lang en)"
+printf '%s\n' "$STANDUP_OUT"
+assert_contains "## Daily Agent Standup" "$STANDUP_OUT"
+assert_contains "### Shipped" "$STANDUP_OUT"
+assert_contains "T002" "$STANDUP_OUT"
+assert_contains "### In Progress" "$STANDUP_OUT"
+assert_contains "T001" "$STANDUP_OUT"
+
+step "24. offline help for serve, mcp, run, diff, pr, hooks, top, archive, workspace, standup and ci"
 atb serve --help >/dev/null
 atb mcp --help >/dev/null
 atb run --help >/dev/null
@@ -380,6 +389,7 @@ atb hooks --help >/dev/null
 atb top --help >/dev/null
 atb archive --help >/dev/null
 atb workspace --help >/dev/null
+atb standup --help >/dev/null
 atb ci --help >/dev/null
 atb completion bash >/dev/null
-echo "serve/mcp/run/diff/pr/hooks/top/archive/workspace/ci/completion offline checks ok"
+echo "serve/mcp/run/diff/pr/hooks/top/archive/workspace/standup/ci/completion offline checks ok"

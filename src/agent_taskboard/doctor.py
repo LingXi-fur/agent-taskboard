@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -416,6 +417,128 @@ def _check_gitignore(repo_root: Path) -> dict[str, Any]:
     )
 
 
+def _is_path_gitignored(repo_root: Path, rel_path: str) -> bool:
+    """Return True if ``rel_path`` is ignored by git in ``repo_root``."""
+    try:
+        proc = subprocess.run(
+            ["git", "check-ignore", "-q", rel_path],
+            cwd=str(repo_root),
+            env=gitops.git_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True
+        if proc.returncode == 1:
+            return False
+    except OSError:
+        pass
+    gitignore = repo_root / ".gitignore"
+    try:
+        text = gitignore.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    normalized = rel_path.rstrip("/")
+    accepted = {
+        normalized,
+        f"{normalized}/",
+        f"/{normalized}",
+        f"/{normalized}/",
+        ".taskboard/",
+        "/.taskboard/",
+        ".taskboard/*",
+        "/.taskboard/*",
+    }
+    return any(line.strip() in accepted for line in text.splitlines())
+
+
+def _check_agent_runs_gitignore(
+    repo_root: Path, cfg: config.Config | None
+) -> dict[str, Any] | None:
+    """WARN when ``.taskboard/agent-runs/`` exists (or ``[runners]`` is configured) and is not gitignored."""
+    runs_dir = repo_root / ".taskboard" / "agent-runs"
+    runs_exists = runs_dir.exists() or runs_dir.is_symlink()
+    raw_runners = cfg.extra.get("runners") if cfg is not None else None
+    has_runners = isinstance(raw_runners, dict) and bool(raw_runners)
+    if not runs_exists and not has_runners:
+        return None
+    if _is_path_gitignored(repo_root, ".taskboard/agent-runs/"):
+        return _check_entry(
+            "agent-runs",
+            "OK",
+            ".taskboard/agent-runs/ is ignored by git",
+        )
+    detail = (
+        ".taskboard/agent-runs/ exists and is not ignored by git"
+        if runs_exists
+        else ".taskboard/agent-runs/ is not ignored by git ([runners] is configured)"
+    )
+    return _check_entry(
+        "agent-runs",
+        "WARN",
+        detail,
+        "add '.taskboard/agent-runs/' to .gitignore so runner logs are never committed",
+    )
+
+
+def _check_archive(repo_root: Path) -> dict[str, Any] | None:
+    """Verify ``.taskboard/archive/`` is a real directory inside the repo and count sheets."""
+    arch_dir = repo_root / ".taskboard" / "archive"
+    if not arch_dir.exists() and not arch_dir.is_symlink():
+        return None
+    if arch_dir.is_symlink():
+        return _check_entry(
+            "archive",
+            "FAIL",
+            ".taskboard/archive must be a real directory, not a symlink",
+            "replace .taskboard/archive with a real directory inside the repository",
+        )
+    if not arch_dir.is_dir():
+        return _check_entry(
+            "archive",
+            "FAIL",
+            ".taskboard/archive exists but is not a directory",
+            "remove or rename .taskboard/archive so it can be a directory",
+        )
+    try:
+        resolved_repo = repo_root.resolve()
+        resolved_arch = arch_dir.resolve()
+    except OSError as exc:
+        return _check_entry(
+            "archive",
+            "FAIL",
+            f"cannot resolve .taskboard/archive: {exc}",
+            "check .taskboard/archive permissions and symlinks",
+        )
+    if not resolved_arch.is_relative_to(resolved_repo):
+        return _check_entry(
+            "archive",
+            "FAIL",
+            ".taskboard/archive resolves outside repository root",
+            "ensure .taskboard/archive is a real directory inside the repository",
+        )
+    try:
+        count = sum(
+            1
+            for path in arch_dir.glob("*.md")
+            if not path.is_symlink() and path.is_file()
+        )
+    except OSError as exc:
+        return _check_entry(
+            "archive",
+            "FAIL",
+            f"cannot read .taskboard/archive: {exc}",
+            "check .taskboard/archive directory permissions",
+        )
+    status = "OK" if count > 0 else "INFO"
+    return _check_entry(
+        "archive",
+        status,
+        f"{count} archived task sheet(s) in .taskboard/archive/",
+    )
+
+
 def _check_adapters() -> list[dict[str, Any]]:
     """One entry per session adapter: OK / INFO (store missing) / WARN (error).
 
@@ -492,6 +615,8 @@ def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
     leftover_item = _check_gc_leftovers(valid_sheets, cfg, repo_root)
     orphan_item = _check_orphan_worktrees(valid_sheets, cfg, repo_root)
     gitignore_item = _check_gitignore(repo_root)
+    agent_runs_item = _check_agent_runs_gitignore(repo_root, cfg)
+    archive_item = _check_archive(repo_root)
     budget_item = _check_budgets(cfg)
     templates_item = _check_templates(cfg)
     hooks_item = _check_hooks(repo_root)
@@ -506,10 +631,17 @@ def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
         leftover_item,
         orphan_item,
         gitignore_item,
+    ]
+    if agent_runs_item is not None:
+        items.append(agent_runs_item)
+    if archive_item is not None:
+        items.append(archive_item)
+    items.extend([
         budget_item,
         templates_item,
         hooks_item,
-    ] + adapter_items
+    ])
+    items.extend(adapter_items)
     has_fail = any(item["status"] == "FAIL" for item in items)
     has_warn = any(item["status"] == "WARN" for item in items)
     overall = "FAIL" if has_fail else ("WARN" if has_warn else "OK")

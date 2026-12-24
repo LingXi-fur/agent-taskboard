@@ -1,0 +1,19 @@
+{
+  "keys": {
+    "ahead": "number",
+    "behind": "number",
+    "branch": "string",
+    "clean": "boolean",
+    "conflicts": {
+      "items": null,
+      "type": "array"
+    },
+    "dry_run": "boolean",
+    "id": "string",
+    "mode": "string",
+    "synced": "boolean",
+    "target": "string",
+    "up_to_date": "boolean"
+  },
+  "type": "object"
+}

@@ -1,0 +1,40 @@
+{
+  "keys": {
+    "applied": "boolean",
+    "candidates": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "created": "string",
+          "destination": "string",
+          "id": "string",
+          "source": "string",
+          "status": "string",
+          "title": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "errors": {
+      "items": null,
+      "type": "array"
+    },
+    "moved": {
+      "items": null,
+      "type": "array"
+    },
+    "skipped": {
+      "items": {
+        "keys": {
+          "id": "string",
+          "reason": "string",
+          "status": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

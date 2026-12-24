@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import __version__, checks, config, doctor, history, lint, next_cmd, notes, pr, serve
+from . import __version__, checks, config, doctor, history, lint, next_cmd, notes, pr, serve, standup
 from .errors import AtbError, CheckError
 from .sheet import to_dict
 
@@ -160,6 +160,28 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
                 },
             },
             "required": ["id"],
+        },
+    },
+    {
+        "name": "atb_standup",
+        "description": "Generate a daily multi-agent standup digest (shipped, ready, blocked, in-progress, stale, conflicts) as JSON + Markdown (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "since": {
+                    "type": "string",
+                    "description": "Activity window for shipped tasks: 12h / 24h / 3d / YYYY-MM-DD (default: 24h).",
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Optional agent name filter.",
+                },
+                "lang": {
+                    "type": "string",
+                    "enum": ["en", "zh"],
+                    "description": "Rendered digest language (default: en).",
+                },
+            },
         },
     },
 )
@@ -374,6 +396,19 @@ class McpServer:
                 self.repo_root, cfg, sheet, include_notes=include_notes, lang=lang
             )
 
+        if name == "atb_standup":
+            since_raw = str(args.get("since") or "24h").strip() or "24h"
+            agent_filter = str(args.get("agent") or "").strip() or None
+            lang = str(args.get("lang") or "en")
+            if lang not in ("en", "zh"):
+                lang = "en"
+            digest = standup.collect_standup(
+                self.repo_root, cfg, sheets, since=since_raw, agent=agent_filter
+            )
+            digest["markdown"] = standup.render_standup(digest, lang=lang, fmt="markdown")
+            digest["text"] = standup.render_standup(digest, lang=lang, fmt="text")
+            return digest
+
         if self.read_only:
             raise AtbError(f"tool {name!r} is disabled in --read-only mode")
 
@@ -446,6 +481,12 @@ class McpServer:
                 "description": "Throughput, rework rate, cycle time, and token budgets per agent.",
                 "mimeType": "application/json",
             },
+            {
+                "uri": "atb://standup",
+                "name": "Daily standup digest",
+                "description": "24h multi-agent standup digest (shipped, ready, blocked, in-progress, conflicts) with Markdown.",
+                "mimeType": "application/json",
+            },
         ]
         for sheet in sheets:
             resources.append(
@@ -467,6 +508,10 @@ class McpServer:
             data = serve._payload_conflicts(self.repo_root, cfg, sheets)
         elif uri == "atb://stats":
             data = serve._payload_stats(self.repo_root, cfg, sheets)
+        elif uri == "atb://standup":
+            data = standup.collect_standup(self.repo_root, cfg, sheets, since="24h")
+            data["markdown"] = standup.render_standup(data, lang="en", fmt="markdown")
+            data["text"] = standup.render_standup(data, lang="en", fmt="text")
         elif uri.startswith("atb://tasks/"):
             tid = self._validate_id(uri[len("atb://tasks/"):])
             sheet = _cli()._load_task(self.repo_root, tid)

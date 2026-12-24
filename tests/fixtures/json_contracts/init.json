@@ -1,9 +1,14 @@
 {
   "keys": {
+    "agent_rules": "null",
     "already_exists": "boolean",
     "config_path": "string",
+    "detected_stack": "string",
     "gitignore": "string",
-    "initialized": "boolean"
+    "hooks": "null",
+    "initialized": "boolean",
+    "target": "string",
+    "test": "string"
   },
   "type": "object"
 }

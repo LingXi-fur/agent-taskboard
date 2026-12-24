@@ -1,0 +1,60 @@
+{
+  "keys": {
+    "active": "null",
+    "attention": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "detail": "string",
+          "kind": "string",
+          "peer": "any",
+          "repo": "string",
+          "task": "string",
+          "title": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "enabled": "boolean",
+    "generated_at": "string",
+    "repos": {
+      "items": {
+        "keys": {
+          "active": "number",
+          "available": "boolean",
+          "blocked": "number",
+          "conflicts": "number",
+          "doing": "number",
+          "done": "number",
+          "dropped": "number",
+          "error": "null",
+          "name": "string",
+          "ready": "number",
+          "review": "number",
+          "rework": "number",
+          "stale": "number",
+          "todo": "number",
+          "total": "number"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "totals": {
+      "keys": {
+        "active": "number",
+        "available": "number",
+        "blocked": "number",
+        "conflicts": "number",
+        "ready": "number",
+        "repos": "number",
+        "review": "number",
+        "stale": "number",
+        "total": "number"
+      },
+      "type": "object"
+    }
+  },
+  "type": "object"
+}

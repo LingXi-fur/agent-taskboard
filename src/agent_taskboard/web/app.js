@@ -43,11 +43,17 @@ const state = {
   dndModalToken: null,
   dndReturnFocus: null,
   dndReturnTaskId: null,
+  standupWindow: "24h",
+  standupData: null,
+  standupLoading: false,
+  standupToken: null,
+  standupReturnFocus: null,
   repoSwitchToken: null,
   themes: ["dark", "light", "auto"],
 };
 
 const AGENT_PRESETS = ["claude", "codex", "opencode", "gemini", "cursor", "antigravity"];
+const STANDUP_WINDOWS = ["12h", "24h", "3d", "7d"];
 const KANBAN_STATUSES = ["todo", "doing", "review", "rework", "done"];
 const ALLOWED_KANBAN_TRANSITIONS = {
   todo: { doing: "start" },
@@ -155,6 +161,7 @@ function svgIcon(name, size) {
     check: `<path d="M3.5 8.3 6.6 11.2 12.5 5"/>`,
     close: `<path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/>`,
     copy: `<rect x="5.5" y="5.5" width="7.5" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5.5A1.5 1.5 0 0 0 4 11h1.5"/>`,
+    digest: `<rect x="3" y="2.2" width="10" height="11.6" rx="1.6"/><path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.2"/>`,
     link: `<path d="M6.8 9.2 9.2 6.8"/><path d="M9.6 10.2 8.2 11.6a2.6 2.6 0 0 1-3.7-3.7l1.4-1.4"/><path d="M6.4 5.8 7.8 4.4a2.6 2.6 0 0 1 3.7 3.7l-1.4 1.4"/>`,
     plus: `<path d="M8 3.2v9.6M3.2 8h9.6"/>`,
     play: `<path d="M5 3.6 12.6 8 5 12.4V3.6Z" fill="currentColor" stroke="none"/>`,
@@ -427,6 +434,16 @@ async function loadTexts() {
   $("copy-handoff").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("copyHandoff"))}</span>`;
   $("copy-pr").innerHTML = `${svgIcon("branch", 15)}<span>${escapeHTML(t("copyPr"))}</span>`;
   $("lbl-template").textContent = t("create.template");
+  $("standup-btn").innerHTML = `${svgIcon("digest", 15)}<span>${escapeHTML(t("standup.button"))}</span>`;
+  $("standup-btn").title = t("standup.tooltip");
+  $("standup-btn").setAttribute("aria-label", t("standup.tooltip"));
+  $("standup-heading").textContent = t("standup.heading");
+  $("standup-sub").textContent = t("standup.sub");
+  $("standup-close").title = `${t("close")} (Esc)`;
+  $("standup-close").setAttribute("aria-label", t("close"));
+  $("standup-windows").setAttribute("aria-label", t("standup.windowLabel"));
+  $("standup-refresh-btn").textContent = t("standup.refresh");
+  $("standup-copy-btn").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("standup.copyMarkdown"))}</span>`;
   $("new-task-btn").innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("actions.newTask"))}</span>`;
   $("cmdk-btn").textContent = t("cmdk.button");
   $("cmdk-btn").title = t("cmdk.tooltip");
@@ -648,6 +665,8 @@ function switchRepo(repoName, options) {
   state.quickFilter = null;
   state.searchQuery = "";
   $("task-search").value = "";
+  closeStandupModal();
+  state.standupData = null;
   closeDndModal();
   closeDetail();
   const reqToken = Symbol("switch-repo");
@@ -670,6 +689,7 @@ function renderModeBadges() {
   const wsSelect = $("workspace-select");
   const demoBadge = $("demo-badge");
   const roBadge = $("readonly-badge");
+  const standupBtn = $("standup-btn");
   const newBtn = $("new-task-btn");
 
   const multiRepo = Boolean(ws && ws.enabled && Array.isArray(ws.repos) && ws.repos.length > 0);
@@ -694,6 +714,10 @@ function renderModeBadges() {
 
   demoBadge.hidden = !state.demo;
   roBadge.hidden = state.observe || !state.readOnly;
+  if (standupBtn) {
+    standupBtn.hidden = Boolean(state.observe);
+    standupBtn.disabled = Boolean(state.observe);
+  }
   newBtn.hidden = state.observe || state.readOnly || !state.actionToken;
 }
 
@@ -834,6 +858,8 @@ function renderAll() {
   renderWorkspaceStrip();
 
   if (observe) {
+    closeStandupModal();
+    state.standupData = null;
     $("detail-sec").hidden = true;
     renderObserveLanes();
     renderSessions();
@@ -1618,6 +1644,7 @@ function updateSelectionHighlight(id) {
 }
 
 function openDetail(id, triggerEl) {
+  closeStandupModal();
   if (!state.detail || state.detail.id !== id) {
     state.diffCache = {};
     state.diffOpenFiles = new Set();
@@ -2578,7 +2605,7 @@ async function copyPrMarkdown() {
 }
 
 function syncBodyScrollLock() {
-  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal"]
+  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal"]
     .some((id) => {
       const el = $(id);
       return el && !el.hidden;
@@ -2898,6 +2925,7 @@ function buildCmdkItems(query) {
   }
   if (!state.observe) {
     actions.push(
+      { title: t("cmdk.actStandup"), meta: "s", run: () => openStandupModal() },
       { title: t("cmdk.actViewBoard"), meta: t("view.board"), run: () => setViewMode("board") },
       { title: t("cmdk.actViewList"), meta: t("view.list"), run: () => setViewMode("list") },
     );
@@ -3021,6 +3049,7 @@ function openHelp() {
     ["⌘K / Ctrl+K", t("help.cmdk")],
     ["/", t("help.search")],
     ["n", t("help.newTask")],
+    ["s", t("help.standup")],
     ["↑ / ↓", t("help.arrows")],
     ["Enter", t("help.open")],
     ["Esc", t("help.close")],
@@ -3048,6 +3077,201 @@ function closeHelp() {
   state.helpReturnFocus = null;
   if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body) {
     prev.focus();
+  }
+}
+
+/* -------------------------------------------------- daily standup digest */
+
+function standupWindowLabel(win) {
+  if (win === "12h") return t("standup.window12h");
+  if (win === "3d") return t("standup.window3d");
+  if (win === "7d") return t("standup.window7d");
+  return t("standup.window24h");
+}
+
+function renderStandupWindows() {
+  const box = $("standup-windows");
+  if (!box) return;
+  box.textContent = "";
+  for (const win of STANDUP_WINDOWS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pill-filter num";
+    btn.dataset.since = win;
+    btn.setAttribute("aria-pressed", String(state.standupWindow === win));
+    btn.textContent = standupWindowLabel(win);
+    btn.addEventListener("click", () => {
+      if (state.standupWindow === win && state.standupData && !state.standupLoading) return;
+      fetchStandup(win);
+    });
+    box.append(btn);
+  }
+}
+
+function renderStandupKpis(summary) {
+  const box = $("standup-kpis");
+  if (!box) return;
+  const hasData = Boolean(summary && typeof summary === "object");
+  const items = [
+    { label: t("standup.kpiShipped"), raw: hasData ? Number(summary.shipped || 0) : null, tone: "is-ok" },
+    { label: t("standup.kpiReady"), raw: hasData ? Number(summary.ready || 0) : null, tone: "is-ok" },
+    { label: t("standup.kpiBlocked"), raw: hasData ? Number(summary.blocked || 0) : null, tone: "is-error" },
+    { label: t("standup.kpiInProgress"), raw: hasData ? Number(summary.in_progress || 0) : null, tone: "is-accent" },
+    { label: t("standup.kpiStale"), raw: hasData ? Number(summary.stale || 0) : null, tone: "is-warn" },
+    { label: t("standup.kpiConflicts"), raw: hasData ? Number(summary.conflicts || 0) : null, tone: "is-error" },
+  ];
+  box.innerHTML = items.map((item) => {
+    const cls = item.raw == null || item.raw === 0 ? "is-zero" : item.tone;
+    const text = item.raw == null ? "—" : String(item.raw);
+    return (
+      `<div class="standup-kpi ${cls}">` +
+        `<span class="standup-kpi-value num">${escapeHTML(text)}</span>` +
+        `<span class="standup-kpi-label">${escapeHTML(item.label)}</span>` +
+      `</div>`
+    );
+  }).join("");
+}
+
+function renderStandupPayload(payload) {
+  const summary = payload && payload.summary ? payload.summary : null;
+  renderStandupKpis(summary);
+
+  const genEl = $("standup-generated");
+  const genAt = payload && payload.window && payload.window.generated_at;
+  if (genEl) {
+    const timeText = genAt ? (localTime(genAt) || localDateTime(genAt)) : "";
+    genEl.textContent = timeText ? fmt(t("standup.generatedAt"), { time: timeText }) : "";
+  }
+
+  const md = payload && typeof payload.markdown === "string"
+    ? payload.markdown
+    : ((payload && typeof payload.text === "string") ? payload.text : "");
+  const preview = $("standup-preview");
+  if (preview) {
+    preview.classList.remove("is-loading");
+    preview.textContent = md || t("standup.empty");
+  }
+  const copyBtn = $("standup-copy-btn");
+  if (copyBtn) copyBtn.disabled = !md;
+  const refreshBtn = $("standup-refresh-btn");
+  if (refreshBtn) refreshBtn.disabled = false;
+}
+
+async function fetchStandup(since) {
+  if (state.observe) {
+    closeStandupModal();
+    return;
+  }
+  const chosen = STANDUP_WINDOWS.includes(since) ? since : "24h";
+  state.standupWindow = chosen;
+  renderStandupWindows();
+
+  const token = Symbol("standup");
+  state.standupToken = token;
+  state.standupLoading = true;
+
+  const errEl = $("standup-error");
+  const statusEl = $("standup-status");
+  const preview = $("standup-preview");
+  const copyBtn = $("standup-copy-btn");
+  const refreshBtn = $("standup-refresh-btn");
+  const genEl = $("standup-generated");
+
+  if (errEl) {
+    errEl.hidden = true;
+    errEl.textContent = "";
+  }
+  if (statusEl) {
+    statusEl.textContent = "";
+    statusEl.classList.remove("error");
+  }
+  if (genEl) genEl.textContent = "";
+  if (copyBtn) copyBtn.disabled = true;
+  if (refreshBtn) refreshBtn.disabled = true;
+  if (preview) {
+    preview.classList.add("is-loading");
+    preview.textContent = t("standup.loading");
+  }
+  renderStandupKpis(state.standupData ? state.standupData.summary : null);
+
+  try {
+    const payload = await fetchJSON(
+      apiUrl("/api/v1/standup", { since: chosen, lang: state.lang || "en" })
+    );
+    if (state.standupToken !== token || $("standup-modal").hidden) return;
+    state.standupData = payload;
+    state.standupLoading = false;
+    renderStandupPayload(payload);
+  } catch (error) {
+    if (state.standupToken !== token || $("standup-modal").hidden) return;
+    state.standupData = null;
+    state.standupLoading = false;
+    renderStandupKpis(null);
+    if (errEl) {
+      errEl.textContent = fmt(t("standup.loadFailed"), { error: error.message || error });
+      errEl.hidden = false;
+    }
+    if (preview) {
+      preview.classList.remove("is-loading");
+      preview.textContent = "";
+    }
+    if (copyBtn) copyBtn.disabled = true;
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+function openStandupModal(triggerEl) {
+  if (state.observe) return;
+  const modal = $("standup-modal");
+  if (!modal) return;
+  closeHelp();
+  state.standupReturnFocus = triggerEl || document.activeElement;
+  modal.hidden = false;
+  syncBodyScrollLock();
+  renderStandupWindows();
+  $("standup-close").focus();
+  fetchStandup(state.standupWindow);
+}
+
+function closeStandupModal() {
+  const modal = $("standup-modal");
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  state.standupToken = null;
+  state.standupLoading = false;
+  syncBodyScrollLock();
+  const prev = state.standupReturnFocus;
+  state.standupReturnFocus = null;
+  if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body && !prev.hidden) {
+    prev.focus();
+  } else {
+    const fallback = $("standup-btn");
+    if (fallback && !fallback.hidden) fallback.focus();
+  }
+}
+
+async function copyStandupMarkdown() {
+  const payload = state.standupData;
+  const md = payload && typeof payload.markdown === "string"
+    ? payload.markdown
+    : ((payload && typeof payload.text === "string") ? payload.text : "");
+  if (!md) return;
+  const statusEl = $("standup-status");
+  try {
+    await copyTextToClipboard(md);
+    const msg = t("standup.copied");
+    if (statusEl) {
+      statusEl.textContent = msg;
+      statusEl.classList.remove("error");
+    }
+    showToast(msg, "ok");
+  } catch (error) {
+    const msg = fmt(t("copyFailed"), { error: error.message || error });
+    if (statusEl) {
+      statusEl.textContent = msg;
+      statusEl.classList.add("error");
+    }
+    showToast(msg, "error");
   }
 }
 
@@ -3780,6 +4004,19 @@ function onKeyDown(event) {
     return;
   }
 
+  if (!$("standup-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeStandupModal();
+      return;
+    }
+    if (event.key === "Tab") {
+      trapFocusInContainer($("standup-modal").querySelector(".modal-card"), event);
+      return;
+    }
+    return;
+  }
+
   if (!$("dnd-modal").hidden) {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -3857,6 +4094,14 @@ function onKeyDown(event) {
     return;
   }
 
+  if (event.key === "s" || event.key === "S") {
+    if (!state.observe) {
+      event.preventDefault();
+      openStandupModal();
+    }
+    return;
+  }
+
   if (event.key === "t" || event.key === "T") {
     cycleTheme();
     return;
@@ -3898,6 +4143,11 @@ async function main() {
       if (!state.observe && state.detail && !$("detail-sec").hidden) {
         renderDetail(state.detail.id, { preserveFocus: true });
       }
+      if (!state.observe && !$("standup-modal").hidden) {
+        fetchStandup(state.standupWindow);
+      } else {
+        state.standupData = null;
+      }
     }).catch(showError);
   });
   $("view-list-btn").addEventListener("click", () => setViewMode("list"));
@@ -3919,6 +4169,11 @@ async function main() {
   $("workspace-select").addEventListener("change", (event) => {
     switchRepo(event.target.value);
   });
+  $("standup-btn").addEventListener("click", () => openStandupModal($("standup-btn")));
+  $("standup-close").addEventListener("click", closeStandupModal);
+  $("standup-backdrop").addEventListener("click", closeStandupModal);
+  $("standup-refresh-btn").addEventListener("click", () => fetchStandup(state.standupWindow));
+  $("standup-copy-btn").addEventListener("click", copyStandupMarkdown);
   $("new-task-btn").addEventListener("click", openCreateModal);
   $("cmdk-btn").addEventListener("click", openCmdk);
   $("cmdk-backdrop").addEventListener("click", closeCmdk);

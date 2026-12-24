@@ -4,9 +4,9 @@
 API. It is standard-library-only, read-only under `--read-only` or non-loopback
 bindings (with CSRF-protected interactive actions on loopback), and reuses the
 exact payload builders of `atb status`, `atb review --json`, `atb pr --json`,
-`atb diff --json`, `atb log`, and `atb sessions`: what the CLI prints is what
-the API returns. The web UI under `/` is a client of this API and the extension
-point for other tools.
+`atb diff --json`, `atb standup --json`, `atb log`, and `atb sessions`: what
+the CLI prints is what the API returns. The web UI under `/` is a client of
+this API and the extension point for other tools.
 
 All timestamps are ISO-8601 with offset (`...+00:00`); `time_local` fields are
 rendered in the server's local timezone. Every response is `application/json;
@@ -43,7 +43,7 @@ repository and no `.taskboard/` are needed.
 - Every task endpoint (`/api/v1/tasks`, `/api/v1/tasks/{id}`,
   `/api/v1/tasks/{id}/prompt`, `/api/v1/tasks/{id}/diff`,
   `/api/v1/tasks/{id}/pr`, `/api/v1/tasks/{id}/run-log`,
-  `/api/v1/conflicts`, `/api/v1/templates`, `/api/v1/stats`,
+  `/api/v1/conflicts`, `/api/v1/templates`, `/api/v1/standup`, `/api/v1/stats`,
   `/api/v1/events`) returns `404` with
   `{"error": "task endpoints are unavailable in observe mode ..."}`.
 - `GET /api/v1/stream` keeps sending `refresh` events; in observe mode the
@@ -162,6 +162,39 @@ Configured `[templates.<name>]` presets from `.taskboard/config.toml`:
 "generated_at"}`. Invalid entries are listed in `errors` and skipped so valid
 templates remain usable.
 
+## `GET /api/v1/standup?since=24h&lang=en&agent=NAME`
+
+Strictly read-only daily multi-agent standup digest matching `atb standup --json`
+(returns `404` in observe mode; accepts `?repo=<name>` in workspace mode):
+`{"window", "summary", "shipped", "ready", "blocked", "in_progress", "up_next",
+"waiting_on_deps", "conflicts", "markdown", "text"}`.
+
+- Query parameters:
+  - `since` — activity window for `shipped` (`done`) tasks: `12h`, `24h`, `3d`,
+    `7d`, `YYYY-MM-DD`, or ISO-8601 (default: `"24h"`; invalid specs return
+    `400`).
+  - `lang` — rendered `markdown` / `text` language: `"en"` or `"zh"` (default:
+    `"en"`).
+  - `agent` — optional agent name filter.
+- `window` — `{since_spec, since_iso, generated_at, agent_filter}`.
+- `summary` — `{shipped, ready, blocked, in_progress, stale, up_next,
+  conflicts, total_active}`.
+- `shipped[]` — `{id, title, agent, status, branch, finished_at}`.
+- `ready[]` — merge-ready `review` tasks: `{id, title, agent, branch, ahead,
+  behind, files_changed, last_note}`.
+- `blocked[]` — blocked `review` tasks: `{id, title, agent, branch, blockers,
+  last_note}` (`blockers` is an array of stable blocker codes).
+- `in_progress[]` — active `doing`/`rework` tasks: `{id, title, agent, status,
+  branch, ahead, dirty, stale, stale_reason, idle_seconds, last_note}`.
+- `up_next[]` — dispatchable `todo` tasks whose `depends` are all `done`:
+  `{id, title, agent, depends}`; `waiting_on_deps` counts remaining `todo`
+  tasks waiting on unfinished dependencies.
+- `conflicts` — same structure as `atb conflicts --json` (`{conflicts,
+  mergeable, drift, errors}` when active tasks exist, or `{conflicts: [],
+  drift: []}` when none).
+- `markdown` / `text` — pre-rendered copy-ready Markdown and terminal text in
+  the requested `lang`.
+
 ## `GET /api/v1/stats?since=YYYY-MM-DD&agent=NAME&tokens=0|1`
 
 Per-agent throughput, rework rate, median/P90 cycle time, test failure rate,
@@ -214,9 +247,9 @@ Server capabilities and multi-repository workspace command-center summary:
 - `generated_at` — ISO-8601 UTC timestamp when the summary was collected.
 
 When `atb serve --workspace FILE` is active, any task/overview/events/
-conflicts/templates or write endpoint accepts `?repo=<name>` to select one
-configured repository by name (unknown names return `404`; arbitrary filesystem
-paths are rejected).
+conflicts/templates/standup/stats or write endpoint accepts `?repo=<name>` to
+select one configured repository by name (unknown names return `404`; arbitrary
+filesystem paths are rejected).
 
 ## Interactive write endpoints (`POST`, loopback only)
 
@@ -248,25 +281,27 @@ Host, Origin, and `Sec-Fetch-Site` checks:
 
 ## Native MCP server (`atb mcp`)
 
-`atb mcp [--repo PATH] [--read-only]` exposes **18 tools** and **4 resources**
+`atb mcp [--repo PATH] [--read-only]` exposes **19 tools** and **5 resources**
 over stdio JSON-RPC 2.0 (supporting both newline-delimited and
 `Content-Length` framing):
 
-- **11 read-only tools** (always enabled, including with `--read-only`):
+- **12 read-only tools** (always enabled, including with `--read-only`):
   `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`,
   `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`
-  (`{id, lang?, include_notes?}`).
+  (`{id, lang?, include_notes?}`), `atb_standup` (`{since?, agent?, lang?}`).
 - **7 write tools** (disabled under `--read-only`): `atb_new` (accepts
   `{title, agent?, template?, allow?, deny?, depends?, body?}` — `agent` is
   optional when `template` defines one), `atb_start`, `atb_check`, `atb_note`
   (omitting `text` lists notes), `atb_review`, `atb_rework`, `atb_sync`
   (defaults to `dry_run: true`).
-- **4 resources**: `atb://status`, `atb://conflicts`, `atb://stats`,
+- **5 resources**: `atb://status`, `atb://conflicts`, `atb://stats`,
+  `atb://standup` (24h standup digest with `markdown` and `text`),
   `atb://tasks/<ID>`.
 
 # CLI `--json` output contracts
 
-Every command that accepts `--json` has a machine-readable contract fixture in
+Every command that accepts `--json` (all 31 CLI `--json` commands, 0 exempt)
+has a machine-readable contract fixture in
 `tests/fixtures/json_contracts/<command>.json`. `tests/test_json_contracts.py`
 runs each command in a temporary repository and checks that the output contains
 every contract key with the same value type. **Adding a key is allowed**;
@@ -282,7 +317,9 @@ Timestamps are ISO-8601 strings with offset; durations are seconds unless noted.
 
 Object: `initialized` (true when this call created `.taskboard/`),
 `already_exists`, `config_path`, `gitignore` (paths written), plus `target`,
-`test`, `detected_stack`, and `agent_rules` (null or `{path, action}`).
+`test`, `detected_stack`, `agent_rules` (null or `{path, action}`), and
+`hooks` (null or `{hooks_dir, installed, updated, unchanged}` when `--hooks`
+was passed).
 
 ## `atb new --json`
 
@@ -530,3 +567,28 @@ For a task run (`atb run ID [--start] [--check] [--dry-run] --json`):
 - `atb workspace status [--file FILE] --json`: `{"enabled", "active", "repos",
   "attention", "totals", "generated_at"}` — the same multi-repository summary
   shape returned by `GET /api/v1/workspace` (without HTTP-only server flags).
+
+## `atb standup --json`
+
+Strictly read-only daily multi-agent standup digest matching
+`GET /api/v1/standup` (and MCP `atb_standup` / `atb://standup`):
+
+- `window` — `{since_spec, since_iso, generated_at, agent_filter}`.
+- `summary` — `{shipped, ready, blocked, in_progress, stale, up_next,
+  conflicts, total_active}`.
+- `shipped[]` — `done` tasks whose activity falls within `--since`:
+  `{id, title, agent, status, branch, finished_at}`.
+- `ready[]` — merge-ready `review` tasks: `{id, title, agent, branch, ahead,
+  behind, files_changed, last_note}`.
+- `blocked[]` — blocked `review` tasks: `{id, title, agent, branch, blockers,
+  last_note}`.
+- `in_progress[]` — active `doing`/`rework` tasks: `{id, title, agent, status,
+  branch, ahead, dirty, stale, stale_reason, idle_seconds, last_note}`.
+- `up_next[]` — dispatchable `todo` tasks with satisfied dependencies:
+  `{id, title, agent, depends}`; `waiting_on_deps` counts `todo` tasks still
+  blocked on dependencies.
+- `conflicts` — `{conflicts, mergeable, drift, errors}` (or `{conflicts: [],
+  drift: []}` when there are no active tasks).
+- `markdown` / `text` — pre-rendered copy-ready Markdown and terminal text in
+  the requested `--lang`. With `--copy`, the format chosen via `--format` is
+  copied to the clipboard without altering JSON on stdout.

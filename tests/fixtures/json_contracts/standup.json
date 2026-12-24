@@ -1,0 +1,132 @@
+{
+  "keys": {
+    "blocked": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "blockers": {
+            "items": "string",
+            "type": "array"
+          },
+          "branch": "string",
+          "id": "string",
+          "last_note": "null",
+          "title": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "conflicts": {
+      "keys": {
+        "conflicts": {
+          "items": {
+            "keys": {
+              "a": "string",
+              "b": "string",
+              "files": {
+                "items": "string",
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "drift": {
+          "items": null,
+          "type": "array"
+        },
+        "errors": {
+          "items": null,
+          "type": "array"
+        },
+        "mergeable": {
+          "items": null,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "in_progress": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "ahead": "number",
+          "branch": "string",
+          "dirty": "number",
+          "id": "string",
+          "idle_seconds": "number",
+          "last_note": "null",
+          "stale": "boolean",
+          "stale_reason": "string",
+          "status": "string",
+          "title": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "markdown": "string",
+    "ready": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "ahead": "number",
+          "behind": "number",
+          "branch": "string",
+          "files_changed": "number",
+          "id": "string",
+          "last_note": "null",
+          "title": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "shipped": {
+      "items": null,
+      "type": "array"
+    },
+    "summary": {
+      "keys": {
+        "blocked": "number",
+        "conflicts": "number",
+        "in_progress": "number",
+        "ready": "number",
+        "shipped": "number",
+        "stale": "number",
+        "total_active": "number",
+        "up_next": "number"
+      },
+      "type": "object"
+    },
+    "text": "string",
+    "up_next": {
+      "items": {
+        "keys": {
+          "agent": "string",
+          "depends": {
+            "items": null,
+            "type": "array"
+          },
+          "id": "string",
+          "title": "string"
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "waiting_on_deps": "number",
+    "window": {
+      "keys": {
+        "agent_filter": "null",
+        "generated_at": "string",
+        "since_iso": "string",
+        "since_spec": "string"
+      },
+      "type": "object"
+    }
+  },
+  "type": "object"
+}

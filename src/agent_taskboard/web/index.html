@@ -33,6 +33,7 @@
 
       <div class="topbar-controls">
         <button id="cmdk-btn" class="ctrl-btn ctrl-btn-cmdk" type="button"></button>
+        <button id="standup-btn" class="ctrl-btn" type="button" hidden></button>
         <button id="new-task-btn" class="ctrl-btn ctrl-btn-accent" type="button" hidden></button>
         <button id="theme-toggle" class="ctrl-btn" type="button"></button>
         <button id="lang-toggle" class="ctrl-btn" type="button"></button>
@@ -317,6 +318,41 @@
         </button>
       </div>
       <div id="dnd-body" class="modal-body"></div>
+    </div>
+  </section>
+
+  <section id="standup-modal" class="modal-overlay standup-overlay" role="dialog" aria-modal="true" aria-labelledby="standup-heading" hidden>
+    <div id="standup-backdrop" class="detail-backdrop"></div>
+    <div class="modal-card standup-card" tabindex="-1">
+      <div class="detail-head">
+        <div class="standup-head-copy">
+          <h2 id="standup-heading" class="detail-title"></h2>
+          <p id="standup-sub" class="card-sub"></p>
+        </div>
+        <button id="standup-close" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body standup-body">
+        <div class="standup-controls">
+          <div id="standup-windows" class="standup-windows" role="group"></div>
+          <span id="standup-generated" class="standup-generated num"></span>
+        </div>
+        <div id="standup-kpis" class="standup-kpi-grid" aria-live="polite"></div>
+        <p id="standup-error" class="form-error" hidden></p>
+        <div class="standup-preview-wrap">
+          <pre id="standup-preview" class="standup-preview"></pre>
+        </div>
+        <div class="modal-foot standup-foot">
+          <span id="standup-status" class="detail-copy-msg" aria-live="polite"></span>
+          <div class="standup-foot-actions">
+            <button id="standup-refresh-btn" class="ctrl-btn" type="button"></button>
+            <button id="standup-copy-btn" class="ctrl-btn ctrl-btn-accent" type="button"></button>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 

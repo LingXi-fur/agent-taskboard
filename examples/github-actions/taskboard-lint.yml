@@ -1,0 +1,305 @@
+# Drop-in GitHub Actions workflow for repositories adopting `agent-taskboard`.
+#
+# Quick start:
+#   mkdir -p .github/workflows
+#   cp examples/github-actions/taskboard-lint.yml .github/workflows/taskboard-lint.yml
+#
+# What this workflow runs (strictly read-only):
+#   1. `atb lint --json`   — validates task sheet scope, dependency, and acceptance rules.
+#   2. `atb doctor --json` — validates git, `.taskboard/config.toml`, sheets, and hygiene.
+#   3. Publishes a Markdown summary table to `$GITHUB_STEP_SUMMARY`.
+#
+# Customization tips (see `env:` below):
+#   - Pin `ATB_PACKAGE` to a fixed version for reproducible CI, e.g.
+#       `agent-taskboard==0.2.0`
+#     or install from a GitHub tag:
+#       `git+https://github.com/LingXi-fur/agent-taskboard@v0.2.0`
+#   - Set `STRICT_WARNINGS: "true"` to fail CI on `atb lint` warnings as well as
+#     errors (strict mode; locally you can also pass `--strict` to `atb start`,
+#     `atb dispatch`, and `atb check`).
+#   - Set `LINT_ALL_SHEETS: "true"` to lint every sheet in `.taskboard/tasks/*.md`
+#     instead of only `todo` sheets awaiting handoff.
+#   - Add `push: { branches: [main], paths: [".taskboard/**"] }` under `on:` if
+#     you also want checks to run on direct pushes to your default branch.
+
+name: Taskboard Lint & Doctor
+
+on:
+  pull_request:
+    paths:
+      - ".taskboard/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  taskboard-check:
+    name: Taskboard Lint & Doctor
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Pin a release in production, e.g. "agent-taskboard==0.2.0"
+      # (or "git+https://github.com/LingXi-fur/agent-taskboard@v0.2.0").
+      ATB_PACKAGE: "agent-taskboard"
+      # Set to "true" to fail the check on `atb lint` warnings too (strict mode;
+      # mirrors `--strict` on `atb start` / `atb dispatch` / `atb check`).
+      STRICT_WARNINGS: "false"
+      # By default `atb lint` checks `todo` sheets. Set to "true" to lint every
+      # `.taskboard/tasks/*.md` sheet (including doing/review/done).
+      LINT_ALL_SHEETS: "false"
+      # Set to "false" if your team commits `doing`/`review` sheets to PR
+      # branches where local task worktrees do not exist on CI runners.
+      FAIL_ON_DOCTOR: "true"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        # Uncomment if your task sheets pin historical `base` commit SHAs:
+        # with:
+        #   fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install agent-taskboard
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "${ATB_PACKAGE}"
+          atb --version
+
+      - name: Ensure configured target branch ref exists
+        run: |
+          # `actions/checkout` checks out a detached HEAD on `pull_request`.
+          # Fetch the configured target branch into refs/heads/<target> so
+          # `atb doctor` can validate `.taskboard/config.toml` cleanly.
+          TARGET="$(python - <<'PY'
+          import pathlib
+          import tomllib
+
+          cfg = pathlib.Path(".taskboard/config.toml")
+          data = tomllib.loads(cfg.read_text(encoding="utf-8")) if cfg.is_file() else {}
+          print(data.get("target", "main"))
+          PY
+          )"
+          if [ -n "${TARGET}" ] && ! git show-ref --verify --quiet "refs/heads/${TARGET}"; then
+            git fetch --no-tags --depth=1 origin "${TARGET}:refs/heads/${TARGET}" || true
+          fi
+
+      - name: Run atb lint
+        id: lint
+        run: |
+          set +e
+          if [ "${LINT_ALL_SHEETS}" = "true" ]; then
+            shopt -s nullglob
+            IDS=()
+            for f in .taskboard/tasks/*.md; do
+              IDS+=("$(basename "${f}" .md)")
+            done
+            if [ "${#IDS[@]}" -gt 0 ]; then
+              atb lint --json "${IDS[@]}" > "${RUNNER_TEMP}/atb-lint.json" 2> "${RUNNER_TEMP}/atb-lint.err"
+              LINT_RC=$?
+            else
+              atb lint --json > "${RUNNER_TEMP}/atb-lint.json" 2> "${RUNNER_TEMP}/atb-lint.err"
+              LINT_RC=$?
+            fi
+          else
+            # Default: lint all `todo` task sheets (or pass explicit IDs: `atb lint --json T001 T002`).
+            atb lint --json > "${RUNNER_TEMP}/atb-lint.json" 2> "${RUNNER_TEMP}/atb-lint.err"
+            LINT_RC=$?
+          fi
+          set -e
+          if [ -s "${RUNNER_TEMP}/atb-lint.err" ]; then
+            cat "${RUNNER_TEMP}/atb-lint.err" >&2
+          fi
+          cat "${RUNNER_TEMP}/atb-lint.json"
+          echo "exit_code=${LINT_RC}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run atb doctor
+        id: doctor
+        run: |
+          set +e
+          atb doctor --json > "${RUNNER_TEMP}/atb-doctor.json" 2> "${RUNNER_TEMP}/atb-doctor.err"
+          DOCTOR_RC=$?
+          set -e
+          if [ -s "${RUNNER_TEMP}/atb-doctor.err" ]; then
+            cat "${RUNNER_TEMP}/atb-doctor.err" >&2
+          fi
+          cat "${RUNNER_TEMP}/atb-doctor.json"
+          echo "exit_code=${DOCTOR_RC}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish step summary & enforce status
+        env:
+          LINT_RC: ${{ steps.lint.outputs.exit_code }}
+          DOCTOR_RC: ${{ steps.doctor.outputs.exit_code }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          temp_dir = pathlib.Path(os.environ["RUNNER_TEMP"])
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          strict_warnings = os.environ.get("STRICT_WARNINGS", "false").lower() == "true"
+          fail_on_doctor = os.environ.get("FAIL_ON_DOCTOR", "true").lower() == "true"
+          lint_rc = int(os.environ.get("LINT_RC", "1"))
+          doctor_rc = int(os.environ.get("DOCTOR_RC", "1"))
+
+          def load_json(name: str):
+              path = temp_dir / name
+              if not path.is_file():
+                  return None
+              text = path.read_text(encoding="utf-8").strip()
+              if not text:
+                  return None
+              try:
+                  return json.loads(text)
+              except json.JSONDecodeError:
+                  return None
+
+          def load_error_detail(json_data, err_name: str) -> str:
+              if isinstance(json_data, dict) and json_data.get("error"):
+                  return str(json_data["error"])
+              err_file = temp_dir / err_name
+              if err_file.is_file():
+                  return err_file.read_text(encoding="utf-8").strip()
+              return ""
+
+          def md_cell(value: object) -> str:
+              return str(value).replace("|", r"\|").replace("\r", " ").replace("\n", " ")
+
+          def gh_escape(value: object) -> str:
+              return (
+                  str(value)
+                  .replace("%", "%25")
+                  .replace("\r", "%0D")
+                  .replace("\n", "%0A")
+              )
+
+          def gh_prop(value: object) -> str:
+              return gh_escape(value).replace(":", "%3A").replace(",", "%2C")
+
+          lint_data = load_json("atb-lint.json")
+          doctor_data = load_json("atb-doctor.json")
+
+          lint_failed = lint_rc != 0
+          lines = ["## Agent Taskboard Check", ""]
+
+          # --- Lint summary ---
+          if isinstance(lint_data, dict) and "findings" in lint_data:
+              checked = lint_data.get("checked", [])
+              errors = int(lint_data.get("errors", 0))
+              warnings = int(lint_data.get("warnings", 0))
+              findings = lint_data.get("findings", [])
+              if strict_warnings and warnings > 0:
+                  lint_failed = True
+              badge = (
+                  "❌ Failed"
+                  if lint_failed
+                  else ("⚠️ Passed with warnings" if warnings else "✅ Passed")
+              )
+              strict_note = " _(strict mode)_" if strict_warnings else ""
+              lines.append(
+                  f"### `atb lint` — {badge}{strict_note} "
+                  f"(`{len(checked)}` checked, `{errors}` error(s), `{warnings}` warning(s))"
+              )
+              lines.append("")
+              if findings:
+                  lines.append("| Level | Task | Rule | Message |")
+                  lines.append("| --- | --- | --- | --- |")
+                  for item in findings:
+                      level = item.get("level", "info")
+                      task_id = item.get("id", "?")
+                      rule = item.get("rule", "?")
+                      message = item.get("message", "")
+                      lines.append(
+                          f"| `{md_cell(level)}` | `{md_cell(task_id)}` | "
+                          f"`{md_cell(rule)}` | {md_cell(message)} |"
+                      )
+                      cmd = "error" if (level == "error" or strict_warnings) else "warning"
+                      print(
+                          f"::{cmd} title=atb lint ({gh_prop(task_id)} {gh_prop(rule)})"
+                          f"::{gh_escape(message)}"
+                      )
+              else:
+                  lines.append("No task sheet lint findings.")
+              lines.append("")
+          else:
+              lint_failed = True
+              err_msg = load_error_detail(lint_data, "atb-lint.err")
+              lines.append(f"### `atb lint` — ❌ Error (exit `{lint_rc}`)")
+              if err_msg:
+                  lines.append("")
+                  lines.append(f"> {md_cell(err_msg)}")
+              lines.append("")
+
+          # --- Doctor summary ---
+          doctor_failed = doctor_rc != 0
+          if isinstance(doctor_data, dict) and "checks" in doctor_data:
+              status = str(doctor_data.get("status", "UNKNOWN"))
+              badge = (
+                  "❌ FAIL"
+                  if status == "FAIL"
+                  else ("⚠️ WARN" if status == "WARN" else "✅ OK")
+              )
+              lines.append(f"### `atb doctor` — {badge}")
+              lines.append("")
+              lines.append("| Check | Status | Detail |")
+              lines.append("| --- | --- | --- |")
+              inactive_adapters = 0
+              for item in doctor_data.get("checks", []):
+                  name = str(item.get("name", "?"))
+                  st = str(item.get("status", "?"))
+                  msg = str(item.get("message", ""))
+                  hint = item.get("hint")
+                  if name.startswith("adapter:") and st == "INFO":
+                      inactive_adapters += 1
+                      continue
+                  detail = f"{msg} (hint: {hint})" if hint else msg
+                  lines.append(
+                      f"| `{md_cell(name)}` | `{md_cell(st)}` | {md_cell(detail)} |"
+                  )
+                  if st == "FAIL":
+                      print(
+                          f"::error title=atb doctor ({gh_prop(name)})"
+                          f"::{gh_escape(detail)}"
+                      )
+              if inactive_adapters:
+                  lines.append("")
+                  lines.append(
+                      f"_({inactive_adapters} optional local session adapter(s) inactive on CI runner)_"
+                  )
+              lines.append("")
+          else:
+              doctor_failed = True
+              err_msg = load_error_detail(doctor_data, "atb-doctor.err")
+              lines.append(f"### `atb doctor` — ❌ Error (exit `{doctor_rc}`)")
+              if err_msg:
+                  lines.append("")
+                  lines.append(f"> {md_cell(err_msg)}")
+              lines.append("")
+
+          summary_md = "\n".join(lines)
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(summary_md)
+          else:
+              print(summary_md)
+
+          if lint_failed:
+              print("atb lint failed.", file=sys.stderr)
+              sys.exit(1)
+          if doctor_failed and fail_on_doctor:
+              print("atb doctor reported FAIL.", file=sys.stderr)
+              sys.exit(1)
+          PY

@@ -1,0 +1,45 @@
+{
+  "keys": {
+    "presets": {
+      "keys": {
+        "aider": {
+          "keys": {
+            "command": "string",
+            "note": "string"
+          },
+          "type": "object"
+        },
+        "claude": {
+          "keys": {
+            "command": "string",
+            "note": "string"
+          },
+          "type": "object"
+        },
+        "codex": {
+          "keys": {
+            "command": "string",
+            "note": "string"
+          },
+          "type": "object"
+        },
+        "gemini": {
+          "keys": {
+            "command": "string",
+            "note": "string"
+          },
+          "type": "object"
+        },
+        "opencode": {
+          "keys": {
+            "command": "string",
+            "note": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "type": "object"
+}

@@ -21,11 +21,11 @@ All example outputs below were captured by running the commands in a temporary r
 
 ```bash
 atb init
-atb init --target main --test "pytest -q" --agent-rules
+atb init --target main --test "pytest -q" --agent-rules --hooks
 atb init --agent-rules CLAUDE.md
 ```
 
-`atb init` auto-detects the repository's default/current branch and common test commands (`cargo test`, `go test ./...`, `bun`/`pnpm`/`yarn`/`npm test`, `pytest`, `make test`, or `python3 -m unittest discover -s tests`). Use `--target` and `--test` to override the detected values on first initialization (an existing `.taskboard/config.toml` is never overwritten). Pass `--agent-rules [FILE]` (defaults to `AGENTS.md`) to write or idempotently update an `atb` workflow rules snippet that AI coding agents read automatically.
+`atb init` auto-detects the repository's default/current branch and common test commands (`cargo test`, `go test ./...`, `bun`/`pnpm`/`yarn`/`npm test`, `pytest`, `make test`, or `python3 -m unittest discover -s tests`). Use `--target` and `--test` to override the detected values on first initialization (an existing `.taskboard/config.toml` is never overwritten). Pass `--agent-rules [FILE]` (defaults to `AGENTS.md`) to write or idempotently update an `atb` workflow rules snippet that AI coding agents read automatically, and pass `--hooks` to install the opt-in worktree-aware `pre-commit` scope guard and `pre-push` no-push protection hooks in the same command (`atb init --agent-rules --hooks`).
 
 ### 1. Write task sheets (`atb new`)
 
@@ -482,7 +482,7 @@ WARN  leftovers: 1 done/dropped task(s) still have worktree or branch: T002 (hin
 OK    orphans: no orphan worktrees under /tmp/.../demo-repo-tasks
 ```
 
-`atb doctor` is strictly read-only and checks git ≥ 2.38, config & writability, task-sheet parsing/dependencies, active worktrees/branches, `done`/`dropped` leftovers (reusing `gc`), orphan worktrees, `.gitignore` safety, `[budgets.*]` and `[templates.*]` config validation, optional git hooks (`atb hooks`), and local session adapters. It exits 1 when any check is `FAIL`, and 0 otherwise.
+`atb doctor` is strictly read-only and checks git ≥ 2.38, config & writability, task-sheet parsing/dependencies, active worktrees/branches, `done`/`dropped` leftovers (reusing `gc`), orphan worktrees, `.gitignore` safety (including `.taskboard/agent-runs/` hygiene when runner logs or `[runners.*]` exist), `.taskboard/archive/` directory integrity & archived sheet count, `[budgets.*]` and `[templates.*]` config validation, optional git hooks (`atb hooks`), and local session adapters. It exits 1 when any check is `FAIL`, and 0 otherwise.
 
 ### 10. Trace chronological task history (`atb log`)
 
@@ -587,7 +587,7 @@ Notes:
 
 | Command | Use |
 |---|---|
-| `atb init [--target B] [--test CMD] [--agent-rules [FILE]] [--json]` | Create `.taskboard/` with auto-detected branch/test command; optionally write `AGENTS.md`/`CLAUDE.md` rules. |
+| `atb init [--target B] [--test CMD] [--agent-rules [FILE]] [--hooks] [--json]` | Create `.taskboard/` with auto-detected branch/test command; optionally write `AGENTS.md`/`CLAUDE.md` rules and install worktree-aware git hooks (`--hooks`). |
 | `atb new ["title"] (--agent X \| --like ID \| --template NAME \| --list-templates) [--allow G]... [--deny G]... [--add-allow G]... [--add-deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | Create a task sheet in `todo` (or list `[templates.<name>]` presets with `--list-templates`); `--like ID` or `--template NAME` (mutually exclusive) prefill agent/allow/deny/test/body (`--add-allow`/`--add-deny` extend, `--allow`/`--deny` replace), `--dry-run` prints without writing; `--body` writes the Markdown body from a UTF-8 file or stdin, `--copy-to DIR` also copies the sheet to `DIR/ATB_TASK_<ID>.md`. Runs `atb lint` automatically unless `--no-lint` is passed. |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | Edit a sheet without hand-editing TOML (repeatable add/remove options). |
 | `atb list [--status S] [--json]` / `atb show ID [--json]` | Inspect sheets. |
@@ -603,6 +603,7 @@ Notes:
 | `atb status [--json] [--stale]` | Board metrics, `DIRTY`, `IDLE` (with `⚠` and a reason for stuck `doing` tasks), last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target; `--stale` lists only stuck tasks. |
 | `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (strictly read-only; keyboard navigation `↑/↓`/`j/k`, `s` stale-only, `r` refresh, `l` zh/en, `?` help, `q`/`Ctrl-C` quit; single-frame snapshot with `--once` or non-TTY). |
 | `atb next [--agent NAME] [--json]` | Read-only triage: awaiting review, in progress, and dispatchable tasks with per-agent `doing` counts. |
+| `atb standup [--since SPEC] [--agent NAME] [--lang en\|zh] [--format text\|markdown] [--copy] [--json]` | Strictly read-only daily multi-agent standup digest (shipped in `--since`, merge-ready reviews, blocked reviews, in-progress/rework with stale warnings & latest notes, dispatchable `todo`, and cross-task conflicts) as terminal text, GitHub/Slack Markdown (`--format markdown`, `--copy`), or JSON. |
 | `atb conflicts [--json]` | File overlap, merge-tree conflicts, and drift. |
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` | Build an enriched review sheet or structured JSON (`ready`/`blockers`); flips `doing`/`rework` to `review`. |
 | `atb review --peer (ID... \| --all-review) [--spec FILE] [--result FILE] [--out FILE] [--lang zh\|en]` | Read-only cross-review sheet bundling several tasks (merge-tree checks, commit counts, paths, acceptance/rules focus points); never changes status. |
@@ -610,19 +611,19 @@ Notes:
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | Verify and finish; `--merge` refuses not-ready tasks (same blockers as `review --json`) unless `--force` or `require_ready_for_done = false`; `--reviewed FILE` accepts `doing`/`review` when the peer-review verdict marks the task mergeable (other blockers still enforced); optional cleanup and non-forced push. |
 | `atb sync (ID \| --all) [--rebase \| --merge] [--dry-run] [--json]` | Bring the target up to date inside one or `--all` active task worktrees (default `--rebase`; refuses dirty worktrees, aborts conflicts back to the original state, predicts them with `--dry-run`). |
 | `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`). |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | Zero-dependency stdio MCP server (18 tools, 4 resources) and client config snippet printer. |
+| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | Zero-dependency stdio MCP server (19 tools, 5 resources) and client config snippet printer. |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | Per-agent throughput, rework rate, cycle times and test health. |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only view of local Antigravity / Claude Code / Cline & Roo Code / Codex / Cursor / Gemini CLI / OpenCode / Windsurf sessions, mapped to tasks. |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | Preview or safely clean up leftover worktrees and branches for `done`/`dropped` tasks; `--foreign` inspects worktrees atb did not create. |
 | `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | Dry-run by default: safely move eligible `done`/`dropped` sheets from `.taskboard/tasks/` into `.taskboard/archive/`, list archived sheets (`--list`), or restore one (`--restore ID`). |
 | `atb workspace (init [DIR ...] [--out FILE] [--max-depth N] [--force] \| status [--file FILE]) [--lang en\|zh] [--json]` | Auto-discover initialized repos into `workspace.toml` (`init`) and display a cross-repo summary table plus priority-sorted attention queue (`status`). |
-| `atb doctor [--json]` | One-shot read-only environment and board health check (including templates, git hooks, and one line per session adapter). |
+| `atb doctor [--json]` | One-shot read-only environment and board health check (including templates, git hooks, `.taskboard/agent-runs/` `.gitignore` hygiene, `.taskboard/archive/` integrity, and one line per session adapter). |
 | `atb lint [ID ...] [--json]` | Read-only check of task sheets (default: all `todo` sheets) for wrong IDs, missing allow paths, scope gaps, allow/deny overlaps, missing acceptance criteria, missing dependencies, and empty allow lists. Exits 1 on any `error`, 0 otherwise. |
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | Append a short per-task note, or list notes when TEXT is omitted; shown in `atb log` and (last three) `atb review`. |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | Schema-versioned read-only JSON export of tasks, agent session IDs and token usage (see `docs/export.md`). |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | Serve the local interactive console (with guarded Kanban drag-and-drop) and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only; `--redact` hides session message summaries. |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | Serve the local interactive console (guarded Kanban drag-and-drop, Daily Standup modal via `s` / `⌘K`, inline diff, DAG, responsive layout) and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only; `--redact` hides session message summaries. |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
 | `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
@@ -784,10 +785,32 @@ atb serve --read-only                  # disable write endpoints (GET-only mode)
 
 - On loopback (`127.0.0.1`, `localhost`, `[::1]`), `atb serve` enables CSRF-protected interactive task actions (create/edit task sheet, start worktree, sync with target / dry-run preview, run `check --test`, append notes, move to review, request rework, and local `done --merge` — never pushes). Pass `--read-only` to disable write actions; non-loopback `--host` values always force `--read-only`.
 - **Guarded Kanban Drag-and-Drop**: In Kanban view (when writes are enabled), drag task cards across valid state transitions: `todo → doing` (starts worktree), `rework → doing` (resumes worktree), `doing`/`rework → review`, `doing`/`review → rework` (opens a modal requiring rework feedback, hoisted to the top of the next handoff), and `review → done` (opens a confirmation modal that refreshes live readiness/blockers and confirms a local-only `--no-ff` merge into `target`, never pushing). Invalid moves (such as dragging out of `done`, skipping `review`, or moving back to `todo`) are blocked with a toast explaining the required workflow step.
-- The live console includes a 5-column Kanban / List switcher, an active filter summary bar (`Showing X of Y` + one-click Reset), dependency count pills on Kanban/List cards, clickable inline unified git diff viewer inside the task drawer with per-file scope badges (`In scope` / `Outside scope` / `Denied path`), a click-to-copy branch name tile in the task drawer, pure-SVG Dependency Graph (DAG) when tasks declare `depends`, live Agent Analytics table, `⌘K` / `Ctrl+K` Spotlight Command Palette, and `?` keyboard shortcuts help.
+- The live console includes a 5-column Kanban / List switcher, an active filter summary bar (`Showing X of Y` + one-click Reset), dependency count pills on Kanban/List cards, clickable inline unified git diff viewer inside the task drawer with per-file scope badges (`In scope` / `Outside scope` / `Denied path`), a click-to-copy branch name tile in the task drawer, pure-SVG Dependency Graph (DAG) when tasks declare `depends`, live Agent Analytics table, a **Daily Standup Digest modal** (open from the toolbar `Standup` button, press `s`, or run `Open Daily Standup Digest` in `⌘K` — featuring `12h`/`24h`/`3d`/`7d` window toggles, a live KPI strip, Markdown preview, and one-click Copy Markdown), narrow-screen responsive layout polish (`<= 720px`), `⌘K` / `Ctrl+K` Spotlight Command Palette, and `?` keyboard shortcuts help.
+- If the requested port is already in use, `atb serve` exits cleanly with a clear error message (`cannot listen on ... try --port <other>`) and exit code 2 instead of a traceback.
 - `--open` opens the console URL in your default browser right after binding.
 - `--demo` creates a throwaway showcase repository populated with sample tasks across every status, a stale alert, a scope violation, a real `git merge-tree` conflict, a dependency chain, and isolated demo sessions so anyone can explore the console with zero setup.
 - `--workspace FILE` aggregates multiple local repositories from a TOML file (`[[repos]]` entries with `name` and `path`), displays per-repo alert chips (`conflicts`, `stale`, `blocked`, `ready`) alongside a clickable **Cross-repo attention** queue (`conflict → stale → blocked → ready`) that switches repos and opens the target task drawer directly.
+
+## Daily multi-agent standup digest (`atb standup`)
+
+When coordinating multiple parallel agents across a day or sprint, `atb standup` generates a strictly read-only summary of everything shipped, merge-ready, blocked, in progress (with stale alerts and latest notes), dispatchable next, and conflicting:
+
+```bash
+atb standup                                     # crisp terminal digest (default 24h window, English)
+atb standup --since 3d --lang zh                # 3-day window in Chinese
+atb standup --format markdown --copy            # copy GitHub/Slack-ready Markdown to clipboard
+atb standup --agent claude --since 12h --json   # filter to one agent and emit structured JSON
+```
+
+- **Strictly read-only**: never mutates task sheets, git state, or worktrees.
+- **Options**:
+  - `--since SPEC` — activity window for shipped (`done`) tasks: `12h`, `24h`, `3d`, `7d`, `YYYY-MM-DD`, or an ISO-8601 timestamp (default: `24h`).
+  - `--agent NAME` — include only tasks assigned to `NAME`.
+  - `--lang en|zh` — output language (default: `en`).
+  - `--format text|markdown` — render crisp terminal text (default: `text`) or copy-ready GitHub/Slack Markdown (`markdown`).
+  - `--copy` — copy the rendered digest to the system clipboard (falling back gracefully with a stderr warning if no clipboard utility exists).
+  - `--json` — print structured JSON (`window`, `summary`, `shipped`, `ready`, `blocked`, `in_progress`, `up_next`, `waiting_on_deps`, `conflicts`, plus pre-rendered `markdown` and `text`).
+- **Also available in the Web Console, HTTP API, and MCP**: press `s` or open `⌘K` → `Open Daily Standup Digest` in `atb serve` to switch `12h`/`24h`/`3d`/`7d` windows and copy Markdown with one click; query `GET /api/v1/standup?since=24h&lang=en&agent=...`; or call MCP tool `atb_standup` / read resource `atb://standup`.
 
 ## Live interactive terminal dashboard (`atb top`)
 
@@ -851,7 +874,7 @@ atb workspace status --json
 
 ## Native MCP server (`atb mcp`)
 
-`atb mcp` runs a zero-dependency Model Context Protocol (MCP) server over stdio (**18 tools** and **4 resources**) so Claude Code, Cursor, Antigravity, Codex, OpenCode, and other MCP hosts can call `atb` natively:
+`atb mcp` runs a zero-dependency Model Context Protocol (MCP) server over stdio (**19 tools** and **5 resources**) so Claude Code, Cursor, Antigravity, Codex, OpenCode, and other MCP hosts can call `atb` natively:
 
 ```bash
 atb mcp
@@ -860,9 +883,9 @@ atb mcp --print-config claude          # print ready-to-paste config (claude|cur
 ```
 
 - `--repo PATH` selects the repository explicitly (defaults to the enclosing git repository).
-- `--read-only` exposes the **11 read-only tools** only (`atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`) and disables the **7 write tools** (`atb_new` with optional `template`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync`).
+- `--read-only` exposes the **12 read-only tools** only (`atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`) and disables the **7 write tools** (`atb_new` with optional `template`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync`).
 - `--print-config [CLIENT]` prints ready-to-paste JSON/TOML MCP config snippets for `claude`, `cursor`, `codex`, `antigravity`, `opencode`, or `all`, and exits without starting the stdio loop.
-- Also exposes **4 MCP resources** (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://tasks/<ID>`).
+- Also exposes **5 MCP resources** (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://standup`, `atb://tasks/<ID>`).
 
 ## Opt-in headless agent runner (`atb run`)
 
@@ -905,6 +928,17 @@ atb hooks run pre-push
 - **`pre-push` protection**: Blocks direct `git push` from active task worktrees so agents hand off via `atb review` / `atb done --merge` instead of pushing half-finished branches.
 - **Safe chaining & uninstall**: Refuses to overwrite an existing custom hook unless `--append` (chains after it, preserving exit status) or `--force` is passed. `atb hooks uninstall` strips only the `# >>> atb-hook:start` … `# <<< atb-hook:end` managed block and keeps custom hooks intact.
 - **Escape hatches**: Set `ATB_SKIP_HOOKS=1` to bypass either hook once, or `ATB_ALLOW_TASK_PUSH=1` to allow an intentional push from a task worktree. Hook health is also surfaced in `atb doctor`.
+
+## Adopter examples & GitHub Actions PR lint CI
+
+Ready-to-use templates live under [`examples/`](../examples/README.md) (`walkthrough.sh`, `workspace.toml`, `runners.toml`, and `github-actions/taskboard-lint.yml`):
+
+- **Drop-in GitHub Actions PR workflow (`examples/github-actions/taskboard-lint.yml`)**: Copy into `.github/workflows/taskboard-lint.yml` to run strictly read-only `atb lint --json` and `atb doctor --json` automatically on pull requests touching `.taskboard/**` (plus manual `workflow_dispatch`), emit PR annotations, and publish a Markdown table to `$GITHUB_STEP_SUMMARY` (configurable via `ATB_PACKAGE`, `STRICT_WARNINGS`, `LINT_ALL_SHEETS`, and `FAIL_ON_DOCTOR`).
+
+```bash
+mkdir -p .github/workflows
+cp examples/github-actions/taskboard-lint.yml .github/workflows/taskboard-lint.yml
+```
 
 ## Release & distribution tooling
 

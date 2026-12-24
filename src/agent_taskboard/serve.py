@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import budgets, checks, config, diffview, gitops, history, lint, notes, pr, prompts, runner, scope, stats
+from . import budgets, checks, config, diffview, gitops, history, lint, notes, pr, prompts, runner, scope, standup, stats
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
@@ -1023,9 +1023,6 @@ class _ServeServer(ThreadingHTTPServer):
         max_header_bytes: int = _MAX_HEADER_BYTES,
         sessions_ttl: float = _DEFAULT_SESSIONS_TTL,
     ):
-        if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
-            self.address_family = socket.AF_INET6
-        super().__init__(address, handler)
         self.workspace: list[workspace_mod.WorkspaceRepo] = list(workspace or [])
         if repo_root is None and self.workspace:
             first = workspace_mod.resolve_repo(self.workspace, None)
@@ -1054,6 +1051,9 @@ class _ServeServer(ThreadingHTTPServer):
         self._events_cache: dict[tuple, dict] = {}
         self._stats_cache_lock = threading.Lock()
         self._stats_cache: dict[tuple, dict] = {}
+        if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
+            self.address_family = socket.AF_INET6
+        super().__init__(address, handler)
 
     def cached_stats(
         self,
@@ -1198,12 +1198,17 @@ class _ServeServer(ThreadingHTTPServer):
             self._conn_sem.release()
 
     def shutdown(self) -> None:
-        self._stop_event.set()
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
         super().shutdown()
 
     def server_close(self) -> None:
-        self._stop_event.set()
-        super().server_close()
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
+        if hasattr(self, "socket"):
+            super().server_close()
 
 
 def _allowed_hosts(host: str, port: int) -> set[str]:
@@ -1444,6 +1449,27 @@ class _RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/templates":
                 repo_root, cfg, _sheets_list, _ = self._context(query)
                 self._send_json(_payload_templates(cfg))
+            elif path == "/api/v1/standup":
+                repo_root, cfg, sheets, _ = self._context(query)
+                since_raw = (query.get("since") or ["24h"])[0]
+                agent_filter = (query.get("agent") or [None])[0]
+                lang = (query.get("lang") or ["en"])[0]
+                if lang not in ("en", "zh"):
+                    lang = "en"
+                digest = standup.collect_standup(
+                    repo_root,
+                    cfg,
+                    sheets,
+                    since=since_raw,
+                    agent=agent_filter,
+                )
+                digest["markdown"] = standup.render_standup(
+                    digest, lang=lang, fmt="markdown"
+                )
+                digest["text"] = standup.render_standup(
+                    digest, lang=lang, fmt="text"
+                )
+                self._send_json(digest)
             elif path == "/api/v1/stats":
                 repo_root, cfg, sheets, _ = self._context(query)
                 since_raw = (query.get("since") or [None])[0]
@@ -1827,7 +1853,14 @@ def run(
     if workspace is not None:
         build_kwargs["workspace"] = workspace
 
-    server = build_server(repo_root, **build_kwargs)
+    try:
+        server = build_server(repo_root, **build_kwargs)
+    except OSError as exc:
+        display_host = _format_host_token(normalized_host)
+        raise AtbError(
+            f"cannot listen on {display_host}:{port}: {exc.strerror or exc} "
+            "(is another process using this port? try --port <other>)"
+        ) from exc
     address = server.server_address
     bound_host = _format_host_token(address[0])
     url = f"http://{bound_host}:{address[1]}"

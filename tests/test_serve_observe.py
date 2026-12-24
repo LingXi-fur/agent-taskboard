@@ -155,6 +155,7 @@ class ObserveModeTests(unittest.TestCase):
             "/api/v1/tasks/T001/run-log",
             "/api/v1/tasks/T001/pr",
             "/api/v1/events",
+            "/api/v1/standup",
             "/api/v1/stats",
             "/api/v1/conflicts",
             "/api/v1/templates",

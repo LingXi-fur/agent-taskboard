@@ -17,14 +17,18 @@ call.  No network or real ``gh`` invocation happens here.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -33,11 +37,77 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from agent_taskboard import ci, cli  # noqa: E402
+from agent_taskboard import ci, cli, workspace as workspace_mod  # noqa: E402
 from agent_taskboard import sheet as sheet_mod  # noqa: E402
 
 FIXTURES = ROOT / "tests" / "fixtures" / "json_contracts"
 UPDATE = os.environ.get("UPDATE_JSON_CONTRACTS") == "1"
+
+#: Top-level CLI subcommands accepting ``--json`` that are intentionally exempt
+#: from contract fixtures. Kept empty so every ``--json`` command is covered.
+EXEMPT_COMMANDS: frozenset[str] = frozenset()
+
+_PRIMITIVE_TYPES = frozenset({"string", "number", "boolean", "null", "any"})
+_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unix absolute path", re.compile(r"(?:/Users/|/home/|/tmp/|/var/|/private/)")),
+    ("windows drive path", re.compile(r"[A-Za-z]:\\\\")),
+    ("iso date/timestamp", re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")),
+)
+
+
+def _json_cli_commands() -> set[str]:
+    """Return every top-level CLI subcommand whose parser accepts ``--json``."""
+    parser = cli.build_parser()
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return {
+                name
+                for name, sub in action.choices.items()
+                if any("--json" in opt.option_strings for opt in sub._actions)
+            }
+    raise AssertionError("atb parser has no subcommands")
+
+
+def _norm_path(value: str | Path) -> Path:
+    """Normalize a path for cross-platform (POSIX/macOS/Windows) comparisons."""
+    return Path(value).resolve()
+
+
+def _validate_contract_schema(spec, path: str, errors: list[str]) -> None:
+    """Verify a fixture contains only pure structural schema nodes."""
+    if spec is None:
+        return
+    if isinstance(spec, str):
+        if spec not in _PRIMITIVE_TYPES:
+            errors.append(f"{path}: unexpected schema type token {spec!r}")
+        return
+    if isinstance(spec, list):
+        if not spec or not all(isinstance(item, str) and item in _PRIMITIVE_TYPES for item in spec):
+            errors.append(f"{path}: unexpected union schema {spec!r}")
+        return
+    if isinstance(spec, dict):
+        kind = spec.get("type")
+        if kind == "object":
+            extra_keys = set(spec) - {"type", "keys", "optional"}
+            if extra_keys:
+                errors.append(f"{path}: unexpected object schema keys {sorted(extra_keys)}")
+            for section in ("keys", "optional"):
+                mapping = spec.get(section)
+                if mapping is None:
+                    continue
+                if not isinstance(mapping, dict):
+                    errors.append(f"{path}.{section}: expected dict")
+                    continue
+                for key, child in mapping.items():
+                    _validate_contract_schema(child, f"{path}.{key}", errors)
+            return
+        if kind == "array":
+            extra_keys = set(spec) - {"type", "items"}
+            if extra_keys:
+                errors.append(f"{path}: unexpected array schema keys {sorted(extra_keys)}")
+            _validate_contract_schema(spec.get("items"), f"{path}[]", errors)
+            return
+    errors.append(f"{path}: unsupported contract node {spec!r}")
 
 
 def _type_name(value) -> str:
@@ -216,6 +286,9 @@ def _scenario(base: Path):
     home = base / "home"
     env = {
         "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "ATB_ANTIGRAVITY_DIR": str(home / "antigravity"),
+        "ATB_CACHE_DIR": str(home / "cache"),
         "ATB_CLAUDE_HOME": str(home / "claude"),
         "ATB_CLINE_HOME": str(home / "cline"),
         "ATB_CODEX_HOME": str(home / "codex"),
@@ -224,9 +297,19 @@ def _scenario(base: Path):
         "ATB_OPENCODE_HOME": str(home / "opencode"),
         "ATB_WINDSURF_HOME": str(home / "windsurf"),
         "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_SYSTEM": os.devnull,
         "GIT_CONFIG_GLOBAL": os.devnull,
     }
-    for path in (home, home / "claude", home / "codex", home / "gemini", home / "opencode"):
+    for path in (
+        home,
+        home / ".config",
+        home / "antigravity",
+        home / "cache",
+        home / "claude",
+        home / "codex",
+        home / "gemini",
+        home / "opencode",
+    ):
         path.mkdir(parents=True, exist_ok=True)
 
     previous = os.getcwd()
@@ -285,7 +368,42 @@ def _scenario(base: Path):
             os.chdir(previous)
 
 
-def _collect() -> dict[str, tuple[int, dict]]:
+def _seed_archive_sheets(repo: Path) -> None:
+    """Create two deterministic finished sheets for ``atb archive --json`` dry-run."""
+    tasks_dir = repo / ".taskboard" / "tasks"
+    candidate = sheet_mod.Sheet(
+        id="T006",
+        title="Archived candidate",
+        agent="claude",
+        status="done",
+        created=datetime(2026, 1, 15, 12, 0, 0, tzinfo=timezone.utc),
+        body="\n## 验收\n\n- [x] 完成\n",
+    )
+    skipped = sheet_mod.Sheet(
+        id="T007",
+        title="Skipped leftover branch task",
+        agent="codex",
+        status="done",
+        branch="main",
+        created=datetime(2026, 1, 10, 12, 0, 0, tzinfo=timezone.utc),
+        body="\n## 验收\n\n- [x] 完成\n",
+    )
+    (tasks_dir / "T006.md").write_text(sheet_mod.dump(candidate), encoding="utf-8")
+    (tasks_dir / "T007.md").write_text(sheet_mod.dump(skipped), encoding="utf-8")
+
+
+def _collect(
+    repo: Path | None = None, base: Path | None = None
+) -> dict[str, tuple[int, dict]]:
+    repo = Path.cwd() if repo is None else repo
+    base = repo.parent if base is None else base
+
+    ws_file = base / "workspace.toml"
+    ws_file.write_text(
+        workspace_mod.render_workspace_toml([("demo", repo)]),
+        encoding="utf-8",
+    )
+
     commands: list[tuple[str, list[str], int]] = [
         ("init", ["init", "--json"], 0),
         ("list", ["list", "--json"], 0),
@@ -311,6 +429,13 @@ def _collect() -> dict[str, tuple[int, dict]]:
         ("new", ["new", "Another task", "--agent", "gemini",
                  "--body", "## 验收\n\n- [ ] 完成\n", "--json"], 0),
         ("start", ["start", "T005", "--json"], 0),
+        ("sync", ["sync", "T002", "--dry-run", "--json"], 0),
+        ("diff", ["diff", "T002", "--json"], 0),
+        ("pr", ["pr", "T002", "--json"], 0),
+        ("hooks", ["hooks", "status", "--json"], 0),
+        ("run", ["run", "--list-presets", "--json"], 0),
+        ("standup", ["standup", "--json"], 0),
+        ("workspace", ["workspace", "status", "--file", str(ws_file), "--json"], 0),
     ]
     results: dict[str, tuple[int, dict]] = {}
     for name, argv, expected in commands:
@@ -322,6 +447,15 @@ def _collect() -> dict[str, tuple[int, dict]]:
         assert code == expected, f"{name}: rc={code}, stderr={err}"
         assert "Traceback" not in out + err, f"{name}: traceback"
         results[name] = (code, json.loads(out))
+
+    # Run archive dry-run last so synthetic finished sheets do not alter any
+    # earlier command's scenario counts or shapes.
+    _seed_archive_sheets(repo)
+    code, out, err = _atb("archive", "--json")
+    assert code == 0, f"archive: rc={code}, stderr={err}"
+    assert "Traceback" not in out + err, "archive: traceback"
+    results["archive"] = (code, json.loads(out))
+
     return results
 
 
@@ -330,8 +464,12 @@ class JsonContractTests(unittest.TestCase):
 
     def test_every_json_command_matches_its_contract(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with _scenario(Path(tmp)):
-                results = _collect()
+            base = Path(tmp)
+            with _scenario(base) as repo:
+                results = _collect(repo, base)
+
+        expected = _json_cli_commands() - EXEMPT_COMMANDS
+        self.assertEqual(set(results.keys()), expected)
 
         problems: list[str] = []
         for name, (_code, payload) in results.items():
@@ -365,14 +503,181 @@ class JsonContractTests(unittest.TestCase):
     def test_fixture_set_covers_all_json_commands(self):
         if UPDATE:
             self.skipTest("fixtures are being regenerated")
-        expected = {
-            "init", "new", "list", "show", "start", "prompt", "check",
-            "status", "next", "conflicts", "review", "dispatch", "report",
-            "gc", "watch", "doctor", "lint", "log", "note", "stats",
-            "export", "sessions", "ci",
-        }
+        expected = _json_cli_commands() - EXEMPT_COMMANDS
         present = {path.stem for path in FIXTURES.glob("*.json")}
-        self.assertEqual(expected - present, set())
+        self.assertEqual(expected - present, set(), "missing JSON contract fixtures")
+        self.assertEqual(present - expected, set(), "stale JSON contract fixtures")
+
+    def test_fixtures_have_no_path_or_timestamp_leaks(self):
+        if UPDATE:
+            self.skipTest("fixtures are being regenerated")
+        problems: list[str] = []
+        for path in sorted(FIXTURES.glob("*.json")):
+            raw = path.read_text(encoding="utf-8")
+            for label, pattern in _LEAK_PATTERNS:
+                match = pattern.search(raw)
+                if match:
+                    problems.append(f"{path.name}: leaked {label} ({match.group(0)!r})")
+            spec = json.loads(raw)
+            _validate_contract_schema(spec, path.stem, problems)
+        self.assertEqual(problems, [])
+
+    def test_new_json_commands_scenario_assertions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with _scenario(base) as repo:
+                results = _collect(repo, base)
+
+                # sync (--dry-run)
+                sync_payload = results["sync"][1]
+                self.assertEqual(sync_payload["id"], "T002")
+                self.assertEqual(sync_payload["target"], "main")
+                self.assertEqual(sync_payload["mode"], "rebase")
+                self.assertTrue(sync_payload["dry_run"])
+                self.assertEqual(sync_payload["behind"], 0)
+                self.assertTrue(sync_payload["up_to_date"])
+                self.assertFalse(sync_payload["synced"])
+                self.assertTrue(sync_payload["clean"])
+                self.assertEqual(sync_payload["conflicts"], [])
+
+                # diff
+                diff_payload = results["diff"][1]
+                self.assertEqual(diff_payload["id"], "T002")
+                self.assertFalse(diff_payload["truncated"])
+                self.assertEqual(diff_payload["uncommitted_files"], [])
+                diff_paths = [entry["path"] for entry in diff_payload["files"]]
+                self.assertEqual(diff_paths, ["src/shared.py", "src/two.py"])
+                for entry in diff_payload["files"]:
+                    self.assertEqual(entry["scope"], "ok")
+                    self.assertEqual(entry["status"], "A")
+                    self.assertEqual(entry["additions"], 1)
+                    self.assertEqual(entry["deletions"], 0)
+                    self.assertGreaterEqual(len(entry["hunks"]), 1)
+
+                # pr
+                pr_payload = results["pr"][1]
+                self.assertEqual(pr_payload["id"], "T002")
+                self.assertEqual(pr_payload["target"], "main")
+                self.assertEqual(pr_payload["pr_title"], "T002: Check task")
+                self.assertTrue(pr_payload["ready"])
+                self.assertEqual(pr_payload["blockers"], [])
+                self.assertTrue(pr_payload["scope"]["ok"])
+                self.assertTrue(pr_payload["test"]["ok"])
+                self.assertEqual(pr_payload["test"]["result"], "ok")
+                self.assertTrue(pr_payload["merge"]["clean"])
+                self.assertEqual(pr_payload["diffstat"]["totals"]["files"], 2)
+                self.assertEqual(pr_payload["diffstat"]["totals"]["insertions"], 2)
+                self.assertTrue(pr_payload["gh_command"].startswith("gh pr create "))
+                self.assertIn("## Summary", pr_payload["markdown"])
+                self.assertIn("## Verification", pr_payload["markdown"])
+
+                # hooks status (+ install/uninstall JSON round-trip)
+                hooks_payload = results["hooks"][1]
+                expected_hooks_dir = _norm_path(repo / ".git" / "hooks")
+                self.assertEqual(_norm_path(hooks_payload["hooks_dir"]), expected_hooks_dir)
+                self.assertEqual(hooks_payload["installed_count"], 0)
+                self.assertEqual(hooks_payload["total"], 2)
+                for hook_name in ("pre-commit", "pre-push"):
+                    info = hooks_payload["hooks"][hook_name]
+                    self.assertFalse(info["installed"])
+                    self.assertFalse(info["custom_present"])
+                    self.assertFalse(info["executable"])
+                    self.assertEqual(
+                        _norm_path(info["path"]),
+                        _norm_path(expected_hooks_dir / hook_name),
+                    )
+
+                rc, out, err = _atb("hooks", "install", "--json")
+                self.assertEqual(rc, 0, err)
+                installed = json.loads(out)
+                self.assertEqual(_norm_path(installed["hooks_dir"]), expected_hooks_dir)
+                self.assertEqual(installed["installed"], ["pre-commit", "pre-push"])
+
+                rc, out, err = _atb("hooks", "uninstall", "--json")
+                self.assertEqual(rc, 0, err)
+                uninstalled = json.loads(out)
+                self.assertEqual(_norm_path(uninstalled["hooks_dir"]), expected_hooks_dir)
+                self.assertEqual(uninstalled["removed"], ["pre-commit", "pre-push"])
+
+                # run (--list-presets + --dry-run)
+                run_payload = results["run"][1]
+                presets = run_payload["presets"]
+                self.assertTrue(
+                    {"claude", "codex", "opencode", "gemini", "aider"}.issubset(presets.keys())
+                )
+                for preset in presets.values():
+                    self.assertTrue(preset["command"].strip())
+                    self.assertTrue(preset["note"].strip())
+
+                rc, out, err = _atb("run", "T002", "--dry-run", "--cmd", "echo {id}", "--json")
+                self.assertEqual(rc, 0, err)
+                run_dry = json.loads(out)
+                self.assertEqual(run_dry["id"], "T002")
+                self.assertTrue(run_dry["dry_run"])
+                self.assertFalse(run_dry["started"])
+                self.assertEqual(
+                    _norm_path(run_dry["worktree"]),
+                    _norm_path(base / "demo-tasks" / "T002"),
+                )
+                self.assertEqual(
+                    _norm_path(run_dry["prompt_file"]).parent,
+                    _norm_path(repo / ".taskboard" / "agent-runs"),
+                )
+
+                # archive (strict dry-run, deterministic UTC timestamp, normalized paths)
+                archive_payload = results["archive"][1]
+                self.assertFalse(archive_payload["applied"])
+                self.assertEqual(archive_payload["moved"], [])
+                self.assertEqual(archive_payload["errors"], [])
+                self.assertEqual([c["id"] for c in archive_payload["candidates"]], ["T006"])
+                candidate = archive_payload["candidates"][0]
+                self.assertEqual(candidate["created"], "2026-01-15T12:00:00Z")
+                self.assertEqual(
+                    _norm_path(candidate["source"]),
+                    _norm_path(repo / ".taskboard" / "tasks" / "T006.md"),
+                )
+                self.assertEqual(
+                    _norm_path(candidate["destination"]),
+                    _norm_path(repo / ".taskboard" / "archive" / "T006.md"),
+                )
+                self.assertEqual([s["id"] for s in archive_payload["skipped"]], ["T007"])
+                # Dry-run must never move files or create .taskboard/archive/
+                self.assertTrue((repo / ".taskboard" / "tasks" / "T006.md").is_file())
+                self.assertFalse((repo / ".taskboard" / "archive").exists())
+
+                # workspace (status + init --out -)
+                ws_payload = results["workspace"][1]
+                self.assertTrue(ws_payload["enabled"])
+                self.assertIsNone(ws_payload["active"])
+                self.assertEqual(ws_payload["totals"]["repos"], 1)
+                self.assertEqual(ws_payload["totals"]["available"], 1)
+                self.assertEqual(ws_payload["totals"]["total"], 5)
+                self.assertEqual(ws_payload["totals"]["review"], 2)
+                self.assertEqual(ws_payload["totals"]["ready"], 1)
+                self.assertEqual(ws_payload["totals"]["blocked"], 1)
+                self.assertEqual(ws_payload["totals"]["conflicts"], 1)
+                self.assertEqual(ws_payload["totals"]["stale"], 0)
+                self.assertEqual(
+                    [item["kind"] for item in ws_payload["attention"]],
+                    ["conflict", "blocked", "ready"],
+                )
+                gen_dt = datetime.fromisoformat(ws_payload["generated_at"])
+                self.assertEqual(gen_dt.utcoffset(), timedelta(0))
+
+                rc, out, err = _atb("workspace", "init", ".", "--out", "-", "--json")
+                self.assertEqual(rc, 0, err)
+                ws_init = json.loads(out)
+                self.assertEqual(ws_init["out"], "-")
+                self.assertEqual(len(ws_init["repos"]), 1)
+                self.assertEqual(ws_init["repos"][0]["name"], "demo")
+                self.assertEqual(_norm_path(ws_init["repos"][0]["path"]), _norm_path(repo))
+                parsed_toml = tomllib.loads(ws_init["toml"])
+                self.assertEqual(len(parsed_toml["repos"]), 1)
+                self.assertEqual(parsed_toml["repos"][0]["name"], "demo")
+                self.assertEqual(
+                    _norm_path(parsed_toml["repos"][0]["path"]),
+                    _norm_path(repo),
+                )
 
 
 if __name__ == "__main__":

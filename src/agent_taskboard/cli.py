@@ -94,6 +94,7 @@ runner = _LazyModule("runner")
 scope = _LazyModule("scope")
 serve = _LazyModule("serve")
 stale = _LazyModule("stale")
+standup = _LazyModule("standup")
 stats = _LazyModule("stats")
 top_tui = _LazyModule("top_tui")
 usage = _LazyModule("usage")
@@ -333,6 +334,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         rules_path, rules_action = config.write_agent_rules(repo_root, agent_rules_arg)
         rules_result = {"path": str(rules_path), "action": rules_action}
 
+    hooks_result: dict[str, object] | None = None
+    if getattr(args, "hooks", False):
+        hooks_result = hooks.install_hooks(repo_root)
+
     version = config.git_version()
     if version is not None and version < (2, 38):
         print(
@@ -353,11 +358,18 @@ def cmd_init(args: argparse.Namespace) -> int:
             "test": test_cmd,
             "detected_stack": detected_stack,
             "agent_rules": rules_result,
+            "hooks": hooks_result,
         }, ensure_ascii=False))
     else:
         print(message)
         if rules_result is not None:
             print(f"agent rules {rules_result['action']}: {rules_result['path']}")
+        if hooks_result is not None:
+            changed = list(hooks_result.get("installed", [])) + list(hooks_result.get("updated", []))
+            if changed:
+                print(f"git hooks installed: {', '.join(changed)} ({hooks_result['hooks_dir']})")
+            else:
+                print(f"git hooks already up to date ({hooks_result['hooks_dir']})")
     return 0
 
 
@@ -3806,6 +3818,39 @@ def cmd_workspace(args: argparse.Namespace) -> int:
     raise AtbError(f"unknown workspace action: {action!r}")
 
 
+def cmd_standup(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    sheets = _load_tasks(repo_root)
+    payload = standup.collect_standup(
+        repo_root,
+        cfg,
+        sheets,
+        since=args.since,
+        agent=args.agent,
+    )
+    rendered_md = standup.render_standup(payload, lang=args.lang, fmt="markdown")
+    rendered_txt = standup.render_standup(payload, lang=args.lang, fmt="text")
+    chosen_output = rendered_md if args.format == "markdown" else rendered_txt
+
+    if args.copy:
+        copied_ok, err_msg = clipboard.copy_text(chosen_output)
+        if not copied_ok:
+            print(f"warning: clipboard copy failed: {err_msg}", file=sys.stderr)
+
+    if args.json:
+        full_payload = {
+            **payload,
+            "markdown": rendered_md,
+            "text": rendered_txt,
+        }
+        print(json.dumps(full_payload, ensure_ascii=False, indent=2))
+    else:
+        print(chosen_output)
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
@@ -3861,6 +3906,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="FILE",
         help="write or update an idempotent atb workflow snippet in FILE (default: AGENTS.md)",
+    )
+    p_init.add_argument(
+        "--hooks",
+        action="store_true",
+        help="also install opt-in worktree-aware pre-commit scope guard and pre-push protection hooks",
     )
     p_init.add_argument("--json", action="store_true")
     p_init.set_defaults(func=cmd_init)
@@ -4516,6 +4566,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_workspace.add_argument("--json", action="store_true")
     p_workspace.set_defaults(func=cmd_workspace)
+
+    p_standup = sub.add_parser(
+        "standup",
+        help="generate a daily multi-agent standup digest (text, Markdown, or JSON; read-only)",
+    )
+    p_standup.add_argument(
+        "--since",
+        metavar="SPEC",
+        default="24h",
+        help="activity window for shipped tasks: 12h / 24h / 3d / YYYY-MM-DD / ISO (default: 24h)",
+    )
+    p_standup.add_argument(
+        "--agent",
+        type=_nonempty_arg,
+        help="only include tasks assigned to this agent",
+    )
+    p_standup.add_argument(
+        "--lang",
+        choices=["en", "zh"],
+        default="en",
+        help="digest language (default: en)",
+    )
+    p_standup.add_argument(
+        "--format",
+        choices=["text", "markdown"],
+        default="text",
+        help="output format: text or markdown (default: text)",
+    )
+    p_standup.add_argument(
+        "--copy",
+        action="store_true",
+        help="copy the rendered standup digest to the clipboard",
+    )
+    p_standup.add_argument("--json", action="store_true")
+    p_standup.set_defaults(func=cmd_standup)
 
     p_completion = sub.add_parser(
         "completion",

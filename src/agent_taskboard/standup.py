@@ -1,0 +1,644 @@
+"""Daily multi-agent standup digest (``atb standup``).
+
+Pure Python 3.11+ standard library and strictly read-only: aggregates shipped
+work, merge-ready reviews, blocked reviews, active/stale in-progress work,
+dispatchable queue items, and cross-task conflicts into a crisp terminal or
+copy-pasteable Markdown standup digest.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from . import checks, config, gitops, notes, render, stale
+from .errors import AtbError
+from .sheet import Sheet
+
+_REL_SPEC_RE = re.compile(r"^\s*(\d+)\s*([mhdwMHDW])\s*$")
+_SUPPORTED_FORMATS = ("text", "markdown")
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_utc(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    return _normalize_utc(dt).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return _normalize_utc(value)
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return _normalize_utc(parsed)
+
+
+def _format_idle(seconds: int | None) -> str:
+    if seconds is None:
+        return ""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def parse_since(
+    spec: str | None = None, *, now: datetime | None = None
+) -> tuple[datetime, str]:
+    """Parse ``--since`` (``24h``/``3d``/``30m``/``YYYY-MM-DD``/ISO) into ``(utc_dt, normalized_spec)``."""
+    now_dt = _normalize_utc(now) if now is not None else datetime.now(timezone.utc)
+    raw = (spec or "24h").strip()
+    if not raw:
+        raw = "24h"
+
+    match = _REL_SPEC_RE.fullmatch(raw)
+    if match:
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+        if amount <= 0:
+            raise AtbError(f"invalid --since {raw!r}: duration must be positive")
+        delta_map = {
+            "m": timedelta(minutes=amount),
+            "h": timedelta(hours=amount),
+            "d": timedelta(days=amount),
+            "w": timedelta(weeks=amount),
+        }
+        return now_dt - delta_map[unit], f"{amount}{unit}"
+
+    parsed = _parse_iso_utc(raw)
+    if parsed is not None:
+        return parsed, raw
+
+    raise AtbError(
+        f"invalid --since {raw!r}: expected duration (e.g. 12h, 24h, 3d), "
+        "YYYY-MM-DD, or ISO-8601 timestamp"
+    )
+
+
+def _last_note_for(repo_root: Path, task_id: str) -> dict[str, str] | None:
+    try:
+        items = notes.load_notes(repo_root, task_id)
+    except Exception:  # noqa: BLE001
+        return None
+    return items[-1] if items else None
+
+
+def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
+    """Read last recorded timestamp per task ID from ``.taskboard/events.jsonl`` if present."""
+    events_path = Path(repo_root) / ".taskboard" / "events.jsonl"
+    result: dict[str, datetime] = {}
+    if not events_path.is_file() or events_path.is_symlink():
+        return result
+    try:
+        lines = events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return result
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        tid = rec.get("task") or rec.get("id")
+        ts = _parse_iso_utc(rec.get("timestamp") or rec.get("at") or rec.get("ts"))
+        if isinstance(tid, str) and ts is not None:
+            prev = result.get(tid)
+            if prev is None or ts > prev:
+                result[tid] = ts
+    return result
+
+
+def _sheet_mtime_utc(repo_root: Path, task_id: str) -> datetime | None:
+    path = Path(repo_root) / ".taskboard" / "tasks" / f"{task_id}.md"
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+    except OSError:
+        return None
+
+
+def _file_activity_ts(
+    worktree: Path,
+    branch: str,
+    repo_root: Path,
+    uncommitted_paths: list[str],
+    commit_ts: int | None,
+) -> float | None:
+    latest: float | None = float(commit_ts) if commit_ts is not None else None
+    if latest is None:
+        try:
+            ts = gitops.last_commit_timestamp(branch, cwd=repo_root)
+            if ts is not None:
+                latest = float(ts)
+        except gitops.GitError:
+            pass
+    for rel in uncommitted_paths[:64]:
+        try:
+            mtime = (worktree / rel).stat().st_mtime
+        except OSError:
+            continue
+        if latest is None or mtime > latest:
+            latest = mtime
+    return latest
+
+
+def collect_standup(
+    repo_root: Path,
+    cfg: config.Config,
+    sheets: list[Sheet],
+    *,
+    since: str | None = None,
+    agent: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build a structured daily standup digest payload (strictly read-only)."""
+    root = Path(repo_root)
+    now_dt = _normalize_utc(now) if now is not None else datetime.now(timezone.utc)
+    now_ts = now_dt.timestamp()
+    since_dt, since_spec = parse_since(since, now=now_dt)
+
+    agent_filter = agent.strip() if isinstance(agent, str) and agent.strip() else None
+    done_ids = {s.id for s in sheets if s.status == "done"}
+
+    filtered = [
+        s for s in sheets if agent_filter is None or s.agent == agent_filter
+    ]
+
+    try:
+        branches = gitops.branch_snapshot(target=cfg.target, cwd=root)
+    except gitops.GitError:
+        branches = {}
+
+    event_ts_by_id = _done_activity_map(root)
+
+    shipped: list[dict[str, Any]] = []
+    ready: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    in_progress: list[dict[str, Any]] = []
+    up_next: list[dict[str, Any]] = []
+    waiting_on_deps = 0
+
+    active_sheets: list[Sheet] = []
+
+    for item in filtered:
+        if item.status == "done":
+            done_dt = (
+                event_ts_by_id.get(item.id)
+                or _parse_iso_utc(item.created)
+                or _sheet_mtime_utc(root, item.id)
+            )
+            if done_dt is not None and done_dt >= since_dt:
+                shipped.append(
+                    {
+                        "id": item.id,
+                        "title": item.title,
+                        "agent": item.agent,
+                        "status": item.status,
+                        "branch": item.branch or "",
+                        "finished_at": _format_utc(done_dt),
+                    }
+                )
+            continue
+
+        if item.status == "todo":
+            missing_deps = [d for d in item.depends if d not in done_ids]
+            if not missing_deps:
+                up_next.append(
+                    {
+                        "id": item.id,
+                        "title": item.title,
+                        "agent": item.agent,
+                        "depends": list(item.depends),
+                    }
+                )
+            else:
+                waiting_on_deps += 1
+            continue
+
+        if item.status not in checks.ACTIVE_STATUSES:
+            continue
+
+        active_sheets.append(item)
+        last_note = _last_note_for(root, item.id)
+        test_result = checks.last_test_result(root, item.id)
+
+        branch_entry = branches.get(item.branch) if item.branch else None
+        worktree = checks.resolve_worktree(cfg, item) if item.branch else None
+        has_live_wt = bool(branch_entry is not None and worktree is not None and worktree.exists())
+
+        if item.status == "review":
+            if not item.branch or not has_live_wt or worktree is None:
+                _, blockers, _ = render.evaluate_readiness(
+                    task_id=item.id,
+                    test_result=test_result,
+                    missing_reason="no branch set" if not item.branch else "branch or worktree missing",
+                    lang="en",
+                )
+                blocked.append(
+                    {
+                        "id": item.id,
+                        "title": item.title,
+                        "agent": item.agent,
+                        "branch": item.branch or "",
+                        "blockers": [b["code"] for b in blockers] or ["missing_branch"],
+                        "last_note": last_note,
+                    }
+                )
+                continue
+
+            try:
+                ahead, behind = checks.task_ahead_behind(item, cfg, root)
+                uncommitted_entries = gitops.uncommitted_entries(worktree)
+                uncommitted_paths = [p for _st, ps in uncommitted_entries for p in ps]
+                committed = checks.task_committed(item, cfg, root)
+                all_paths = list(dict.fromkeys(committed + uncommitted_paths))
+                denied, outside = checks.classify_violations(all_paths, item.allow, item.deny)
+
+                target_conflicts: list[str] = []
+                target_merge_error: str | None = None
+                doctor_fails: list[str] = []
+                try:
+                    target_conflicts = gitops.merge_tree_conflicts(cfg.target, item.branch, cwd=root)
+                except gitops.GitError as exc:
+                    target_merge_error = str(exc)
+                try:
+                    actual_branch = gitops.current_branch(cwd=worktree)
+                    if actual_branch != item.branch:
+                        doctor_fails.append(
+                            f"[active] {item.id} worktree is on {actual_branch!r} instead of {item.branch!r}"
+                        )
+                except gitops.GitError as exc:
+                    doctor_fails.append(f"[active] {item.id} worktree error: {exc}")
+
+                is_ready, blockers, _warnings = render.evaluate_readiness(
+                    task_id=item.id,
+                    denied=denied,
+                    outside=outside,
+                    uncommitted=uncommitted_paths,
+                    test_result=test_result,
+                    target=cfg.target,
+                    target_conflicts=target_conflicts,
+                    target_merge_error=target_merge_error,
+                    doctor_fails=doctor_fails,
+                    lang="en",
+                )
+                if is_ready:
+                    ready.append(
+                        {
+                            "id": item.id,
+                            "title": item.title,
+                            "agent": item.agent,
+                            "branch": item.branch,
+                            "ahead": ahead,
+                            "behind": behind,
+                            "files_changed": len(all_paths),
+                            "last_note": last_note,
+                        }
+                    )
+                else:
+                    blocked.append(
+                        {
+                            "id": item.id,
+                            "title": item.title,
+                            "agent": item.agent,
+                            "branch": item.branch,
+                            "blockers": [b["code"] for b in blockers],
+                            "last_note": last_note,
+                        }
+                    )
+            except (gitops.GitError, OSError):
+                blocked.append(
+                    {
+                        "id": item.id,
+                        "title": item.title,
+                        "agent": item.agent,
+                        "branch": item.branch or "",
+                        "blockers": ["git_error"],
+                        "last_note": last_note,
+                    }
+                )
+            continue
+
+        # doing / rework
+        ahead = 0
+        dirty_count = 0
+        is_stale = False
+        stale_reason = ""
+        idle_seconds: int | None = None
+        if has_live_wt and worktree is not None and item.branch:
+            try:
+                ahead, _behind = checks.task_ahead_behind(item, cfg, root)
+                uncommitted_entries = gitops.uncommitted_entries(worktree)
+                uncommitted_paths = [p for _st, ps in uncommitted_entries for p in ps]
+                dirty_count = len(uncommitted_paths)
+                committed = checks.task_committed(item, cfg, root)
+                all_paths = list(dict.fromkeys(committed + uncommitted_paths))
+                activity = _file_activity_ts(
+                    worktree,
+                    item.branch,
+                    root,
+                    uncommitted_paths,
+                    commit_ts=branch_entry.get("committer_time") if branch_entry else None,
+                )
+                if activity is not None:
+                    idle_seconds = max(0, int(now_ts - activity))
+                stale_info = stale.stale_fields(
+                    item,
+                    cfg,
+                    root,
+                    file_ts=activity,
+                    session_info=None,
+                    ahead=ahead,
+                    test_result=test_result,
+                    all_paths=all_paths,
+                    uncommitted_paths=uncommitted_paths,
+                    now=now_ts,
+                )
+                is_stale = bool(stale_info.get("stale"))
+                stale_reason = str(stale_info.get("stale_reason") or "")
+            except (gitops.GitError, OSError):
+                pass
+
+        in_progress.append(
+            {
+                "id": item.id,
+                "title": item.title,
+                "agent": item.agent,
+                "status": item.status,
+                "branch": item.branch or "",
+                "ahead": ahead,
+                "dirty": dirty_count,
+                "stale": is_stale,
+                "stale_reason": stale_reason,
+                "idle_seconds": idle_seconds,
+                "last_note": last_note,
+            }
+        )
+
+    conflict_info = (
+        checks.compute_conflicts(active_sheets, cfg, root)
+        if active_sheets
+        else {"conflicts": [], "drift": []}
+    )
+    conflict_count = len(conflict_info.get("conflicts") or []) + len(
+        conflict_info.get("drift") or []
+    )
+    stale_count = sum(1 for item in in_progress if item.get("stale"))
+
+    return {
+        "window": {
+            "since_spec": since_spec,
+            "since_iso": _format_utc(since_dt),
+            "generated_at": _format_utc(now_dt),
+            "agent_filter": agent_filter,
+        },
+        "summary": {
+            "shipped": len(shipped),
+            "ready": len(ready),
+            "blocked": len(blocked),
+            "in_progress": len(in_progress),
+            "stale": stale_count,
+            "up_next": len(up_next),
+            "conflicts": conflict_count,
+            "total_active": len(active_sheets),
+        },
+        "shipped": shipped,
+        "ready": ready,
+        "blocked": blocked,
+        "in_progress": in_progress,
+        "up_next": up_next,
+        "waiting_on_deps": waiting_on_deps,
+        "conflicts": conflict_info,
+    }
+
+
+def render_standup(
+    payload: dict[str, Any], *, lang: str = "en", fmt: str = "text"
+) -> str:
+    """Render a standup digest payload as terminal ``text`` or copy-ready ``markdown``."""
+    fmt_clean = str(fmt).strip().lower()
+    if fmt_clean not in _SUPPORTED_FORMATS:
+        raise AtbError(f"unsupported standup format {fmt!r}: expected 'text' or 'markdown'")
+
+    zh = str(lang).lower().startswith("zh")
+    window = payload.get("window") or {}
+    summary = payload.get("summary") or {}
+    since_spec = window.get("since_spec") or "24h"
+    agent_filter = window.get("agent_filter")
+
+    shipped = list(payload.get("shipped") or [])
+    ready = list(payload.get("ready") or [])
+    blocked = list(payload.get("blocked") or [])
+    in_progress = list(payload.get("in_progress") or [])
+    up_next = list(payload.get("up_next") or [])
+    waiting_deps = int(payload.get("waiting_on_deps") or 0)
+    conflicts_box = payload.get("conflicts") or {}
+    real_conflicts = list(conflicts_box.get("conflicts") or [])
+    drift_items = list(conflicts_box.get("drift") or [])
+
+    if fmt_clean == "markdown":
+        scope_note = (
+            f" · agent: `{agent_filter}`" if agent_filter else ""
+        )
+        title = (
+            f"## 每日 Agent 进展简报（最近 `{since_spec}`{scope_note}）"
+            if zh
+            else f"## Daily Agent Standup (`{since_spec}`{scope_note})"
+        )
+        summary_line = (
+            f"- 概览：已交付 **{summary.get('shipped', 0)}** · 待合并就绪 **{summary.get('ready', 0)}**"
+            f" · 阻塞 **{summary.get('blocked', 0)}** · 进行中 **{summary.get('in_progress', 0)}**"
+            f"（卡住 **{summary.get('stale', 0)}**） · 冲突 **{summary.get('conflicts', 0)}**"
+            if zh
+            else f"- Summary: **{summary.get('shipped', 0)}** shipped · **{summary.get('ready', 0)}** ready"
+            f" · **{summary.get('blocked', 0)}** blocked · **{summary.get('in_progress', 0)}** in progress"
+            f" (**{summary.get('stale', 0)}** stale) · **{summary.get('conflicts', 0)}** conflicts"
+        )
+        lines = [title, "", summary_line]
+
+        def _add_section(heading_en: str, heading_zh: str, bullets: list[str]) -> None:
+            if not bullets:
+                return
+            lines.append("")
+            lines.append(f"### {heading_zh if zh else heading_en}")
+            lines.extend(bullets)
+
+        _add_section(
+            "Shipped",
+            "已交付",
+            [
+                f"- `{item['id']}` {item['title']} (`@{item['agent']}`)"
+                for item in shipped
+            ],
+        )
+        _add_section(
+            "Ready to Merge",
+            "已就绪（可合并）",
+            [
+                f"- `{item['id']}` {item['title']} (`@{item['agent']}`, `{item['branch']}`, +{item['ahead']} commits, {item['files_changed']} files)"
+                for item in ready
+            ],
+        )
+        _add_section(
+            "Blocked / Needs Attention",
+            "阻塞与冲突告警",
+            [
+                f"- `{item['id']}` {item['title']} (`@{item['agent']}`) — blockers: `{', '.join(item.get('blockers') or [])}`"
+                for item in blocked
+            ]
+            + [
+                f"- Conflict `{c['a']}` ↔ `{c['b']}` ({', '.join(c.get('files') or [])})"
+                for c in real_conflicts
+            ]
+            + [
+                f"- Target drift `{d['task']}` ({', '.join(d.get('files') or [])})"
+                for d in drift_items
+            ],
+        )
+        prog_bullets: list[str] = []
+        for item in in_progress:
+            tags: list[str] = []
+            if item.get("status") == "rework":
+                tags.append("rework")
+            if item.get("stale"):
+                reason = item.get("stale_reason") or f"idle {_format_idle(item.get('idle_seconds'))}"
+                tags.append(f"STALE: {reason}")
+            if item.get("dirty"):
+                tags.append(f"dirty:{item['dirty']}")
+            tag_str = f" [{', '.join(tags)}]" if tags else ""
+            note_obj = item.get("last_note")
+            note_str = f" — _{note_obj['text'].splitlines()[0][:80]}_" if note_obj and note_obj.get("text") else ""
+            prog_bullets.append(
+                f"- `{item['id']}` {item['title']} (`@{item['agent']}`){tag_str}{note_str}"
+            )
+        _add_section("In Progress", "进行中", prog_bullets)
+        _add_section(
+            "Up Next (Dispatchable)",
+            "待派发（无阻塞依赖）",
+            [
+                f"- `{item['id']}` {item['title']} (`@{item['agent']}`)"
+                for item in up_next
+            ],
+        )
+        if not any((shipped, ready, blocked, real_conflicts, drift_items, in_progress, up_next)):
+            lines.append("")
+            lines.append(
+                "当前时间窗口内暂无任务动态。"
+                if zh
+                else "No task activity in this window."
+            )
+        elif waiting_deps:
+            lines.append("")
+            lines.append(
+                f"_另有 {waiting_deps} 个 `todo` 任务正在等待前置依赖完成。_"
+                if zh
+                else f"_{waiting_deps} additional `todo` task(s) waiting on dependencies._"
+            )
+        return "\n".join(lines)
+
+    # Plain terminal text rendering
+    scope_txt = f" [@{agent_filter}]" if agent_filter else ""
+    header = (
+        f"每日 Agent 进展简报（最近 {since_spec}）{scope_txt}"
+        if zh
+        else f"Daily Agent Standup ({since_spec}){scope_txt}"
+    )
+    kpi_line = (
+        f"已交付:{summary.get('shipped', 0)}  可合并:{summary.get('ready', 0)}  "
+        f"阻塞:{summary.get('blocked', 0)}  进行中:{summary.get('in_progress', 0)}  "
+        f"卡住:{summary.get('stale', 0)}  冲突:{summary.get('conflicts', 0)}"
+        if zh
+        else f"shipped:{summary.get('shipped', 0)}  ready:{summary.get('ready', 0)}  "
+        f"blocked:{summary.get('blocked', 0)}  in-progress:{summary.get('in_progress', 0)}  "
+        f"stale:{summary.get('stale', 0)}  conflicts:{summary.get('conflicts', 0)}"
+    )
+    out = [header, kpi_line]
+
+    def _add_txt_section(title_en: str, title_zh: str, rows: list[str]) -> None:
+        if not rows:
+            return
+        out.append("")
+        out.append(f"{title_zh if zh else title_en}:")
+        out.extend(f"  {row}" for row in rows)
+
+    _add_txt_section(
+        "Shipped",
+        "已交付",
+        [f"[done]   {i['id']} @{i['agent']}  {i['title']}" for i in shipped],
+    )
+    _add_txt_section(
+        "Ready to merge",
+        "已就绪（可合并）",
+        [
+            f"[ready]  {i['id']} @{i['agent']}  {i['title']}  (+{i['ahead']}, {i['files_changed']} files)"
+            for i in ready
+        ],
+    )
+    _add_txt_section(
+        "Blocked / Conflicts",
+        "阻塞与冲突",
+        [
+            f"[block]  {i['id']} @{i['agent']}  {i['title']}  ({', '.join(i.get('blockers') or [])})"
+            for i in blocked
+        ]
+        + [
+            f"[conf]   {c['a']} <-> {c['b']}  ({', '.join(c.get('files') or [])})"
+            for c in real_conflicts
+        ]
+        + [
+            f"[drift]  {d['task']}  ({', '.join(d.get('files') or [])})"
+            for d in drift_items
+        ],
+    )
+    prog_rows: list[str] = []
+    for i in in_progress:
+        extra: list[str] = []
+        if i.get("stale"):
+            extra.append(f"STALE:{i.get('stale_reason') or _format_idle(i.get('idle_seconds'))}")
+        if i.get("dirty"):
+            extra.append(f"dirty={i['dirty']}")
+        suffix = f"  [{', '.join(extra)}]" if extra else ""
+        prog_rows.append(f"[{i['status']:<6}] {i['id']} @{i['agent']}  {i['title']}{suffix}")
+    _add_txt_section("In progress", "进行中", prog_rows)
+    _add_txt_section(
+        "Up next",
+        "待派发",
+        [f"[todo]   {i['id']} @{i['agent']}  {i['title']}" for i in up_next],
+    )
+    if waiting_deps:
+        out.append("")
+        out.append(
+            f"（另有 {waiting_deps} 个 todo 任务等待前置依赖）"
+            if zh
+            else f"({waiting_deps} more todo task(s) waiting on dependencies)"
+        )
+    return "\n".join(out)

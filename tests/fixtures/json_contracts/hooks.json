@@ -1,0 +1,31 @@
+{
+  "keys": {
+    "hooks": {
+      "keys": {
+        "pre-commit": {
+          "keys": {
+            "custom_present": "boolean",
+            "executable": "boolean",
+            "installed": "boolean",
+            "path": "string"
+          },
+          "type": "object"
+        },
+        "pre-push": {
+          "keys": {
+            "custom_present": "boolean",
+            "executable": "boolean",
+            "installed": "boolean",
+            "path": "string"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "hooks_dir": "string",
+    "installed_count": "number",
+    "total": "number"
+  },
+  "type": "object"
+}
