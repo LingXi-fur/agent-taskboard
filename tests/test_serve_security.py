@@ -536,7 +536,7 @@ class ServeSecurityTests(unittest.TestCase):
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        conns: list[http.client.HTTPConnection] = []
+        conns: list[tuple[http.client.HTTPConnection, http.client.HTTPResponse]] = []
         try:
             for _ in range(2):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -550,7 +550,9 @@ class ServeSecurityTests(unittest.TestCase):
                     if not chunk:
                         self.fail("SSE closed prematurely")
                     buf += chunk
-                conns.append(conn)
+                # Keep resp alive alongside conn: HTTP/1.0 SSE sets will_close=True,
+                # so letting resp be GC'd on the next loop iteration sends TCP FIN.
+                conns.append((conn, resp))
 
             # 3rd SSE connection must be rejected with 503
             status, headers, body = self._raw_request(
@@ -567,19 +569,22 @@ class ServeSecurityTests(unittest.TestCase):
             self.assertEqual(status, 200)
 
             # Closing one SSE client frees its slot on the next poll tick
-            conns.pop().close()
+            old_conn, old_resp = conns.pop()
+            old_resp.close()
+            old_conn.close()
             deadline = time.monotonic() + 2.0
             while server._sse_sem._value == 0 and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertGreater(server._sse_sem._value, 0)
 
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conns.append(conn)
             conn.request("GET", "/api/v1/stream")
             resp = conn.getresponse()
+            conns.append((conn, resp))
             self.assertEqual(resp.status, 200)
         finally:
-            for conn in conns:
+            for conn, resp in conns:
+                resp.close()
                 conn.close()
             server.shutdown()
             server.server_close()
