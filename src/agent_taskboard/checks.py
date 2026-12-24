@@ -116,7 +116,7 @@ def compute_conflicts(
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute conflict and overlap categories across active tasks.
 
-    Returns ``{"conflicts": [...], "mergeable": [...], "drift": [...],
+    Returns ``{"conflicts": [...], "mergeable": [...], "pending": [...], "drift": [...],
     "errors": [...]}`` where ``conflicts`` entries are ``{"a", "b", "files"}``
     (real merge conflicts), ``mergeable`` entries are ``{"a", "b", "files"}``
     (committed overlap with clean auto-merge), "pending" entries are

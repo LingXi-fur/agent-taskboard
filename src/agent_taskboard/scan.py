@@ -56,12 +56,15 @@ def _collect_row(root: Path, entry: dict, key: str, base: str) -> dict:
     return row
 
 
-def collect_scan(root: Path, target: str | None = None) -> dict:
+@gitops.per_worktree()
+def collect_scan(root: Path | None = None, target: str | None = None) -> dict:
     """Compare pinned tips and flag overlaps with local changes separately.
 
     A target without its own checkout gets a synthetic BASE endpoint. A
     checkout at that ref contributes its dirty paths to the same comparison.
     """
+    if root is None:
+        root = config.find_repo_root()
     entries = [e for e in gitops.worktree_list(cwd=root) if not e.get("bare")]
     if not entries:
         raise GitError("no Git working trees found")
@@ -199,7 +202,7 @@ def render_text(data: dict, lang: str) -> str:
 
 
 def run_scan(args: argparse.Namespace) -> int:
-    data = collect_scan(config.find_repo_root(), args.target)
+    data = collect_scan(target=args.target)
     if args.html:
         from .scan_report import write_report
 

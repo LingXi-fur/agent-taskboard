@@ -3534,6 +3534,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from contextlib import nullcontext
+
     observe = bool(args.observe)
     use_demo = bool(getattr(args, "demo", False))
     ws_arg = getattr(args, "workspace", None)
@@ -3584,18 +3586,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     )
                     observe = True
 
-        return serve.run(
-            repo_root,
-            host=args.host,
-            port=args.port,
-            poll=args.poll,
-            read_only=bool(args.read_only),
-            observe=observe,
-            redact=args.redact,
-            open_browser=open_browser,
-            demo=use_demo,
-            workspace=ws_repos,
-        )
+        # Keep repository overrides out of the running demo as well as setup.
+        with demo.isolated_git_environment() if use_demo else nullcontext():
+            return serve.run(
+                repo_root,
+                host=args.host,
+                port=args.port,
+                poll=args.poll,
+                read_only=bool(args.read_only),
+                observe=observe,
+                redact=args.redact,
+                open_browser=open_browser,
+                demo=use_demo,
+                workspace=ws_repos,
+            )
     except OSError as exc:
         raise AtbError(f"cannot start server on {args.host}:{args.port}: {exc}") from exc
     finally:

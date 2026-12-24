@@ -6,7 +6,7 @@ See also [README.md](../README.md) for installation, [Multi-Agent Cookbook](reci
 
 ## Scan existing worktrees
 
-Run `atb scan` in any checkout of a trusted repository. No `atb init`, task sheets, hooks, credentials, or running agents are required. The command uses Git’s registered checkouts, including detached HEADs and the primary checkout. A second clone or a branch without a checkout is outside that list.
+Run `atb scan` in any checkout of a trusted repository. No `atb init`, task sheets, hooks, credentials, or running agents are required. The scanner discovers the repository from the current directory and uses each checkout’s own index, ignoring inherited overrides such as `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`. The command uses Git’s registered checkouts, including detached HEADs and the primary checkout. A second clone or a branch without a checkout is outside that list.
 
 ```bash
 atb scan

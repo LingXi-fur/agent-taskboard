@@ -16,9 +16,11 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Iterator
 
 from . import config, gitops, notes, sheet as sheet_mod
 
@@ -155,18 +157,40 @@ def _write_demo_claude_sessions(home_dir: Path, wt_root: Path, now: datetime) ->
         )
 
 
+@contextmanager
+def isolated_git_environment() -> Iterator[None]:
+    """Keep the CLI demo and its child processes out of the caller's repository."""
+    saved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+    for key in saved:
+        del os.environ[key]
+    try:
+        os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        yield
+    finally:
+        for key in tuple(os.environ):
+            if key.startswith("GIT_"):
+                del os.environ[key]
+        os.environ.update(saved)
+
+
 def create_demo_env() -> DemoEnv:
-    """Build a complete showcase repository for ``atb serve --demo``."""
+    """Build a disposable showcase even when started inside a Git hook."""
     root = Path(tempfile.mkdtemp(prefix="atb-demo-")).resolve()
+    try:
+        with isolated_git_environment():
+            return _populate_demo(root)
+    except BaseException:
+        shutil.rmtree(root, ignore_errors=True)
+        raise
+
+
+def _populate_demo(root: Path) -> DemoEnv:
     repo = root / "showcase-app"
     wt_root = root / "showcase-app-tasks"
     repo.mkdir(parents=True)
     wt_root.mkdir(parents=True)
 
-    env = dict(gitops.git_env())
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_CONFIG_SYSTEM"] = os.devnull
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env = gitops.git_env()
     env["HOME"] = str(root)
 
     now = datetime.now(timezone.utc)

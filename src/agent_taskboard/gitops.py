@@ -10,13 +10,33 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from .errors import GitError
 
 #: A full git object id: 40 hex (SHA-1) or 64 hex (SHA-256).
 _HEX_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+_PER_WORKTREE = ContextVar("per_worktree", default=False)
+_REPO_OVERRIDES = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+)
+
+
+@contextmanager
+def per_worktree() -> Iterator[None]:
+    """Resolve each checkout from cwd, even when invoked from a Git hook."""
+    token = _PER_WORKTREE.set(True)
+    try:
+        yield
+    finally:
+        _PER_WORKTREE.reset(token)
 
 
 def git_env() -> dict[str, str]:
@@ -29,6 +49,9 @@ def git_env() -> dict[str, str]:
     (commit, merge, worktree add) still take their locks as usual.
     """
     env = os.environ.copy()
+    if _PER_WORKTREE.get():
+        for key in _REPO_OVERRIDES:
+            env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return env
 

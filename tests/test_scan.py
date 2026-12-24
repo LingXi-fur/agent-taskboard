@@ -86,6 +86,24 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(before, (index.stat().st_mtime_ns, index.read_bytes()))
         self.assertFalse((wt / ".taskboard").exists())
 
+    def test_git_hook_overrides_cannot_redirect_other_worktrees(self):
+        wt = self.checkout("linked")
+        (wt / "worker.txt").write_text("worker")
+        self.git(wt, "add", "worker.txt")
+        (self.repo / "local.txt").write_text("primary")
+        overrides = {
+            "GIT_DIR": str(self.repo / ".git"),
+            "GIT_WORK_TREE": str(self.repo),
+            "GIT_INDEX_FILE": str(self.repo / ".git/index"),
+        }
+        with patch.dict(os.environ, overrides):
+            data = json.loads(self.cli("--json", "--fail-on", "overlap", cwd=wt).stdout)
+            self.assertEqual(scan.collect_scan(self.repo)["pending"], [])
+            for key, value in overrides.items():
+                self.assertEqual(gitops.git_env()[key], value)
+        self.assertEqual([r["current"] for r in data["worktrees"]], [False, True])
+        self.assertEqual([r["uncommitted"] for r in data["worktrees"]], [["local.txt"], ["worker.txt"]])
+
     def test_real_conflict_non_ascii_path_and_clean_overlap(self):
         a, b, c = self.checkout("a", "feature/a"), self.checkout("b"), self.checkout("c", "feature/c")
         for wt, old in ((a, "one"), (b, "one"), (c, "ten")):
