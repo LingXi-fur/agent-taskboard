@@ -43,9 +43,9 @@ repository and no `.taskboard/` are needed.
 - Every task endpoint (`/api/v1/tasks`, `/api/v1/tasks/{id}`,
   `/api/v1/tasks/{id}/prompt`, `/api/v1/tasks/{id}/diff`,
   `/api/v1/tasks/{id}/pr`, `/api/v1/tasks/{id}/run-log`,
-  `/api/v1/tasks/{id}/run`, `/api/v1/conflicts`, `/api/v1/templates`,
-  `/api/v1/standup`, `/api/v1/stats`, `/api/v1/events`, `/api/v1/archive`,
-  `/api/v1/archive/restore`, `/api/v1/batch/check`,
+  `/api/v1/tasks/{id}/run`, `/api/v1/issues/preview`, `/api/v1/conflicts`,
+  `/api/v1/templates`, `/api/v1/standup`, `/api/v1/stats`, `/api/v1/events`,
+  `/api/v1/archive`, `/api/v1/archive/restore`, `/api/v1/batch/check`,
   `/api/v1/batch/sync-preview`, `/api/v1/runners` —
   both `GET` and `POST`) returns `404` with
   `{"error": "task endpoints are unavailable in observe mode ..."}`.
@@ -307,7 +307,7 @@ Server capabilities and multi-repository workspace command-center summary:
 - `generated_at` — ISO-8601 UTC timestamp when the summary was collected.
 
 When `atb serve --workspace FILE` is active, any task/overview/events/
-conflicts/templates/standup/stats/archive/batch/runners or write endpoint
+conflicts/templates/standup/stats/archive/batch/runners/issues or write endpoint
 accepts `?repo=<name>` to select one configured repository by name (unknown
 names return `404`; arbitrary filesystem paths are rejected).
 
@@ -320,9 +320,25 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
 `X-ATB-Token` alongside the existing Host, Origin, and `Sec-Fetch-Site` checks
 (and supports `?repo=<name>` in workspace mode):
 
+- `POST /api/v1/issues/preview` — fetch a strictly read-only GitHub Issue
+  preview via local `gh issue view` for the `+ New task` quick-import bar
+  (CSRF-protected, loopback-only, returns `404` in observe mode, `501` under
+  `--read-only`, and `400` in `--demo` mode without ever invoking `gh` or
+  touching the network; supports `?repo=<name>` in workspace mode). JSON body:
+  `{"ref": "#42", "issue_repo"?: "owner/repo", "lang"?: "en"|"zh"}` (`ref`
+  accepts `42`, `#42`, `owner/repo#42`, or a GitHub issue URL). Sanitizes
+  `issue_url` strictly to `https://github.com/<owner>/<repo>/issues/<n>` (or
+  `null`) and returns `200 {"issue", "issue_url", "number", "title",
+  "suggested_title", "body", "labels", "state"}` (invalid arguments or `gh`
+  errors return `400 {"error": "..."}`).
 - `POST /api/v1/tasks` — create a task sheet (`title`, optional `template`
   referencing `[templates.<name>]`, `agent` required unless supplied by
-  `template`, optional `allow`, `deny`, `depends`, `test`, `body`); returns
+  `template`, optional `allow`, `deny`, `depends`, `test`, `body`, plus
+  optional `issue` — string up to 120 chars with no control characters — and
+  optional `issue_url`, which is strictly validated against
+  `https://github.com/<owner>/<repo>/issues/<n>` only; invalid or non-GitHub
+  URLs return `400`). Persisted `issue` / `issue_url` metadata automatically
+  enables `Closes #N` in `atb pr` / `GET /api/v1/tasks/{id}/pr`. Returns
   `201 {"task", "lint"}`.
 - `POST /api/v1/tasks/{id}/edit` — edit an unfinished task sheet (`title?`,
   `agent?`, `allow?`, `deny?`, `depends?`, `body?`; refuses `done`/`dropped`

@@ -1,12 +1,13 @@
-"""Validation tests for the Multi-Agent Cookbook (``docs/recipes.md``).
+"""Validation tests for the Multi-Agent Cookbooks (``docs/recipes.md`` & ``docs/recipes.zh-CN.md``).
 
-Pure stdlib regression guard verifying:
-- ``docs/recipes.md`` exists, is valid UTF-8, and documents all 6 recipes.
+Pure stdlib regression guard verifying for both English and Simplified Chinese cookbooks:
+- Both cookbook files exist, are valid UTF-8, and document all 6 recipes.
 - Every relative Markdown link resolves to an existing file (matching CI), and
-  every internal ``#anchor`` link resolves to a real heading slug.
+  every internal ``#anchor`` link resolves to a real GitHub heading slug
+  (including CJK headings).
 - Every ``atb <subcommand> ...`` command in fenced shell code blocks uses a
   real subcommand and valid options accepted by ``cli.build_parser()``.
-- Every ``atb_<tool>`` MCP tool name cited in the cookbook exists in
+- Every ``atb_<tool>`` MCP tool name cited in each cookbook exists in
   ``McpServer``'s live ``tools/list`` output.
 """
 
@@ -25,8 +26,9 @@ from agent_taskboard.mcp_server import McpServer
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "docs" / "recipes.md"
+RECIPES_ZH = ROOT / "docs" / "recipes.zh-CN.md"
 
-_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_LINK_RE = re.compile(r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(([^)]+)\)")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _MCP_TOOL_RE = re.compile(r"`(atb_[a-z][a-z0-9_]*)`")
@@ -171,18 +173,25 @@ def _extract_atb_invocations(text: str) -> list[tuple[int, list[str]]]:
     return invocations
 
 
-class RecipesDocTests(unittest.TestCase):
+class _RecipesDocMixin:
+    """Shared validation suite parameterized per cookbook Markdown file."""
+
+    DOC_PATH: Path
+    RECIPE_HEADING_PREFIX: str
+    REQUIRED_CROSS_LINKS: tuple[str, ...] = ()
+
     def setUp(self):
-        self.assertTrue(RECIPES.is_file(), f"missing {RECIPES}")
-        self.text = RECIPES.read_text(encoding="utf-8")
+        self.assertTrue(self.DOC_PATH.is_file(), f"missing {self.DOC_PATH}")
+        self.doc_label = str(self.DOC_PATH.relative_to(ROOT))
+        self.text = self.DOC_PATH.read_text(encoding="utf-8")
 
     def test_recipes_doc_exists_and_contains_all_six_recipes(self):
-        self.assertTrue(self.text.strip(), "docs/recipes.md must not be empty")
+        self.assertTrue(self.text.strip(), f"{self.doc_label} must not be empty")
         for n in range(1, 7):
             self.assertRegex(
                 self.text,
-                rf"(?m)^## Recipe {n}\b",
-                f"docs/recipes.md is missing '## Recipe {n}' heading",
+                rf"(?m)^## {re.escape(self.RECIPE_HEADING_PREFIX)} {n}\b",
+                f"{self.doc_label} is missing '## {self.RECIPE_HEADING_PREFIX} {n}' heading",
             )
 
     def test_every_relative_and_anchor_link_resolves(self):
@@ -191,9 +200,11 @@ class RecipesDocTests(unittest.TestCase):
         anchor_count = 0
         broken_files: list[str] = []
         broken_anchors: list[str] = []
+        found_targets: set[str] = set()
 
         for raw in _LINK_RE.findall(self.text):
             target = raw.strip()
+            found_targets.add(target)
             if target.startswith(("http://", "https://", "mailto:")):
                 continue
             if target.startswith("#"):
@@ -205,14 +216,21 @@ class RecipesDocTests(unittest.TestCase):
             if not file_part:
                 continue
             relative_count += 1
-            resolved = (RECIPES.parent / file_part).resolve()
+            resolved = (self.DOC_PATH.parent / file_part).resolve()
             if not resolved.is_file():
                 broken_files.append(raw)
 
-        self.assertGreater(relative_count, 0, "expected relative links in docs/recipes.md")
-        self.assertGreater(anchor_count, 0, "expected internal #anchor links in docs/recipes.md")
-        self.assertEqual(broken_files, [], f"broken relative links in docs/recipes.md: {broken_files}")
-        self.assertEqual(broken_anchors, [], f"broken #anchor links in docs/recipes.md: {broken_anchors}")
+        self.assertGreater(relative_count, 0, f"expected relative links in {self.doc_label}")
+        self.assertGreaterEqual(anchor_count, 6, f"expected at least 6 #anchor links in {self.doc_label}")
+        self.assertEqual(broken_files, [], f"broken relative links in {self.doc_label}: {broken_files}")
+        self.assertEqual(broken_anchors, [], f"broken #anchor links in {self.doc_label}: {broken_anchors}")
+
+        for req in self.REQUIRED_CROSS_LINKS:
+            self.assertIn(
+                req,
+                found_targets,
+                f"expected cross-link {req!r} in {self.doc_label}",
+            )
 
     def test_every_atb_command_in_code_blocks_is_valid(self):
         subs = _subparsers()
@@ -222,7 +240,7 @@ class RecipesDocTests(unittest.TestCase):
         self.assertGreaterEqual(
             len(invocations),
             20,
-            f"expected at least 20 atb commands in docs/recipes.md, found {len(invocations)}",
+            f"expected at least 20 atb commands in {self.doc_label}, found {len(invocations)}",
         )
 
         unknown_subcommands: list[str] = []
@@ -250,12 +268,12 @@ class RecipesDocTests(unittest.TestCase):
         self.assertEqual(
             unknown_subcommands,
             [],
-            "docs/recipes.md invokes unknown atb subcommands:\n" + "\n".join(unknown_subcommands),
+            f"{self.doc_label} invokes unknown atb subcommands:\n" + "\n".join(unknown_subcommands),
         )
         self.assertEqual(
             parse_failures,
             [],
-            "docs/recipes.md invokes atb commands rejected by build_parser():\n"
+            f"{self.doc_label} invokes atb commands rejected by build_parser():\n"
             + "\n".join(parse_failures),
         )
 
@@ -266,14 +284,36 @@ class RecipesDocTests(unittest.TestCase):
         live_tools = {tool["name"] for tool in resp["result"]["tools"]}
 
         cited_tools = sorted(set(_MCP_TOOL_RE.findall(self.text)))
-        self.assertGreater(len(cited_tools), 0, "expected MCP tool references in docs/recipes.md")
+        self.assertGreater(len(cited_tools), 0, f"expected MCP tool references in {self.doc_label}")
 
         missing = [name for name in cited_tools if name not in live_tools]
         self.assertEqual(
             missing,
             [],
-            f"docs/recipes.md references non-existent MCP tools: {missing}",
+            f"{self.doc_label} references non-existent MCP tools: {missing}",
         )
+        self.assertEqual(
+            set(cited_tools),
+            live_tools,
+            f"{self.doc_label} should document all {len(live_tools)} live MCP tools",
+        )
+
+
+class RecipesDocTests(_RecipesDocMixin, unittest.TestCase):
+    DOC_PATH = RECIPES
+    RECIPE_HEADING_PREFIX = "Recipe"
+
+
+class RecipesZhCnDocTests(_RecipesDocMixin, unittest.TestCase):
+    DOC_PATH = RECIPES_ZH
+    RECIPE_HEADING_PREFIX = "配方"
+    REQUIRED_CROSS_LINKS = (
+        "../README.zh-CN.md",
+        "recipes.md",
+        "guide.zh-CN.md",
+        "api.md",
+        "../examples/README.md",
+    )
 
 
 if __name__ == "__main__":

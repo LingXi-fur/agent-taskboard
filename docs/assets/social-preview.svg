@@ -1,0 +1,310 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="sp-title sp-desc" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <title id="sp-title">agent-taskboard (atb) — Git-Worktree Control Plane for Parallel AI Coding Agents</title>
+  <desc id="sp-desc">Social preview card for agent-taskboard (atb), an open-source, zero-dependency, local-first Git-worktree control plane for parallel AI coding agents featuring Per-Task Worktrees, merge-tree Conflict Radar, 21 Native MCP Tools, and Liquid Glass Console and TUI.</desc>
+
+  <defs>
+    <!-- Clip paths -->
+    <clipPath id="sp-canvas-clip">
+      <rect x="0" y="0" width="1280" height="640"/>
+    </clipPath>
+    <clipPath id="sp-frame-clip">
+      <rect x="18" y="18" width="1244" height="604" rx="28"/>
+    </clipPath>
+    <clipPath id="sp-card1-clip"><rect x="68" y="256" width="560" height="114" rx="20"/></clipPath>
+    <clipPath id="sp-card2-clip"><rect x="652" y="256" width="560" height="114" rx="20"/></clipPath>
+    <clipPath id="sp-card3-clip"><rect x="68" y="390" width="560" height="114" rx="20"/></clipPath>
+    <clipPath id="sp-card4-clip"><rect x="652" y="390" width="560" height="114" rx="20"/></clipPath>
+
+    <!-- Liquid Glass blur and depth filters -->
+    <filter id="sp-orb-blur" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="74"/>
+    </filter>
+    <filter id="sp-card-shadow" x="-10%" y="-16%" width="120%" height="144%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.50"/>
+    </filter>
+    <filter id="sp-pill-shadow" x="-10%" y="-25%" width="120%" height="170%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <filter id="sp-brand-glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="6" stdDeviation="14" flood-color="#0A84FF" flood-opacity="0.34"/>
+    </filter>
+
+    <!-- Obsidian canvas gradient -->
+    <linearGradient id="sp-bg-canvas" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0C0F17"/>
+      <stop offset="48%" stop-color="#090B10"/>
+      <stop offset="100%" stop-color="#06070B"/>
+    </linearGradient>
+
+    <!-- Subtle top optical sheen -->
+    <radialGradient id="sp-top-sheen" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.065"/>
+      <stop offset="55%" stop-color="#64D2FF" stop-opacity="0.018"/>
+      <stop offset="100%" stop-color="#090B10" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Inset frame specular glass rim -->
+    <linearGradient id="sp-outer-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.22)"/>
+      <stop offset="30%" stop-color="rgba(255,255,255,0.11)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0.06)"/>
+    </linearGradient>
+
+    <!-- Frosted glass card fill -->
+    <linearGradient id="sp-card-glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(34,37,48,0.84)"/>
+      <stop offset="100%" stop-color="rgba(20,22,29,0.78)"/>
+    </linearGradient>
+
+    <!-- Card vertical specular rim -->
+    <linearGradient id="sp-card-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.24)"/>
+      <stop offset="28%" stop-color="rgba(255,255,255,0.12)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0.07)"/>
+    </linearGradient>
+
+    <!-- Eyebrow & bottom capsule glass surface -->
+    <linearGradient id="sp-capsule-glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(35,38,49,0.80)"/>
+      <stop offset="100%" stop-color="rgba(20,22,28,0.74)"/>
+    </linearGradient>
+
+    <!-- Hero brand tile gradient -->
+    <linearGradient id="sp-brand-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="rgba(10,132,255,0.44)"/>
+      <stop offset="100%" stop-color="rgba(94,92,230,0.34)"/>
+    </linearGradient>
+
+    <!-- Sapphire pill gradient -->
+    <linearGradient id="sp-atb-pill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="rgba(10,132,255,0.36)"/>
+      <stop offset="100%" stop-color="rgba(94,92,230,0.30)"/>
+    </linearGradient>
+
+    <!-- Card ambient color washes -->
+    <radialGradient id="sp-wash-blue" cx="18%" cy="0%" r="85%">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sp-wash-amber" cx="18%" cy="0%" r="85%">
+      <stop offset="0%" stop-color="#FF9F0A" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FF9F0A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sp-wash-indigo" cx="18%" cy="0%" r="85%">
+      <stop offset="0%" stop-color="#7D7AFF" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#64D2FF" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#5E5CE6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sp-wash-emerald" cx="18%" cy="0%" r="85%">
+      <stop offset="0%" stop-color="#30D158" stop-opacity="0.23"/>
+      <stop offset="100%" stop-color="#30D158" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Card top specular accent hairlines -->
+    <linearGradient id="sp-accent-blue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#0A84FF" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#64D2FF" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#64D2FF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="sp-accent-amber" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF9F0A" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#FF9F0A" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#FFD60A" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#FFD60A" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="sp-accent-indigo" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#5E5CE6" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#818CF8" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#64D2FF" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#64D2FF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="sp-accent-emerald" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#30D158" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#30D158" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#5EEAD4" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#5EEAD4" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Full-bleed obsidian canvas -->
+  <rect x="0" y="0" width="1280" height="640" fill="url(#sp-bg-canvas)"/>
+
+  <!-- Ambient Liquid Glass optical light orbs -->
+  <g clip-path="url(#sp-canvas-clip)">
+    <ellipse cx="215" cy="96" rx="295" ry="175" fill="#0A84FF" opacity="0.24" filter="url(#sp-orb-blur)"/>
+    <ellipse cx="645" cy="64" rx="310" ry="155" fill="#5E5CE6" opacity="0.22" filter="url(#sp-orb-blur)"/>
+    <ellipse cx="1070" cy="140" rx="260" ry="165" fill="#64D2FF" opacity="0.16" filter="url(#sp-orb-blur)"/>
+    <ellipse cx="1065" cy="495" rx="285" ry="180" fill="#30D158" opacity="0.18" filter="url(#sp-orb-blur)"/>
+    <ellipse cx="190" cy="515" rx="260" ry="155" fill="#5E5CE6" opacity="0.15" filter="url(#sp-orb-blur)"/>
+    <ellipse cx="860" cy="310" rx="215" ry="110" fill="#FF9F0A" opacity="0.09" filter="url(#sp-orb-blur)"/>
+  </g>
+
+  <!-- Subtle inset glass frame -->
+  <g clip-path="url(#sp-frame-clip)">
+    <rect x="18" y="18" width="1244" height="320" fill="url(#sp-top-sheen)"/>
+  </g>
+  <rect x="18" y="18" width="1244" height="604" rx="28" fill="none" stroke="url(#sp-outer-rim)" stroke-width="1.2"/>
+  <line x1="88" y1="18.8" x2="1192" y2="18.8" stroke="rgba(255,255,255,0.24)" stroke-width="0.9"/>
+
+  <!-- ==================== 1. TOP EYEBROW PILL ==================== -->
+  <g filter="url(#sp-pill-shadow)">
+    <rect x="406" y="54" width="468" height="34" rx="17" fill="url(#sp-capsule-glass)" stroke="rgba(100,210,255,0.34)" stroke-width="1"/>
+    <line x1="432" y1="54.8" x2="848" y2="54.8" stroke="rgba(255,255,255,0.24)" stroke-width="0.8"/>
+  </g>
+  <text x="640" y="75.2" text-anchor="middle" fill="#9BD7FF" font-size="12" font-weight="700" letter-spacing="1.4">OPEN SOURCE · ZERO DEPENDENCIES · LOCAL-FIRST</text>
+
+  <!-- ==================== 2. HERO MARK + TITLE + SAPPHIRE PILL ==================== -->
+  <!-- Brand icon tile (matches atb console mark) -->
+  <g filter="url(#sp-brand-glow)">
+    <rect x="342" y="114" width="56" height="56" rx="15" fill="url(#sp-brand-tile)" stroke="rgba(100,210,255,0.48)" stroke-width="1.2"/>
+    <line x1="356" y1="115" x2="384" y2="115" stroke="rgba(255,255,255,0.38)" stroke-width="0.9"/>
+  </g>
+  <g transform="translate(355, 127) scale(1.25)" fill="none" stroke="#F5F5F7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="4" width="7" height="7" rx="1.5"/>
+    <rect x="14" y="4" width="7" height="7" rx="1.5"/>
+    <rect x="3" y="14" width="7" height="6" rx="1.5"/>
+    <path d="M14 17h7"/>
+  </g>
+
+  <!-- Hero title -->
+  <text x="624" y="159" text-anchor="middle" fill="#F5F5F7" font-size="52" font-weight="800" letter-spacing="-1.3">agent-taskboard</text>
+
+  <!-- Sapphire `atb` pill -->
+  <g filter="url(#sp-pill-shadow)">
+    <rect x="850" y="122" width="88" height="40" rx="20" fill="url(#sp-atb-pill)" stroke="rgba(100,210,255,0.56)" stroke-width="1.2"/>
+    <line x1="868" y1="123" x2="920" y2="123" stroke="rgba(255,255,255,0.34)" stroke-width="0.9"/>
+  </g>
+  <text x="894" y="149" text-anchor="middle" fill="#E8F6FF" font-size="22" font-weight="700" letter-spacing="0.2">atb</text>
+
+  <!-- ==================== 3. SUBTITLE ==================== -->
+  <text x="640" y="213" text-anchor="middle" fill="#B8BCC8" font-size="22" font-weight="500" letter-spacing="-0.2">Git-Worktree Control Plane for Parallel AI Coding Agents</text>
+
+  <!-- ==================== 4. 2x2 FROSTED LIQUID GLASS FEATURE CARDS ==================== -->
+
+  <!-- CARD 1: Per-Task Worktrees (Top-Left) -->
+  <g filter="url(#sp-card-shadow)">
+    <rect x="68" y="256" width="560" height="114" rx="20" fill="url(#sp-card-glass)"/>
+  </g>
+  <g clip-path="url(#sp-card1-clip)">
+    <rect x="68" y="256" width="560" height="114" fill="url(#sp-wash-blue)"/>
+    <rect x="96" y="256" width="504" height="2.4" rx="1.2" fill="url(#sp-accent-blue)"/>
+  </g>
+  <rect x="68" y="256" width="560" height="114" rx="20" fill="none" stroke="url(#sp-card-rim)" stroke-width="1.1"/>
+  <!-- Card 1 Icon Tile (Git Worktree Branch) -->
+  <rect x="92" y="287" width="52" height="52" rx="14" fill="rgba(10,132,255,0.16)" stroke="rgba(100,210,255,0.38)" stroke-width="1"/>
+  <g transform="translate(106, 301) scale(1.5)" fill="none" stroke="#64D2FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="4.5" cy="3.5" r="2"/>
+    <circle cx="11.5" cy="3.5" r="2"/>
+    <circle cx="4.5" cy="12.5" r="2"/>
+    <path d="M4.5 5.5v5M11.5 5.5c0 2.6-1.6 3.8-4.5 4L4.5 9.8"/>
+  </g>
+  <!-- Card 1 Command Pill -->
+  <rect x="520" y="285" width="84" height="24" rx="12" fill="rgba(10,132,255,0.16)" stroke="rgba(100,210,255,0.36)" stroke-width="0.9"/>
+  <text x="562" y="300.8" text-anchor="middle" fill="#7DD3FC" font-size="11" font-weight="600">atb start</text>
+  <!-- Card 1 Copy -->
+  <text x="162" y="306" fill="#F5F5F7" font-size="19.5" font-weight="700" letter-spacing="-0.3">Per-Task Worktrees</text>
+  <text x="162" y="333" fill="#A4A8B5" font-size="14.5" font-weight="500">Isolated branch &amp; pre-commit scope guard</text>
+
+  <!-- CARD 2: merge-tree Conflict Radar (Top-Right) -->
+  <g filter="url(#sp-card-shadow)">
+    <rect x="652" y="256" width="560" height="114" rx="20" fill="url(#sp-card-glass)"/>
+  </g>
+  <g clip-path="url(#sp-card2-clip)">
+    <rect x="652" y="256" width="560" height="114" fill="url(#sp-wash-amber)"/>
+    <rect x="680" y="256" width="504" height="2.4" rx="1.2" fill="url(#sp-accent-amber)"/>
+  </g>
+  <rect x="652" y="256" width="560" height="114" rx="20" fill="none" stroke="url(#sp-card-rim)" stroke-width="1.1"/>
+  <!-- Card 2 Icon Tile (Radar) -->
+  <rect x="676" y="287" width="52" height="52" rx="14" fill="rgba(255,159,10,0.16)" stroke="rgba(255,190,85,0.38)" stroke-width="1"/>
+  <g transform="translate(690, 301) scale(1.5)" fill="none" stroke="#FFBE55" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="8" cy="8" r="6"/>
+    <circle cx="8" cy="8" r="2.4"/>
+    <path d="M8 8 12.2 3.8"/>
+  </g>
+  <!-- Card 2 Command Pill -->
+  <rect x="1084" y="285" width="104" height="24" rx="12" fill="rgba(255,159,10,0.16)" stroke="rgba(255,190,85,0.38)" stroke-width="0.9"/>
+  <text x="1136" y="300.8" text-anchor="middle" fill="#FFD080" font-size="11" font-weight="600">atb conflicts</text>
+  <!-- Card 2 Copy -->
+  <text x="746" y="306" fill="#F5F5F7" font-size="19.5" font-weight="700" letter-spacing="-0.3">merge-tree Conflict Radar</text>
+  <text x="746" y="333" fill="#A4A8B5" font-size="14.5" font-weight="500">Zero-touch cross-agent conflict detection</text>
+
+  <!-- CARD 3: 21 Native MCP Tools (Bottom-Left) -->
+  <g filter="url(#sp-card-shadow)">
+    <rect x="68" y="390" width="560" height="114" rx="20" fill="url(#sp-card-glass)"/>
+  </g>
+  <g clip-path="url(#sp-card3-clip)">
+    <rect x="68" y="390" width="560" height="114" fill="url(#sp-wash-indigo)"/>
+    <rect x="96" y="390" width="504" height="2.4" rx="1.2" fill="url(#sp-accent-indigo)"/>
+  </g>
+  <rect x="68" y="390" width="560" height="114" rx="20" fill="none" stroke="url(#sp-card-rim)" stroke-width="1.1"/>
+  <!-- Card 3 Icon Tile (MCP Hub Nodes) -->
+  <rect x="92" y="421" width="52" height="52" rx="14" fill="rgba(94,92,230,0.20)" stroke="rgba(165,180,252,0.40)" stroke-width="1"/>
+  <g transform="translate(106, 435) scale(1.5)" fill="none" stroke="#A5B4FC" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="8" cy="8" r="2.2"/>
+    <circle cx="3" cy="3.5" r="1.5"/>
+    <circle cx="13" cy="3.5" r="1.5"/>
+    <circle cx="3" cy="12.5" r="1.5"/>
+    <circle cx="13" cy="12.5" r="1.5"/>
+    <path d="M4.2 4.6 6.3 6.5M11.8 4.6 9.7 6.5M4.2 11.4 6.3 9.5M11.8 11.4 9.7 9.5"/>
+  </g>
+  <!-- Card 3 Command Pill -->
+  <rect x="524" y="419" width="80" height="24" rx="12" fill="rgba(94,92,230,0.20)" stroke="rgba(165,180,252,0.40)" stroke-width="0.9"/>
+  <text x="564" y="434.8" text-anchor="middle" fill="#C7D2FE" font-size="11" font-weight="600">atb mcp</text>
+  <!-- Card 3 Copy -->
+  <text x="162" y="440" fill="#F5F5F7" font-size="19.5" font-weight="700" letter-spacing="-0.3">21 Native MCP Tools</text>
+  <text x="162" y="467" fill="#A4A8B5" font-size="14.5" font-weight="500">Zero-dep stdio server &amp; 8 agent adapters</text>
+
+  <!-- CARD 4: Liquid Glass Console & TUI (Bottom-Right) -->
+  <g filter="url(#sp-card-shadow)">
+    <rect x="652" y="390" width="560" height="114" rx="20" fill="url(#sp-card-glass)"/>
+  </g>
+  <g clip-path="url(#sp-card4-clip)">
+    <rect x="652" y="390" width="560" height="114" fill="url(#sp-wash-emerald)"/>
+    <rect x="680" y="390" width="504" height="2.4" rx="1.2" fill="url(#sp-accent-emerald)"/>
+  </g>
+  <rect x="652" y="390" width="560" height="114" rx="20" fill="none" stroke="url(#sp-card-rim)" stroke-width="1.1"/>
+  <!-- Card 4 Icon Tile (Kanban Console) -->
+  <rect x="676" y="421" width="52" height="52" rx="14" fill="rgba(48,209,88,0.16)" stroke="rgba(74,222,128,0.38)" stroke-width="1"/>
+  <g transform="translate(690, 435) scale(1.5)" fill="none" stroke="#4ADE80" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+    <path d="M6 2.5v11M10 2.5v11M2 6.5h12"/>
+  </g>
+  <!-- Card 4 Command Pill -->
+  <rect x="1100" y="419" width="88" height="24" rx="12" fill="rgba(48,209,88,0.16)" stroke="rgba(74,222,128,0.38)" stroke-width="0.9"/>
+  <text x="1144" y="434.8" text-anchor="middle" fill="#86EFAC" font-size="11" font-weight="600">atb serve</text>
+  <!-- Card 4 Copy -->
+  <text x="746" y="440" fill="#F5F5F7" font-size="19.5" font-weight="700" letter-spacing="-0.3">Liquid Glass Console &amp; TUI</text>
+  <text x="746" y="467" fill="#A4A8B5" font-size="14.5" font-weight="500">Kanban, inline diff, DAG &amp; atb top</text>
+
+  <!-- ==================== 5. BOTTOM TRUST CAPSULE BAR ==================== -->
+  <g filter="url(#sp-pill-shadow)">
+    <rect x="68" y="538" width="1144" height="48" rx="24" fill="url(#sp-capsule-glass)" stroke="url(#sp-card-rim)" stroke-width="1.1"/>
+    <line x1="98" y1="538.9" x2="1182" y2="538.9" stroke="rgba(255,255,255,0.22)" stroke-width="0.9"/>
+  </g>
+
+  <!-- Subtle segment hairline dividers -->
+  <line x1="354" y1="550" x2="354" y2="574" stroke="rgba(255,255,255,0.10)" stroke-width="1"/>
+  <line x1="640" y1="550" x2="640" y2="574" stroke="rgba(255,255,255,0.10)" stroke-width="1"/>
+  <line x1="926" y1="550" x2="926" y2="574" stroke="rgba(255,255,255,0.10)" stroke-width="1"/>
+
+  <!-- Trust Badge 1: Python 3.11+ Stdlib Only -->
+  <circle cx="114" cy="562" r="6" fill="#0A84FF" opacity="0.24"/>
+  <circle cx="114" cy="562" r="3.4" fill="#0A84FF"/>
+  <text x="128" y="566.8" fill="#E8E8EE" font-size="14" font-weight="600">Python 3.11+ Stdlib Only</text>
+
+  <!-- Trust Badge 2: Never Auto-Pushes -->
+  <circle cx="422" cy="562" r="6" fill="#FF9F0A" opacity="0.24"/>
+  <circle cx="422" cy="562" r="3.4" fill="#FF9F0A"/>
+  <text x="436" y="566.8" fill="#E8E8EE" font-size="14" font-weight="600">Never Auto-Pushes</text>
+
+  <!-- Trust Badge 3: 8 Coding Agents -->
+  <circle cx="716" cy="562" r="6" fill="#64D2FF" opacity="0.24"/>
+  <circle cx="716" cy="562" r="3.4" fill="#64D2FF"/>
+  <text x="730" y="566.8" fill="#E8E8EE" font-size="14" font-weight="600">8 Coding Agents</text>
+
+  <!-- Trust Badge 4: macOS · Linux · Windows -->
+  <circle cx="977" cy="562" r="6" fill="#30D158" opacity="0.24"/>
+  <circle cx="977" cy="562" r="3.4" fill="#30D158"/>
+  <text x="991" y="566.8" fill="#E8E8EE" font-size="14" font-weight="600">macOS · Linux · Windows</text>
+</svg>

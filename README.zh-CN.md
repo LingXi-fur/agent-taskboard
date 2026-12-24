@@ -6,7 +6,7 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-0A84FF.svg)](#零依赖原生-mcp-服务atb-mcp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-informational.svg)](https://github.com/LingXi-fur/agent-taskboard/blob/main/LICENSE)
 
-> [English](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.md) · [多 Agent 实战菜谱 (Cookbook)](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md) · [协作指南](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.zh-CN.md) · [JSON API 与契约](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md) · [示例与 CI 模板](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md) · [控制台设计](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/design/console.zh-CN.md)
+> [English](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.md) · [多 Agent 实战菜谱 (Cookbook)](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.zh-CN.md) · [协作指南](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.zh-CN.md) · [JSON API 与契约](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md) · [示例与 CI 模板](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md) · [控制台设计](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/design/console.zh-CN.md)
 
 **多个 AI 编程 Agent（Claude Code、Codex、Cursor、Windsurf、Cline/Roo Code、OpenCode、Gemini CLI、Antigravity 等）并行协作时的工程化任务看板与审查门禁。**
 
@@ -86,17 +86,18 @@ atb pr T001 --lang zh --copy
 
 ```bash
 atb serve --open                                        # 启动本地交互控制台并自动打开浏览器
-atb serve --demo --open                                 # 零配置体验内置演示仓库
+atb serve --demo --open                                 # 零配置体验内置演示仓库（含冲突、Issue #42→PR、Runner 预演与归档管理）
 atb serve --workspace ~/.config/atb/workspace.toml      # 一个页面切换管理多个本地仓库
 atb serve --observe --open                              # 纯观察模式（无需 git 仓库）
 atb serve --read-only                                   # 只读模式（关闭写接口）
 ```
 
 - **看板门禁拖拽 + 列表双视图、零活跃优雅空态与依赖 DAG**：一键切换 5 列看板（待办 / 进行中 / 审查中 / 返工 / 完成）与高密度列表视图（按 `v` 键秒切列表 ↔ 看板），支持实时搜索（`/`）、按 Agent 筛选、「仅卡住 / 仅可合并」快捷过滤、激活态筛选汇总条（`显示 X / 共 Y` + 一键重置）以及卡片上的前置依赖数徽章。当仓库无活跃任务（全部已完成或全新空看板）时，居中展示 Apple 液态玻璃主卡片，提供一键「新建任务」「展开已完成 (N)」「归档管理」（全新空仓库则展示「创建第一个任务」与可一键复制的 `atb new --from-issue` 快捷命令提示）。看板卡片支持带工程门禁的拖拽流转（`待办 → 进行中` 开工、`进行中/返工 → 审查中`、`→ 返工` 弹出必填修改意见框、`审查中 → 完成` 弹出实时就绪检查与本地合并确认框，非法拖拽自动拦截提示）。当任务声明了 `depends` 时，主面板自动呈现纯 SVG **依赖关系图（DAG）**（按拓扑分列、按状态着色的可点击节点）。
-- **液态玻璃增强控制、抽屉内安全配置化 Runner、归档管理弹窗与一键批量操作（CSRF 防护）**：悬浮液态玻璃顶栏内置 **SSE 实时连接指示胶囊**（已连接呈翡翠绿发光圆点、重连中为琥珀色）；点击顶栏「归档」按钮或 `⌘K` 打开**任务单归档管理液态玻璃弹窗**，一键预览/归档已完成任务单或恢复已归档任务单；提供一键**批量检查**（`POST /api/v1/batch/check`）与只读**同步预演**（`GET /api/v1/batch/sync-preview`）；支持在详情抽屉内先预演（`dry_run: true`）再安全启动仅限 `.taskboard/config.toml` 预先配置的 `[runners.<agent>]`（`POST /api/v1/tasks/{id}/run` 严格拒绝 HTTP 自定义命令覆盖，并展示脉冲式「运行中…」实时状态胶囊每 2.5 秒轮询 `/run-log` 直至结束）；同时支持在控制台直接新建或抽屉内编辑任务单（标题、Agent、`allow`/`deny`、`depends` 与正文）、开工建 worktree、安全同步落后分支（遇冲突自动撤回）、运行 `check --test`、写进度备注、提交审查、打回返工、本地合并完成（绝不自动 push）。绑定非本机 `--host` 时自动强制 `--read-only`。
+- **液态玻璃增强控制、GitHub Issue 快速导入、安全配置化 Runner、归档管理弹窗与一键批量操作（CSRF 防护）**：悬浮液态玻璃顶栏内置 **SSE 实时连接指示胶囊**（已连接呈翡翠绿发光圆点、重连中为琥珀色）；点击 `+ 新建任务`（快捷键 `n`）即可使用弹窗内置的 **GitHub Issue 快速导入栏**（输入 `#42`、`owner/repo#42` 或完整 Issue URL，通过只读 `POST /api/v1/issues/preview` / `gh issue view` 自动回填标题、背景/验收项并关联 `issue`/`issue_url` 供 `atb pr` 自动附加 `Closes #N`，在 `--demo`/`--read-only` 下自动隐藏）；点击顶栏「归档」按钮、按 `a` 或 `⌘K` 打开**任务单归档管理液态玻璃弹窗**，一键预览/归档已完成任务单或恢复已归档任务单；提供一键**批量检查**（`POST /api/v1/batch/check`）与只读**同步预演**（`GET /api/v1/batch/sync-preview`）；支持在详情抽屉内先预演（`dry_run: true`）再安全启动仅限 `.taskboard/config.toml` 预先配置的 `[runners.<agent>]`（`POST /api/v1/tasks/{id}/run` 严格拒绝 HTTP 自定义命令覆盖，并展示脉冲式「运行中…」实时状态胶囊每 2.5 秒轮询 `/run-log` 直至结束）；同时支持在抽屉内编辑任务单（标题、Agent、`allow`/`deny`、`depends` 与正文）、开工建 worktree、安全同步落后分支（遇冲突自动撤回）、运行 `check --test`、写进度备注、提交审查、打回返工、本地合并完成（绝不自动 push）。绑定非本机 `--host` 时自动强制 `--read-only`。
 - **任务详情抽屉与内联 Git Diff 阅读器**：展示检查证据芯片、点击即复制的分支名卡片、可点击的**「关联 Issue」磨砂玻璃卡片**（严格校验仅允许 `https://github.com/<owner>/<repo>/issues/<n>` 安全链接并在新标签页以 `rel="noopener noreferrer"` 打开）、点击任一变更文件即可展开**结构化 unified git diff**（逐文件标注 `范围内` / `超出范围` / `禁止路径` 范围徽章，带行号与 `+`/`−` 高亮，覆盖已提交 + 未提交 worktree 改动，内置二进制与截断保护）、跨任务冲突详情、`allow`/`deny` 范围、可点击跳转的上游 `depends` / 下游 `blocks` 依赖芯片、抽屉内安全配置化 Runner 预演/启动与可展开的 Agent 运行日志（**Agent 运行 / 最近一次 Agent 运行日志**）、关联本机会话、Markdown 正文、验收清单与状态时间线。
 - **多仓库指挥中心与实时 Agent 效能分析卡**：启用 `--workspace FILE` 时展示各仓库的告警芯片（冲突、卡住、被阻塞、可合并）以及可点击的**跨仓库待处理队列**（点击自动切换仓库并打开对应任务抽屉）；异步非阻塞展示各 Agent 的已完成数、进行中、返工率、周期中位/P90 时长、测试失败率及 Token 预算。
-- **Spotlight 命令面板、每日站会摘要弹窗、快捷键与双主题**：按 `s`（或点顶栏「站会摘要」按钮 / `⌘K` → *打开每日站会摘要*）打开支持 `12h`/`24h`/`3d`/`7d` 窗口切换、KPI 卡片、Markdown 预览与一键复制 Markdown 的每日站会摘要弹窗；按 `v` 秒切列表/看板，`⌘K` / `Ctrl+K` 全局命令面板一键跳转任务或触发归档 / 批量 / 站会动作，`?` 打开快捷键速查表，适配 `<= 720px` 窄屏响应式布局，搭配浮动 Toast 反馈、Apple 液态玻璃暗色/柔和浅色/跟随系统/高对比度（按 `t` 切换）、中英一键切换与零外部 CDN。
+- **Linear/Raycast 键盘优先导航、Spotlight 命令面板、每日站会摘要弹窗与双主题**：列表与看板视图均支持 `j`/`k` + `Enter` 移动聚焦并打开任务抽屉，按 `a` 打开归档管理，详情抽屉内按 `p` 一键复制 PR 描述或按 `c` 复制交接文本，按 `s` 打开 `12h`/`24h`/`3d`/`7d` 每日站会摘要弹窗（含 KPI 卡与一键复制 Markdown），按 `v` 秒切列表 ↔ 看板，按 `n` 新建任务，按 `/` 搜索，按 `⌘K` / `Ctrl+K` 唤起全局命令面板，按 `?` 打开随语言切换实时刷新的快捷键速查表，按 `t` 循环切换 Apple 液态玻璃暗色/柔和浅色/跟随系统/高对比度主题，按 `Esc` 关闭任意抽屉或弹窗——同时适配 `<= 720px` 窄屏响应式布局、浮动 Toast、中英一键切换与零外部 CDN。
+- **升级版 `--demo` 零配置演示仓库**：`atb serve --demo --open` 自动创建完全隔离的临时演示仓库，除覆盖全状态任务、卡住告警、越界阻塞与真实 `git merge-tree` 冲突外，还内置已配置的 `[runners.*]` 安全命令预演（`dry_run: true`，阻断实跑）、`T002` 的 GitHub Issue `#42` → PR 自动附带 `Closes #42` 桥接演示，以及归档管理中同时呈现可安全归档的已完成任务 `T007` 与受前置依赖保护的 `T001`。
 
 ![任务详情抽屉：检查证据、逐文件变更明细、进度备注与合并操作](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-detail-drawer.png)
 
@@ -135,7 +136,7 @@ atb done T001 --merge --clean
 atb archive --older-than 30 --keep-recent 10   # 默认 dry-run 预览，加 --apply 执行归档
 ```
 
-也可以在临时目录完整跑一遍端到端示例脚本（不改动当前仓库），参考[多 Agent 实战菜谱（`docs/recipes.md`）](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md)中的 6 个可直接复制运行的工程工作流，或浏览[示例与 CI 集成模板目录](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md)：
+也可以在临时目录完整跑一遍端到端示例脚本（不改动当前仓库），参考[多 Agent 实战菜谱（`docs/recipes.zh-CN.md`）](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.zh-CN.md)（[English](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md)）中的 6 个可直接复制运行的工程工作流，或浏览[示例与 CI 集成模板目录](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md)：
 
 ```bash
 bash examples/walkthrough.sh
@@ -316,7 +317,7 @@ created = 2026-11-14T08:00:00Z
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | 严格只读生成带验证证据的 GitHub PR Markdown 描述（剥离返工、为关联 Issue 任务单自动附加 `Closes #N`、阻塞警示、`gh pr create` 提示，绝不 push） |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 直通） |
 | `atb status [--stale] [--json]` | 终端看板：领先/落后、脏文件、越界、空闲/卡住提醒、最近测试与 `READY` 门禁 |
-| `atb top [--interval S] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；键盘导航，支持 `--once` / 非 TTY 快照） |
+| `atb top [--interval S] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`d`/`Enter` 任务详情面板（范围/依赖/Issue/测试/阻塞/备注）、`u` 实时 24h 每日站会摘要浮层、`s` 仅卡住、`r` 刷新、`l` 中/英、`?` 帮助、`q` 退出；支持 `--once` / 非 TTY 快照） |
 | `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务 |
 | `atb standup [--since SPEC] [--agent NAME] [--lang en\|zh] [--format text\|markdown] [--copy] [--json]` | 严格只读生成每日多 Agent 站会摘要（已交付、可合并、阻塞、进行中/卡住、待派发、冲突），支持终端文本、可复制 Markdown 与 JSON |
 | `atb conflicts [--json]` | 两两 `git merge-tree` 冲突检测与目标分支基线漂移 |
@@ -325,7 +326,7 @@ created = 2026-11-14T08:00:00Z
 | `atb rework ID --note "..."` | 标记返工并追加意见（下次 `atb prompt` 自动置顶） |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 通过就绪门禁后本地 `--no-ff` 合并，可选清理 worktree/分支 |
 | `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test` |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`v` 键切换视图、零活跃/全完成液态玻璃空态主卡、归档管理弹窗、一键批量检查/同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、`⌘K`、CSRF 防护写操作）与 JSON API v1 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、零活跃/全完成液态玻璃空态主卡、归档管理弹窗、一键批量检查/同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、升级版 `--demo` 演示仓库、CSRF 防护写操作）与 JSON API v1 |
 | `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（21 工具、5 资源），支持一键打印各宿主配置片段 |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | 导出离线单文件静态 HTML 看板 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | 监听（或 `--loop` 持续流式输出 / NDJSON）状态/提交/可审/测试失败/卡住/活动变化并支持中英桌面通知 |

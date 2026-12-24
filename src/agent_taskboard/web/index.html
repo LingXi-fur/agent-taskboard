@@ -242,6 +242,19 @@
         </button>
       </div>
       <form id="create-form" class="modal-body">
+        <div id="issue-import-field" class="form-field issue-import-bar" hidden>
+          <div class="issue-import-head">
+            <label id="lbl-issue-ref" for="inp-issue-ref" class="form-label issue-import-label"></label>
+            <span id="issue-linked-pill" class="issue-linked-pill" hidden>
+              <span id="issue-linked-text" class="issue-linked-text num"></span>
+              <button id="issue-clear-btn" class="issue-clear-btn" type="button" aria-label="Remove linked issue">×</button>
+            </span>
+          </div>
+          <div class="issue-import-row">
+            <input id="inp-issue-ref" class="form-input issue-import-input" type="text" autocomplete="off">
+            <button id="import-issue-btn" class="ctrl-btn ctrl-btn-compact issue-import-btn" type="button"></button>
+          </div>
+        </div>
         <div id="template-presets-field" class="form-field" hidden>
           <span id="lbl-template" class="form-label"></span>
           <span id="template-presets" class="preset-row"></span>

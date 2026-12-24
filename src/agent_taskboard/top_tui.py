@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gitops, notes
+from . import checks, config, gitops, notes, standup
 
 _STATUS_RANK: dict[str, int] = {
     "review": 0,
@@ -68,18 +68,48 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ready": "READY",
         "blocked": "BLOCKED",
         "dirty": "dirty",
-        "keys": "[↑/↓ j/k] select  [s] stale-only  [r] refresh  [l] zh/en  [?] help  [q] quit",
+        "keys": "[↑/↓] select [d/Enter] detail [u] standup [s] stale [r] refresh [l] zh/en [?] help [q] quit",
         "help_title": "Keyboard Shortcuts (press ? or Esc to close)",
         "help_lines": (
-            "↑ / k       Move selection up\n"
-            "↓ / j       Move selection down\n"
-            "s           Toggle stale-only filter\n"
-            "r           Force immediate refresh\n"
-            "l           Toggle English / 中文\n"
-            "?           Toggle this help panel\n"
-            "q / Ctrl-C  Restore terminal and quit"
+            "↑ / k         Move selection up\n"
+            "↓ / j         Move selection down\n"
+            "d / Enter     Toggle task detail inspector\n"
+            "u             Toggle daily standup digest (24h)\n"
+            "s             Toggle stale-only filter\n"
+            "r             Force immediate refresh\n"
+            "l             Toggle English / 中文\n"
+            "?             Toggle this help panel\n"
+            "Esc           Close active overlay\n"
+            "q / Ctrl-C    Restore terminal and quit"
         ),
         "stale_mode": "STALE ONLY",
+        "detail_title": "Task Detail",
+        "detail_hint": "Press d / Enter / Esc to close",
+        "detail_footer": "Press d / Enter / Esc to close  ·  [↑/↓ j/k] switch  [u] standup  [l] zh/en",
+        "detail_agent": "Agent",
+        "detail_branch": "Branch",
+        "detail_issue": "Issue",
+        "detail_git": "Git",
+        "detail_files": "files",
+        "detail_violations": "violations",
+        "detail_idle": "idle",
+        "detail_allow": "Allow",
+        "detail_deny": "Deny",
+        "detail_depends": "Depends",
+        "detail_test": "Test",
+        "detail_test_pass": "PASS",
+        "detail_test_fail": "FAIL",
+        "detail_test_none": "not run",
+        "detail_blockers": "Blockers",
+        "detail_warnings": "Warnings",
+        "detail_stale": "Stale",
+        "detail_notes": "Notes",
+        "detail_notes_none": "(no progress notes)",
+        "standup_title": "Daily Standup (24h)",
+        "standup_hint": "Press u / Esc to close",
+        "standup_footer": "Press u / Esc to close  ·  [r] refresh  [l] zh/en  [q] quit",
+        "standup_empty": "(no standup digest available — press r to refresh)",
+        "more_lines": "… (+{n} more lines)",
     },
     "zh": {
         "title": "atb top",
@@ -102,18 +132,48 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ready": "可合并",
         "blocked": "被阻塞",
         "dirty": "未提交",
-        "keys": "[↑/↓ j/k] 选择  [s] 仅卡住  [r] 刷新  [l] 中/英  [?] 帮助  [q] 退出",
+        "keys": "[↑/↓] 选择 [d/Enter] 详情 [u] 站会 [s] 卡住 [r] 刷新 [l] 中/英 [?] 帮助 [q] 退出",
         "help_title": "快捷键说明（按 ? 或 Esc 关闭）",
         "help_lines": (
-            "↑ / k       向上选择任务\n"
-            "↓ / j       向下选择任务\n"
-            "s           切换「仅显示卡住」过滤\n"
-            "r           立即重新扫描\n"
-            "l           切换中文 / English\n"
-            "?           显示 / 隐藏此帮助\n"
-            "q / Ctrl-C  恢复终端并退出"
+            "↑ / k         向上选择任务\n"
+            "↓ / j         向下选择任务\n"
+            "d / Enter     显示 / 关闭任务详情面板\n"
+            "u             显示 / 关闭每日站会摘要 (24h)\n"
+            "s             切换「仅显示卡住」过滤\n"
+            "r             立即重新扫描\n"
+            "l             切换中文 / English\n"
+            "?             显示 / 隐藏此帮助\n"
+            "Esc           关闭当前浮层\n"
+            "q / Ctrl-C    恢复终端并退出"
         ),
         "stale_mode": "仅卡住",
+        "detail_title": "任务详情",
+        "detail_hint": "按 d / Enter / Esc 返回列表",
+        "detail_footer": "按 d / Enter / Esc 返回列表  ·  [↑/↓ j/k] 切换  [u] 站会  [l] 中/英",
+        "detail_agent": "Agent",
+        "detail_branch": "分支",
+        "detail_issue": "关联 Issue",
+        "detail_git": "Git",
+        "detail_files": "变更文件",
+        "detail_violations": "越界",
+        "detail_idle": "空闲",
+        "detail_allow": "允许范围",
+        "detail_deny": "禁止范围",
+        "detail_depends": "前置依赖",
+        "detail_test": "测试",
+        "detail_test_pass": "通过",
+        "detail_test_fail": "失败",
+        "detail_test_none": "未运行",
+        "detail_blockers": "阻塞项",
+        "detail_warnings": "提醒",
+        "detail_stale": "卡住原因",
+        "detail_notes": "最近备注",
+        "detail_notes_none": "（暂无进度备注）",
+        "standup_title": "每日站会摘要 (24h)",
+        "standup_hint": "按 u / Esc 返回列表",
+        "standup_footer": "按 u / Esc 返回列表  ·  [r] 刷新  [l] 中/英  [q] 退出",
+        "standup_empty": "（暂无站会摘要 — 按 r 刷新）",
+        "more_lines": "…（另有 {n} 行）",
     },
 }
 
@@ -163,10 +223,45 @@ def _fmt_idle(seconds: Any) -> str:
     return f"{sec // 86400}d"
 
 
+def _fmt_duration(seconds: Any) -> str:
+    if seconds is None:
+        return ""
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError):
+        return str(seconds)
+    if val < 0:
+        val = 0.0
+    if val < 60:
+        return f"{val:.2f}s"
+    mins, rem = divmod(val, 60)
+    return f"{int(mins)}m{rem:04.1f}s"
+
+
+def _fmt_note_line(note: Any) -> str:
+    if not isinstance(note, dict):
+        text = " ".join(str(note or "").splitlines()).strip()
+        return f"• {text}"
+    by = str(note.get("by") or "-").strip() or "-"
+    ts = str(note.get("timestamp") or "").strip()
+    ts_short = ""
+    if len(ts) >= 16 and ts[4:5] == "-" and ts[10:11] in ("T", " "):
+        ts_short = f"{ts[5:10]} {ts[11:16]} "
+    text = " ".join(str(note.get("text") or "").splitlines()).strip().replace("\t", "  ")
+    return f"• {ts_short}[{by}] {text}"
+
+
 def _cli():
     from . import cli
 
     return cli
+
+
+def _collect_standup_payload(repo_root: Path, cfg: config.Config) -> dict[str, Any]:
+    """Lazily collect the 24h daily standup payload (strictly read-only)."""
+    cli = _cli()
+    sheets = cli._load_tasks(repo_root)
+    return standup.collect_standup(repo_root, cfg, sheets, since="24h")
 
 
 def collect_snapshot(
@@ -176,18 +271,58 @@ def collect_snapshot(
     cli = _cli()
     sheets = cli._load_tasks(repo_root)
     rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang=lang)
+    sheet_by_id = {s.id: s for s in sheets}
+
     summary = {status: 0 for status in _STATUS_RANK}
     for row in rows:
         st = row.get("status")
         if st in summary:
             summary[st] += 1
 
+    notes_dir = notes.storage_root(repo_root) / ".taskboard" / "notes"
+    has_notes_dir = notes_dir.is_dir()
     notes_by_id: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if row.get("status") in checks.ACTIVE_STATUSES or row.get("status") == "todo":
-            task_notes = notes.load_notes(repo_root, row["id"])
-            if task_notes:
-                notes_by_id[row["id"]] = task_notes[-1]
+        tid = row["id"]
+        sheet = sheet_by_id.get(tid)
+        row["allow"] = list(sheet.allow) if sheet else []
+        row["deny"] = list(sheet.deny) if sheet else []
+        row["depends"] = list(sheet.depends) if sheet else []
+
+        raw_issue = (
+            sheet.extra.get("issue")
+            if (sheet is not None and isinstance(sheet.extra, dict))
+            else None
+        )
+        if raw_issue is None or isinstance(raw_issue, bool):
+            row["issue"] = None
+        else:
+            row["issue"] = str(raw_issue).strip() or None
+
+        test_rec = checks.last_test_record(repo_root, tid)
+        if test_rec is not None:
+            raw_cmd = test_rec.get("command")
+            row["test_cmd"] = (
+                str(raw_cmd).strip()
+                if isinstance(raw_cmd, str) and raw_cmd.strip()
+                else ((sheet.test if sheet and sheet.test else None) or (cfg.test or None))
+            )
+            row["test_duration"] = test_rec.get("duration")
+            row["test_exit_code"] = test_rec.get("exit_code")
+        else:
+            row["test_cmd"] = (sheet.test if sheet and sheet.test else None) or (cfg.test or None)
+            row["test_duration"] = None
+            row["test_exit_code"] = None
+
+        task_notes = (
+            notes.load_notes(repo_root, tid)
+            if has_notes_dir and (notes_dir / f"{tid}.jsonl").is_file()
+            else []
+        )
+        recent = list(task_notes[-3:])
+        row["recent_notes"] = recent
+        if recent:
+            notes_by_id[tid] = recent[-1]
 
     return {
         "repo_name": repo_root.name,
@@ -222,10 +357,14 @@ def render_frame(
     lang: str = "en",
     color: bool = True,
     show_help: bool = False,
+    show_detail: bool = False,
+    show_standup: bool = False,
+    standup_text: str | None = None,
 ) -> str:
     """Render one complete terminal frame (pure function, easy to test)."""
     use_color = bool(color) and not os.environ.get("NO_COLOR")
-    texts = _TEXTS["zh"] if str(lang).lower().startswith("zh") else _TEXTS["en"]
+    is_zh = str(lang).lower().startswith("zh")
+    texts = _TEXTS["zh"] if is_zh else _TEXTS["en"]
     w = max(56, int(width))
     h = max(14, int(height))
 
@@ -288,9 +427,53 @@ def render_frame(
     if show_help:
         lines.append(paint(_truncate(texts["help_title"], w), _ANSI_BOLD + _ANSI_BLUE))
         for hl in texts["help_lines"].splitlines():
-            lines.append("  " + _truncate(hl, w - 2))
+            lines.append(_truncate("  " + hl.replace("\t", "  "), w))
         lines.append(rule)
         lines.append(paint(_truncate(texts["keys"], w), _ANSI_DIM))
+        return "\n".join(lines)
+
+    if show_standup:
+        standup_hdr = (
+            f"{texts['standup_title']}（{texts['standup_hint']}）"
+            if is_zh
+            else f"{texts['standup_title']}  ({texts['standup_hint']})"
+        )
+        lines.append(paint(_truncate(standup_hdr, w), _ANSI_BOLD + _ANSI_BLUE))
+        body_budget = max(3, h - len(lines) - 2)
+        raw_standup = (standup_text or "").replace("\r\n", "\n").replace("\r", "\n")
+        if not raw_standup.strip():
+            lines.append(paint(_truncate("  " + texts["standup_empty"], w), _ANSI_DIM))
+        else:
+            raw_lines = raw_standup.splitlines()
+            if len(raw_lines) > body_budget:
+                shown = raw_lines[: max(1, body_budget - 1)]
+                hidden = len(raw_lines) - len(shown)
+            else:
+                shown = raw_lines
+                hidden = 0
+            for raw_ln in shown:
+                clean = raw_ln.replace("\t", "  ")
+                if not clean.strip():
+                    lines.append("")
+                    continue
+                clipped = _truncate("  " + clean, w)
+                stripped = clean.lstrip()
+                if stripped.startswith("[ready]"):
+                    lines.append(paint(clipped, _ANSI_GREEN))
+                elif stripped.startswith(("[block]", "[conf]", "[drift]")):
+                    lines.append(paint(clipped, _ANSI_RED))
+                elif "STALE:" in clean:
+                    lines.append(paint(clipped, _ANSI_YELLOW))
+                elif stripped.endswith((":", "：")) and not stripped.startswith("["):
+                    lines.append(paint(clipped, _ANSI_BOLD + _ANSI_CYAN))
+                else:
+                    lines.append(clipped)
+            if hidden > 0:
+                lines.append(
+                    paint(_truncate("  " + texts["more_lines"].format(n=hidden), w), _ANSI_DIM)
+                )
+        lines.append(rule)
+        lines.append(paint(_truncate(texts["standup_footer"], w), _ANSI_DIM))
         return "\n".join(lines)
 
     ordered = _sort_tasks(snapshot.get("tasks") or [], stale_only=stale_only)
@@ -298,6 +481,232 @@ def render_frame(
         sel = max(0, min(selected_idx, len(ordered) - 1))
     else:
         sel = 0
+
+    if show_detail:
+        if not ordered:
+            empty_hdr = (
+                f"{texts['detail_title']}（{texts['detail_hint']}）"
+                if is_zh
+                else f"{texts['detail_title']}  ({texts['detail_hint']})"
+            )
+            lines.append(paint(_truncate(empty_hdr, w), _ANSI_BOLD + _ANSI_BLUE))
+            lines.append(paint(_truncate("  " + texts["inspector_none"], w), _ANSI_DIM))
+            lines.append(rule)
+            lines.append(paint(_truncate(texts["detail_footer"], w), _ANSI_DIM))
+            return "\n".join(lines)
+
+        cur = ordered[sel]
+        pos_tag = f"[{sel + 1}/{len(ordered)}]"
+        detail_hdr = (
+            f"{texts['detail_title']} {pos_tag} · {cur.get('id', '')}（{texts['detail_hint']}）"
+            if is_zh
+            else f"{texts['detail_title']} {pos_tag} · {cur.get('id', '')} ({texts['detail_hint']})"
+        )
+        lines.append(paint(_truncate(detail_hdr, w), _ANSI_BOLD + _ANSI_BLUE))
+        body_budget = max(4, h - len(lines) - 2)
+        body_lines: list[str] = []
+
+        st = str(cur.get("status") or "todo")
+        icon = _STATUS_ICON.get(st, "○")
+        title_txt = " ".join(str(cur.get("title") or "").splitlines()).strip().replace("\t", "  ")
+        body_lines.append(
+            paint(_truncate(f"  {icon} [{st}] {cur.get('id', '')} · {title_txt}", w), _ANSI_BOLD)
+        )
+
+        # Agent / Issue / Readiness / Idle
+        meta_parts = [f"{texts['detail_agent']}: {cur.get('agent') or '-'}"]
+        issue_val = cur.get("issue")
+        if issue_val:
+            meta_parts.append(f"{texts['detail_issue']}: {str(issue_val).strip()}")
+        if cur.get("ready") is True:
+            meta_parts.append(f"✓ {texts['ready']}")
+        elif cur.get("ready") is False:
+            meta_parts.append(f"✗ {texts['blocked']}")
+        if cur.get("idle_seconds") is not None:
+            meta_parts.append(f"{texts['detail_idle']}: {_fmt_idle(cur.get('idle_seconds'))}")
+        body_lines.append(_truncate("  " + " · ".join(meta_parts), w))
+
+        # Branch & Git stats
+        branch_txt = str(cur.get("branch") or "").strip() or "—"
+        body_lines.append(_truncate(f"  {texts['detail_branch']}: {branch_txt}", w))
+
+        ahead_val = cur.get("ahead")
+        behind_val = cur.get("behind")
+        ab_str = f"+{ahead_val}/-{behind_val}" if ahead_val is not None else "—"
+        files_val = cur.get("changed_files")
+        if files_val is not None:
+            files_str = str(files_val)
+        else:
+            files_str = "0" if cur.get("branch") else "—"
+        dirty_val = cur.get("dirty")
+        dirty_str = str(dirty_val) if dirty_val is not None else "—"
+        git_parts = [
+            f"{texts['detail_git']}: {ab_str}",
+            f"{texts['detail_files']}: {files_str}",
+            f"{texts['dirty']}: {dirty_str}",
+        ]
+        viol_val = cur.get("violations")
+        if viol_val:
+            git_parts.append(f"{texts['detail_violations']}: {viol_val}")
+        git_line = _truncate("  " + " · ".join(git_parts), w)
+        if viol_val:
+            body_lines.append(paint(git_line, _ANSI_RED))
+        elif dirty_val:
+            body_lines.append(paint(git_line, _ANSI_CYAN))
+        else:
+            body_lines.append(git_line)
+
+        # Scope (allow / deny) & depends
+        allow_list = [str(p) for p in (cur.get("allow") or []) if str(p).strip()]
+        deny_list = [str(p) for p in (cur.get("deny") or []) if str(p).strip()]
+        deps_list = [str(d) for d in (cur.get("depends") or []) if str(d).strip()]
+        body_lines.append(
+            _truncate(
+                f"  {texts['detail_allow']}: {', '.join(allow_list) if allow_list else '—'}",
+                w,
+            )
+        )
+        body_lines.append(
+            _truncate(
+                f"  {texts['detail_deny']}: {', '.join(deny_list) if deny_list else '—'}",
+                w,
+            )
+        )
+        body_lines.append(
+            _truncate(
+                f"  {texts['detail_depends']}: {', '.join(deps_list) if deps_list else '—'}",
+                w,
+            )
+        )
+
+        # Test status, duration, exit code & command
+        t_res = cur.get("last_test") or (
+            cur.get("test") if isinstance(cur.get("test"), str) else None
+        )
+        t_exit = cur.get("test_exit_code")
+        if t_res is None and t_exit is not None:
+            t_res = "ok" if t_exit == 0 else "fail"
+        t_dur = _fmt_duration(cur.get("test_duration"))
+        t_cmd = " ".join(str(cur.get("test_cmd") or "").splitlines()).strip().replace("\t", "  ")
+        if t_res == "ok":
+            t_label = f"✓ {texts['detail_test_pass']}"
+            t_color = _ANSI_GREEN
+        elif t_res == "fail":
+            t_label = f"✗ {texts['detail_test_fail']}"
+            t_color = _ANSI_RED
+        else:
+            t_label = f"— {texts['detail_test_none']}"
+            t_color = _ANSI_DIM
+        t_meta: list[str] = []
+        if t_dur:
+            t_meta.append(t_dur)
+        if t_exit is not None:
+            t_meta.append(f"exit={t_exit}")
+        t_line = f"  {texts['detail_test']}: {t_label}"
+        if t_meta:
+            t_line += f" ({', '.join(t_meta)})"
+        if t_cmd:
+            t_line += f" · {t_cmd}"
+        body_lines.append(paint(_truncate(t_line, w), t_color))
+
+        # Blockers, warnings & stale reason
+        raw_blockers = cur.get("blockers") or []
+        if raw_blockers:
+            b_codes: list[str] = []
+            b_msgs: list[str] = []
+            for item in raw_blockers:
+                if isinstance(item, dict):
+                    code = str(item.get("code") or "?").strip()
+                    msg = " ".join(str(item.get("message") or "").splitlines()).strip()
+                    b_codes.append(code)
+                    if msg:
+                        b_msgs.append(msg)
+                else:
+                    b_codes.append(str(item).strip())
+            b_txt = ", ".join(b_codes)
+            if b_msgs:
+                b_txt += " — " + "; ".join(b_msgs)
+            body_lines.append(
+                paint(_truncate(f"  {texts['detail_blockers']}: {b_txt}", w), _ANSI_RED)
+            )
+
+        raw_warnings = cur.get("warnings") or []
+        if raw_warnings:
+            w_parts: list[str] = []
+            for item in raw_warnings:
+                if isinstance(item, dict):
+                    val = item.get("message") or item.get("code") or "?"
+                else:
+                    val = item
+                cleaned = " ".join(str(val).splitlines()).strip()
+                if cleaned:
+                    w_parts.append(cleaned)
+            if w_parts:
+                body_lines.append(
+                    paint(
+                        _truncate(f"  {texts['detail_warnings']}: {'; '.join(w_parts)}", w),
+                        _ANSI_YELLOW,
+                    )
+                )
+
+        if cur.get("stale") or cur.get("stale_reason"):
+            reason = " ".join(str(cur.get("stale_reason") or texts["stale"]).splitlines()).strip()
+            body_lines.append(
+                paint(_truncate(f"  {texts['detail_stale']}: {reason}", w), _ANSI_YELLOW)
+            )
+
+        # Latest up to 3 progress notes (with fallback to notes_by_id for legacy snapshots)
+        recent_notes = list(cur.get("recent_notes") or [])[-3:]
+        if not recent_notes:
+            fallback_note = (snapshot.get("notes_by_id") or {}).get(cur.get("id"))
+            if fallback_note:
+                recent_notes = [fallback_note]
+
+        remaining_slots = body_budget - len(body_lines)
+        if not recent_notes:
+            body_lines.append(
+                paint(
+                    _truncate(f"  {texts['detail_notes']}: {texts['detail_notes_none']}", w),
+                    _ANSI_DIM,
+                )
+            )
+        elif remaining_slots >= len(recent_notes) + 1:
+            body_lines.append(
+                paint(_truncate(f"  {texts['detail_notes']}:", w), _ANSI_BOLD + _ANSI_DIM)
+            )
+            for note_item in recent_notes:
+                body_lines.append(
+                    paint(_truncate("    " + _fmt_note_line(note_item), w), _ANSI_DIM)
+                )
+        else:
+            # Compact inline presentation when terminal height is tight
+            latest_first = list(reversed(recent_notes))
+            body_lines.append(
+                paint(
+                    _truncate(
+                        f"  {texts['detail_notes']}: {_fmt_note_line(latest_first[0])}",
+                        w,
+                    ),
+                    _ANSI_DIM,
+                )
+            )
+            for note_item in latest_first[1:]:
+                body_lines.append(
+                    paint(_truncate("    " + _fmt_note_line(note_item), w), _ANSI_DIM)
+                )
+
+        if len(body_lines) > body_budget:
+            keep = max(1, body_budget - 1)
+            hidden = len(body_lines) - keep
+            body_lines = body_lines[:keep]
+            body_lines.append(
+                paint(_truncate("  " + texts["more_lines"].format(n=hidden), w), _ANSI_DIM)
+            )
+
+        lines.extend(body_lines)
+        lines.append(rule)
+        lines.append(paint(_truncate(texts["detail_footer"], w), _ANSI_DIM))
+        return "\n".join(lines)
 
     # Column widths responsive to terminal width
     id_w = 6
@@ -493,6 +902,10 @@ def run_top(
 
     selected = 0
     show_help = False
+    show_detail = False
+    show_standup = False
+    standup_payload: dict[str, Any] | None = None
+    standup_text: str | None = None
     cur_lang = lang
     cur_stale = stale_only
     old_termios = None
@@ -521,6 +934,9 @@ def run_top(
                 lang=cur_lang,
                 color=use_color,
                 show_help=show_help,
+                show_detail=show_detail,
+                show_standup=show_standup,
+                standup_text=standup_text,
             )
             sys.stdout.write("\033[H\033[2J" + frame)
             sys.stdout.flush()
@@ -538,19 +954,61 @@ def run_top(
                 if visible_count:
                     selected = min(visible_count - 1, selected + 1)
             elif key in ("k", "K", "UP"):
-                selected = max(0, selected - 1)
+                visible_count = len(_sort_tasks(snap.get("tasks") or [], stale_only=cur_stale))
+                if visible_count:
+                    selected = max(0, min(visible_count - 1, selected) - 1)
+                else:
+                    selected = 0
+            elif key in ("\r", "\n", "d", "D"):
+                show_detail = not show_detail
+                if show_detail:
+                    show_help = False
+                    show_standup = False
+            elif key in ("u", "U"):
+                show_standup = not show_standup
+                if show_standup:
+                    show_help = False
+                    show_detail = False
+                    if standup_payload is None:
+                        standup_payload = _collect_standup_payload(repo_root, cfg)
+                    standup_text = standup.render_standup(
+                        standup_payload, lang=cur_lang, fmt="text"
+                    )
             elif key in ("s", "S"):
                 cur_stale = not cur_stale
                 selected = 0
             elif key in ("l", "L"):
                 cur_lang = "en" if cur_lang.startswith("zh") else "zh"
+                snap = collect_snapshot(repo_root, cfg, lang=cur_lang)
+                last_refresh = time.monotonic()
+                if show_standup:
+                    if standup_payload is None:
+                        standup_payload = _collect_standup_payload(repo_root, cfg)
+                    standup_text = standup.render_standup(
+                        standup_payload, lang=cur_lang, fmt="text"
+                    )
+                else:
+                    standup_text = None
             elif key == "?":
                 show_help = not show_help
-            elif key == "ESC" and show_help:
+                if show_help:
+                    show_detail = False
+                    show_standup = False
+            elif key == "ESC" and (show_help or show_detail or show_standup):
                 show_help = False
+                show_detail = False
+                show_standup = False
             elif key in ("r", "R") or (time.monotonic() - last_refresh) >= interval:
                 snap = collect_snapshot(repo_root, cfg, lang=cur_lang)
                 last_refresh = time.monotonic()
+                if show_standup:
+                    standup_payload = _collect_standup_payload(repo_root, cfg)
+                    standup_text = standup.render_standup(
+                        standup_payload, lang=cur_lang, fmt="text"
+                    )
+                else:
+                    standup_payload = None
+                    standup_text = None
     except KeyboardInterrupt:
         return 0
     finally:

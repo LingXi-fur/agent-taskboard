@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import archive, budgets, checks, config, diffview, gitops, history, lint, notes, pr, prompts, runner, scope, standup, stats
+from . import archive, budgets, checks, config, diffview, gitops, history, issues, lint, notes, pr, prompts, runner, scope, standup, stats
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
@@ -101,6 +101,24 @@ _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
 _GITHUB_ISSUE_URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/[1-9][0-9]*(?:/?)$"
 )
+_MAX_ISSUE_REF_CHARS = 120
+
+
+def _sanitize_github_issue_url(value: Any) -> str | None:
+    """Return ``value`` if it is a valid GitHub issue HTTPS URL, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    candidate = str(value).strip()
+    if not candidate:
+        return None
+    match = _GITHUB_ISSUE_URL_RE.fullmatch(candidate)
+    if (
+        match is not None
+        and match.group(1) not in (".", "..")
+        and match.group(2) not in (".", "..")
+    ):
+        return candidate
+    return None
 
 
 def _extract_issue_meta(sheet: Sheet | None) -> tuple[str | None, str | None]:
@@ -112,20 +130,7 @@ def _extract_issue_meta(sheet: Sheet | None) -> tuple[str | None, str | None]:
         issue = None
     else:
         issue = str(raw_issue).strip() or None
-    raw_url = sheet.extra.get("issue_url")
-    if raw_url is None or isinstance(raw_url, bool):
-        issue_url = None
-    else:
-        candidate = str(raw_url).strip()
-        match = _GITHUB_ISSUE_URL_RE.fullmatch(candidate) if candidate else None
-        if (
-            match is not None
-            and match.group(1) not in (".", "..")
-            and match.group(2) not in (".", "..")
-        ):
-            issue_url = candidate
-        else:
-            issue_url = None
+    issue_url = _sanitize_github_issue_url(sheet.extra.get("issue_url"))
     return issue, issue_url
 
 
@@ -641,6 +646,38 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
         body = TEMPLATE_BODY
     test_cmd = str(data.get("test") or "").strip() or (tpl.test if tpl else "")
 
+    raw_issue = data.get("issue")
+    issue_val: str | None = None
+    if raw_issue is not None:
+        if not isinstance(raw_issue, str):
+            return 400, {"error": "issue must be a string"}
+        cleaned_issue = raw_issue.strip()
+        if len(cleaned_issue) > _MAX_ISSUE_REF_CHARS:
+            return 400, {
+                "error": f"issue must be at most {_MAX_ISSUE_REF_CHARS} characters"
+            }
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned_issue):
+            return 400, {"error": "issue must not contain control characters"}
+        if cleaned_issue:
+            issue_val = cleaned_issue
+
+    raw_issue_url = data.get("issue_url")
+    issue_url_val: str | None = None
+    if raw_issue_url is not None:
+        if not isinstance(raw_issue_url, str):
+            return 400, {"error": "issue_url must be a string"}
+        cleaned_url = raw_issue_url.strip()
+        if cleaned_url:
+            sanitized_url = _sanitize_github_issue_url(cleaned_url)
+            if sanitized_url is None:
+                return 400, {
+                    "error": (
+                        "issue_url must be a valid "
+                        "https://github.com/<owner>/<repo>/issues/<n> URL"
+                    )
+                }
+            issue_url_val = sanitized_url
+
     tasks_dir = cli._tasks_dir(repo_root)
     tasks_dir.mkdir(parents=True, exist_ok=True)
     for dep in depends:
@@ -649,6 +686,12 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
 
     existing_ids = [s.id for s in cli._load_tasks(repo_root)]
     task_id = next_id(tasks_dir, cfg.id_prefix)
+    extra: dict[str, Any] = {}
+    if issue_val is not None:
+        extra["issue"] = issue_val
+    if issue_url_val is not None:
+        extra["issue_url"] = issue_url_val
+
     sheet = Sheet(
         id=task_id,
         title=title,
@@ -660,6 +703,7 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
         test=test_cmd,
         created=datetime.now(timezone.utc),
         body=body,
+        extra=extra,
     )
     rendered = cli._dump_checked(sheet)
     path = tasks_dir / f"{task_id}.md"
@@ -1427,6 +1471,95 @@ def _action_run_task(
     }
 
 
+def _action_preview_issue(
+    server: _ServeServer,
+    repo_root: Path,
+    data: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """Fetch a read-only GitHub Issue preview via ``gh`` (disabled in ``--demo``)."""
+    # Offline safety: never invoke gh or touch the network in --demo mode.
+    if server.demo:
+        return 400, {
+            "error": "GitHub Issue import via gh CLI is disabled in --demo mode"
+        }
+
+    raw_ref = data.get("ref")
+    if raw_ref is None:
+        return 400, {"error": "ref is required"}
+    if not isinstance(raw_ref, str):
+        return 400, {"error": "ref must be a string"}
+    ref = raw_ref.strip()
+    if not ref:
+        return 400, {"error": "ref is required"}
+
+    raw_issue_repo = data.get("issue_repo")
+    if raw_issue_repo is None:
+        issue_repo: str | None = None
+    elif not isinstance(raw_issue_repo, str):
+        return 400, {"error": "issue_repo must be a string"}
+    else:
+        issue_repo = raw_issue_repo.strip() or None
+
+    raw_lang = data.get("lang")
+    lang = raw_lang if raw_lang in ("en", "zh") else "en"
+
+    try:
+        issue_data = issues.fetch_issue(ref, repo=issue_repo, cwd=repo_root)
+    except (AtbError, ValueError) as exc:
+        return 400, {"error": str(exc)}
+
+    raw_number = issue_data.get("number")
+    number = (
+        raw_number
+        if isinstance(raw_number, int) and not isinstance(raw_number, bool)
+        else None
+    )
+    issue_ref = str(issue_data.get("ref") or "").strip()
+    if not issue_ref and number is not None:
+        issue_ref = f"#{number}"
+
+    issue_url = _sanitize_github_issue_url(issue_data.get("url"))
+    raw_title = str(issue_data.get("title") or "").strip()
+    if number is not None and raw_title:
+        suggested_title = f"#{number} {raw_title}"
+    elif number is not None:
+        suggested_title = f"#{number}"
+    else:
+        suggested_title = raw_title
+
+    raw_labels = issue_data.get("labels")
+    labels = (
+        [
+            str(label).strip()
+            for label in raw_labels
+            if isinstance(label, str) and label.strip()
+        ]
+        if isinstance(raw_labels, list)
+        else []
+    )
+    state = str(issue_data.get("state") or "").strip()
+
+    sanitized_issue = dict(issue_data)
+    sanitized_issue["ref"] = issue_ref
+    sanitized_issue["url"] = issue_url or ""
+    body = (
+        issues.render_issue_body(sanitized_issue, lang=lang)
+        if lang != "en"
+        else issues.render_issue_body(sanitized_issue)
+    )
+
+    return 200, {
+        "issue": issue_ref,
+        "issue_url": issue_url,
+        "number": number,
+        "title": raw_title,
+        "suggested_title": suggested_title,
+        "body": body,
+        "labels": labels,
+        "state": state,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
@@ -2151,6 +2284,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body()
             repo_root, cfg, _sheets_list, _ = self._context(query)
+            if path == "/api/v1/issues/preview":
+                status, payload = _action_preview_issue(self.server, repo_root, body)
+                self._send_json(payload, status=status)
+                return
             with self.server._write_lock:
                 if path == "/api/v1/tasks":
                     status, payload = _action_create_task(repo_root, cfg, body)

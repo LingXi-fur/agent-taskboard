@@ -3,9 +3,10 @@
 Creates an isolated git repository under a throwaway temp directory populated
 with realistic tasks across every status (``todo``, ``doing``, ``review``,
 ``rework``, ``done``), a stale alert, a scope violation, a real ``git
-merge-tree`` conflict, test run records, progress notes, and sample token
-budgets — zero changes to any user repository and zero exposure of real
-local sessions.
+merge-tree`` conflict, configured runner presets, a linked GitHub issue, both
+an archivable and a dependency-protected finished task, test run records,
+progress notes, and sample token budgets — zero changes to any user repository
+and zero exposure of real local sessions.
 """
 
 from __future__ import annotations
@@ -218,7 +219,9 @@ def create_demo_env() -> DemoEnv:
         + "\n[templates.bugfix]\nagent = \"claude\"\nallow = [\"src/**\", \"tests/**\"]\ndeny = [\"src/auth/tokens.py\"]\n"
         + 'body = "## Context\\n\\nReproduce and fix the issue.\\n\\n## Acceptance\\n\\n- [ ] Regression test added and passing\\n"\n'
         + "\n[templates.feature]\nagent = \"opencode\"\nallow = [\"src/api/**\", \"tests/**\"]\ndeny = [\"src/auth/**\"]\n"
-        + 'body = "## Context\\n\\nImplement the requested capability.\\n\\n## Acceptance\\n\\n- [ ] Unit tests cover happy & edge cases\\n"\n',
+        + 'body = "## Context\\n\\nImplement the requested capability.\\n\\n## Acceptance\\n\\n- [ ] Unit tests cover happy & edge cases\\n"\n'
+        + '\n[runners.claude]\ncommand = \'claude -p "$(cat {prompt_file})"\'\ntimeout = 600\n'
+        + '\n[runners.opencode]\ncommand = \'opencode run "$(cat {prompt_file})"\'\ntimeout = 600\n',
         encoding="utf-8",
     )
     _git(repo, env, "add", "-A")
@@ -263,6 +266,61 @@ def create_demo_env() -> DemoEnv:
     _git(repo, env, "commit", "-qm", "Merge claude/add-jwt-session-middleware (T001: Add JWT session middleware)", date_iso=t_2h)
     base_sha = _git(repo, env, "rev-parse", "HEAD")
 
+    # T007: done (clean, independent & archivable; merged before T002..T006 branch)
+    t_1h50m = (now - timedelta(hours=1, minutes=50)).isoformat().replace("+00:00", "Z")
+    t_1h40m = (now - timedelta(hours=1, minutes=40)).isoformat().replace("+00:00", "Z")
+    t_1h15m = (now - timedelta(hours=1, minutes=15)).isoformat().replace("+00:00", "Z")
+    t_1h = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    t007 = sheet_mod.Sheet(
+        id="T007",
+        title="Add healthcheck JSON endpoint",
+        agent="claude",
+        status="todo",
+        base=base_sha,
+        branch="claude/add-healthcheck-json-endpoint",
+        allow=["src/api/health.py", "tests/**"],
+        deny=["pyproject.toml"],
+        created=now - timedelta(hours=1, minutes=50),
+        body="\n## Context\n\nExpose a lightweight JSON healthcheck payload for load balancers.\n\n## Acceptance\n\n- [x] Return `{\"status\": \"ok\"}` from `src/api/health.py`\n- [x] Unit tests pass\n",
+    )
+    _write_sheet(repo, t007)
+    _git(repo, env, "add", ".taskboard/tasks/T007.md")
+    _git(repo, env, "commit", "-qm", "chore: queue T007", date_iso=t_1h50m)
+
+    t007.status = "doing"
+    _write_sheet(repo, t007)
+    _git(repo, env, "add", ".taskboard/tasks/T007.md")
+    _git(repo, env, "commit", "-qm", "chore: start T007", date_iso=t_1h40m)
+
+    t007.status = "review"
+    _write_sheet(repo, t007)
+    _git(repo, env, "add", ".taskboard/tasks/T007.md")
+    _git(repo, env, "commit", "-qm", "chore: review T007", date_iso=t_1h15m)
+
+    (repo / "src" / "api" / "health.py").write_text(
+        'def health_payload() -> dict[str, str]:\n    return {"status": "ok"}\n',
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_health.py").write_text(
+        "import unittest\nfrom src.api.health import health_payload\n\n"
+        "class HealthTests(unittest.TestCase):\n"
+        '    def test_health_payload(self):\n        self.assertEqual(health_payload(), {"status": "ok"})\n',
+        encoding="utf-8",
+    )
+    t007.status = "done"
+    _write_sheet(repo, t007)
+    _write_run(repo, "T007", 0, 0.28, now - timedelta(hours=1))
+    _git(repo, env, "add", ".taskboard/tasks/T007.md", "src/api/health.py", "tests/test_health.py")
+    _git(
+        repo,
+        env,
+        "commit",
+        "-qm",
+        "Merge claude/add-healthcheck-json-endpoint (T007: Add healthcheck JSON endpoint)",
+        date_iso=t_1h,
+    )
+    base_sha = _git(repo, env, "rev-parse", "HEAD")
+
     # T002: review & READY (mergeable, clean, tests pass, in-scope)
     t002_wt = wt_root / "T002"
     t002_branch = "opencode/add-rate-limiter-for-api-v1-login"
@@ -292,6 +350,10 @@ def create_demo_env() -> DemoEnv:
         depends=["T001"],
         created=now - timedelta(hours=3),
         body="\n## Context\n\nProtect `/api/v1/login` against brute-force bursts.\n\n## Acceptance\n\n- [x] Configurable RPM cap in `src/api/ratelimit.py`\n- [x] Unit tests cover boundary values\n- [x] No edits outside allowed scope\n",
+        extra={
+            "issue": "#42",
+            "issue_url": "https://github.com/LingXi-fur/agent-taskboard/issues/42",
+        },
     )
     _write_sheet(repo, t002)
     _write_run(repo, "T002", 0, 0.42, now - timedelta(minutes=12))
@@ -423,9 +485,9 @@ def create_demo_env() -> DemoEnv:
     )
     _write_sheet(repo, t006)
 
-    # T007: todo (queued, depends on T002)
-    t007 = sheet_mod.Sheet(
-        id="T007",
+    # T008: todo (queued, depends on T002)
+    t008 = sheet_mod.Sheet(
+        id="T008",
         title="Add OpenTelemetry trace exporter",
         agent="antigravity",
         status="todo",
@@ -437,7 +499,7 @@ def create_demo_env() -> DemoEnv:
         created=now - timedelta(minutes=30),
         body="\n## Context\n\nExport spans for task review and check latency.\n\n## Acceptance\n\n- [ ] Optional exporter enabled via env var\n- [ ] Zero runtime overhead when disabled\n",
     )
-    _write_sheet(repo, t007)
+    _write_sheet(repo, t008)
 
     _git(repo, env, "add", ".taskboard/tasks")
     _git(repo, env, "commit", "-qm", "chore: populate showcase tasks", date_iso=t_10m)

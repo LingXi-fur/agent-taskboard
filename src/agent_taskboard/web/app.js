@@ -19,7 +19,12 @@ const state = {
   events: [],
   eventsRange: null,
   selected: null,
+  focusedTaskId: null,
   detail: null,
+  createIssue: null,
+  createIssueAutoTitle: null,
+  createIssueBusy: false,
+  createIssueToken: null,
   diffCache: {},
   diffOpenFiles: new Set(),
   editOpen: false,
@@ -498,6 +503,11 @@ async function loadTexts() {
   $("rework-cancel").textContent = t("actions.cancel");
   $("create-heading").textContent = t("create.heading");
   $("create-close").setAttribute("aria-label", t("close"));
+  $("lbl-issue-ref").innerHTML = `${svgIcon("issue", 13)}<span>${escapeHTML(t("create.issueLabel"))}</span>`;
+  $("inp-issue-ref").placeholder = t("create.issuePlaceholder");
+  $("issue-clear-btn").title = t("create.issueClear");
+  $("issue-clear-btn").setAttribute("aria-label", t("create.issueClear"));
+  renderCreateIssueControls();
   $("lbl-title").textContent = t("create.title");
   $("inp-title").placeholder = t("create.titlePlaceholder");
   $("lbl-agent").textContent = t("create.agent");
@@ -758,6 +768,7 @@ function switchRepo(repoName, options) {
   state.agentFilter = null;
   state.quickFilter = null;
   state.searchQuery = "";
+  state.focusedTaskId = null;
   state.runners = null;
   state.runnersRepo = null;
   state.runnersLoading = false;
@@ -767,6 +778,7 @@ function switchRepo(repoName, options) {
   state.runBusy = null;
   stopRunLogPolling();
   $("task-search").value = "";
+  closeCreateModal();
   closeStandupModal();
   state.standupData = null;
   closeArchiveModal();
@@ -841,6 +853,10 @@ function renderModeBadges() {
   if (archiveBtn) {
     archiveBtn.hidden = Boolean(state.observe);
     archiveBtn.disabled = Boolean(state.observe);
+  }
+  const issueImportField = $("issue-import-field");
+  if (issueImportField) {
+    issueImportField.hidden = Boolean(state.demo || state.readOnly || state.observe);
   }
 }
 
@@ -1312,6 +1328,7 @@ function taskCard(row) {
   btn.dataset.id = row.id;
   btn.dataset.status = row.status;
   if (state.selected === row.id) btn.classList.add("selected");
+  if (state.focusedTaskId === row.id) btn.classList.add("is-kbd-focused");
 
   const body = document.createElement("span");
   body.className = "task-item-body";
@@ -1561,6 +1578,8 @@ function renderKanbanBoard(box, rows) {
         card.className = "kanban-card" + (row.stale ? " is-stale" : "") + (draggable ? " is-draggable" : "");
         card.dataset.id = row.id;
         card.dataset.status = row.status;
+        if (state.selected === row.id) card.classList.add("selected");
+        if (state.focusedTaskId === row.id) card.classList.add("is-kbd-focused");
         card.draggable = draggable;
         card.setAttribute("draggable", draggable ? "true" : "false");
 
@@ -1782,9 +1801,52 @@ function buildAllDoneCard(doneCount, totalFinished) {
   return card;
 }
 
+function getVisibleTaskElements() {
+  const listSec = $("task-list-sec");
+  if (!listSec || listSec.hidden) return [];
+  return [...document.querySelectorAll("#task-rows [data-id]")].filter((el) => {
+    if (el.hidden || el.closest("[hidden]")) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+    return el.offsetParent !== null || el.getClientRects().length > 0;
+  });
+}
+
+function applyKbdFocusHighlight(scroll) {
+  document.querySelectorAll("#task-rows .is-kbd-focused").forEach((el) => {
+    if (!state.focusedTaskId || el.dataset.id !== state.focusedTaskId) {
+      el.classList.remove("is-kbd-focused");
+    }
+  });
+  if (!state.focusedTaskId) return null;
+  const rows = getVisibleTaskElements();
+  const target = rows.find((el) => el.dataset.id === state.focusedTaskId) || null;
+  if (!target) {
+    if (!state.tasks.some((item) => item.id === state.focusedTaskId)) {
+      state.focusedTaskId = null;
+    }
+    return null;
+  }
+  target.classList.add("is-kbd-focused");
+  if (scroll && typeof target.scrollIntoView === "function") {
+    const reducedMotion = typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    target.scrollIntoView({
+      block: "nearest",
+      behavior: reducedMotion ? "auto" : "smooth",
+    });
+  }
+  return target;
+}
+
 function renderTaskList() {
   const box = $("task-rows");
   box.textContent = "";
+  renderTaskListContent(box);
+  applyKbdFocusHighlight(false);
+}
+
+function renderTaskListContent(box) {
 
   const activeCount = state.tasks.filter((r) => ["doing", "review", "rework"].includes(r.status)).length;
   $("task-list-sub").textContent = fmt(t("taskListSub"), {
@@ -3289,7 +3351,7 @@ async function copyHandoff() {
     const payload = await fetchJSON(
       apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/prompt`, { lang: state.lang || "en" })
     );
-    await navigator.clipboard.writeText(payload.text);
+    await copyTextToClipboard(payload.text || "");
     setActionStatus(t("copied"), false);
     showToast(t("copied"), "ok");
   } catch (error) {
@@ -3306,7 +3368,7 @@ async function copyPrMarkdown() {
     const payload = await fetchJSON(
       apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/pr`, { lang: state.lang || "en" })
     );
-    await navigator.clipboard.writeText(payload.markdown || "");
+    await copyTextToClipboard(payload.markdown || "");
     setActionStatus(t("copiedPr"), false);
     showToast(t("copiedPr"), "ok");
   } catch (error) {
@@ -3355,11 +3417,142 @@ function closeDetail() {
 
 /* ----------------------------------------------------------- create modal */
 
+function renderCreateIssueControls() {
+  const btn = $("import-issue-btn");
+  const input = $("inp-issue-ref");
+  const pill = $("issue-linked-pill");
+  const pillText = $("issue-linked-text");
+  if (btn) {
+    btn.disabled = Boolean(state.createIssueBusy);
+    btn.textContent = state.createIssueBusy ? t("create.issueImporting") : t("create.issueImport");
+  }
+  if (input) {
+    input.disabled = Boolean(state.createIssueBusy);
+  }
+  if (pill && pillText) {
+    const linked = state.createIssue;
+    if (linked && (linked.issue || linked.issue_url)) {
+      const label = formatIssueLabel(linked.issue, linked.issue_url);
+      pillText.textContent = fmt(t("create.issueLinked"), { issue: label });
+      pill.title = linked.issue_url || label;
+      pill.hidden = false;
+    } else {
+      pillText.textContent = "";
+      pill.title = "";
+      pill.hidden = true;
+    }
+  }
+}
+
+function resetCreateIssueState() {
+  state.createIssue = null;
+  state.createIssueAutoTitle = null;
+  state.createIssueBusy = false;
+  state.createIssueToken = null;
+  const input = $("inp-issue-ref");
+  if (input) input.value = "";
+  renderCreateIssueControls();
+}
+
+function clearCreateIssueLink() {
+  state.createIssue = null;
+  state.createIssueAutoTitle = null;
+  const input = $("inp-issue-ref");
+  if (input) {
+    input.value = "";
+    input.focus();
+  }
+  renderCreateIssueControls();
+}
+
+async function importIssuePreview() {
+  if (state.demo || state.readOnly || state.observe || !state.actionToken || state.createIssueBusy) {
+    return;
+  }
+  const input = $("inp-issue-ref");
+  const errEl = $("create-error");
+  if (!input || !errEl) return;
+
+  const ref = (input.value || "").trim();
+  errEl.hidden = true;
+  errEl.textContent = "";
+  if (!ref) {
+    errEl.textContent = t("create.issueRefRequired");
+    errEl.hidden = false;
+    input.focus();
+    return;
+  }
+
+  const token = Symbol("issue-import");
+  state.createIssueToken = token;
+  state.createIssueBusy = true;
+  renderCreateIssueControls();
+
+  try {
+    const payload = await postJSON(
+      apiUrl("/api/v1/issues/preview"),
+      { ref, lang: state.lang || "en" },
+    );
+    if (state.createIssueToken !== token || $("create-modal").hidden) return;
+
+    const suggestedTitle = String(
+      (payload && (payload.suggested_title || payload.title)) || ""
+    ).trim();
+    const titleInput = $("inp-title");
+    if (titleInput && suggestedTitle) {
+      const currentTitle = (titleInput.value || "").trim();
+      const wasAutoFilled = state.createIssueAutoTitle != null
+        && currentTitle === state.createIssueAutoTitle;
+      if (!currentTitle || wasAutoFilled) {
+        titleInput.value = suggestedTitle;
+        state.createIssueAutoTitle = suggestedTitle;
+      }
+    }
+
+    const bodyInput = $("inp-body");
+    if (bodyInput) {
+      bodyInput.value = payload && typeof payload.body === "string" ? payload.body : "";
+    }
+
+    const issueVal = payload && payload.issue ? String(payload.issue).trim() : null;
+    const issueUrlVal = payload && payload.issue_url ? String(payload.issue_url).trim() : null;
+    state.createIssue = {
+      issue: issueVal || null,
+      issue_url: issueUrlVal || null,
+    };
+
+    const displayLabel = formatIssueLabel(state.createIssue.issue, state.createIssue.issue_url) || ref;
+    renderCreateIssueControls();
+    showToast(fmt(t("create.issueImportedOk"), { issue: displayLabel }), "ok");
+
+    const agentInput = $("inp-agent");
+    if (agentInput && !agentInput.value.trim()) {
+      agentInput.focus();
+    } else if (titleInput) {
+      titleInput.focus();
+    }
+  } catch (error) {
+    if (state.createIssueToken !== token || $("create-modal").hidden) return;
+    errEl.textContent = (error && error.message) ? error.message : String(error);
+    errEl.hidden = false;
+  } finally {
+    if (state.createIssueToken === token) {
+      state.createIssueBusy = false;
+      renderCreateIssueControls();
+    }
+  }
+}
+
 function openCreateModal() {
   if (state.readOnly || state.observe || !state.actionToken) return;
   closeStandupModal();
   closeArchiveModal();
   $("create-form").reset();
+  resetCreateIssueState();
+  const issueField = $("issue-import-field");
+  if (issueField) {
+    issueField.hidden = Boolean(state.demo || state.readOnly || state.observe);
+  }
   $("create-error").hidden = true;
   $("create-modal").hidden = false;
   syncBodyScrollLock();
@@ -3370,6 +3563,7 @@ function closeCreateModal() {
   const modal = $("create-modal");
   if (modal.hidden) return;
   modal.hidden = true;
+  resetCreateIssueState();
   syncBodyScrollLock();
   $("new-task-btn").focus();
 }
@@ -3385,12 +3579,16 @@ async function submitCreateForm(event) {
   const depends = $("inp-depends").value.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
   const body = $("inp-body").value;
 
+  const payload = { title, agent, allow, deny, depends, body };
+  if (state.createIssue) {
+    if (state.createIssue.issue) payload.issue = state.createIssue.issue;
+    if (state.createIssue.issue_url) payload.issue_url = state.createIssue.issue_url;
+  }
+
   const submitBtn = $("create-submit");
   submitBtn.disabled = true;
   try {
-    const res = await postJSON(apiUrl("/api/v1/tasks"), {
-      title, agent, allow, deny, depends, body,
-    });
+    const res = await postJSON(apiUrl("/api/v1/tasks"), payload);
     closeCreateModal();
     await fetchAll();
     if (res.task && res.task.id) {
@@ -3647,7 +3845,7 @@ function buildCmdkItems(query) {
   if (!state.observe) {
     actions.push(
       { title: t("cmdk.actStandup"), meta: "s", run: () => openStandupModal() },
-      { title: t("cmdk.actArchive"), meta: t("archive.button"), run: () => openArchiveModal($("cmdk-btn")) },
+      { title: t("cmdk.actArchive"), meta: "a", run: () => openArchiveModal($("cmdk-btn")) },
     );
     if (!state.readOnly && state.actionToken) {
       actions.push({
@@ -3772,23 +3970,23 @@ function closeCmdk() {
   }
 }
 
-function openHelp() {
-  const modal = $("help-modal");
+function renderHelp() {
   const body = $("help-body");
-  if (!modal || !body) return;
-  state.helpReturnFocus = document.activeElement;
+  if (!body) return;
   const rows = [
     ["⌘K / Ctrl+K", t("help.cmdk")],
     ["/", t("help.search")],
+    ["j / k", t("help.arrows")],
+    ["Enter", t("help.open")],
+    ["v", t("help.toggleView")],
     ["n", t("help.newTask")],
     ["s", t("help.standup")],
-    ["v", t("help.toggleView")],
-    ["↑ / ↓", t("help.arrows")],
-    ["Enter", t("help.open")],
-    ["Esc", t("help.close")],
+    ["a", t("help.archive")],
     ["c", t("help.copy")],
+    ["p", t("help.copyPr")],
     ["t", t("help.theme")],
     ["?", t("help.help")],
+    ["Esc", t("help.close")],
   ];
   body.innerHTML =
     `<div class="help-list">` +
@@ -3796,6 +3994,13 @@ function openHelp() {
         `<div class="help-row"><span>${escapeHTML(desc)}</span><kbd class="kbd-hint">${escapeHTML(keys)}</kbd></div>`
       ).join("") +
     `</div>`;
+}
+
+function openHelp() {
+  const modal = $("help-modal");
+  if (!modal) return;
+  state.helpReturnFocus = document.activeElement;
+  renderHelp();
   modal.hidden = false;
   syncBodyScrollLock();
   $("help-close").focus();
@@ -5160,7 +5365,7 @@ function onKeyDown(event) {
     return;
   }
 
-  if (event.target && ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName)) {
+  if (event.target && (["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName) || event.target.isContentEditable)) {
     if (event.key === "Escape") event.target.blur();
     return;
   }
@@ -5186,6 +5391,14 @@ function onKeyDown(event) {
     if (event.key === "c" || event.key === "C") {
       event.preventDefault();
       copyHandoff();
+      return;
+    }
+    if (event.key === "p" || event.key === "P") {
+      const copyPrBtn = $("copy-pr");
+      if (copyPrBtn && !copyPrBtn.hidden) {
+        event.preventDefault();
+        copyPrMarkdown();
+      }
       return;
     }
     if (event.key === "t" || event.key === "T") {
@@ -5223,6 +5436,14 @@ function onKeyDown(event) {
     return;
   }
 
+  if (event.key === "a" || event.key === "A") {
+    if (!state.observe) {
+      event.preventDefault();
+      openArchiveModal();
+    }
+    return;
+  }
+
   if (event.key === "v" || event.key === "V") {
     if (!state.observe) {
       event.preventDefault();
@@ -5241,15 +5462,64 @@ function onKeyDown(event) {
     return;
   }
 
-  const rows = [...document.querySelectorAll("#task-rows [data-id]")];
+  const rows = getVisibleTaskElements();
   if (!rows.length) return;
-  const index = rows.findIndex((el) => el.dataset.id === state.selected);
+
+  if (event.key === "j" || event.key === "J" || event.key === "k" || event.key === "K") {
+    event.preventDefault();
+    const step = (event.key === "j" || event.key === "J") ? 1 : -1;
+    const curIdx = rows.findIndex((el) => el.dataset.id === state.focusedTaskId);
+    const nextIdx = curIdx < 0
+      ? (step > 0 ? 0 : rows.length - 1)
+      : Math.min(rows.length - 1, Math.max(0, curIdx + step));
+    if (
+      document.activeElement
+      && document.activeElement !== document.body
+      && typeof document.activeElement.blur === "function"
+    ) {
+      document.activeElement.blur();
+    }
+    state.focusedTaskId = rows[nextIdx].dataset.id;
+    applyKbdFocusHighlight(true);
+    return;
+  }
+
+  if (event.key === "Enter" && state.focusedTaskId) {
+    const active = document.activeElement;
+    const activeButtonInRows = Boolean(
+      active
+      && active !== document.body
+      && active.closest
+      && active.closest("#task-rows")
+      && active.closest("button, a, [href]")
+    );
+    const activeOtherInteractive = Boolean(
+      active
+      && active !== document.body
+      && active.closest
+      && !active.closest("#task-rows")
+      && active.closest("button, a, [href], [role='button']")
+    );
+    if (!activeButtonInRows && !activeOtherInteractive) {
+      const targetEl = rows.find((el) => el.dataset.id === state.focusedTaskId);
+      if (targetEl) {
+        event.preventDefault();
+        openDetail(state.focusedTaskId, targetEl);
+      }
+    }
+    return;
+  }
+
+  const curId = state.focusedTaskId || state.selected;
+  const index = rows.findIndex((el) => el.dataset.id === curId);
 
   if (event.key === "ArrowDown" || event.key === "ArrowUp") {
     event.preventDefault();
     const next = index < 0 ? 0
       : Math.min(rows.length - 1, Math.max(0, index + (event.key === "ArrowDown" ? 1 : -1)));
+    state.focusedTaskId = rows[next].dataset.id;
     updateSelectionHighlight(rows[next].dataset.id);
+    applyKbdFocusHighlight(true);
     rows[next].focus();
   } else if (event.key === "Enter" && index >= 0 && document.activeElement === document.body) {
     event.preventDefault();
@@ -5338,6 +5608,9 @@ async function main() {
         if (state.archiveData) renderArchivePayload(state.archiveData);
         else fetchArchive();
       }
+      if (!$("help-modal").hidden) {
+        renderHelp();
+      }
     }).catch(showError);
   });
   $("view-list-btn").addEventListener("click", () => setViewMode("list"));
@@ -5386,6 +5659,14 @@ async function main() {
   $("create-close").addEventListener("click", closeCreateModal);
   $("create-backdrop").addEventListener("click", closeCreateModal);
   $("create-cancel").addEventListener("click", closeCreateModal);
+  $("import-issue-btn").addEventListener("click", importIssuePreview);
+  $("issue-clear-btn").addEventListener("click", clearCreateIssueLink);
+  $("inp-issue-ref").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      importIssuePreview();
+    }
+  });
   $("create-form").addEventListener("submit", submitCreateForm);
   $("detail-close").addEventListener("click", closeDetail);
   $("detail-backdrop").addEventListener("click", closeDetail);

@@ -2,7 +2,7 @@
 
 `atb`（agent-taskboard）面向“一个主会话协调多个 AI 编程 Agent 并行干活”的场景。本文按协调者一天的真实流程，串联从建单、盯进度、审查到清理与追溯的完整操作。
 
-安装见 [README.zh-CN.md](../README.zh-CN.md)，6 个端到端实战工作流见 [多 Agent 实战菜谱](recipes.md)，英文版见 [guide.md](guide.md)，数据模型见 [DESIGN.md](../DESIGN.md)，可直接运行的演示脚本见 [walkthrough.sh](../examples/walkthrough.sh)。
+安装见 [README.zh-CN.md](../README.zh-CN.md)，6 个端到端实战工作流见 [多 Agent 实战菜谱](recipes.zh-CN.md)（英文版见 [recipes.md](recipes.md)），英文指南见 [guide.md](guide.md)，数据模型见 [DESIGN.md](../DESIGN.md)，可直接运行的演示脚本见 [walkthrough.sh](../examples/walkthrough.sh)。
 
 ## 角色
 
@@ -618,7 +618,7 @@ stateDiagram-v2
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选的 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 零开销直通）。 |
 | `atb report ID [--json] [--output FILE]` | 从任务单生成可填写的 Markdown 回报骨架，含范围检查与最近测试记录。 |
 | `atb status [--json] [--stale]` | 看板指标、`DIRTY`、`IDLE`（卡住的 `doing` 任务带 `⚠` 和原因）、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议；`--stale` 只列卡住的任务。 |
-| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`s` 仅卡住、`r` 刷新、`l` 中/英、`?` 帮助、`q`/`Ctrl-C` 退出；`--once` 或非 TTY 下优雅输出单帧快照）。 |
+| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`d`/`Enter` 任务详情面板（范围/依赖/Issue/测试/阻塞/备注）、`u` 实时 24h 每日站会摘要浮层、`s` 仅卡住、`r` 刷新、`l` 中/英、`?` 帮助、`Esc` 关闭浮层、`q`/`Ctrl-C` 退出；`--once` 或非 TTY 下优雅输出单帧快照）。 |
 | `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务，附各 agent 在做数量。 |
 | `atb standup [--since SPEC] [--agent NAME] [--lang en\|zh] [--format text\|markdown] [--copy] [--json]` | 严格只读生成每日多 Agent 进展简报（汇总 `--since` 窗口内已交付、可合并、被阻塞、进行中/返工含卡住告警与最新备注、可派发 `todo` 及跨任务冲突），支持终端文本、可直接发 GitHub/Slack 的 Markdown（`--format markdown`、`--copy`）与 JSON。 |
 | `atb conflicts [--json]` | 文件重叠、merge-tree 冲突和基线漂移。 |
@@ -640,7 +640,7 @@ stateDiagram-v2
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | 追加一条简短任务备注；省略 TEXT 则列出备注；备注出现在 `atb log` 时间线，`atb review` 显示最近三条。 |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | 带 schema 版本的只读 JSON 导出：任务、原生 agent 会话 ID 与 token 用量（见 `docs/export.zh-CN.md`）。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`v` 键切换列表/看板、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、升级版 `--demo` 演示仓库、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 | `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
@@ -786,14 +786,14 @@ atb serve --workspace ~/.config/atb/workspace.toml --open
 atb serve --read-only                  # 关闭写操作接口（纯只读控制台）
 ```
 
-- 在本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）上，`atb serve` 默认启用带一次性 CSRF Token 防护的交互操作（新建/编辑任务单、开工建 worktree、同步目标分支与预演、运行 `check --test`、追加备注、提交审查、打回返工、本地 `done --merge`——绝不自动 push）。传入 `--read-only` 可关闭写接口；绑定非本机 `--host` 时会强制进入 `--read-only`。
+- 在本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）上，`atb serve` 默认启用带一次性 CSRF Token 防护的交互操作（新建/编辑任务单——其中 `+ 新建任务` 弹窗内置 **GitHub Issue 快速导入栏**，输入 `#42`、`owner/repo#42` 或完整 Issue URL，调用只读 `POST /api/v1/issues/preview` / `gh issue view` 自动回填建议标题、背景/验收项并持久化已校验的 `issue`/`issue_url` 供 `atb pr` 自动追加 `Closes #N`，在 `--demo`/`--read-only` 下自动隐藏——开工建 worktree、同步目标分支与预演、运行 `check --test`、追加备注、提交审查、打回返工、本地 `done --merge`——绝不自动 push）。传入 `--read-only` 可关闭写接口；绑定非本机 `--host` 时会强制进入 `--read-only`。
 - **带工程门禁的看板拖拽（Guarded Kanban Drag-and-Drop）**：在可写看板视图中，直接拖拽任务卡片即可触发合法状态流转：`todo → doing` 自动开工建 worktree、`rework → doing` 恢复 worktree、`doing`/`rework → review` 提交审查、`doing`/`review → rework` 弹出必填返工意见弹窗（下次交接自动置顶）、`review → done` 弹出合并确认框并实时刷新就绪状态/阻塞项，确认后仅在本地 `--no-ff` 合并到目标分支（绝不 push）。非法拖拽（如从 `done` 拖出、跳过 `review` 直接合并、已开工退回 `todo`）会被自动拦截并弹出原因 Toast。
-- 控制台配备悬浮液态玻璃顶栏与 **SSE 实时连接指示胶囊**（已连接 `/api/v1/stream` 时呈翡翠绿发光圆点，重连中为琥珀色）、5 列看板 / 列表双视图（按 `v` 键即可一键切换列表 ↔ 看板）、激活态筛选汇总条（显示 `显示 X / 共 Y` 与一键重置）、看板与列表卡片上的前置依赖数徽章、任务抽屉内嵌可点击展开的 unified git diff 阅读器（逐文件标注 `范围内` / `超出范围` / `禁止路径` 范围徽章）、任务抽屉内点击即复制分支名卡片与**可点击的「关联 Issue」磨砂玻璃卡片**（严格校验仅允许 `https://github.com/<owner>/<repo>/issues/<n>` 安全链接并在新标签页以 `rel="noopener noreferrer"` 打开，非法/不安全 URL 自动清洗为 `null`）、纯 SVG 依赖关系图（DAG）、按 Agent 效能分析表、**每日站会摘要弹窗**（点击顶栏「站会摘要」按钮、按 `s` 键或在 `⌘K` 中运行「打开每日站会摘要」，支持 `12h`/`24h`/`3d`/`7d` 窗口切换、KPI 概览条、Markdown 预览与一键复制 Markdown）、**任务单归档管理液态玻璃弹窗**（点击顶栏「归档」按钮或 `⌘K` → 「打开归档管理」，可预览可归档/被跳过的已完成任务、通过 `POST /api/v1/archive` 一键归档，并通过 `POST /api/v1/archive/restore` 一键恢复）、**一键批量操作**（**批量检查** `POST /api/v1/batch/check` 与只读**同步预演** `GET /api/v1/batch/sync-preview`，工具栏与 `⌘K` 均支持触发）、窄屏响应式布局优化（`<= 720px`）、`⌘K` / `Ctrl+K` 命令面板以及 `?` 快捷键帮助。
+- 控制台配备悬浮液态玻璃顶栏与 **SSE 实时连接指示胶囊**（已连接 `/api/v1/stream` 时呈翡翠绿发光圆点，重连中为琥珀色）、5 列看板 / 列表双视图（按 `v` 键即可一键切换列表 ↔ 看板）、激活态筛选汇总条（显示 `显示 X / 共 Y` 与一键重置）、看板与列表卡片上的前置依赖数徽章、任务抽屉内嵌可点击展开的 unified git diff 阅读器（逐文件标注 `范围内` / `超出范围` / `禁止路径` 范围徽章）、任务抽屉内点击即复制分支名卡片与**可点击的「关联 Issue」磨砂玻璃卡片**（严格校验仅允许 `https://github.com/<owner>/<repo>/issues/<n>` 安全链接并在新标签页以 `rel="noopener noreferrer"` 打开，非法/不安全 URL 自动清洗为 `null`）、纯 SVG 依赖关系图（DAG）、按 Agent 效能分析表、**每日站会摘要弹窗**（点击顶栏「站会摘要」按钮、按 `s` 键或在 `⌘K` 中运行「打开每日站会摘要」，支持 `12h`/`24h`/`3d`/`7d` 窗口切换、KPI 概览条、Markdown 预览与一键复制 Markdown）、**任务单归档管理液态玻璃弹窗**（点击顶栏「归档」按钮、按 `a` 键或 `⌘K` → 「打开归档管理」，可预览可归档/被跳过的已完成任务、通过 `POST /api/v1/archive` 一键归档，并通过 `POST /api/v1/archive/restore` 一键恢复）、**一键批量操作**（**批量检查** `POST /api/v1/batch/check` 与只读**同步预演** `GET /api/v1/batch/sync-preview`，工具栏与 `⌘K` 均支持触发）、窄屏响应式布局优化（`<= 720px`）以及 **Linear/Raycast 键盘优先导航**：列表与看板视图均支持 `j`/`k` + `Enter` 移动聚焦并打开任务详情抽屉，`a` 打开归档管理，详情抽屉内按 `p` 一键复制 PR 描述、按 `c` 复制交接文本，配合 `⌘K` / `Ctrl+K`（命令面板）、`/`（搜索）、`v`（列表 ↔ 看板）、`n`（新建任务）、`s`（每日站会摘要）、`t`（切换主题）、随中英切换实时刷新的 `?` 快捷键帮助与 `Esc`（关闭抽屉或弹窗）。
 - **零活跃 / 全部完成优雅空状态**：当仓库没有活跃任务（全部任务已完成，或全新空看板）时，看板居中呈现 Apple 液态玻璃主卡片，全部完成态提供一键「新建任务」「展开已完成 (N)」「归档管理」按钮，空仓库态提供「创建第一个任务」按钮与可一键复制的 `atb new --from-issue` 快捷命令提示。
 - **抽屉内安全配置化 Runner 控制与实时状态**：当任务对应 Agent 已在 `.taskboard/config.toml` 配置 `[runners.<agent>]` 时，任务详情抽屉提供**「预演命令」**（`POST /api/v1/tasks/{id}/run`，默认 `dry_run: true` 仅预览命令与 worktree）和**「运行 Agent」**（`dry_run: false`，对 `todo`/`rework` 任务自动附带 `start: true`）。出于安全边界，HTTP 接口严格仅执行预先配置的 `[runners.<agent>]`——请求体中任何 `cmd` / `command` / `cmd_override` 都会被明确拒绝（`400`），`--demo` 模式禁止实跑（`400`），同一任务重复并发启动返回 `409`。运行期间抽屉会展示脉冲式「运行中…」胶囊并每 2.5 秒轮询 `GET /api/v1/tasks/{id}/run-log`（含 `running: bool`）直至完成。
 - 若指定端口已被占用，`atb serve` 会给出清晰错误提示（`cannot listen on ... try --port <other>`）并以退出码 2 干净退出，不再输出 Python 堆栈。
 - `--open` 在服务就绪后自动用系统默认浏览器打开控制台。
-- `--demo` 创建一个完全隔离的临时演示仓库，内置全状态任务、依赖链路、卡住告警、越界阻塞、`git merge-tree` 真实冲突与演示会话，退出后自动清理。
+- `--demo` 创建一个完全隔离的临时演示仓库，内置全状态任务、依赖链路、卡住告警、越界阻塞、`git merge-tree` 真实冲突、已配置的 `[runners.*]` 安全命令预演（`dry_run: true`，阻断实跑）、`T002` 的 GitHub Issue `#42` → PR 自动附加 `Closes #42` 桥接演示、归档管理中同时包含可安全归档的 `T007` 与受前置依赖保护的 `T001`，以及隔离演示会话，退出后自动清理。
 - `--workspace FILE` 读取 TOML 工作区配置（`[[repos]]` 的 `name` 与 `path`），在顶部展示各仓库的告警芯片（冲突、卡住、被阻塞、可合并）以及可点击的**跨仓库待处理队列**（按 `冲突 → 卡住 → 被阻塞 → 可合并` 排序，点击直接切换仓库并打开对应任务详情抽屉）。
 
 ## 每日多 Agent 站会摘要（`atb standup`）
@@ -830,11 +830,14 @@ atb top --once --no-color              # 输出单帧无色快照后立即退出
 
 - **严格只读**：绝不修改任何任务单、git 分支或 worktree。
 - **交互快捷键**：
-  - `↑` / `↓` 或 `j` / `k` — 上下选中任务，底部详情栏实时展示分支、阻塞代码、卡住原因与最近备注
+  - `↑` / `↓` 或 `j` / `k` — 上下选中任务，底部详情栏实时展示分支、阻塞代码、卡住原因与最近备注（打开任务详情面板期间同样可用于切换上下任务）
+  - `d` / `Enter` — 显示或关闭完整**任务详情面板**（展示 `allow`/`deny` 范围、前置依赖 `depends`、关联 Issue、测试状态/耗时/命令、阻塞项/提醒/卡住原因与最近最多 3 条进度备注）
+  - `u` — 显示或关闭实时 **24h 每日站会摘要**浮层（支持按 `r` 刷新、按 `l` 切换中英文）
   - `s` — 切换「仅显示卡住」过滤（同 `--stale-only`）
   - `r` — 立即重新扫描刷新
   - `l` — 实时切换中文 / English
-  - `?` — 显示或关闭快捷键帮助浮层（`Esc` 也可关闭）
+  - `?` — 显示或关闭快捷键帮助浮层
+  - `Esc` — 关闭当前打开的浮层（任务详情、每日站会摘要或帮助）
   - `q` / `Ctrl-C` — 干净恢复终端屏幕与光标后退出
 - **非 TTY 优雅降级**：传入 `--once` 或在非 TTY / 管道环境中运行时，自动输出一帧整洁快照并以退出码 0 退出（遵循 `--no-color` 与 `NO_COLOR`）。
 
@@ -937,7 +940,7 @@ atb hooks run pre-push
 
 ## 示例模板、多 Agent 实战菜谱与 GitHub Actions PR 巡检集成
 
-6 个可直接复制运行的端到端工程工作流见 [多 Agent 实战菜谱](recipes.md)。开箱即用的示例与配置模板集中收录在 [`examples/`](../examples/README.md)（包含 `walkthrough.sh`、`workspace.toml`、`runners.toml` 与 `github-actions/taskboard-lint.yml`）：
+6 个可直接复制运行的端到端工程工作流见 [多 Agent 实战菜谱](recipes.zh-CN.md)（英文版见 [recipes.md](recipes.md)）。开箱即用的示例与配置模板集中收录在 [`examples/`](../examples/README.md)（包含 `walkthrough.sh`、`workspace.toml`、`runners.toml` 与 `github-actions/taskboard-lint.yml`）：
 
 - **即插即用 GitHub Actions PR 工作流（`examples/github-actions/taskboard-lint.yml`）**：复制到 `.github/workflows/taskboard-lint.yml` 后，每当 PR 改动 `.taskboard/**`（或手动触发 `workflow_dispatch`）即自动执行严格只读的 `atb lint --json` 与 `atb doctor --json`，发出 PR 告警注解并向 `$GITHUB_STEP_SUMMARY` 发布 Markdown 汇总表（支持通过 `ATB_PACKAGE`、`STRICT_WARNINGS`、`LINT_ALL_SHEETS` 与 `FAIL_ON_DOCTOR` 环境变量自定义）。
 

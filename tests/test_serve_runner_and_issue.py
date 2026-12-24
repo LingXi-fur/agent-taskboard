@@ -77,10 +77,11 @@ class ServeRunnerAndIssueTests(unittest.TestCase):
         (repo / "src").mkdir()
         (repo / "src" / "app.py").write_text("value = 1\n", encoding="utf-8")
         (repo / ".taskboard" / "tasks").mkdir(parents=True)
+        py_test_cmd = f'"{Path(sys.executable).as_posix()}" -c pass'
         (repo / ".taskboard" / "config.toml").write_text(
             'target = "main"\n'
             'worktree_root = "../{repo}-tasks"\n'
-            f"test = {json.dumps(f'{sys.executable} -c pass')}\n"
+            f"test = {json.dumps(py_test_cmd)}\n"
             + extra_config,
             encoding="utf-8",
         )

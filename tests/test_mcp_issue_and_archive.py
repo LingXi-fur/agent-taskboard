@@ -61,10 +61,11 @@ class McpIssueAndArchiveTests(unittest.TestCase):
         (repo / "src").mkdir()
         (repo / "src" / "app.py").write_text("v = 1\n", encoding="utf-8")
         (repo / ".taskboard" / "tasks").mkdir(parents=True)
+        py_test_cmd = f'"{Path(sys.executable).as_posix()}" -c pass'
         (repo / ".taskboard" / "config.toml").write_text(
             'target = "main"\n'
             'worktree_root = "../wts"\n'
-            f"test = {json.dumps(f'{sys.executable} -c pass')}\n",
+            f"test = {json.dumps(py_test_cmd)}\n",
             encoding="utf-8",
         )
         self._git(repo, base, "add", "-A")
