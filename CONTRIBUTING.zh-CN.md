@@ -21,6 +21,17 @@ TZ=UTC PYTHONPATH=src python3 -m unittest discover -s tests
 TZ=Asia/Shanghai PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
+可选的客户端与浏览器测试只在开发时使用第三方依赖。请在临时虚拟环境中运行。
+
+```bash
+python -m pip install mcp==2.4.1 playwright==1.66.1
+python -m playwright install chromium firefox
+python scripts/mcp_smoke.py
+python scripts/browser_smoke.py chromium firefox
+```
+
+MCP 测试用真实客户端和临时仓库验证两种协商方式，加 `--installed` 可验证已安装的 wheel。浏览器测试覆盖行级复核、复制草稿和剪贴板受限时的回退操作。
+
 ## 试用端到端演示
 
 ```bash

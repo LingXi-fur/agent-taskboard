@@ -9,15 +9,55 @@ import threading
 from pathlib import Path
 from unittest.mock import patch
 
+from build_scan_demo import build, sample
 from playwright.sync_api import expect, sync_playwright
 
-from build_scan_demo import build
-from agent_taskboard import demo, serve
+# isort: split
+# Import from this checkout after build_scan_demo adds its source directory.
+from agent_taskboard import demo, scan_report, serve
+
+
+def handoff_check(page, zh: bool) -> None:
+    trigger = page.locator(".review")
+    trigger.focus()
+    trigger.press("Enter")
+    dialog = page.locator("#review")
+    expect(dialog).to_be_visible()
+    expect(page.locator("#reviewClose")).to_be_focused()
+    expect(page.locator("#reviewTitle")).to_have_text("src/cart.ts")
+    expect(page.locator(".rail .shared")).to_have_count(2)
+    expect(page.locator("#coordinates")).to_contain_text("11–12")
+    assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth")
+    draft = page.locator("#draft")
+    first = draft.input_value()
+    assert ("保留" in first) == zh and "11–12" in first
+    page.locator("#ownerOptions button").nth(1).click()
+    assert first != draft.input_value()
+    page.locator("#reviewLang").click()
+    expect(page.locator("#ownerOptions button").nth(1)).to_have_attribute("aria-pressed", "true")
+    assert ("保留" in draft.input_value()) != zh
+    assert dialog.evaluate("e => e.scrollWidth <= e.clientWidth")
+    page.evaluate("""Object.defineProperty(navigator, 'clipboard', {configurable: true,
+        value: {writeText: async () => {throw Error("clipboard blocked")}}})""")
+    page.locator("#copyDraft").click()
+    expect(draft).to_be_focused()
+    assert draft.evaluate("e => e.selectionStart === 0 && e.selectionEnd === e.value.length")
+    page.evaluate("""Object.defineProperty(navigator, 'clipboard', {configurable: true,
+        value: {writeText: async value => window.lastCopy = value}})""")
+    page.locator("#copyDraft").click()
+    assert page.evaluate("window.lastCopy") == draft.input_value()
+    page.keyboard.press("Escape")
+    expect(dialog).not_to_be_visible()
+    expect(trigger).to_be_focused()
+    trigger.click()
+    expect(draft).to_have_value(first)
+    page.locator("#reviewClose").click()
 
 
 def preview_check(browser, preview: Path) -> None:
     for width, locale in [(1360, "en-US"), (390, "zh-CN"), (320, "en-US")]:
-        page = browser.new_page(viewport={"width": width, "height": 900}, locale=locale)
+        page = browser.new_page(viewport={"width": width, "height": 900}, locale=locale,
+                                color_scheme="dark" if width == 390 else "light")
         errors, network = [], []
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         page.on("request", lambda req: network.append(req.url) if req.url.startswith("http") else None)
@@ -28,25 +68,82 @@ def preview_check(browser, preview: Path) -> None:
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.locator('[data-kind="pending"]').click()
         expect(page.locator(".path")).to_have_text("src/cart.ts")
+        handoff_check(page, locale.startswith("zh"))
+        page.locator("#copy").click()
+        assert "11–12" in page.evaluate("window.lastCopy")
         page.locator("#lang").click()
         expect(page.locator(".finding")).to_have_count(1)
         page.locator("#clear").click()
         page.locator(".tree").filter(has_text="codex/payments").click()
         expect(page.locator(".path")).to_have_text("src/routes.ts")
-        page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
-          value: {writeText: async value => window.lastCopy = value}
-        })""")
+        page.locator(".review").click()
+        expect(page.locator("#signal .badge.conflicts")).to_be_visible()
+        page.locator("#reviewClose").click()
         page.locator("#copy").click()
         assert "src/routes.ts" in page.evaluate("window.lastCopy")
         page.locator("#counts").click()
         counts = page.evaluate("window.lastCopy")
         assert not any(s in counts for s in ("src/", "payments", "claude", "main", "W1"))
-        assert [line.split()[-1] for line in counts.splitlines()[1:]] == ["5","1","1","1","0","0"]
+        assert [int(line.split()[-1]) for line in counts.splitlines()[1:]] == [
+            5, 1, 1, 1, 0, 0,  # worktrees, three pair counts, unresolved, errors
+            2, 0, 0, 1, 0, 0,  # five position categories and unreviewed
+        ]
         page.locator("#method").select_option(label="uvx")
         expect(page.locator("#command")).to_contain_text("uvx")
         assert ("--lang zh" in page.locator("#command").inner_text()) != locale.startswith("zh")
+        page.locator("#host").select_option("claude")
+        page.locator("#copyConfig").click()
+        command = page.evaluate("window.lastCopy")
+        assert command.startswith("pipx install ") and command.endswith("atb mcp --demo --print-config claude")
+        page.locator("#copyPrompt").click()
+        prompt = page.evaluate("window.lastCopy")
+        assert all(word in prompt for word in ("atb_scan", "src/cart.ts", "atb_handoff"))
+        assert ("lang=zh" in prompt) != locale.startswith("zh")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert not errors and not network, (errors, network)
         page.close()
+
+
+def restricted_report_check(browser, report: Path) -> None:
+    """Use a real scan with injected path metadata to cover the static report UI."""
+    page = browser.new_page(viewport={"width": 320, "height": 700})
+    errors, network = [], []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.on("request", lambda req: network.append(req.url) if req.url.startswith("http") else None)
+    page.goto(report.as_uri())
+    expect(page.locator("#setup")).to_be_hidden()
+    page.locator('[data-kind="pending"]').click()
+    page.locator(".review").click()
+    expect(page.locator("#reviewTitle")).to_contain_text("</script>")
+    expect(page.locator("#compose")).to_be_hidden()
+    expect(page.locator("#baseLabel")).to_have_text("Binary file")
+    assert page.locator("#review").evaluate("e => e.scrollWidth <= e.clientWidth")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.locator("#reviewClose").click()
+    page.locator('[data-kind="conflicts"]').click()
+    page.locator(".review").click()
+    expect(page.locator("#compose")).to_be_visible()
+    expect(page.locator("#ownerOptions button")).to_have_count(2)
+    expect(page.locator("#suggestion")).to_contain_text("Only one")
+    assert not errors and not network, (errors, network)
+    page.close()
+
+
+def restricted_report() -> str:
+    data = sample()
+    data.pop("demo")
+    pending, conflict, _ = data["reviews"]
+    path = "long/" * 40 + "</script><script>throw Error('unsafe')</script>"
+    pending.update(file=path, position="unknown", reason="binary", owners=[], action="compare")
+    data["pending"][0]["files"] = [path]
+    for key in ("id", "a_ranges", "b_ranges", "shared"):
+        pending.pop(key)
+    a, b = conflict["a"], conflict["b"]
+    conflict.update(owners=[a], suggested_owner=a, tasks={
+        a: {"id": "T001", "agent": "first", "scope": "ok"},
+        b: {"id": "T002", "agent": "second", "scope": "denied"},
+    })
+    return scan_report.render_report(data, "en")
 
 
 def console_check(browser) -> None:
@@ -128,10 +225,13 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         preview = Path(tmp) / "index.html"
         preview.write_text(build(), encoding="utf-8")
+        restricted = Path(tmp) / "report.html"
+        restricted.write_text(restricted_report(), encoding="utf-8")
         for engine in sys.argv[1:] or ["chromium", "firefox"]:
             browser = getattr(pw, engine).launch(timeout=30000)
             try:
                 preview_check(browser, preview)
+                restricted_report_check(browser, restricted)
                 console_check(browser)
                 print(f"{engine}: standalone preview and live console passed", flush=True)
             finally:

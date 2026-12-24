@@ -47,6 +47,17 @@ PYTHONPATH=src python3 -m unittest \
   tests/test_packaging.py
 ```
 
+Optional end-to-end checks use test-only dependencies. Run these in a disposable virtual environment.
+
+```bash
+python -m pip install mcp==2.4.1 playwright==1.66.1
+python -m playwright install chromium firefox
+python scripts/mcp_smoke.py
+python scripts/browser_smoke.py chromium firefox
+```
+
+The MCP smoke check runs real stdio clients against temporary repositories using both negotiation modes. Add `--installed` to check the wheel in that environment. The browser check covers line review and copying drafts, including denied clipboard access.
+
 ## Architecture Overview (`src/agent_taskboard/`)
 
 | Area | Modules | Responsibility |
@@ -54,7 +65,8 @@ PYTHONPATH=src python3 -m unittest \
 | **CLI & Task Sheets** | `cli.py`, `sheet.py`, `config.py`, `paths.py`, `errors.py`, `prompts.py`, `notes.py`, `history.py`, `lint.py`, `next_cmd.py`, `completion.py`, `clipboard.py` | Subcommand dispatch, `.taskboard/tasks/<ID>.md` TOML+Markdown parsing, `.taskboard/config.toml` defaults, handoff prompts, notes, preflight lint, and shell completion. |
 | **Git & Verification** | `gitops.py`, `scope.py`, `checks.py`, `diffview.py`, `review_verdict.py`, `peer_review.py`, `report.py`, `stale.py`, `watch.py`, `gc.py`, `doctor.py`, `ci.py` | Single `git` subprocess boundary (`GIT_OPTIONAL_LOCKS=0`), `allow`/`deny` scope glob matching, read-only `git merge-tree` conflict detection, structured diffs, readiness gates, stall watching, and cleanup. |
 | **Web Console & API** | `serve.py`, `demo.py`, `workspace.py`, `render.py`, `web/` (`index.html`, `app.js`, `style.css`, `locales/*.json`) | Stdlib `ThreadingHTTPServer`, JSON API v1 + SSE `/api/v1/stream`, CSRF-protected local actions, multi-repo workspaces, `--demo` sandbox, static HTML export, and offline vanilla JS/CSS UI. |
-| **MCP & Runners** | `mcp_server.py`, `runner.py` | Zero-dependency JSON-RPC 2.0 stdio MCP server (`atb mcp`) and opt-in `[runners.<agent>]` launcher (`atb run`). |
+| **Worktree scans** | `scan.py`, `line_hints.py`, `handoff.py`, `scan_report.py`, `web/scan.html` | Pair checks, common-base positions, draft validation and offline review. |
+| **MCP & Runners** | `mcp_server.py`, `mcp_scan.py`, `runner.py` | Zero-dependency JSON-RPC 2.0 stdio MCP server (`atb mcp`) and opt-in `[runners.<agent>]` launcher (`atb run`). |
 | **Session Adapters & Analytics** | `adapters/` (`base.py`, `antigravity.py`, `claude_code.py`, `codex.py`, `cursor.py`, `gemini_cli.py`, `opencode.py`), `sessions.py`, `cache.py`, `usage.py`, `budgets.py`, `stats.py`, `export.py` | Read-only local session observers, entry-point plugin loader, per-file parse cache, token usage/budgets, metrics, and JSON export. |
 
 ## Strict Repository Invariants

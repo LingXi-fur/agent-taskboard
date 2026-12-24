@@ -97,6 +97,13 @@ details { margin: 8px 0 0; font-size: 13px; color: var(--muted) }
 summary { cursor: pointer; color: var(--blue); font-weight: 550 }
 details .path { font-size: 12px }
 #limits { padding: 14px 22px; border-top: 1px solid var(--line) }
+#setup { border: 1px solid var(--line); background: var(--paper); border-radius: 18px; padding: 18px 22px; margin-top: 18px }
+#setup .top { flex-wrap: wrap }
+#setup h2 { margin-bottom: 4px }
+#setupGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px }
+#setupGrid > div { min-width: 0; background: var(--neutral); padding: 12px 14px; border-radius: 12px }
+#setupGrid p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; margin-top: 8px; user-select: all }
+#setupGrid button { padding: 4px 10px; color: var(--blue) }
 #foot { gap: 22px; margin-top: 22px }
 #foot a { flex-shrink: 0 }
 #fallback { width: 100%; margin-top: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); min-height: 110px }
@@ -106,6 +113,59 @@ details .path { font-size: 12px }
 #lang,#getCopy,.brand,nav a { white-space: nowrap; flex-shrink: 0 }
 #copy:disabled { opacity: .55; cursor: default }
 .pair,.branch bdi { min-width: 0; max-width: 100% }
+.file-row { display: flex; align-items: center; gap: 5px 10px; flex-wrap: wrap; margin-top: 9px }
+.file-row .path { margin: 0 }
+.review { text-align: left; color: var(--blue); border: 0; background: var(--tint); padding: 6px 9px; border-radius: 7px }
+.review:hover { text-decoration: underline; text-underline-offset: 3px }
+.review::after { content: " →" }
+#scope { margin-top: 6px; color: var(--blue); white-space: pre-wrap }
+#review { margin: auto; padding: 0; width: min(600px,94vw); max-height: 92vh; max-height: 92dvh;
+  border: 1px solid var(--line); border-radius: 18px; background: var(--paper); color: var(--ink);
+  overflow-wrap: anywhere; box-shadow: 0 22px 80px #10192f40 }
+#review::backdrop { background: rgba(9,18,34,.48) }
+#review header { position: sticky; top: 0; background: var(--paper); padding: 16px 22px;
+  border-bottom: 1px solid var(--line); z-index: 1 }
+#reviewTitle { white-space: pre-wrap; font-size: 18px; min-width: 0; max-height: 18vh; overflow: auto }
+#reviewClose { padding: 4px 10px; font-size: 19px; line-height: 1.35 }
+#reviewLang { white-space: nowrap; padding: 7px 9px }
+#reviewBody { padding: 18px 22px 20px }
+#signal { flex-wrap: wrap; gap: 6px 10px; margin-bottom: 14px; font-size: 15px }
+#positions { padding: 14px 16px; border-radius: 13px; background: var(--neutral) }
+#positions strong { font-size: 14px }
+.side { margin: 12px 0; font-size: 14px }
+.side .inline { flex-wrap: wrap; gap: 6px }
+.side .key { background: var(--paper); color: var(--ink) }
+.side .fine { margin-left: auto; text-align: right; font-variant-numeric: tabular-nums }
+.side small { display: block; margin-top: 4px }
+.rail { height: 10px; border-radius: 5px; overflow: hidden; margin: 7px 0; background: var(--line); position: relative }
+.rail span { position: absolute; background: var(--blue); height: 100%; min-width: 3px; border-radius: 4px }
+.rail .shared { background: var(--amber) }
+.rail .gap { width: 4px; border-radius: 0 }
+#coordinates { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; font-weight: 550; color: var(--muted) }
+#coordinates span::before { content: ""; display: inline-block; width: 11px; height: 8px; border-radius: 2px; margin-right: 6px; background: var(--blue) }
+#coordinates .shared::before { background: var(--amber) }
+#context { margin-top: 12px }
+#compose { margin-top: 17px; padding-top: 14px; border-top: 1px solid var(--line) }
+#compose h3 { font-size: 16px }
+#ownerOptions,.draft-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px }
+#ownerOptions button[aria-pressed=true] { background: var(--tint); color: var(--blue); border-color: var(--blue) }
+#draft { margin-top: 12px; width: 100%; resize: vertical; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--paper); display: block; padding: 10px 12px;
+  line-height: 1.55; font-size: 14px; overflow-wrap: anywhere; min-height: 120px }
+#suggestion:not(:empty),#snapshot { margin-top: 8px }
+#suggestion { font-weight: 570; color: var(--green) }
+.draft-footer { justify-content: space-between; gap: 8px }
+#copyDraft { flex-shrink: 0 }
+#draftStatus { color: var(--blue); font-weight: 580 }
+body:has(#review[open]) { overflow: hidden }
+@media(max-width:480px) {
+  #review header { padding: 12px 14px }
+  #reviewTitle { font-size: 16px }
+  #reviewBody { padding: 14px }
+  #positions { padding: 12px }
+  #ownerOptions button { padding: 7px }
+  #draft { font-size: 16px }
+}
 @media(max-width:900px) {
   main { padding: 0 20px 24px }
   .split { grid-template-columns: 235px minmax(0,1fr) }
@@ -134,6 +194,8 @@ details .path { font-size: 12px }
   .finding { padding: 12px }
   #foot { flex-wrap: wrap; gap: 10px }
   #limits { padding: 13px 16px }
+  #setup { padding: 14px }
+  #setupGrid { grid-template-columns: minmax(0,1fr); gap: 10px }
   #results { padding: 12px }
 }
 @media(max-width:375px) {
@@ -148,6 +210,7 @@ details .path { font-size: 12px }
 @media print {
   body { background: white; color: black }
   #install,button:not(.tree),#foot { display: none }
+  #setup { display: none }
   .split { display: block }
   #trees,#findings { max-height: none; overflow: visible }
   .finding { break-inside: avoid }
@@ -169,7 +232,7 @@ details .path { font-size: 12px }
   </section>
   <section id="board">
     <div class="bar">
-      <div><h2 id="heading"></h2><p class="meta" id="meta"></p></div>
+      <div><h2 id="heading"></h2><p class="meta" id="meta"></p><p class="fine" id="scope" hidden></p></div>
       <div id="sharing" class="inline">
         <button id="counts"></button>
         <button class="copy" id="copy"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h2"/></svg><span id="copyLabel"></span></button>
@@ -188,16 +251,65 @@ details .path { font-size: 12px }
     </div>
     <p class="fine" id="limits"></p>
   </section>
+  <section id="setup" aria-labelledby="setupTitle" hidden>
+    <div class="top">
+      <div><h2 id="setupTitle"></h2><p class="fine" id="setupHint"></p></div>
+      <select id="host">
+        <option value="codex">Codex</option>
+        <option value="claude">Claude Code</option>
+        <option value="cursor">Cursor</option>
+        <option value="antigravity">Antigravity</option>
+        <option value="opencode">OpenCode</option>
+      </select>
+    </div>
+    <div id="setupGrid">
+      <div>
+        <div class="top"><h3 id="configLabel"></h3><button id="copyConfig"></button></div>
+        <p id="configCommand"></p>
+      </div>
+      <div>
+        <div class="top"><h3 id="promptLabel"></h3><button id="copyPrompt"></button></div>
+        <p id="prompt"></p>
+      </div>
+    </div>
+  </section>
   <div id="notice" role="status"></div>
   <textarea id="fallback" hidden readonly></textarea>
   <div class="top fine" id="foot"><p id="privacy"></p><!--DEMO_FEEDBACK--></div>
   <noscript>This offline report requires JavaScript. You can also run atb scan --json.</noscript>
 </main>
+<dialog id="review" aria-labelledby="reviewTitle">
+  <header class="top">
+    <h2 id="reviewTitle"></h2>
+    <div class="inline"><button id="reviewLang"></button><button id="reviewClose" autofocus>×</button></div>
+  </header>
+  <div id="reviewBody">
+    <div class="inline" id="signal"></div>
+    <div id="positions">
+      <strong id="baseLabel"></strong>
+      <div id="sides"></div>
+      <div id="coordinates"></div>
+    </div>
+    <p id="context" class="fine"></p>
+    <section id="compose" hidden>
+      <h3 id="draftLabel"></h3>
+      <p class="fine" id="suggestion"></p>
+      <div id="ownerOptions" role="group"></div>
+      <textarea id="draft" rows="8" aria-labelledby="draftLabel" readonly></textarea>
+      <div class="draft-footer">
+        <div class="fine" id="draftStatus" role="status"></div>
+        <button class="action" id="copyDraft"></button>
+      </div>
+      <p id="snapshot" class="fine"></p>
+    </section>
+  </div>
+</dialog>
 <script type="application/json" id="scan-data"><!--SCAN_DATA--></script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const {data, lang, demo} = JSON.parse($("scan-data").textContent);
+const {data, lang, demo, drafts = {}, counts = {}} = JSON.parse($("scan-data").textContent);
+const sample = demo || data.demo;
 const target = data.target;
 const rows = data.worktrees;
 let zh = demo ? navigator.language.toLowerCase().startsWith("zh") : lang === "zh";
@@ -205,6 +317,8 @@ let focusId = null, filter = "all";
 const t = (en, cn) => zh ? cn : en;
 const keys = ["conflicts","pending","mergeable","errors"];
 const byId = new Map(rows.map(row => [row.id, row]));
+const reviewKey = (kind, ids, file) => JSON.stringify([kind,...ids,file]);
+const reviews = new Map((data.reviews || []).map(r => [reviewKey(r.kind,[r.a,r.b],r.file),r]));
 const name = id => {
   if (id === target.id) return target.ref;
   const row = byId.get(id);
@@ -223,6 +337,7 @@ function errors(code) {
     inspection_failed:t("Could not inspect this checkout. Check its Git status and history.","请检查此工作树的 Git 状态和历史。"),
     merge_check_failed:t("Merge check incomplete. Inspect the two branches manually.","合并预检未完成，请手动核对两个分支。"),
     diff_failed:t("Could not compare paths against the target.","无法与目标分支比较路径。"),
+    edits_changed:t("Local edits changed during the scan. Run atb scan again.","扫描期间本地改动有更新，请重新扫描。"),
     worktrees_changed:t("Checkouts changed during the scan. Run atb scan again.","扫描期间工作树发生了变化，请重新运行 atb scan。")
   })[code] || code;
 }
@@ -253,14 +368,174 @@ function subset() {
 function visible() {
   return subset().filter(item => filter === "all" || item.kind === filter);
 }
-function showPaths(parent, files) {
-  for (const file of files.slice(0,4)) parent.append(el("span","path",file));
+function positionLabel(position) {
+  return ({
+    overlap:t("Overlapping edits","修改位置重叠"), adjacent:t("Adjacent edits","改动相邻"),
+    identical:t("Matching edits","改法一致"), separate:t("Separate edits","位置分开"),
+    unknown:t("Path only","仅确认路径重叠")
+  })[position];
+}
+function formatRanges(spans, limit = 6) {
+  const text = spans.slice(0,limit).map(([start,count]) => {
+    if (count) return count === 1 ? start : start + "–" + (start + count - 1);
+    return start ? t("after line " + start,"第 " + start + " 行后") : t("before line 1","首行前");
+  }).join(", ");
+  return text + (spans.length > limit ? " (+" + (spans.length - limit) + ")" : "");
+}
+function pathOnly(reason) {
+  return ({
+    binary:t("Binary file","二进制文件"), ambiguous_base:t("No unique common ancestor","没有唯一的共同基准"),
+    structure:t("File added, removed or changed type","文件新增、删除或类型发生变化"),
+    index_or_structure:t("Staged, unstaged or structural changes need review","请核对暂存区、工作区或文件结构变化"),
+    many_hunks:t("More than 120 changed ranges","改动超过 120 处"),
+    large:t("File or patch exceeds the size limit","文件或差异超过大小上限"),
+    changed:t("Edits changed during this scan","扫描期间改动发生变化")
+  })[reason] || t("Reliable positions unavailable","无法可靠定位行号");
+}
+function renderPositions(row) {
+  const sides = $("sides"), coords = $("coordinates");
+  sides.replaceChildren();
+  coords.replaceChildren();
+  const ranges = [...(row.a_ranges || []),...(row.b_ranges || [])];
+  const start = ([line,count]) => count ? line - 1 : line;
+  const low = Math.max(0,Math.min(...ranges.map(start)) - 1);
+  const high = Math.max(...ranges.map(span => start(span) + span[1])) + 1;
+  $("baseLabel").textContent = ranges.length
+    ? t("Common ancestor · base lines","共同基准 · 行号") : pathOnly(row.reason);
+  for (const key of ["a","b"]) {
+    const id = row[key], spans = row[key + "_ranges"];
+    const side = el("div","side"), title = el("div","inline");
+    title.append(el("span","key",id),el("bdi","",name(id)));
+    side.append(title);
+    if (spans) {
+      title.append(el("span","fine",formatRanges(spans)));
+      const rail = el("div","rail");
+      rail.setAttribute("aria-hidden","true");
+      function paint(list, cls) {
+        for (const span of list) {
+          const mark = el("span",cls);
+          mark.style.left = (start(span) - low) / (high - low) * 100 + "%";
+          if (span[1]) mark.style.width = span[1] / (high - low) * 100 + "%";
+          else mark.classList.add("gap");
+          rail.append(mark);
+        }
+      }
+      paint(spans,"edit");
+      paint(row.shared,"shared");
+      side.append(rail);
+    }
+    const task = row.tasks?.[id];
+    if (task) {
+      const status = task.scope === "ok" ? t("In scope","范围内") :
+        task.scope === "denied" ? t("Denied","禁止修改") : t("Outside scope","超出范围");
+      side.append(el("small","",task.id + " · " + task.agent + " · " + status));
+    }
+    sides.append(side);
+  }
+  if (ranges.length) coords.append(el("span","",t("Edited","改动位置")));
+  if (row.shared?.length) coords.append(el("span","shared",t("Shared ","共同涉及 ") + formatRanges(row.shared)));
+}
+let activeReview, owner, reportLanguage;
+function selectOwner(id) {
+  owner = id;
+  for (const button of $("ownerOptions").children)
+    button.setAttribute("aria-pressed",String(button.dataset.owner === owner));
+  $("draft").value = drafts[activeReview.id][zh ? "zh" : "en"][owner];
+  $("draft").scrollTop = 0;
+  $("draftStatus").textContent = t("Draft only · Nothing sent","仅生成草稿 · 尚未发送");
+}
+function renderReview() {
+  const row = activeReview;
+  $("review").lang = zh ? "zh-CN" : "en";
+  $("reviewTitle").textContent = row.file;
+  $("reviewLang").textContent = t("中文","English");
+  $("reviewClose").setAttribute("aria-label",t("Close review","关闭复核窗口"));
+  $("signal").replaceChildren(el("span","badge " + row.kind,label(row.kind)),
+    el("strong","",positionLabel(row.position)));
+  renderPositions(row);
+  $("context").textContent = data.errors.length ? t("Scan incomplete. Recheck before handing off.","扫描不完整，请重扫后再交接。")
+    : row.index_blocked ? t("Resolve unmerged paths in these checkouts first.","请先在相关工作树中解决未合并的文件。")
+    : row.local_edits ? t("Committed positions only. Review newer local edits before handing off.",
+      "此处只显示已提交的位置。文件还有本地改动，交接前请先核对未提交版本。")
+    : row.file_conflict ? t("Working positions include local edits. The commits still conflict on this file.",
+      "位置包含本地改动。Git 已确认此文件的提交仍有冲突。")
+    : row.kind === "pending" ? (row.id
+      ? t("Uncommitted edits. Positions are estimates relative to the common ancestor.","存在未提交改动。位置按共同基准估算，仅供参考。")
+      : t("Compare both versions manually before choosing an owner.","请先手动核对两边版本，再决定由谁负责。"))
+    : advice({kind:row.kind, ids:[row.a,row.b]});
+  $("compose").hidden = !row.id || !drafts[row.id];
+  if ($("compose").hidden) {
+    $("draft").value = "";
+    $("ownerOptions").replaceChildren();
+    return;
+  }
+  $("draftLabel").textContent = t("Handoff draft","交接草稿");
+  $("suggestion").textContent = row.suggested_owner
+    ? t("Only one matching task allows this file · ","按任务范围，仅此工作树可以改这个文件 · ") + row.suggested_owner : "";
+  const options = $("ownerOptions");
+  options.setAttribute("aria-label",t("Proposed lead","建议负责人"));
+  options.replaceChildren();
+  options.hidden = !row.owners.length;
+  for (const id of ["joint",...row.owners]) {
+    const b = el("button","",id === "joint" ? t("Review together","共同复核") : id + t(" leads"," 负责"));
+    b.dataset.owner = id;
+    b.onclick = () => selectOwner(id);
+    options.append(b);
+  }
+  selectOwner(owner);
+  $("copyDraft").textContent = t("Copy draft","复制草稿");
+  $("snapshot").textContent = sample
+    ? t("Sample data. In a real repo, atb_handoff rechecks the file before drafting.","示例数据。接入真实仓库后，atb_handoff 会在起草前重新检查这个文件。")
+    : t("Static preview. Recheck this file with atb scan --file PATH --handoff ","静态预览。复核本文件请运行 atb scan --file 路径 --handoff ") +
+      row.id + (data.with_tasks ? " --with-tasks" : "") + (data.current_only ? " --current" : "");
+}
+function openReview(row) {
+  activeReview = row;
+  owner = "joint";
+  reportLanguage = zh;
+  renderReview();
+  $("review").showModal();
+  $("review").scrollTop = 0;
+}
+$("reviewLang").onclick = () => { zh = !zh; renderReview(); };
+$("reviewClose").onclick = () => $("review").close();
+$("review").onclose = () => { zh = reportLanguage; activeReview = null; };
+$("copyDraft").onclick = async () => {
+  const draft = $("draft");
+  const text = draft.value;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (draft.value === text) $("draftStatus").textContent = t("Copied · Nothing sent","已复制 · 尚未发送");
+  } catch {
+    if (!$("review").open || draft.value !== text) return;
+    draft.focus();
+    draft.select();
+    $("draftStatus").textContent = t("Selected. Copy the draft manually.","已选中，请手动复制。");
+  }
+};
+function showPaths(parent, item) {
+  const files = item.files;
+  function add(container,file) {
+    const path = el("span","path",file);
+    const row = reviews.get(reviewKey(item.kind,item.ids,file));
+    if (!row) return container.append(path);
+    const line = el("div","file-row");
+    const shared = row.shared?.length ? " · " + formatRanges(row.shared,1) : "";
+    const text = positionLabel(row.position) + shared + (row.id ? t(" · Handoff"," · 交接") : t(" · Inspect"," · 查看"));
+    const b = el("button","review",text);
+    b.setAttribute("aria-label",text + " · " + file);
+    b.setAttribute("aria-haspopup","dialog");
+    b.onclick = () => openReview(row);
+    line.append(path,b);
+    container.append(line);
+  }
+  for (const file of files.slice(0,4)) add(parent,file);
   if (files.length <= 4) return;
   const more = el("details");
   more.append(el("summary","",t("Show all ","查看全部 ") + files.length));
   more.ontoggle = () => {
     if (!more.open || more.childElementCount > 1) return;
-    for (const file of files.slice(4)) more.append(el("span","path",file));
+    for (const file of files.slice(4)) add(more,file);
   };
   parent.append(more);
 }
@@ -300,7 +575,7 @@ function renderResults() {
     });
     heading.append(pair,el("span","badge " + item.kind,label(item.kind)));
     card.append(heading);
-    showPaths(card,item.files);
+    showPaths(card,item);
     card.append(el("p","fine",advice(item)));
     list.append(card);
   }
@@ -317,13 +592,14 @@ function renderResults() {
 function render() {
   document.documentElement.lang = zh ? "zh-CN" : "en";
   $("lang").textContent = t("中文","English");
-  $("tag").textContent = demo ? t("Interactive demo","交互演示") : t("Local report","本地报告");
+  $("tag").textContent = sample ? t("Interactive demo","交互演示") : t("Local report","本地报告");
+  if (sample) renderSetup();
   $("title").textContent = demo ? t("Catch conflicts ","在合并前") : t("Worktree scan","工作树扫描");
   if (demo) {
     $("title").append(el("em","",t("before you merge.","发现并行冲突")));
     $("lead").textContent = t(
-      "Already using Claude Code, Codex or Cursor? Check their Git worktrees for conflicts and overlapping edits with one local command.",
-      "正在用 Claude Code、Codex 或 Cursor？一条本地命令，检查多个 Git 工作树里的提交冲突和未提交重叠。");
+      "Find where Claude Code, Codex or Cursor are editing the same lines. Open the cart handoff below to pick a lead and copy a draft.",
+      "看看 Claude Code、Codex 或 Cursor 正在改哪些相同行。点开下方购物车文件的「交接」，选择负责人，复制交接草稿。");
     $("get").textContent = t("Try it in your repo","在你的仓库试用");
     $("method").setAttribute("aria-label",t("Installation method","安装方式"));
     $("getCopy").textContent = t("Copy","复制");
@@ -334,10 +610,18 @@ function render() {
     $("lead").textContent = t("Snapshot from ","生成于 ") + data.generated_at +
       t(". Select a checkout to narrow the results.","。选择工作树可筛选相关结果。");
   }
-  $("heading").textContent = demo ? t("Sample repository","示例仓库") : t("Review queue","检查清单");
+  $("heading").textContent = sample ? t("Sample repository","示例仓库") : t("Review queue","检查清单");
   $("meta").textContent = t("Target ","目标分支 ") + target.ref + " · " + target.head.slice(0,8) +
     "  ·  " + rows.length + t(rows.length === 1 ? " worktree" : " worktrees"," 个工作树") +
     (data.errors.length ? "  ·  " + t("Incomplete checks","存在未完成检查") : "");
+  const scope = [];
+  if (data.file) {
+    const edited = rows.filter(r => r.committed.length || r.uncommitted.length).map(r => r.id);
+    scope.push(data.file + (edited.length ? t(" · Edited in "," · 涉及工作树 ") + edited.join(", ") : ""));
+  }
+  if (data.current_only) scope.push(t("Pairs involving this checkout only","仅检查与当前工作树相关的组合"));
+  $("scope").hidden = !scope.length;
+  $("scope").textContent = scope.join(" · ");
   $("treesLabel").textContent = t("Filter by worktree","按工作树筛选");
   $("clear").textContent = t("Reset","重置");
   $("counts").textContent = t("Copy counts only","只复制统计");
@@ -345,12 +629,17 @@ function render() {
   $("copyLabel").textContent = t("Copy details","复制详情");
   $("copy").title = t("Filtered findings, including names and paths","当前筛选结果，包含名称和路径");
   $("fallback").setAttribute("aria-label",t("Text to copy","待复制的文字"));
-  $("limits").textContent = t("Git checks committed tips in pairs. Pending edits are compared by path. A clean merge can still break tests.",
-    "Git 逐对检查提交，未提交改动按文件路径比对。自动合并成功仍可能导致测试失败。");
-  $("privacy").textContent = demo ? t("This example uses a temporary Git fixture. The page never reads your files.",
+  $("limits").textContent = data.reviews
+    ? t("Git checks committed tips in pairs. Base line positions are advisory. Test even after a clean merge.",
+      "Git 逐对检查提交，行号基于共同祖先，仅供参考。自动合并后仍需运行测试。")
+    : t("Git checks committed tips in pairs. Pending edits are compared by path. A clean merge can still break tests.",
+      "Git 逐对检查提交，未提交改动按文件路径比对。自动合并成功仍可能导致测试失败。");
+  if (data.unreviewed) $("limits").textContent += " " + data.unreviewed +
+    t(" file comparisons exceed the limit. Scan again with --file."," 项超出行号分析上限，请用 --file 缩小范围。");
+  $("privacy").textContent = sample ? t("This example uses a temporary Git fixture. The page never reads your files.",
     "示例来自临时 Git 仓库。本页面不会读取你的文件。") :
-    t("This offline report includes branch names and file paths. Review before sharing.",
-      "这份离线报告含有分支名和文件路径。分享前请检查内容。");
+    t("Offline report. Review names, paths and any drafts before sharing.",
+      "离线报告。分享前请检查名称、路径和交接草稿。");
   const trees = $("trees");
   trees.replaceChildren();
   for (const row of rows) {
@@ -376,6 +665,24 @@ function render() {
 function updateCommand() {
   $("command").textContent = $("method").selectedOptions[0].value + t("", " --lang zh");
 }
+function renderSetup() {
+  $("setup").hidden = false;
+  $("setupTitle").textContent = t("Try the same handoff over MCP","在编程助手里试一次 MCP 交接");
+  $("setupHint").textContent = t(
+    "Review the printed settings and add them to your client. Demo mode uses disposable worktrees.",
+    "检查输出的配置，再添加到客户端。演示模式使用临时工作树。");
+  $("host").setAttribute("aria-label",t("MCP client","MCP 客户端"));
+  $("configLabel").textContent = demo ? t("1. Install and print settings","1. 安装并输出配置") :
+    t("1. Print settings with atb","1. 使用 atb 输出配置");
+  $("promptLabel").textContent = t("2. Ask your assistant","2. 连接后试问助手");
+  $("copyConfig").textContent = t("Copy command","复制命令");
+  $("copyPrompt").textContent = t("Copy prompt","复制提示词");
+  $("configCommand").textContent = (demo ? "pipx install " + $("install").dataset.spec + "\n" : "") +
+    "atb mcp --demo --print-config " + $("host").value;
+  $("prompt").textContent = t(
+    'Use atb_scan with file="src/cart.ts" and details=true. Show the shared lines. Pass the finding id and file to atb_handoff for a joint review draft. Keep all edits and send nothing.',
+    '请用 atb_scan 查询 file="src/cart.ts"，设置 details=true。指出重叠行，把对应的 id 和 file 作为 finding 和 file 交给 atb_handoff，设置 lang=zh。只展示共同复核草稿，保留双方改动，不要发送。');
+}
 let toastTimer;
 async function copyText(text) {
   try {
@@ -396,28 +703,48 @@ async function copyText(text) {
 $("counts").onclick = () => {
   // This is always the complete scan. Never include identifiers or filenames.
   const count = rows.filter(row => row.unmerged.length).length;
-  const lines = [demo ? t("atb scan · Sample repository","atb scan · 示例仓库") : "atb scan"];
+  const lines = [sample ? t("atb scan · Sample repository","atb scan · 示例仓库") : "atb scan"];
   lines.push(t("Worktrees ","工作树 ") + rows.length);
   lines.push(t("Conflicting pairs ","提交冲突对数 ") + data.conflicts.length);
   lines.push(t("Pending pairs ","未提交重叠对数 ") + data.pending.length);
   lines.push(t("Clean overlaps ","可自动合并重叠对数 ") + data.mergeable.length);
   lines.push(t("Checkouts with unresolved conflicts ","存在未解决冲突的工作树 ") + count);
   lines.push(t("Incomplete checks ","未完成检查 ") + data.errors.length);
+  if ("editing_worktrees" in counts)
+    lines.push(t("Checkouts with edits to this file ","涉及当前文件的工作树 ") + counts.editing_worktrees);
+  if ("unreviewed" in counts) {
+    for (const key of ["overlap","adjacent","identical","separate","unknown"])
+      lines.push(positionLabel(key) + " " + counts[key]);
+    lines.push(t("Over the line review limit ","超出行号分析上限 ") + counts.unreviewed);
+  }
   copyText(lines.join("\n"));
 };
 $("copy").onclick = () => {
   const lines = ["atb scan · " + target.ref + " @ " + target.head.slice(0,8)];
-  if (demo) lines.push(t("Sample repository","示例仓库"));
-  if (focusId || filter !== "all") lines.push(t("Filtered results","已筛选的结果"));
+  if (sample) lines.push(t("Sample repository","示例仓库"));
+  if (focusId || filter !== "all" || data.file || data.current_only) lines.push(t("Filtered results","已筛选的结果"));
   if (data.errors.length) lines.push(t("Scan incomplete","扫描未完成"));
   for (const item of visible()) {
     lines.push("[" + label(item.kind) + "] " + item.ids.map(name).join(" ↔ "));
-    lines.push(...item.files.map(file => "  " + JSON.stringify(file)));
+    for (const file of item.files) {
+      lines.push("  " + JSON.stringify(file));
+      const row = reviews.get(reviewKey(item.kind,item.ids,file));
+      if (!row) continue;
+      const info = [positionLabel(row.position)];
+      if (row.shared?.length) info.push(t("Shared base positions ","共同基准交集 ") + formatRanges(row.shared));
+      else if (row.a_ranges) info.push(t("Base positions ","基准位置 ") +
+        row.a + " " + formatRanges(row.a_ranges) + " / " + row.b + " " + formatRanges(row.b_ranges));
+      else info.push(pathOnly(row.reason));
+      lines.push("    " + info.join(" · "));
+    }
     lines.push(advice(item));
   }
   copyText(lines.join("\n"));
 };
 $("lang").onclick = () => { zh = !zh; render(); };
+$("host").onchange = renderSetup;
+$("copyConfig").onclick = () => copyText($("configCommand").textContent);
+$("copyPrompt").onclick = () => copyText($("prompt").textContent);
 $("clear").onclick = () => {
   focusId = null;
   filter = "all";

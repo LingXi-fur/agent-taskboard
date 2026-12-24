@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Line review and MCP handoffs / 行级复核与 MCP 交接
+
+- `atb scan --lines` compares edits against their common ancestor. Use `--file` before editing, `--current` to focus on your checkout and `--watch` for changes. / `atb scan --lines` 标出共同基准上的改动范围，支持改动前查文件、筛选当前工作树和持续监听。
+- `--handoff` rechecks a finding before producing a bilingual draft. Optional task scopes constrain lead choices. The offline report previews the same drafts. / `--handoff` 复核后起草中英文交接说明，可按任务范围限制负责人选项，也能在离线报告中预览。
+- `atb mcp --scan-only` exposes `atb_scan`, `atb_handoff` and `atb://scan` without board access. Both `atb mcp --demo` and `atb scan --demo` use five disposable worktrees. / MCP 提供仅扫描模式和统计资源。命令行与 MCP 均可使用 5 个临时工作树试用，无需初始化看板。
+
 ### Worktree scans and live overlap warnings / 工作树扫描和实时重叠提醒
 
 - `atb scan` checks existing worktrees and detached heads without initialization. Use `--target`, `--json`, `--summary`, `--lang`, `--fail-on` and `--html FILE` for automation and local review. / `atb scan` 无需初始化即可检查现有工作树与分离头，支持指定目标、JSON、纯统计摘要、双语、退出码策略与独立 HTML 报告。
