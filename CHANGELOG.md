@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Worktree scans and live overlap warnings / 工作树扫描和实时重叠提醒
+
+- `atb scan` checks existing worktrees and detached heads without initialization. Use `--target`, `--json`, `--lang`, `--fail-on` and `--html FILE` for automation and local review. / `atb scan` 无需初始化即可检查现有工作树与分离头，支持指定目标、JSON、双语、退出码策略与独立 HTML 报告。
+- The console, terminal and review outputs now distinguish pending edits from clean merges. Live updates include active branch tips and dirty paths, including before review. / 控制台、终端和审查结果区分未提交重叠和可自动合并的改动，进入审核前也会跟踪活跃分支与未提交路径。
+- Batched merge probes and shared status snapshots reduce repeated Git calls. Worktree and conflict paths preserve spaces and non-ASCII names. / 批量合并预检与复用状态快照减少重复 Git 调用，正确处理带空格和非 ASCII 字符的路径。
+
 ### Added / 新增
 
 - **Apple Liquid Glass PR Description Preview Modal (`#pr-modal`) in Web Console**: Clicking `PR description` (`#copy-pr`) or pressing `p` inside the Task Detail Drawer now opens a read-only frosted Liquid Glass PR Description Preview Modal backed by `GET /api/v1/tasks/{id}/pr?lang=en|zh`, featuring a live `Ready` / `Needs attention` readiness badge, optional `Closes #N` pill, commit/file diffstat pill, live `EN` / `中文` language toggle, blocker summary list, copyable suggested PR title, full scrollable Markdown preview, copyable `gh pr create` command bar, and one-click `Copy Markdown` + `Copy gh command` buttons (strictly read-only — never pushes or creates PRs). / **Web 控制台 Apple 液态玻璃 PR 描述预览弹窗（`#pr-modal`）**：在任务详情抽屉内点击「PR 描述」（`#copy-pr`）或按 `p` 键现会弹出只读磨砂液态玻璃 PR 描述预览弹窗（由 `GET /api/v1/tasks/{id}/pr?lang=en|zh` 驱动），内置实时「可合并 / 需处理」状态胶囊、可选 `Closes #N` 徽章、提交/文件 diffstat 统计胶囊、实时 `EN` / `中文` 切换、阻塞项汇总列表、可一键复制的建议 PR 标题、完整可滚动 Markdown 预览、可复制的 `gh pr create` 命令栏以及一键「复制 Markdown」+「复制 gh 命令」按钮（严格只读——绝不推送或创建 PR）。

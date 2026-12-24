@@ -4,6 +4,26 @@
 
 See also [README.md](../README.md) for installation, [Multi-Agent Cookbook](recipes.md) ([中文](recipes.zh-CN.md)) for 6 copy-pasteable engineering workflows, [guide.zh-CN.md](guide.zh-CN.md) for Chinese, [DESIGN.md](../DESIGN.md) for the data model, and [walkthrough.sh](../examples/walkthrough.sh) for an executable demo.
 
+## Scan existing worktrees
+
+Run `atb scan` in any checkout of a trusted repository. No `atb init`, task sheets, hooks, credentials, or running agents are required. The command uses Git’s registered checkouts, including detached HEADs and the primary checkout. A second clone or a branch without a checkout is outside that list.
+
+```bash
+atb scan
+atb scan --target origin/main --lang en
+atb scan --html worktrees.html
+atb scan --json --fail-on overlap
+```
+
+- `--target REF` selects a local revision. Defaults to the local `main`, then `master`, then the primary checkout tip. Verify the target printed at the top, especially for projects using `develop`. Refresh remote-tracking refs yourself when needed.
+- `--lang en|zh` controls terminal text and the initial language of the offline report. `--json` returns a [structured snapshot](api.md#atb-scan---json). `--html FILE` additionally creates a new file. Existing files are never overwritten. Use a location outside the repository if you want to keep its untracked set unchanged.
+- `--fail-on conflict` (default) returns 1 for a committed merge conflict or unmerged index entries. `--fail-on overlap` also returns 1 for pending edits and clean overlaps. `--fail-on never` suppresses exit 1. Incomplete checks always return 2. Otherwise the status is 0.
+- `CONFLICT` means Git found conflicting commits or the index has unresolved entries. `PENDING` identifies overlapping paths with at least one local change (staged, unstaged or untracked). Coordinate before committing. `CLEAN OVERLAP` means Git can combine those commits, which still need integration tests.
+
+Only committed tips go through pairwise `git merge-tree`. It can create unreferenced Git objects, leaving files, indexes, branches and commits in place. This is a snapshot. Changes made during a scan may require another run. Ignored files, semantic interactions, and the result of merging three or more branches together are outside the check. Review filenames and branches before sharing JSON or HTML.
+
+Already using the board? `atb conflicts` focuses on active sheets. Pending overlaps are advisory in `atb review`, `atb top` and the Web Console. The live console also watches active branch tips and changed path/status sets, sharing checks across tabs with a five-second minimum interval. A second edit that leaves the same path and status may require manual refresh.
+
 ## Roles
 
 | Role | Responsibilities |

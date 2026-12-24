@@ -79,7 +79,8 @@ class TopTuiTests(unittest.TestCase):
         self.assertIn("READY", en_plain)
         self.assertIn("All 18 unit tests passing", en_plain)
 
-        zh_colored = top_tui.render_frame(snap, width=100, height=28, lang="zh", color=True)
+        with mock.patch.dict(os.environ, {"NO_COLOR": ""}):
+            zh_colored = top_tui.render_frame(snap, width=100, height=28, lang="zh", color=True)
         self.assertIn("\033[", zh_colored)
         self.assertIn("冲突告警", zh_colored)
         self.assertIn("可合并", zh_colored)
@@ -95,6 +96,11 @@ class TopTuiTests(unittest.TestCase):
                 os.environ.pop("NO_COLOR", None)
             else:
                 os.environ["NO_COLOR"] = prev
+
+        snap["conflicts"]["pending"] = [{"a": "T003", "b": "T005", "files": ["work.py"]}]
+        frame = top_tui.render_frame(snap, width=100, height=28, lang="en", color=False)
+        self.assertIn("PENDING", frame)
+        self.assertIn("work.py", frame)
 
         # Stale-only filter hides non-stale T002
         stale_out = top_tui.render_frame(snap, width=90, height=24, stale_only=True, color=False)

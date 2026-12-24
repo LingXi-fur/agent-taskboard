@@ -218,9 +218,7 @@ def _merged_today(repo_root: Path, cfg: config.Config) -> int:
 def _payload_tasks(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict:
     cli = _cli()
     # Show collisions before the first task enters review, too.
-    active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
-    pairs = checks.compute_conflicts(active, cfg, repo_root) if len(active) > 1 else None
-    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang="en", conflicts=pairs)
+    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang="en", live=True)
     by_id = {sheet.id: sheet for sheet in sheets}
     for row in rows:
         sheet = by_id.get(row["id"])

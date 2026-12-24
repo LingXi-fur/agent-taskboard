@@ -1645,6 +1645,7 @@ def _task_board_row(
     lang: str = "zh",
     session_info: dict | None = None,
     now: float | None = None,
+    changes: dict[str, tuple[list[str], list[str]]] | None = None,
 ) -> dict:
     row: dict = {
         "id": sheet.id,
@@ -1693,7 +1694,13 @@ def _task_board_row(
             ahead, behind = gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo_root)
         entries = gitops.uncommitted_entries(worktree)
         uncommitted_paths = [path for _status, paths in entries for path in paths]
-        committed = checks.task_committed(sheet, cfg, repo_root)
+        if branches is not None and cfg.target in branches:
+            # Pin the diff to the same tips as the batched ahead/behind counts.
+            committed = gitops.changed_files(branches[cfg.target]["tip"], entry["tip"], cwd=repo_root)
+        else:
+            committed = checks.task_committed(sheet, cfg, repo_root)
+        if changes is not None:
+            changes[sheet.id] = (committed, uncommitted_paths)
         all_paths = list(dict.fromkeys(committed + uncommitted_paths))
         denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
         row["ahead"] = ahead
@@ -1769,22 +1776,26 @@ def _build_board_rows(
     *,
     lang: str = "zh",
     conflicts: dict | None = None,
+    live: bool = False,
 ) -> tuple[list[dict], dict | None]:
     """Collect status/board rows and merge active-task conflicts into review readiness."""
     branches = _branch_snapshot(cfg, repo_root, ahead_behind=True)
     activity = _session_activity_by_task(cfg, repo_root, sheets)
     current = time.time()
+    # Reuse each worktree's status and diff when comparing active pairs.
+    changes = {}
     rows = [
         _task_board_row(
             sheet, cfg, repo_root, branches=branches, lang=lang,
-            session_info=activity.get(sheet.id), now=current,
+            session_info=activity.get(sheet.id), now=current, changes=changes,
         )
         for sheet in sheets
     ]
     has_review = any(s.status == "review" for s in sheets)
-    if conflicts is None and has_review:
+    if conflicts is None and (live or has_review):
         active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
-        conflicts = checks.compute_conflicts(active, cfg, repo_root)
+        if has_review or len(active) > 1:
+            conflicts = checks.compute_conflicts(active, cfg, repo_root, changes=changes)
     if conflicts and (conflicts.get("conflicts") or conflicts.get("pending")) and has_review:
         for row in rows:
             if row["status"] != "review" or row["ready"] is None:
@@ -1942,6 +1953,12 @@ def _print_conflicts(result: dict) -> None:
             continue
         for entry in entries:
             print("  " + fmt(entry))
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    from .scan import run_scan
+
+    return run_scan(args)
 
 
 def cmd_conflicts(args: argparse.Namespace) -> int:
@@ -4022,6 +4039,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--version", action="version", version=f"atb {get_version()}"
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_scan = sub.add_parser("scan", help="check existing Git worktrees for collisions without atb init")
+    p_scan.add_argument("--target", type=_nonempty_arg, help="local comparison ref (default: main, master or primary checkout)")
+    p_scan.add_argument("--lang", choices=("en", "zh"), default="en")
+    p_scan.add_argument("--json", action="store_true", help="emit machine-readable results")
+    p_scan.add_argument("--html", metavar="FILE", type=_nonempty_arg, help="also write a new standalone HTML report")
+    p_scan.add_argument("--fail-on", choices=("conflict", "overlap", "never"), default="conflict",
+                        help="exit 1 on conflicts (default), any overlap, or neither. Incomplete checks always exit 2")
+    p_scan.set_defaults(func=cmd_scan)
 
     p_init = sub.add_parser("init", help="create .taskboard/ and auto-detected config")
     p_init.add_argument("--target", type=_nonempty_arg, help="merge target branch (default: auto-detected)")

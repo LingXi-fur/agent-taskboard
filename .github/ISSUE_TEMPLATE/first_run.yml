@@ -1,0 +1,32 @@
+name: First run feedback / 首次试用反馈
+description: Tell us how your first scan or demo went. 分享第一次扫描或体验演示的感受。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is public. Please leave out source code, private names, paths, logs and credentials.
+        这是公开反馈。请勿上传源码、私有项目名、路径、日志或凭据。
+  - type: dropdown
+    id: step
+    attributes:
+      label: How far did you get? / 试用到哪一步？
+      options:
+        - Could not install / 没装上
+        - Tried the sample board / 体验了演示看板
+        - Scanned my repository / 扫描了自己的仓库
+        - Created a task / 创建了任务
+        - Used it again on a different day / 已经再次使用
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What helped or got in the way? / 哪一点有用，或让你停下来了？
+      description: One sentence is enough. 一句话就可以。
+    validations:
+      required: true
+  - type: input
+    id: workflow
+    attributes:
+      label: Tools and operating system (optional) / 使用的工具和系统（选填）
+      placeholder: Codex + Claude Code on Windows

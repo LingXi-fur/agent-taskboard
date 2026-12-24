@@ -4,6 +4,26 @@
 
 安装见 [README.zh-CN.md](../README.zh-CN.md)，6 个端到端实战工作流见 [多 Agent 实战菜谱](recipes.zh-CN.md)（英文版见 [recipes.md](recipes.md)），英文指南见 [guide.md](guide.md)，数据模型见 [DESIGN.md](../DESIGN.md)，可直接运行的演示脚本见 [walkthrough.sh](../examples/walkthrough.sh)。
 
+## 扫描现有工作树
+
+在你信任的仓库的任一工作树中运行 `atb scan`。无需执行 `atb init`，也无需建单、安装钩子、登录或启动助手。扫描覆盖 Git 已登记的主工作树、关联工作树和 detached HEAD。单独克隆的仓库及没有检出的其他分支不在扫描列表里。
+
+```bash
+atb scan --lang zh
+atb scan --target origin/main --lang zh
+atb scan --html worktrees.html --lang zh
+atb scan --json --fail-on overlap
+```
+
+- `--target REF` 指定本地已有的比较目标。默认依次使用本地 `main`、`master` 和主工作树的当前提交。使用 `develop` 等分支的项目请核对输出首行。远端跟踪引用需要自行更新。
+- `--lang en|zh` 设置终端和离线报告的初始语言。`--json` 输出[结构化快照](api.md#atb-scan---json)。`--html FILE` 同时新建报告，不覆盖已有文件。将报告保存在仓库外可以避免引入未跟踪文件。
+- 默认 `--fail-on conflict` 在提交冲突或索引包含未解决条目时返回 1。`--fail-on overlap` 还会在未提交重叠和可自动合并的重叠出现时返回 1。`--fail-on never` 抑制退出码 1。检查不完整始终返回 2，其他情况为 0。
+- `CONFLICT` 表示 Git 确认存在提交冲突或索引中有尚未解决的冲突。`PENDING` 表示至少一方的改动仍处于暂存、未暂存或未跟踪状态。先协调文件归属。`CLEAN OVERLAP` 表示 Git 能自动合并相应提交，仍需验证合并后的功能。
+
+`git merge-tree` 逐对检查已提交的版本。它可能在 Git 对象库生成未引用的对象，工作树文件、索引、分支和提交保持原样。扫描期间如果还有人改代码，请再次检查。扫描不涵盖忽略文件、语义冲突、三个及以上分支依次合并后的最终结果。分享 JSON 或 HTML 前，请检查其中的分支名和文件路径。
+
+已有任务单时，`atb conflicts` 只检查活跃任务。未提交重叠会显示在 `atb review`、`atb top` 和 Web 控制台中，作为提醒。实时控制台还会检查活跃分支的最新提交、文件路径和状态，多标签页共用结果，最短间隔 5 秒。同一路径再次编辑且状态未变时，可能需要手动刷新。
+
 ## 角色
 
 | 角色 | 职责 |

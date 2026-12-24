@@ -515,6 +515,13 @@ async function loadTexts() {
   $("stats-heading").textContent = t("stats.heading");
   $("stats-sub").textContent = t("stats.sub");
   $("demo-badge").textContent = t("modes.demo");
+  $("demo-title").textContent = t("tour.title");
+  $("demo-intro").textContent = t("tour.intro");
+  $("demo-close").textContent = t("close");
+  $("demo-conflict").textContent = t("tour.inspect");
+  $("demo-pr").textContent = t("tour.pr");
+  $("demo-copy").textContent = t("tour.copy");
+  $("demo-copy").title = scanCommand();
   $("readonly-badge").textContent = t("modes.readOnly");
   $("rework-note-input").placeholder = t("actions.reworkPlaceholder");
   $("rework-submit").textContent = t("actions.reworkSubmit");
@@ -848,6 +855,11 @@ function renderModeBadges() {
   }
 
   demoBadge.hidden = !state.demo;
+  if (!state.demo) $("demo-guide").hidden = true;
+  if (state.demo) {
+    $("demo-conflict").disabled = !state.tasks.some(row => row.id === "T003");
+    $("demo-pr").disabled = !state.tasks.some(row => row.id === "T002");
+  }
   roBadge.hidden = state.observe || !state.readOnly;
   if (standupBtn) {
     standupBtn.hidden = Boolean(state.observe);
@@ -1100,6 +1112,7 @@ function renderSummary() {
     btn.type = "button";
     btn.className = "stat-card" + (item.count === 0 ? " is-zero" : "");
     btn.dataset.status = item.key;
+    btn.setAttribute("aria-label", [t(`summary.${item.key}`), item.count, item.sub].join(" · "));
     btn.setAttribute("aria-pressed", String(state.statusFilter === item.key));
     btn.innerHTML =
       `<span class="stat-top">` +
@@ -3669,7 +3682,9 @@ function closePrModal(options) {
   syncBodyScrollLock();
   const prev = state.prReturnFocus;
   state.prReturnFocus = null;
-  if (!skipFocus && !$("detail-sec").hidden) {
+  if (!skipFocus && prev === $("demo-pr") && !$("demo-guide").hidden) {
+    prev.focus();
+  } else if (!skipFocus && !$("detail-sec").hidden) {
     const copyPrBtn = $("copy-pr");
     if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body && !prev.hidden) {
       prev.focus();
@@ -5955,19 +5970,47 @@ function initLiquidGlint() {
 
 /* ------------------------------------------------------------------- main */
 
+function scanCommand() {
+  return state.lang === "zh" ? "atb scan --lang zh" : "atb scan";
+}
+
+function toggleDemoGuide(show) {
+  if (!state.demo) return;
+  $("demo-guide").hidden = !show;
+  $("demo-badge").setAttribute("aria-expanded", String(show));
+  if (show) {
+    window.scrollTo(0, 0);
+    $("demo-conflict").focus({ preventScroll: true });
+  } else {
+    $("demo-badge").focus();
+  }
+}
+
 async function main() {
   readActionToken();
   applyUrlOverrides();
   applyTheme();
   initLiquidGlint();
   await loadTexts();
+  $("demo-badge").addEventListener("click", () => toggleDemoGuide($("demo-guide").hidden));
+  $("demo-close").addEventListener("click", () => toggleDemoGuide(false));
+  $("demo-conflict").addEventListener("click", () => openDetail("T003", $("demo-conflict")));
+  $("demo-pr").addEventListener("click", () => openPrModal("T002", $("demo-pr")));
+  $("demo-copy").addEventListener("click", async () => {
+    try {
+      await copyTextToClipboard(scanCommand());
+      showToast(t("tour.copied"), "ok");
+    } catch (error) {
+      showToast(fmt(t("copyFailed"), { error: error.message }), "warn");
+    }
+  });
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("lang-toggle").addEventListener("click", () => {
     localStorage.setItem("atb-lang", state.lang === "zh" ? "en" : "zh");
     loadTexts().then(() => {
       renderAll();
-      if (!state.observe && state.detail && !$("detail-sec").hidden) {
-        renderDetail(state.detail.id, { preserveFocus: true });
+      if (!state.observe && state.detail && !$("detail-sec").hidden && !hasDetailDraft()) {
+        renderDetail(state.detail.id, { preserveFocus: true, background: true });
       }
       if (!state.observe && !$("standup-modal").hidden) {
         fetchStandup(state.standupWindow);

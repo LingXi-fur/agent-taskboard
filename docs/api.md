@@ -522,6 +522,17 @@ Object: `agent` (filter, or null), `awaiting_review`, `in_progress`,
 - `agent_doing` — map of agent name to number of doing/rework tasks.
 - `counts` — `{awaiting_review, in_progress, dispatchable}`.
 
+## `atb scan --json`
+
+Independent of `.taskboard`. Output includes `generated_at` (UTC),
+`target: {id, ref, head}`, `worktrees[]`, `conflicts[]`, `pending[]`,
+`mergeable[]` and `errors[]`.
+
+- `worktrees[]` contains `{id, name, head, branch, current, locked, ahead, behind, committed, uncommitted, unmerged, error}`. IDs (`W1`, `W2`, …) are local to one scan. `name` is a directory basename. `branch` is null on detached HEADs. `committed` lists changed paths since the merge base with the selected target. `uncommitted` includes untracked paths. `unmerged` lists index conflicts. Counts can be null on incomplete checks. The target id is `BASE` when it has no matching checkout.
+- Pair lists use `{a, b, files}`. `conflicts` reports Git merge failures with file names. `pending` reports common paths with uncommitted edits. `mergeable` reports committed overlap for clean pairs, excluding pending paths. A pair can have both a committed conflict and pending edits. No file contents or agent messages are included.
+- `errors[]` contains `{tasks: [id, ...], code}`. Missing checkouts remain in `worktrees`. A changed checkout list invalidates the snapshot. Incomplete results exit 2 even with `--fail-on never`. Setup errors such as invalid targets instead return `{"error": "..."}` on stderr and exit 2.
+- With no errors, the default `--fail-on conflict` exits 1 on merge conflicts or unmerged entries. `overlap` also includes pending and clean overlaps. `never` always exits 0 on complete results. `--html FILE` can be combined with `--json` without adding text to stdout.
+
 ## `atb conflicts --json`
 
 Object: `conflicts` (`[{a, b, files}]` — branches that would conflict),

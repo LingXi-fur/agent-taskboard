@@ -119,3 +119,11 @@ jobs:
           echo "expected: atb $EXPECTED"
           echo "actual:   $ACTUAL"
           test "$ACTUAL" = "atb $EXPECTED"
+
+      - name: Smoke-test offline reports and the live console
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        timeout-minutes: 6
+        run: |
+          python -m pip install playwright==1.66.1
+          python -m playwright install --with-deps chromium firefox
+          python scripts/browser_smoke.py chromium firefox

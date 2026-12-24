@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Worktree scan · agent-taskboard</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f5f6fa; --paper: #fff; --ink: #182132; --muted: #596579; --line: #dfe4ed;
+  --blue: #2852cb; --tint: #edf2ff; --solid: #1f45bc; --neutral: #f3f5f9;
+  --red: #ad3239; --pink: #fff0ee; --amber: #8e5309; --sand: #fff5de;
+  --green: #0b7058; --mint: #e4f7ef;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #10131a; --paper: #1a1f29; --ink: #f0f3fc; --muted: #a6b2c6; --line: #323a49;
+    --blue: #9abaff; --tint: #202f51; --solid: #335ade; --neutral: #222936;
+    --red: #ff9993; --pink: #43262b; --amber: #f7c47d; --sand: #3d3020;
+    --green: #6addbb; --mint: #163831;
+  }
+}
+* { box-sizing: border-box }
+body { margin: 0; color: var(--ink); background: var(--page); font: 15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif }
+main { max-width: 1160px; margin: auto; padding: 0 36px 42px }
+h1,h2,h3,p { margin: 0 }
+a { text-decoration: none; color: var(--blue); font-weight: 600 }
+a:hover { text-decoration: underline }
+button,select,textarea { font: inherit; color: inherit }
+button,select { border: 1px solid var(--line); border-radius: 9px; background: var(--paper); cursor: pointer; font-size: 13px; font-weight: 550; padding: 8px 12px }
+button:hover { background: var(--neutral) }
+:focus-visible { outline: 3px solid var(--blue); outline-offset: 2px }
+[hidden] { display: none !important }
+nav,.inline,.top,.bar,.branch,.badge,.copy,.finding-title,.pair { display: flex; align-items: center; gap: 10px }
+nav,.top,.bar,.finding-title,.branch { justify-content: space-between }
+nav { padding: 22px 0; border-bottom: 1px solid var(--line); font-size: 14px }
+.brand { font-size: 18px; font-weight: 710; letter-spacing: -.6px }
+.logo { background: var(--solid); border-radius: 10px; padding: 6px; color: white; width: 32px; height: 32px }
+#tag { color: var(--muted); font-size: 12px; letter-spacing: .1px; font-weight: 500; padding-left: 12px; border-left: 1px solid var(--line) }
+#hero { padding: 32px 0 26px }
+h1 { font-size: clamp(30px,3.1vw,44px); letter-spacing: -.028em; line-height: 1.12; font-weight: 710; text-wrap: balance }
+h1 em { color: var(--blue); font-style: normal }
+:lang(zh) h1 { line-height: 1.27; letter-spacing: -.02em }
+#lead { margin-top: 12px; max-width: 640px; color: var(--muted); line-height: 1.55 }
+#intro { flex: 1 1 53%; min-width: 0 }
+#install { flex: 0 1 430px; min-width: 0; border: 1px solid var(--line); background: var(--paper); border-radius: 16px; padding: 16px 18px }
+#install strong { font-size: 14px }
+#install select { padding: 4px }
+#install p { margin-top: 8px; color: var(--muted); font-size: 12px }
+#command { font-size: 14px; font-weight: 520; overflow-wrap: anywhere; white-space: pre-wrap; user-select: all }
+#snippet { background: var(--neutral); margin-top: 10px; padding: 12px; border-radius: 10px }
+.action { background: var(--solid); border-color: var(--solid); color: white }
+.action:hover { background: #254bc0; color: white }
+.copy { gap: 6px; flex-shrink: 0 }
+.copy svg { width: 15px; height: 15px }
+#board { border: 1px solid var(--line); border-radius: 20px; background: var(--paper); overflow: hidden; box-shadow: 0 9px 30px rgba(24,35,60,.05) }
+.bar { padding: 18px 22px; gap: 16px; border-bottom: 1px solid var(--line) }
+h2 { font-size: 19px; letter-spacing: -.03em; line-height: 1.3 }
+.meta,.fine,small { font-size: 13px; color: var(--muted); overflow-wrap: anywhere }
+.meta { margin-top: 4px; font-variant-numeric: tabular-nums }
+.split { display: grid; grid-template-columns: minmax(235px,30%) minmax(0,1fr) }
+aside { border-right: 1px solid var(--line); padding: 22px 14px 14px; min-width: 0 }
+aside .top { padding: 0 9px 10px }
+h3 { font-size: 14px; letter-spacing: -.01em }
+#clear { color: var(--blue); background: transparent; border: none; padding: 0 }
+#trees { display: grid; gap: 5px; align-content: start; max-height: 570px; overflow: auto; padding: 3px }
+.tree { text-align: left; border-color: transparent; padding: 12px 10px; font-weight: 550; min-width: 0; width: 100% }
+.tree[aria-pressed=true],.filter[aria-pressed=true] { background: var(--tint); color: var(--blue); border-color: transparent }
+.tree .branch { justify-content: flex-start; gap: 8px; font-size: 14px; overflow-wrap: anywhere }
+.tree small { font-weight: 440; font-size: 12px; display: block; margin-top: 5px; font-variant-numeric: tabular-nums }
+.key { background: var(--neutral); color: var(--muted); display: inline-block; border-radius: 5px; padding: 2px 5px; font-size: 11px; letter-spacing: .025em; font-weight: 650; flex-shrink: 0 }
+[aria-pressed=true] .key { background: var(--solid); color: white }
+#results { padding: 20px 22px; min-width: 0 }
+#filters { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 13px }
+.filter { padding: 7px 11px; border: none; color: var(--muted); font-size: 13px }
+.filter span { margin-left: 6px; font-variant-numeric: tabular-nums }
+#findings { display: grid; gap: 10px; overflow: auto; max-height: 520px; padding: 2px }
+.finding { border: 1px solid var(--line); padding: 15px 16px; border-radius: 13px; min-width: 0 }
+.finding-title { gap: 8px; flex-wrap: wrap }
+.pair { font-size: 14px; font-weight: 610; overflow-wrap: anywhere; flex-wrap: wrap; gap: 7px }
+.pair i { color: var(--muted); font-style: normal }
+.badge { display: inline-flex; border-radius: 7px; padding: 4px 8px; font-size: 12px; font-weight: 620; gap: 6px }
+.badge::before { content: ""; height: 7px; width: 7px; border-radius: 50%; background: currentColor }
+.conflicts { color: var(--red); background: var(--pink) }
+.pending,.errors { color: var(--amber); background: var(--sand) }
+.mergeable { color: var(--green); background: var(--mint) }
+.path { display: inline-block; font-size: 14px; overflow-wrap: anywhere; font-weight: 550; user-select: all; background: var(--neutral); padding: 3px 8px; border-radius: 6px; margin: 10px 6px 0 0; white-space: pre-wrap; max-width: 100% }
+.finding p { margin-top: 8px }
+#empty { border: 1px dashed var(--line); padding: 38px 18px; border-radius: 12px; text-align: center }
+details { margin: 8px 0 0; font-size: 13px; color: var(--muted) }
+summary { cursor: pointer; color: var(--blue); font-weight: 550 }
+details .path { font-size: 12px }
+#limits { padding: 14px 22px; border-top: 1px solid var(--line) }
+#foot { gap: 22px; margin-top: 22px }
+#foot a { flex-shrink: 0 }
+#fallback { width: 100%; margin-top: 12px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); min-height: 110px }
+#notice:not(:empty) { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%);
+  padding: 10px 18px; border-radius: 12px; font-size: 14px; font-weight: 580;
+  color: var(--paper); background: var(--ink); box-shadow: 0 4px 18px rgba(0,0,0,.14) }
+#lang,#getCopy,.brand,nav a { white-space: nowrap; flex-shrink: 0 }
+#copy:disabled { opacity: .55; cursor: default }
+.pair,.branch bdi { min-width: 0; max-width: 100% }
+@media(max-width:900px) {
+  main { padding: 0 20px 24px }
+  .split { grid-template-columns: 235px minmax(0,1fr) }
+  #hero { gap: 20px }
+  #install { flex-basis: 365px }
+  #results { padding: 14px }
+  .filter { padding: 7px }
+}
+@media(max-width:740px) {
+  main { padding: 0 14px 26px }
+  #hero,.split { display: block }
+  #hero { padding: 23px 3px 18px }
+  #install { margin-top: 20px; padding: 12px }
+  nav { padding: 14px 0 }
+  .brand { font-size: 16px }
+  aside { border: 0; border-bottom: 1px solid var(--line); padding: 12px 8px }
+  #trees { display: flex; max-height: none; overflow-x: auto }
+  .tree { width: auto; flex-shrink: 0; max-width: 230px; border-color: var(--line); padding: 8px 10px }
+  .tree .branch { font-size: 13px }
+  .bar { padding: 15px; flex-wrap: wrap; gap: 8px }
+  #tag,.copy svg { display: none }
+  #filters { gap: 3px }
+  .filter { font-size: 12px; padding: 7px 6px }
+  .filter span { margin-left: 3px }
+  #findings { max-height: none }
+  .finding { padding: 12px }
+  #foot { flex-wrap: wrap; gap: 10px }
+  #limits { padding: 13px 16px }
+  #results { padding: 12px }
+}
+@media(max-width:375px) {
+  nav,.inline { gap: 6px }
+  .logo { width: 26px; height: 26px; padding: 5px }
+  .brand { font-size: 14px }
+  #lang,nav a { font-size: 12px }
+  #lang { padding: 6px 8px }
+  #snippet { flex-direction: column; align-items: stretch }
+  #command { font-size: 13px }
+}
+@media print {
+  body { background: white; color: black }
+  #install,button:not(.tree),#foot { display: none }
+  .split { display: block }
+  #trees,#findings { max-height: none; overflow: visible }
+  .finding { break-inside: avoid }
+}
+</style>
+</head>
+<body>
+<main>
+  <nav>
+    <div class="inline brand">
+      <svg class="logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="8" height="8" rx="2"/><rect x="14" y="3" width="8" height="8" rx="2"/><rect x="2" y="15" width="8" height="6" rx="2"/><path d="M14 18h8"/></svg>
+      agent-taskboard <span id="tag"></span>
+    </div>
+    <div class="inline"><!--DEMO_LINK--><button id="lang"></button></div>
+  </nav>
+  <section class="top" id="hero">
+    <div id="intro"><h1 id="title"></h1><p id="lead"></p></div>
+    <!--DEMO_INSTALL-->
+  </section>
+  <section id="board">
+    <div class="bar">
+      <div><h2 id="heading"></h2><p class="meta" id="meta"></p></div>
+      <button class="copy" id="copy"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="7" width="11" height="11" rx="2"/><path d="M13 5V3a1 1 0 0 0-1-1H3a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1h2"/></svg><span id="copyLabel"></span></button>
+    </div>
+    <div class="split">
+      <aside>
+        <div class="top"><h3 id="treesLabel"></h3><button id="clear"></button></div>
+        <div id="trees"></div>
+      </aside>
+      <div id="results">
+        <div id="filters" role="group"></div>
+        <div id="findings" aria-live="polite"></div>
+        <div class="fine" id="empty" hidden></div>
+      </div>
+    </div>
+    <p class="fine" id="limits"></p>
+  </section>
+  <div id="notice" role="status"></div>
+  <textarea id="fallback" hidden readonly></textarea>
+  <div class="top fine" id="foot"><p id="privacy"></p><!--DEMO_FEEDBACK--></div>
+  <noscript>This offline report requires JavaScript. You can also run atb scan --json.</noscript>
+</main>
+<script type="application/json" id="scan-data"><!--SCAN_DATA--></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const {data, lang, demo} = JSON.parse($("scan-data").textContent);
+const target = data.target;
+const rows = data.worktrees;
+let zh = demo ? navigator.language.toLowerCase().startsWith("zh") : lang === "zh";
+let focusId = null, filter = "all";
+const t = (en, cn) => zh ? cn : en;
+const keys = ["conflicts","pending","mergeable","errors"];
+const byId = new Map(rows.map(row => [row.id, row]));
+const name = id => {
+  if (id === target.id) return target.ref;
+  const row = byId.get(id);
+  return row.branch || row.id + " · " + row.name + " · " + (row.head || "").slice(0,7);
+};
+function el(tag, cls, value) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (value != null) e.textContent = value;
+  return e;
+}
+function errors(code) {
+  return ({
+    no_commit:t("Commit a baseline before scanning.","请先创建初始提交。"),
+    missing_worktree:t("Worktree missing. Check git worktree list.","工作树缺失，请检查 git worktree list。"),
+    inspection_failed:t("Could not inspect this checkout. Check its Git status and history.","请检查此工作树的 Git 状态和历史。"),
+    merge_check_failed:t("Merge check incomplete. Inspect the two branches manually.","合并预检未完成，请手动核对两个分支。"),
+    diff_failed:t("Could not compare paths against the target.","无法与目标分支比较路径。"),
+    worktrees_changed:t("Checkouts changed during the scan. Run atb scan again.","扫描期间工作树发生了变化，请重新运行 atb scan。")
+  })[code] || code;
+}
+const items = [
+  ...data.errors.map(e => ({ids:e.tasks, kind:"errors", code:e.code, files:[]})),
+  ...rows.filter(r => r.unmerged.length).map(r => ({ids:[r.id], kind:"conflicts", files:r.unmerged})),
+  ...keys.slice(0,3).flatMap(kind => data[kind].map(p => ({ids:[p.a,p.b], kind, files:p.files})))
+];
+function label(kind) {
+  return ({
+    all:t("All","全部"), conflicts:t("Conflict","冲突"), pending:t("Pending","未提交"),
+    mergeable:t("Clean overlap","自动合并"), errors:t("Incomplete","未完成")
+  })[kind];
+}
+function advice(item) {
+  if (item.code) return errors(item.code);
+  if (item.kind === "conflicts" && item.ids.length === 1)
+    return t("Resolve the unmerged paths in this checkout first.","请先处理此工作树中尚未解决的冲突。");
+  return ({
+    conflicts:t("Git found a conflict between committed tips. Decide which change to keep before merging.","Git 确认两个提交存在冲突。合并前请先决定如何整合这两处改动。"),
+    pending:t("At least one edit is uncommitted. Agree on file ownership and scan again after committing.","至少一方尚未提交。先分配文件负责人，提交后再重新扫描。"),
+    mergeable:t("Git can combine the commits. Run integration tests to check their behavior together.","Git 可以自动合并已提交的改动。请运行集成测试验证合并后的行为。")
+  })[item.kind];
+}
+function subset() {
+  return items.filter(item => !focusId || item.ids.includes(focusId) || !item.ids.length);
+}
+function visible() {
+  return subset().filter(item => filter === "all" || item.kind === filter);
+}
+function showPaths(parent, files) {
+  for (const file of files.slice(0,4)) parent.append(el("span","path",file));
+  if (files.length <= 4) return;
+  const more = el("details");
+  more.append(el("summary","",t("Show all ","查看全部 ") + files.length));
+  more.ontoggle = () => {
+    if (!more.open || more.childElementCount > 1) return;
+    for (const file of files.slice(4)) more.append(el("span","path",file));
+  };
+  parent.append(more);
+}
+function renderResults() {
+  const selected = subset();
+  for (const button of $("trees").children) {
+    button.setAttribute("aria-pressed", String(button.dataset.id === focusId));
+  }
+  $("clear").hidden = !focusId && filter === "all";
+  const group = $("filters");
+  group.setAttribute("aria-label",t("Finding type","结果类型"));
+  group.replaceChildren();
+  for (const key of ["all", ...keys]) {
+    const n = selected.filter(item => key === "all" || key === item.kind).length;
+    if (key === "errors" && !n) continue;
+    const b = el("button","filter",label(key));
+    b.dataset.kind = key;
+    b.setAttribute("aria-pressed",String(filter === key));
+    b.append(el("span","",n));
+    b.onclick = () => {
+      filter = key;
+      renderResults();
+      group.querySelector('[aria-pressed="true"]').focus({preventScroll:true});
+    };
+    group.append(b);
+  }
+  const list = $("findings");
+  list.replaceChildren();
+  list.scrollTop = 0;
+  for (const item of visible()) {
+    const card = el("article","finding");
+    const heading = el("div","finding-title");
+    const pair = el("div","pair");
+    item.ids.forEach((id,i) => {
+      if (i) pair.append(el("i","","↔"));
+      pair.append(el("bdi","",name(id)));
+    });
+    heading.append(pair,el("span","badge " + item.kind,label(item.kind)));
+    card.append(heading);
+    showPaths(card,item.files);
+    card.append(el("p","fine",advice(item)));
+    list.append(card);
+  }
+  $("empty").hidden = list.childElementCount > 0;
+  $("empty").textContent = items.length
+    ? t("No matches for this filter.","当前筛选没有匹配项。")
+    : rows.length === 1
+      ? t("Only one checkout. Try atb serve --demo --open to explore parallel changes.","仅有一个工作树。运行 atb serve --demo --open 体验并行协作。")
+      : t("No overlaps detected. Run your tests before merging.","未检测到重叠。合并前仍需运行测试。");
+  $("copy").disabled = !list.childElementCount;
+  $("notice").textContent = "";
+  $("fallback").hidden = true;
+}
+function render() {
+  document.documentElement.lang = zh ? "zh-CN" : "en";
+  $("lang").textContent = t("中文","English");
+  $("tag").textContent = demo ? t("Interactive demo","交互演示") : t("Local report","本地报告");
+  $("title").textContent = demo ? t("Catch conflicts ","在合并前") : t("Worktree scan","工作树扫描");
+  if (demo) {
+    $("title").append(el("em","",t("before you merge.","发现并行冲突")));
+    $("lead").textContent = t(
+      "Already using Claude Code, Codex or Cursor? Check their Git worktrees for conflicts and overlapping edits with one local command.",
+      "正在用 Claude Code、Codex 或 Cursor？一条本地命令，检查多个 Git 工作树里的提交冲突和未提交重叠。");
+    $("get").textContent = t("Try it in your repo","在你的仓库试用");
+    $("method").setAttribute("aria-label",t("Installation method","安装方式"));
+    $("getCopy").textContent = t("Copy","复制");
+    $("requirements").textContent = t("Python 3.11+ and Git 2.38+ · No account or API key","Python 3.11+ 和 Git 2.38+ · 无需账号或 API 密钥");
+    $("feedback").textContent = t("Share feedback ↗","反馈体验 ↗");
+    updateCommand();
+  } else {
+    $("lead").textContent = t("Snapshot from ","生成于 ") + data.generated_at +
+      t(". Select a checkout to narrow the results.","。选择工作树可筛选相关结果。");
+  }
+  $("heading").textContent = demo ? t("Sample repository","示例仓库") : t("Review queue","检查清单");
+  $("meta").textContent = t("Target ","目标分支 ") + target.ref + " · " + target.head.slice(0,8) +
+    "  ·  " + rows.length + t(rows.length === 1 ? " worktree" : " worktrees"," 个工作树") +
+    (data.errors.length ? "  ·  " + t("Incomplete checks","存在未完成检查") : "");
+  $("treesLabel").textContent = t("Filter by worktree","按工作树筛选");
+  $("clear").textContent = t("Reset","重置");
+  $("copyLabel").textContent = t("Copy summary","复制摘要");
+  $("limits").textContent = t("Git checks committed tips in pairs. Pending edits are compared by path. A clean merge can still break tests.",
+    "Git 逐对检查提交，未提交改动按文件路径比对。自动合并成功仍可能导致测试失败。");
+  $("privacy").textContent = demo ? t("This example uses a temporary Git fixture. The page never reads your files.",
+    "示例来自临时 Git 仓库。本页面不会读取你的文件。") :
+    t("This offline report includes branch names and file paths. Review before sharing.",
+      "这份离线报告含有分支名和文件路径。分享前请检查内容。");
+  const trees = $("trees");
+  trees.replaceChildren();
+  for (const row of rows) {
+    const b = el("button","tree");
+    b.dataset.id = row.id;
+    const line = el("span","branch");
+    line.append(el("span","key",row.id),el("bdi","",row.branch || row.name));
+    const info = [];
+    if (row.id === target.id) info.push(t("Target","目标"));
+    if (row.current) info.push(t("Current","当前"));
+    if (!row.branch) info.push("detached " + (row.head || "").slice(0,7));
+    if (row.error) info.push(label("errors"));
+    else {
+      info.push("↑" + row.ahead + " ↓" + row.behind);
+      info.push(row.uncommitted.length + t(" dirty"," 未提交"));
+    }
+    b.append(line,el("small","",info.join("  ·  ")));
+    b.onclick = () => { focusId = focusId === row.id ? null : row.id; filter = "all"; renderResults(); };
+    trees.append(b);
+  }
+  renderResults();
+}
+function updateCommand() {
+  $("command").textContent = $("method").selectedOptions[0].value;
+}
+let toastTimer;
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    $("notice").textContent = t("Copied to clipboard.","已复制到剪贴板。");
+    $("fallback").hidden = true;
+  } catch {
+    $("notice").textContent = t("Select and copy the text below.","请手动复制下方文字。");
+    $("fallback").hidden = false;
+    $("fallback").value = text;
+    $("fallback").select();
+    $("fallback").scrollIntoView({block:"nearest"});
+  }
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $("notice").textContent = ""; }, 2800);
+}
+$("copy").onclick = () => {
+  const lines = ["atb scan · " + target.ref + " @ " + target.head.slice(0,8)];
+  if (demo) lines.push(t("Sample repository","示例仓库"));
+  if (focusId || filter !== "all") lines.push(t("Filtered results","已筛选的结果"));
+  if (data.errors.length) lines.push(t("Scan incomplete","扫描未完成"));
+  for (const item of visible()) {
+    lines.push("[" + label(item.kind) + "] " + item.ids.map(name).join(" ↔ "));
+    lines.push(...item.files.map(file => "  " + JSON.stringify(file)));
+    lines.push(advice(item));
+  }
+  copyText(lines.join("\n"));
+};
+$("lang").onclick = () => { zh = !zh; render(); };
+$("clear").onclick = () => {
+  focusId = null;
+  filter = "all";
+  renderResults();
+  $("filters").firstElementChild.focus({preventScroll:true});
+};
+if (demo) {
+  $("method").onchange = updateCommand;
+  $("getCopy").onclick = () => copyText($("command").textContent);
+}
+render();
+</script>
+</body>
+</html>

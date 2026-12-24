@@ -111,7 +111,8 @@ def record_overlap(
 
 
 def compute_conflicts(
-    active_sheets: list[Sheet], cfg: config.Config, repo_root: Path
+    active_sheets: list[Sheet], cfg: config.Config, repo_root: Path,
+    *, changes: dict[str, tuple[list[str], list[str]]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute conflict and overlap categories across active tasks.
 
@@ -142,9 +143,13 @@ def compute_conflicts(
             )
             continue
         try:
-            committed = set(task_committed(sheet, cfg, repo_root))
-            dirty_by_id[sheet.id] = set(task_uncommitted(sheet, cfg))
-            files_by_id[sheet.id] = committed | dirty_by_id[sheet.id]
+            if changes is not None and sheet.id in changes:
+                committed, dirty = changes[sheet.id]
+            else:
+                committed = task_committed(sheet, cfg, repo_root)
+                dirty = task_uncommitted(sheet, cfg)
+            dirty_by_id[sheet.id] = set(dirty)
+            files_by_id[sheet.id] = set(committed) | dirty_by_id[sheet.id]
         except gitops.GitError as exc:
             result["errors"].append({"tasks": [sheet.id], "message": str(exc)})
             continue
