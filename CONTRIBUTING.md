@@ -127,3 +127,21 @@ gh run view <run-id> --log-failed
 
 - **Runner-capacity cancellation (infrastructure)**: a job is `cancelled` with zero steps executed (`steps: []`, empty runner name) and empty `--log-failed` (*"not acquired by Runner"*). `.github/workflows/ci-retry-infra.yml` automatically retries first-attempt infrastructure cancellations once; if a retry still hits capacity, rerun only failed/cancelled jobs with `gh run rerun <run-id> --failed`.
 - **Real failure or timeout**: any job with `failure`, a failed step, or executed steps before timing out. Do not mask it by rerunning blindly; reproduce locally under both `TZ=UTC` and `TZ=Asia/Shanghai`.
+
+## Worktree scan preview and UI tests
+
+Build the bilingual preview locally with `python3 scripts/build_scan_demo.py --out dist/preview/index.html`.
+The generator creates a disposable repository with five checkouts and verifies one
+conflict, one pending edit and one clean overlap before writing the page. Use
+`--ref BRANCH` for preview install commands that point at an unmerged branch.
+Opening the HTML requires no server.
+
+For the optional browser checks, install Playwright **only in a development
+environment**. The Ubuntu Python 3.13 CI job runs these checks. The package
+itself uses the standard library and Git alone.
+
+```bash
+python3 -m pip install playwright==1.66.1
+python3 -m playwright install chromium firefox
+python3 scripts/browser_smoke.py chromium firefox
+```

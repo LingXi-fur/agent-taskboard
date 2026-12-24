@@ -30,7 +30,7 @@
             <h1 class="brand-title">atb</h1>
             <span id="repo-badge" class="mode-pill" hidden></span>
             <select id="workspace-select" class="workspace-select" aria-label="Workspace repository" hidden></select>
-            <span id="demo-badge" class="mode-pill mode-pill-demo" hidden></span>
+            <button id="demo-badge" type="button" class="mode-pill mode-pill-demo" aria-expanded="false" aria-controls="demo-guide" hidden></button>
             <span id="readonly-badge" class="mode-pill mode-pill-muted" hidden></span>
             <span id="live-indicator" class="mode-pill live-pill" role="status" aria-live="polite" hidden><span class="live-dot" aria-hidden="true"></span><span id="live-label" class="live-label"></span></span>
             <span id="observe-notice" class="observe-notice" hidden></span>
@@ -50,6 +50,21 @@
   </header>
 
   <main class="page">
+    <section id="demo-guide" class="card demo-guide" aria-labelledby="demo-title" hidden>
+      <div class="card-head">
+        <div>
+          <h2 id="demo-title" class="card-title"></h2>
+          <p id="demo-intro" class="card-sub"></p>
+        </div>
+        <button type="button" id="demo-close" class="text-action"></button>
+      </div>
+      <div class="demo-actions">
+        <button type="button" id="demo-conflict" class="ctrl-btn"></button>
+        <button type="button" id="demo-pr" class="ctrl-btn"></button>
+        <button type="button" id="demo-copy" class="ctrl-btn ctrl-btn-accent"></button>
+      </div>
+    </section>
+
     <section id="workspace-strip" class="card workspace-strip" aria-labelledby="workspace-heading" hidden>
       <div class="card-head">
         <div>

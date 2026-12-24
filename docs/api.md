@@ -99,7 +99,7 @@ The `atb review --json` payload, plus the full event list:
 has_runner, last_agent_run, issue, issue_url, scope{denied, outside,
 uncommitted}, test{result, last_run}, activity{dirty, idle_seconds,
 rework_count, status_history}, doctor_fails, diffstat{files, totals},
-conflicts, mergeable, drift, acceptance[{text, checked}], notes, usage,
+conflicts, pending, mergeable, drift, acceptance[{text, checked}], notes, usage,
 ready, blockers, warnings, events}`. `issue` and `issue_url` expose optional
 GitHub issue metadata with the same strict sanitization (`issue_url` accepts
 only `https://github.com/<owner>/<repo>/issues/<n>`; invalid or unsafe URLs
@@ -150,7 +150,7 @@ is `false` and the API returns the truncated summaries as before.
 ## `GET /api/v1/stream`
 
 Server-sent events. The server re-checks `.taskboard/` (file mtimes/sizes)
-and the target's `HEAD` every `--poll` seconds (default 5) and emits:
+and the current `HEAD` every `--poll` seconds (default 5) and emits:
 
 ```
 event: refresh
@@ -158,13 +158,15 @@ data: {"type": "refresh", "checksum": "…"}
 ```
 
 whenever anything changes (also once immediately on connect). Clients refetch
-the endpoints they care about; `EventSource` reconnects by itself.
+the endpoints they care about. Active branch tips and dirty path/status sets
+are sampled at most once per five seconds across tabs for each repo. Consecutive
+edits with the same paths and statuses may require manual refresh. Browser EventSource reconnects by itself.
 
 ## `GET /api/v1/conflicts`
 
 Cross-task conflicts and baseline drift across active tasks (same payload as
 `atb conflicts --json` plus `generated_at`): `{"conflicts", "mergeable",
-"drift", "errors", "generated_at"}`.
+"pending", "drift", "errors", "generated_at"}`.
 
 ## `GET /api/v1/templates`
 
@@ -243,7 +245,7 @@ Strictly read-only daily multi-agent standup digest matching `atb standup --json
   `{id, title, agent, depends}`; `waiting_on_deps` counts remaining `todo`
   tasks waiting on unfinished dependencies.
 - `conflicts` — same structure as `atb conflicts --json` (`{conflicts,
-  mergeable, drift, errors}` when active tasks exist, or `{conflicts: [],
+  mergeable, pending, drift, errors}` when active tasks exist, or `{conflicts: [],
   drift: []}` when none).
 - `markdown` / `text` — pre-rendered copy-ready Markdown and terminal text in
   the requested `lang`.
@@ -520,10 +522,33 @@ Object: `agent` (filter, or null), `awaiting_review`, `in_progress`,
 - `agent_doing` — map of agent name to number of doing/rework tasks.
 - `counts` — `{awaiting_review, in_progress, dispatchable}`.
 
+## `atb scan --json`
+
+Independent of `.taskboard`. Output includes `generated_at` (UTC),
+`target: {id, ref, head}`, `worktrees[]`, `conflicts[]`, `pending[]`,
+`mergeable[]` and `errors[]`.
+
+- `worktrees[]` contains `{id, name, head, branch, current, locked, ahead, behind, committed, uncommitted, unmerged, error}`. IDs (`W1`, `W2`, …) are local to one scan. `name` is a directory basename. `branch` is null on detached HEADs. `committed` lists changed paths since the merge base with the selected target. `uncommitted` includes untracked paths. `unmerged` lists index conflicts. Counts can be null on incomplete checks. The target id is `BASE` when it has no matching checkout.
+- Pair lists use `{a, b, files}`. `conflicts` reports Git merge failures with file names. `pending` reports common paths with uncommitted edits. `mergeable` reports committed overlap for clean pairs, excluding pending paths. A pair can have both a committed conflict and pending edits. No file contents or agent messages are included.
+- `errors[]` contains `{tasks: [id, ...], code}`. Missing checkouts remain in `worktrees`. A changed checkout list invalidates the snapshot. Incomplete results exit 2 even with `--fail-on never`. Setup errors such as invalid targets instead return `{"error": "..."}` on stderr and exit 2.
+- With no errors, the default `--fail-on conflict` exits 1 on merge conflicts or unmerged entries. `overlap` also includes pending and clean overlaps. `never` always exits 0 on complete results. `--html FILE` can be combined with `--json` without adding text to stdout.
+
+### `atb scan --summary --json`
+
+A counts-only alternative for sharing results. It preserves the exit policy and excludes names, paths, issues, commit IDs, and timestamps. It cannot be combined with `--html`. Example output for a scan of five worktrees follows.
+
+```json
+{"worktrees": 5, "conflicting_pairs": 1, "pending_pairs": 1, "mergeable_pairs": 1, "unmerged_worktrees": 0, "errors": 0}
+```
+
+The three pair counts refer to the corresponding lists in the detailed output. A pair can appear in multiple categories. `unmerged_worktrees` counts checkouts with unresolved index entries. `errors` counts incomplete checks. A setup failure still exits 2 and produces a generic JSON error on stderr.
+
 ## `atb conflicts --json`
 
 Object: `conflicts` (`[{a, b, files}]` — branches that would conflict),
-`mergeable` (`[{a, b, files}]` — overlapping but mergeable files), `drift`
+`mergeable` (`[{a, b, files}]` — committed overlap with clean merge),
+`pending` (`[{a, b, files}]` — overlap involving uncommitted changes,
+advisory only, also exposed as a pending_overlap review warning), `drift`
 (`[{task, files}]` — task branch changed since inspection), `errors`
 (`[{tasks, message}]`). Exit code is 1 when `conflicts` is non-empty and 2
 when `errors` is non-empty.

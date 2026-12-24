@@ -1,0 +1,69 @@
+{
+  "keys": {
+    "conflicts": {
+      "items": {
+        "keys": {
+          "a": "string",
+          "b": "string",
+          "files": {
+            "items": "string",
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "errors": {
+      "items": null,
+      "type": "array"
+    },
+    "generated_at": "string",
+    "mergeable": {
+      "items": null,
+      "type": "array"
+    },
+    "pending": {
+      "items": null,
+      "type": "array"
+    },
+    "target": {
+      "keys": {
+        "head": "string",
+        "id": "string",
+        "ref": "string"
+      },
+      "type": "object"
+    },
+    "worktrees": {
+      "items": {
+        "keys": {
+          "ahead": "number",
+          "behind": "number",
+          "branch": "string",
+          "committed": {
+            "items": "string",
+            "type": "array"
+          },
+          "current": "boolean",
+          "error": "null",
+          "head": "string",
+          "id": "string",
+          "locked": "boolean",
+          "name": "string",
+          "uncommitted": {
+            "items": "string",
+            "type": "array"
+          },
+          "unmerged": {
+            "items": null,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

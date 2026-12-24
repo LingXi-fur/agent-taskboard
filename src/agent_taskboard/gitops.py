@@ -10,13 +10,33 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from .errors import GitError
 
 #: A full git object id: 40 hex (SHA-1) or 64 hex (SHA-256).
 _HEX_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+_PER_WORKTREE = ContextVar("per_worktree", default=False)
+_REPO_OVERRIDES = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+)
+
+
+@contextmanager
+def per_worktree() -> Iterator[None]:
+    """Resolve each checkout from cwd, even when invoked from a Git hook."""
+    token = _PER_WORKTREE.set(True)
+    try:
+        yield
+    finally:
+        _PER_WORKTREE.reset(token)
 
 
 def git_env() -> dict[str, str]:
@@ -29,6 +49,9 @@ def git_env() -> dict[str, str]:
     (commit, merge, worktree add) still take their locks as usual.
     """
     env = os.environ.copy()
+    if _PER_WORKTREE.get():
+        for key in _REPO_OVERRIDES:
+            env.pop(key, None)
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return env
 
@@ -38,11 +61,13 @@ def _run(
     cwd: str | Path | None = None,
     *,
     check: bool = True,
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd is not None else None,
         env=git_env(),
+        input=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -60,6 +85,16 @@ def rev_parse(rev: str, cwd: str | Path | None = None) -> str:
     """Return the full object name (SHA) of ``rev``."""
     proc = _run(["rev-parse", "--verify", rev], cwd=cwd)
     return proc.stdout.strip()
+
+
+def resolve_commit(ref: str, cwd: Path) -> str:
+    """Resolve a user-selected revision to one immutable commit, never an option."""
+    proc = _run(["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
+                cwd=cwd, check=False)
+    oid = proc.stdout.strip()
+    if proc.returncode or not _HEX_OID_RE.fullmatch(oid):
+        raise GitError("cannot resolve scan target to a commit. Check --target and local refs.")
+    return oid
 
 
 def has_commits(cwd: str | Path | None = None) -> bool:
@@ -126,10 +161,10 @@ def worktree_list(cwd: str | Path | None = None) -> list[dict[str, str]]:
     Each dict has ``path`` and ``head`` keys, plus ``branch`` when the worktree
     is on a branch (short name, without ``refs/heads/``).
     """
-    proc = _run(["worktree", "list", "--porcelain"], cwd=cwd)
+    proc = _run(["worktree", "list", "--porcelain", "-z"], cwd=cwd)
     result: list[dict[str, str]] = []
     current: dict[str, str] = {}
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.split("\0"):
         if line == "":
             if current:
                 result.append(current)
@@ -145,6 +180,8 @@ def worktree_list(cwd: str | Path | None = None) -> list[dict[str, str]]:
             if branch.startswith("refs/heads/"):
                 branch = branch[len("refs/heads/"):]
             current["branch"] = branch
+        elif key == "bare":
+            current["bare"] = "true"
         elif key == "detached":
             current["detached"] = "true"
         elif key == "locked":
@@ -164,9 +201,9 @@ def rev_list_count(
     ``ahead`` is the number of commits reachable from ``b`` but not ``a``;
     ``behind`` is the number reachable from ``a`` but not ``b``.
     """
-    ahead = _run(["rev-list", "--count", f"{a}..{b}"], cwd=cwd).stdout.strip()
-    behind = _run(["rev-list", "--count", f"{b}..{a}"], cwd=cwd).stdout.strip()
-    return int(ahead or 0), int(behind or 0)
+    counts = _run(["rev-list", "--left-right", "--count", f"{a}...{b}"], cwd=cwd)
+    behind, ahead = counts.stdout.split()
+    return int(ahead), int(behind)
 
 
 def merge_base(a: str, b: str, cwd: str | Path | None = None) -> str:
@@ -189,17 +226,63 @@ def merge_tree_conflicts(
     :class:`GitError` carrying git's stderr.
     """
     proc = _run(
-        ["merge-tree", "--write-tree", "--name-only", "--no-messages", a, b],
+        ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", a, b],
         cwd=cwd,
         check=False,
     )
     if proc.returncode == 0:
         return []
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    if not lines or not _HEX_OID_RE.fullmatch(lines[0]):
-        detail = proc.stderr.strip() or "merge-tree failed"
+    # -z preserves whitespace, non-ASCII and newlines in conflict paths.
+    # Git may report a directory conflict with no individual file names.
+    # Never turn an unsuccessful merge into a clean verdict.
+    lines = [line for line in proc.stdout.split("\0") if line]
+    if proc.returncode != 1 or len(lines) < 2 or not _HEX_OID_RE.fullmatch(lines[0]):
+        detail = proc.stderr.strip() or "merge-tree failed or reported a conflict without file names"
         raise GitError(f"git merge-tree {a} {b} failed: {detail}")
     return lines[1:]
+
+
+def merge_tree_pairs(
+    pairs: list[tuple[str, str]], cwd: Path,
+) -> dict[tuple[str, str], list[str] | GitError]:
+    """Batch pinned commit pairs. Older Git versions fall back to single probes.
+
+    With --stdin, *each record* starts with 1 for success or 0 for conflict.
+    A malformed record, missing path list or failed process needs a retry
+    individually, never a guess from the batch exit code.
+    """
+    results = {}
+    if not all(_HEX_OID_RE.fullmatch(oid) for pair in pairs for oid in pair):
+        raise GitError("merge batch requires full commit ids")
+    batch_supported = True
+    for start in range(0, len(pairs), 128):
+        group = pairs[start:start + 128]
+        if batch_supported and len(group) > 1:
+            proc = _run(
+                ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--stdin"],
+                cwd=cwd, check=False, stdin="".join(f"{a} {b}\n" for a, b in group),
+            )
+            records = proc.stdout.split("\0\0")
+            if not proc.returncode and len(records) == len(group) + 1 and not records[-1]:
+                for pair, record in zip(group, records):
+                    fields = record.split("\0")
+                    if len(fields) < 2 or not _HEX_OID_RE.fullmatch(fields[1]):
+                        break
+                    if fields[0] == "1" and len(fields) == 2:
+                        results[pair] = []
+                    elif fields[0] == "0" and len(fields) > 2:
+                        results[pair] = fields[2:]
+                    else:
+                        break
+                else:
+                    continue
+            batch_supported = False
+        for pair in group:
+            try:
+                results[pair] = merge_tree_conflicts(*pair, cwd=cwd)
+            except GitError as exc:
+                results[pair] = exc
+    return results
 
 
 def diff_stat(base: str, head: str, cwd: str | Path | None = None) -> str:
@@ -425,7 +508,7 @@ def uncommitted_entries(
             continue
         xy = entry[:2]
         paths = [entry[3:]]  # skip the two status chars and the separating space
-        if xy[0] in ("R", "C") and i < len(tokens):
+        if ("R" in xy or "C" in xy) and i < len(tokens):
             paths.append(tokens[i])  # original path
             i += 1
         entries.append((xy, paths))

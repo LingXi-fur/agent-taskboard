@@ -136,7 +136,7 @@ def _decode(raw: bytes) -> str | None:
 def _clean_text(value: str) -> str:
     """URL-decode one path/command and remove documentation placeholders.
 
-    Antigravity stores some paths as ``file:///Users/a123/%E4%BB%A3...``; the
+    Antigravity stores some paths as ``file:///Users/example/%E4%BB%A3...``; the
     percent-decoded absolute path is what the worktree matcher needs.
     """
     text = unquote(value)

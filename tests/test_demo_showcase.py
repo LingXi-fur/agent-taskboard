@@ -8,11 +8,66 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from agent_taskboard import archive, checks, config, demo, serve
+from agent_taskboard import archive, checks, cli, config, demo, gitops, serve
+
+
+class DemoIsolationTests(unittest.TestCase):
+    def test_cli_demo_uses_private_git_state_and_restores_environment_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            caller = Path(tmp).resolve()
+            overrides = {
+                "GIT_DIR": str(caller / "caller.git"),
+                "GIT_WORK_TREE": str(caller),
+                "GIT_INDEX_FILE": str(caller / "caller.index"),
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "user.name",
+                "GIT_CONFIG_VALUE_0": "Outside",
+                "ATB_CODEX_HOME": str(caller),
+            }
+            seen = []
+
+            def inspect(repo, **kwargs):
+                seen.append(repo)
+                self.assertTrue(kwargs["demo"])
+                self.assertNotIn("GIT_DIR", os.environ)
+                self.assertNotIn("GIT_INDEX_FILE", os.environ)
+                self.assertNotIn("GIT_CONFIG_COUNT", os.environ)
+                self.assertNotEqual(os.environ["ATB_CODEX_HOME"], str(caller))
+                self.assertEqual(len(gitops.worktree_list(repo)), 6)
+                self.assertTrue((repo / ".taskboard/notes/T002.jsonl").exists())
+                marker = repo / ".git" / "read-only-fixture"
+                marker.write_bytes(b"fixture")
+                marker.chmod(0o444)
+                raise RuntimeError("stop demo")
+
+            args = cli.build_parser().parse_args(["serve", "--demo"])
+            with patch.dict(os.environ, overrides), patch.object(serve, "run", side_effect=inspect):
+                with self.assertRaisesRegex(RuntimeError, "stop demo"):
+                    cli.cmd_serve(args)
+                for key, value in overrides.items():
+                    self.assertEqual(os.environ.get(key), value)
+            self.assertEqual(list(caller.iterdir()), [])
+            self.assertFalse(seen[0].exists())
+            self.assertFalse(seen[0].parent.exists())
+
+    def test_interrupted_setup_removes_partial_demo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            partial = Path(tmp) / "partial"
+            partial.mkdir()
+            marker = partial / "read-only-fixture"
+            marker.write_bytes(b"fixture")
+            marker.chmod(0o444)
+            with patch.object(demo.tempfile, "mkdtemp", return_value=str(partial)), \
+                    patch.object(demo, "_git", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    demo.create_demo_env()
+            self.assertFalse(partial.exists())
 
 
 class DemoShowcaseTests(unittest.TestCase):

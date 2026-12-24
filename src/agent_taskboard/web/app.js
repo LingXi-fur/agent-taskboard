@@ -21,6 +21,7 @@ const state = {
   selected: null,
   focusedTaskId: null,
   detail: null,
+  detailRequest: 0,
   createIssue: null,
   createIssueAutoTitle: null,
   createIssueBusy: false,
@@ -514,6 +515,13 @@ async function loadTexts() {
   $("stats-heading").textContent = t("stats.heading");
   $("stats-sub").textContent = t("stats.sub");
   $("demo-badge").textContent = t("modes.demo");
+  $("demo-title").textContent = t("tour.title");
+  $("demo-intro").textContent = t("tour.intro");
+  $("demo-close").textContent = t("close");
+  $("demo-conflict").textContent = t("tour.inspect");
+  $("demo-pr").textContent = t("tour.pr");
+  $("demo-copy").textContent = t("tour.copy");
+  $("demo-copy").title = scanCommand();
   $("readonly-badge").textContent = t("modes.readOnly");
   $("rework-note-input").placeholder = t("actions.reworkPlaceholder");
   $("rework-submit").textContent = t("actions.reworkSubmit");
@@ -581,9 +589,7 @@ async function fetchSessionsAsync() {
       }) + " · " + t("keyboardHint");
     }
     renderSessions();
-    if (!state.observe && state.detail && !$("detail-sec").hidden) {
-      renderDetail(state.detail.id, { preserveFocus: true });
-    }
+    refreshOpenDetail();
   }
 }
 
@@ -726,9 +732,7 @@ async function fetchAll() {
   state.conflicts = tasksPayload.conflicts || { conflicts: [], mergeable: [], drift: [] };
 
   renderAll();
-  if (state.detail && !$("detail-sec").hidden) {
-    renderDetail(state.detail.id, { preserveFocus: true });
-  }
+  refreshOpenDetail();
   fetchEventsAsync();
   fetchStatsAsync();
   fetchTemplatesAsync();
@@ -847,6 +851,11 @@ function renderModeBadges() {
   }
 
   demoBadge.hidden = !state.demo;
+  if (!state.demo) $("demo-guide").hidden = true;
+  if (state.demo) {
+    $("demo-conflict").disabled = !state.tasks.some(row => row.id === "T003");
+    $("demo-pr").disabled = !state.tasks.some(row => row.id === "T002");
+  }
   roBadge.hidden = state.observe || !state.readOnly;
   if (standupBtn) {
     standupBtn.hidden = Boolean(state.observe);
@@ -1099,6 +1108,7 @@ function renderSummary() {
     btn.type = "button";
     btn.className = "stat-card" + (item.count === 0 ? " is-zero" : "");
     btn.dataset.status = item.key;
+    btn.setAttribute("aria-label", [t(`summary.${item.key}`), item.count, item.sub].join(" · "));
     btn.setAttribute("aria-pressed", String(state.statusFilter === item.key));
     btn.innerHTML =
       `<span class="stat-top">` +
@@ -1137,7 +1147,10 @@ function renderConflictsBanner() {
   list.textContent = "";
   const realConflicts = (state.conflicts && state.conflicts.conflicts) || [];
   const drift = (state.conflicts && state.conflicts.drift) || [];
-  const total = realConflicts.length + drift.length;
+  const pending = state.conflicts.pending || [];
+  const errors = state.conflicts.errors || [];
+  const total = realConflicts.length + drift.length + pending.length + errors.length;
+  sec.classList.toggle("is-advisory", !realConflicts.length);
   if (!total) {
     sec.hidden = true;
     return;
@@ -1147,7 +1160,8 @@ function renderConflictsBanner() {
   $("conflicts-heading").textContent = fmt(t(headingKey), { count: total });
   $("conflicts-sub").textContent = t("conflicts.sub");
 
-  for (const entry of realConflicts) {
+  for (const entry of [...realConflicts, ...pending]) {
+    const uncommitted = pending.includes(entry);
     const row = document.createElement("div");
     row.className = "conflict-item";
     const left = document.createElement("div");
@@ -1176,8 +1190,16 @@ function renderConflictsBanner() {
     left.append(btnA, sep, btnB, files);
     const tag = document.createElement("span");
     tag.className = "conflict-tag";
-    tag.textContent = t("conflicts.realTag");
+    if (uncommitted) tag.classList.add("is-drift");
+    tag.textContent = uncommitted ? t("conflicts.pendingTag") : t("conflicts.realTag");
     row.append(left, tag);
+    list.append(row);
+  }
+
+  for (const entry of errors) {
+    const row = document.createElement("div");
+    row.className = "conflict-item";
+    row.textContent = (entry.tasks || []).join(" ↔ ") + " · " + t("conflicts.unknown");
     list.append(row);
   }
 
@@ -2001,6 +2023,7 @@ function openDetail(id, triggerEl) {
   closeArchiveModal();
   closePrModal({ skipFocus: true });
   if (!state.detail || state.detail.id !== id) {
+    $("rework-note-input").value = "";
     stopRunLogPolling();
     state.diffCache = {};
     state.diffOpenFiles = new Set();
@@ -2465,6 +2488,7 @@ function setActionStatus(message, isError) {
 
 async function runTaskAction(labelFn, requestFn) {
   if (state.actionBusy) return;
+  const taskId = state.detail?.id;
   state.actionBusy = true;
   syncKanbanDraggable();
   setActionStatus(t("actions.working"), false);
@@ -2472,8 +2496,8 @@ async function runTaskAction(labelFn, requestFn) {
   try {
     const result = await requestFn();
     await fetchAll();
-    if (state.detail && state.detail.id) {
-      await renderDetail(state.detail.id, { preserveFocus: true });
+    if (taskId && state.detail?.id === taskId && state.selected === taskId && !state.editOpen) {
+      await renderDetail(taskId, { preserveFocus: true });
     }
     const msg = labelFn(result);
     setActionStatus(msg, false);
@@ -2777,12 +2801,29 @@ async function loadFileDiff(taskId, filePath, viewerEl) {
   }
 }
 
+function hasDetailDraft() {
+  const note = $("detail-note-input");
+  return state.editOpen || !$("rework-box").hidden || Boolean(note && (note.value || note === document.activeElement));
+}
+
+function refreshOpenDetail() {
+  // Tasks and sessions finish independently. Never replace an editor, including
+  // when the user starts typing between requesting and receiving a refresh.
+  if (state.observe || !state.detail || $("detail-sec").hidden || state.actionBusy) return;
+  if (state.selected !== state.detail.id || hasDetailDraft()) return;
+  return renderDetail(state.detail.id, { preserveFocus: true, background: true });
+}
+
 async function renderDetail(id, options) {
+  const sameTask = state.detail?.id === id;
+  const request = ++state.detailRequest;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
-    state.detail = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`));
+    const data = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`));
+    if (request !== state.detailRequest || (options?.background && (state.actionBusy || hasDetailDraft()))) return;
+    state.detail = data;
   } catch (error) {
-    showError(error);
+    if (request === state.detailRequest) showError(error);
     return;
   }
 
@@ -3072,9 +3113,10 @@ async function renderDetail(id, options) {
 
   // Conflicts & drift inside detail drawer
   const dConflicts = detail.conflicts || [];
+  const dPending = detail.pending || [];
   const dMergeable = detail.mergeable || [];
   const dDrift = detail.drift || [];
-  if (dConflicts.length || dMergeable.length || dDrift.length) {
+  if (dConflicts.length || dPending.length || dMergeable.length || dDrift.length) {
     const itemsHtml = [];
     for (const c of dConflicts) {
       const other = c.a === detail.id ? c.b : c.a;
@@ -3082,10 +3124,10 @@ async function renderDetail(id, options) {
         `<div class="conflict-item"><span class="conflict-files">↔ ${escapeHTML(other)}: ${escapeHTML((c.files || []).join(", "))}</span><span class="conflict-tag">${escapeHTML(t("conflicts.realTag"))}</span></div>`
       );
     }
-    for (const m of dMergeable) {
+    for (const m of [...dPending, ...dMergeable]) {
       const other = m.a === detail.id ? m.b : m.a;
       itemsHtml.push(
-        `<div class="conflict-item"><span class="conflict-files">↔ ${escapeHTML(other)}: ${escapeHTML((m.files || []).join(", "))}</span><span class="conflict-tag is-drift">${escapeHTML(t("conflicts.mergeableTag"))}</span></div>`
+        `<div class="conflict-item"><span class="conflict-files">↔ ${escapeHTML(other)}: ${escapeHTML((m.files || []).join(", "))}</span><span class="conflict-tag is-drift">${escapeHTML(dPending.includes(m) ? t("conflicts.pendingTag") : t("conflicts.mergeableTag"))}</span></div>`
       );
     }
     for (const d of dDrift) {
@@ -3220,7 +3262,17 @@ async function renderDetail(id, options) {
     `</div>`
   );
 
+  const previousNote = sameTask ? $("detail-note-input") : null;
+  const noteFocused = previousNote && previousNote === document.activeElement;
   $("detail").innerHTML = sections.join("");
+  const currentNote = $("detail-note-input");
+  if (previousNote && currentNote) {
+    currentNote.value = previousNote.value;
+    if (noteFocused) {
+      currentNote.focus({ preventScroll: true });
+      currentNote.setSelectionRange(previousNote.selectionStart, previousNote.selectionEnd);
+    }
+  }
 
   // Wire click-to-copy branch tile
   const copyBranchBtn = $("detail-copy-branch");
@@ -3253,13 +3305,14 @@ async function renderDetail(id, options) {
       const depends = ($("edit-depends").value || "").split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
       const body = $("edit-body").value || "";
       runTaskAction(
-        () => {
-          state.editOpen = false;
-          return fmt(t("actions.editOk"), { id: detail.id });
+        () => fmt(t("actions.editOk"), { id: detail.id }),
+        async () => {
+          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`), {
+            title, agent, allow, deny, depends, body,
+          });
+          if (editForm.isConnected) state.editOpen = false;
+          return result;
         },
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`), {
-          title, agent, allow, deny, depends, body,
-        }),
       );
     });
     const editCancel = $("edit-cancel");
@@ -3351,10 +3404,14 @@ async function renderDetail(id, options) {
       const input = $("detail-note-input");
       const text = (input.value || "").trim();
       if (!text) return;
-      input.value = "";
+      const draft = input.value;
       runTaskAction(
         () => t("actions.noteOk"),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text }),
+        async () => {
+          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text });
+          if (input.value === draft) input.value = "";
+          return result;
+        },
       );
     });
   }
@@ -3648,7 +3705,9 @@ function closePrModal(options) {
   syncBodyScrollLock();
   const prev = state.prReturnFocus;
   state.prReturnFocus = null;
-  if (!skipFocus && !$("detail-sec").hidden) {
+  if (!skipFocus && prev === $("demo-pr") && !$("demo-guide").hidden) {
+    prev.focus();
+  } else if (!skipFocus && !$("detail-sec").hidden) {
     const copyPrBtn = $("copy-pr");
     if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body && !prev.hidden) {
       prev.focus();
@@ -3716,6 +3775,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
+  state.detailRequest++;
   closePrModal({ skipFocus: true });
   stopRunLogPolling();
   state.runLogData = null;
@@ -5933,20 +5993,46 @@ function initLiquidGlint() {
 
 /* ------------------------------------------------------------------- main */
 
+function scanCommand() {
+  return state.lang === "zh" ? "atb scan --lang zh" : "atb scan";
+}
+
+function toggleDemoGuide(show) {
+  if (!state.demo) return;
+  $("demo-guide").hidden = !show;
+  $("demo-badge").setAttribute("aria-expanded", String(show));
+  if (show) {
+    window.scrollTo(0, 0);
+    $("demo-conflict").focus({ preventScroll: true });
+  } else {
+    $("demo-badge").focus();
+  }
+}
+
 async function main() {
   readActionToken();
   applyUrlOverrides();
   applyTheme();
   initLiquidGlint();
   await loadTexts();
+  $("demo-badge").addEventListener("click", () => toggleDemoGuide($("demo-guide").hidden));
+  $("demo-close").addEventListener("click", () => toggleDemoGuide(false));
+  $("demo-conflict").addEventListener("click", () => openDetail("T003", $("demo-conflict")));
+  $("demo-pr").addEventListener("click", () => openPrModal("T002", $("demo-pr")));
+  $("demo-copy").addEventListener("click", async () => {
+    try {
+      await copyTextToClipboard(scanCommand());
+      showToast(t("tour.copied"), "ok");
+    } catch (error) {
+      showToast(fmt(t("copyFailed"), { error: error.message }), "warn");
+    }
+  });
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("lang-toggle").addEventListener("click", () => {
     localStorage.setItem("atb-lang", state.lang === "zh" ? "en" : "zh");
     loadTexts().then(() => {
       renderAll();
-      if (!state.observe && state.detail && !$("detail-sec").hidden) {
-        renderDetail(state.detail.id, { preserveFocus: true });
-      }
+      refreshOpenDetail();
       if (!state.observe && !$("standup-modal").hidden) {
         fetchStandup(state.standupWindow);
       } else {
@@ -6051,11 +6137,16 @@ async function main() {
     const id = state.detail && state.detail.id;
     const note = ($("rework-note-input").value || "").trim();
     if (!id || !note) return;
-    $("rework-box").hidden = true;
-    $("rework-note-input").value = "";
     runTaskAction(
       () => fmt(t("actions.reworkOk"), { id }),
-      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`), { note }),
+      async () => {
+        const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`), { note });
+        if (state.detail?.id === id && $("rework-note-input").value.trim() === note) {
+          $("rework-box").hidden = true;
+          $("rework-note-input").value = "";
+        }
+        return result;
+      },
     );
   });
   document.addEventListener("keydown", onKeyDown);

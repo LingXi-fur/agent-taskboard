@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-taskboard"
 version = "0.2.0"
-description = "Hand off, scope-check, conflict-check, and review parallel AI coding agent tasks with git worktrees."
+description = "Check Git worktrees for conflicting AI agent edits, then coordinate scoped tasks, tests and reviews."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []

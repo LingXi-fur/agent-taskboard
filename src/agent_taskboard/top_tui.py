@@ -51,6 +51,7 @@ _TEXTS: dict[str, dict[str, str]] = {
         "title": "atb top",
         "empty": "(no tasks match current filter)",
         "alerts_conflicts": "CONFLICTS",
+        "alerts_pending": "PENDING",
         "alerts_stale": "STALE",
         "col_id": "ID",
         "col_status": "STATUS",
@@ -115,6 +116,7 @@ _TEXTS: dict[str, dict[str, str]] = {
         "title": "atb top",
         "empty": "（当前筛选条件下没有任务）",
         "alerts_conflicts": "冲突告警",
+        "alerts_pending": "未提交重叠",
         "alerts_stale": "卡住告警",
         "col_id": "编号",
         "col_status": "状态",
@@ -270,7 +272,7 @@ def collect_snapshot(
     """Collect a read-only board snapshot for ``atb top``."""
     cli = _cli()
     sheets = cli._load_tasks(repo_root)
-    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang=lang)
+    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang=lang, live=True)
     sheet_by_id = {s.id: s for s in sheets}
 
     summary = {status: 0 for status in _STATUS_RANK}
@@ -415,6 +417,14 @@ def render_frame(
         )
         alert = _truncate(f"⚠ {texts['alerts_conflicts']}: " + " | ".join(parts), w)
         lines.append(paint(alert, _ANSI_BOLD + _ANSI_RED))
+
+    pending = conf_obj.get("pending") or []
+    if pending:
+        parts = [
+            f"{p['a']}↔{p['b']}: {','.join(p['files'])}" for p in pending[:3]
+        ]
+        alert = _truncate(f"△ {texts['alerts_pending']}: " + " | ".join(parts), w)
+        lines.append(paint(alert, _ANSI_BOLD + _ANSI_YELLOW))
 
     stale_rows = [r for r in (snapshot.get("tasks") or []) if r.get("stale")]
     if stale_rows:

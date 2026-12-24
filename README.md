@@ -8,59 +8,69 @@
 
 > [中文文档](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.zh-CN.md) · [Multi-Agent Cookbook](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md) · [Workflow Guide](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.md) · [JSON API & Contracts](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md) · [Examples & CI](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md) · [Console Design](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/design/console.md)
 
-**Coordinate multiple AI coding agents (Claude Code, Codex, Cursor, Windsurf, Cline/Roo Code, OpenCode, Gemini CLI, Antigravity, …) in parallel without losing control.**
+**See which AI coding agents are changing the same files, before you merge.**
 
-Write plain-text task sheets (from scratch, reusable `[templates.<name>]` presets, or directly from GitHub Issues via `atb new --from-issue 42`) with `allow`/`deny` file scopes, onboard a repo in one command (`atb init --agent-rules --hooks`), hand each task its own `git worktree`, enforce scopes in real time with opt-in worktree-aware `atb hooks`, monitor progress live in your terminal (`atb top`) or across repositories (`atb workspace`), generate copy-ready daily standup digests (`atb standup`), inspect terminal diffs (`atb diff`) and cross-task `git merge-tree` conflicts before merging, generate evidence-backed GitHub PR descriptions (`atb pr`, auto-appending `Closes #42` for issue-linked sheets), safely archive finished sheets (`atb archive`), manage guarded Kanban drag-and-drop, inline git diffs, dependency DAGs, Archive Manager, one-click batch Check/Sync preview, Daily Standup digests, cross-repo attention queues, and live SSE updates in an offline Apple Liquid Glass Web Console, optionally launch agents headlessly with `atb run`, or connect your agents natively via `atb mcp` — with **zero third-party Python dependencies**.
+`atb scan` checks the Git worktrees you already have, including detached checkouts from Codex. See which commits conflict, which edits are still in progress, and which overlaps Git can merge. Keep using Claude Code, Cursor or any other editor. No account, model key, task sheet or hook is required for a scan.
 
-![agent-taskboard dark mode Kanban console with conflict and stale alerts](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
+## Try it
 
-## Try It in 10 Seconds
+In a trusted local repository, with **Python 3.11+**, **Git 2.38+** and [pipx](https://pipx.pypa.io/):
 
-Requires **Python 3.11+** and **Git 2.38+**. Zero third-party Python packages.
+```bash
+pipx run --spec git+https://github.com/LingXi-fur/agent-taskboard atb scan
+```
+
+**Only one checkout?** Try the interactive board in a temporary repository. Open `T003` to see a scope violation and a conflict with `T004`, then `T002` to preview a ready PR. Stop the server with Ctrl-C.
 
 ```bash
 pipx install git+https://github.com/LingXi-fur/agent-taskboard
-
-# Launch an interactive showcase board in a throwaway temp repo (auto-cleaned on Ctrl-C)
 atb serve --demo --open
 ```
 
-Prefer cloning from source?
+![Sample worktree scan with committed conflicts, pending edits and clean overlaps](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/scan.png)
+
+| In your own repo | What to do next |
+|---|---|
+| `CONFLICT` | Inspect both commits or resolve the reported unmerged paths. |
+| `PENDING` | At least one edit is uncommitted. Agree on who owns that file and scan again after committing. |
+| `CLEAN OVERLAP` | Git can combine the committed tips. Test their combined behavior before merging. |
+| `INCOMPLETE` | Check for missing worktrees or refs. The scan could not verify everything. |
 
 ```bash
+atb scan --summary                # counts only, without paths, branches or commit IDs
+atb scan --html review.html       # filter findings and copy counts or details
+atb scan --target main --json      # machine-readable snapshot
+atb scan --fail-on overlap         # also flag pending edits and clean overlaps
+```
+
+The scanner uses local Git data, leaves worktrees and indexes alone, and skips agent logs. Reports include branch names and relative paths. Review them before sharing. [Scan limits and exit codes](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.md#scan-existing-worktrees) · [Tell us where you got stuck](https://github.com/LingXi-fur/agent-taskboard/issues/new/choose)
+
+<details>
+<summary>Run from source or with uv</summary>
+
+```bash
+uvx --from git+https://github.com/LingXi-fur/agent-taskboard atb scan
+
+# Or use a local checkout
 git clone https://github.com/LingXi-fur/agent-taskboard.git
 cd agent-taskboard
-pip install -e .
-atb serve --demo --open
-```
-
-Offline / no-install mode:
-
-```bash
 PYTHONPATH=src python3 -m agent_taskboard serve --demo --open
 ```
 
+</details>
+
 ## Why `atb`?
 
-Most multi-agent tools try to **replace** your terminal or IDE and launch agents themselves. `atb` starts from the opposite side: **keep running agents wherever you already run them, and add engineering guardrails around handoff, verification, and merging.**
+Use `scan` for existing worktrees. For new work, `atb init` adds a board with scoped task sheets, independent worktrees, and test evidence. You choose when to merge.
 
-- **Agents drift outside their scope** → `atb check` (and batch `atb check --all`) validates committed & uncommitted diffs against `allow` / `deny` globs (`deny` always wins), `atb diff` highlights `[ok]` / `[OUTSIDE]` / `[DENIED]` badges right in your terminal, and opt-in `atb hooks install` blocks out-of-scope commits and direct pushes inside task worktrees in real time (zero friction on your main worktree).
-- **Parallel agents collide on the same file** → `atb conflicts` runs read-only `git merge-tree --write-tree` (without touching any worktree) to separate real merge conflicts from clean auto-merges and baseline drift, and `atb sync --all --dry-run` previews rebases across every active branch.
-- **You don't know if tests actually ran before merging** → `atb check --test` runs your repo's test command inside the task worktree (optionally in an isolated `HOME`) and logs results; `atb done --merge` refuses to merge blocked tasks unless explicitly overridden, and `atb pr` packages the evidence into a GitHub PR description.
-- **Rework feedback gets buried in chat logs** → `atb rework` writes feedback into the task sheet, `atb prompt` hoists the rework block to the very top of the next handoff, and `atb pr` strips internal rework chatter automatically.
-- **Agents quietly stall** → `atb top` (live terminal TUI), `atb status --stale`, and continuous `atb watch --loop --stall 30 --notify --notify-on all --lang en` combine file/commit activity with local agent session logs to flag stuck `doing` tasks with concrete evidence.
+| Need | Start here |
+|---|---|
+| Assign work and limit edits | `atb new`, `atb start`, `atb prompt` and optional `atb hooks install` |
+| Track activity and stalls | `atb serve --open`, `atb top` or `atb watch` |
+| Review before merging | `atb check --test`, `atb conflicts`, `atb diff` and `atb pr` |
+| Connect existing tools | [MCP setup](#native-mcp-server-atb-mcp) · [Multi-agent recipes](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md) |
 
-### How `atb` Compares
-
-| Capability | `atb` (agent-taskboard) | Manual `git worktree` | IDE-locked agent managers | Cloud-only orchestrators |
-|---|---|---|---|---|
-| **Zero Dependencies** | **0** (Python 3.11+ stdlib + `git`) | **0** (`git` CLI only) | Heavy desktop IDE runtime | Hosted cloud stack & remote runners |
-| **Local-First / No-Push** | Strictly local `.taskboard/`, never auto-pushes | Local, manual discipline | Local, tied to IDE workspace | Requires pushing branches / cloud repo access |
-| **Cross-Agent (8 Adapters)** | Read-only observers for 8 CLI/IDE tools + plugins | Manual window switching | Single IDE / vendor ecosystem | Platform-specific cloud agents only |
-| **Real `merge-tree` Conflict Radar** | Pairwise read-only `git merge-tree` + batch `sync --all` preview | Discovered only at merge time | Rarely available pre-merge | Checked via PR after pushing |
-| **Scope Guard Hooks** | `allow`/`deny` diff checks + opt-in worktree `pre-commit` / `pre-push` hooks | Manual diff inspection | Prompt-only instructions | Cloud sandbox rules, no local git hooks |
-| **Native MCP** | Built-in zero-dependency stdio `atb mcp` (21 tools, 5 resources) | None | Varies / external setup | Remote APIs / webhooks |
-| **Liquid Glass Web Console** | Offline Apple Liquid Glass UI (Kanban, inline diff, DAG, Archive Manager, Live SSE, `⌘K`) + `atb top` TUI | None | Embedded in one IDE only | Cloud web dashboard (account required) |
+![Local Kanban console with conflict and stale alerts](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
 
 ## Architecture & How It Works
 
@@ -92,12 +102,17 @@ atb serve --observe --open                              # sessions-only view (no
 atb serve --read-only                                   # disable write endpoints (GET-only)
 ```
 
+<details>
+<summary>Console features and shortcuts</summary>
+
 - **Kanban + Guarded Drag-and-Drop, List Views, Graceful Empty States & Dependency DAG**: Switch between a 5-column Kanban board (`Todo / Doing / Review / Rework / Done`) and a dense list view (press `v` to toggle List ↔ Kanban instantly) with instant search (`/`), agent pills, `Stale` / `Ready` quick filters, an active filter summary bar (`Showing X of Y` + one-click Reset), and dependency count pills on cards. When a repo has zero active tasks (all tasks completed or a brand-new empty board), a centered Apple Liquid Glass hero card replaces clutter with one-click `+ New task`, `Show completed (N)`, and `Archive manager` actions (or `+ Create first task` + a copyable `atb new --from-issue` CLI tip). Drag task cards across valid workflow transitions (`todo → doing` start, `doing/rework → review`, `→ rework` modal requiring feedback note, `review → done` modal with live readiness check & local-only `--no-ff` merge confirmation; invalid jumps are blocked with explanatory toasts). Whenever tasks declare `depends`, a pure-SVG **Dependency Graph (DAG)** card renders topological columns with clickable status-colored nodes.
 - **Liquid Glass Power Controls, GitHub Issue Quick-Import, Safe Runner Launch, Archive Manager & Batch Actions (CSRF-Protected)**: A floating Liquid Glass topbar displays a **Live SSE Connection Indicator Pill** (glowing emerald dot when live connected, amber while reconnecting). Inside the `+ New task` modal (`n`), use the **GitHub Issue quick-import bar** (`#42`, `owner/repo#42`, or URL via read-only `POST /api/v1/issues/preview` / `gh issue view`, hidden in `--demo`/`--read-only`) to prefill title, context/acceptance checkboxes, and linked `issue`/`issue_url` so `atb pr` auto-appends `Closes #N`. Open the **Archive Manager Crystal Glass Modal** (toolbar `Archive` button, `a`, or `⌘K`) to preview eligible/skipped completed sheets, archive in one click, or restore archived sheets back to `.taskboard/tasks/`; run one-click **Check all** (`POST /api/v1/batch/check`) and read-only **Sync preview** (`GET /api/v1/batch/sync-preview`) across all active tasks; preview (`dry_run: true`) or launch strictly pre-configured `[runners.<agent>]` from the detail drawer (`POST /api/v1/tasks/{id}/run` — never accepting custom command overrides over HTTP, with a live pulsing `Running…` badge polling `/run-log` every 2.5s); plus edit task sheets in-drawer (title, agent, `allow`/`deny`, `depends`, body), start worktrees, sync behind-target branches (auto-aborts cleanly on conflict), run `check --test`, add milestone notes, move to review, request rework, and merge locally (`--no-ff`, never pushes). Non-loopback `--host` bindings automatically force `--read-only`.
 - **Rich Task Inspector, Inline Git Diff Viewer & Liquid Glass PR Preview Modal**: Evidence chips, click-to-copy branch name tile, clickable **`Issue` frosted glass tile** (for GitHub-linked sheets, strictly sanitized to `https://github.com/<owner>/<repo>/issues/<n>` opening in a new tab with `rel="noopener noreferrer"`), clickable changed files that open an **inline structured unified diff viewer** with per-file scope badges (`In scope` / `Outside scope` / `Denied path`, `+` / `−` with line numbers for committed + uncommitted changes, plus binary & truncation guards), cross-task conflicts, `allow`/`deny` scope pills, clickable upstream `depends` / downstream `blocks` chips, safe in-drawer **Agent run** preview/launch controls & expandable **Last agent run log**, linked agent sessions, rendered Markdown sheet, acceptance checklist, timeline, and a read-only frosted Liquid Glass **PR Description Preview modal** (click `PR description` or press `p` inside the drawer, powered by `GET /api/v1/tasks/{id}/pr?lang=en|zh`) with live `Ready` / `Needs attention` badge, optional `Closes #N` pill, live EN/中文 toggle, blocker summary, copyable suggested PR title, full scrollable Markdown preview, copyable `gh pr create` command bar, and one-click `Copy Markdown` + `Copy gh command` buttons (strictly read-only — never pushes or creates PRs).
 - **Multi-Repo Command Center & Live Agent Analytics**: When started with `--workspace FILE`, displays per-repo alert chips (`conflicts`, `stale`, `blocked`, `ready`) and a clickable **Cross-repo attention** queue that switches repositories and opens the target task drawer directly; plus an async non-blocking analytics card showing per-agent Done, Active, Rework rate, Median/P90 cycle time, and Test failure rate alongside token budgets.
 - **Linear/Raycast Keyboard-First Navigation, Spotlight Palette, Daily Standup Modal & Themes**: Navigate tasks across List & Kanban views with `j`/`k` + `Enter`, open Archive Manager (`a`), open the frosted Liquid Glass PR Description Preview modal (`p`) or copy handoff prompt (`c`) directly inside the detail drawer, open the live `12h`/`24h`/`3d`/`7d` Daily Standup Digest modal (`s`), toggle List ↔ Kanban (`v`), create a new task (`n`), focus search (`/`), jump anywhere via `⌘K` / `Ctrl+K`, open the live-refreshed keyboard shortcuts help (`?`), cycle Apple Liquid Glass Dark / Soft-Light / System Auto / High-Contrast themes (`t`), and close any drawer or dialog with `Esc` — with responsive narrow-screen layout (`<= 720px`), floating toasts, instant English / 中文 toggle, and zero CDN calls.
 - **Upgraded `--demo` Showcase**: `atb serve --demo --open` spins up an isolated temp repo featuring every workflow state, a stale alert, a scope violation, a real `git merge-tree` conflict, safe `[runners.*]` command preview (`dry_run: true`, live execution blocked), GitHub Issue `#42` → `Closes #42` PR bridge on `T002`, and both an archivable finished task (`T007`) and dependency-protected `T001` in the Archive Manager.
+
+</details>
 
 ![Interactive task detail drawer with evidence chips, changed files, notes, and merge actions](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-detail-drawer.png)
 
@@ -317,6 +332,7 @@ created = 2026-11-14T08:00:00Z
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | Terminal unified diff or `--stat` table with `[ok]` / `[OUTSIDE]` / `[DENIED]` scope badges |
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | Read-only evidence-backed GitHub PR Markdown description (strips rework notes, auto-emits `Closes #N` for issue-linked sheets, warns on blockers, prints `gh pr create` hint; never pushes) |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | Opt-in worktree-aware git `pre-commit` scope guard & `pre-push` protection (no-op on main worktree) |
+| `atb scan [--target REF] [--lang en/zh] [--json] [--summary \| --html FILE] [--fail-on MODE]` | Inspect existing worktrees, including detached heads, without initializing a board |
 | `atb status [--stale] [--json]` | Show board with ahead/behind, dirty count, violations, idle/stale flags, test result, and `READY` gate |
 | `atb top [--interval S] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (read-only; `↑/↓`/`j/k` select, `d`/`Enter` task detail inspector with scopes/depends/issue/test/blockers/notes, `u` live 24h daily standup overlay, `s` stale-only, `r` refresh, `l` zh/en, `?` help, `q` quit; `--once` / non-TTY snapshot) |
 | `atb next [--agent NAME] [--json]` | Fast read-only triage: awaiting review, in progress, dispatchable |

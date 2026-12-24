@@ -412,6 +412,7 @@ def _collect(
         ("check", ["check", "T002", "--test", "--json"], 0),
         ("status", ["status", "--json"], 0),
         ("next", ["next", "--json"], 0),
+        ("scan", ["scan", "--json"], 1),
         ("conflicts", ["conflicts", "--json"], 1),
         ("review", ["review", "T002", "--json"], 0),
         ("report", ["report", "T002", "--json"], 0),

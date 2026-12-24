@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import tempfile
+import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Iterator
 
 from . import config, gitops, notes, sheet as sheet_mod
 
@@ -30,9 +32,13 @@ class DemoEnv:
     root: Path
     repo_root: Path
     sessions_env: dict[str, str]
+    _directory: tempfile.TemporaryDirectory[str]
 
     def cleanup(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
+        # TemporaryDirectory retries read-only Git objects on Windows.
+        self._directory.cleanup()
+        if self.root.exists():
+            warnings.warn(f"Some demo files could not be removed from {self.root}", RuntimeWarning, stacklevel=2)
 
 
 def _git(cwd: Path, env: dict[str, str], *args: str, date_iso: str | None = None) -> str:
@@ -155,18 +161,41 @@ def _write_demo_claude_sessions(home_dir: Path, wt_root: Path, now: datetime) ->
         )
 
 
+@contextmanager
+def isolated_git_environment() -> Iterator[None]:
+    """Keep the CLI demo and its child processes out of the caller's repository."""
+    saved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+    for key in saved:
+        del os.environ[key]
+    try:
+        os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        yield
+    finally:
+        for key in tuple(os.environ):
+            if key.startswith("GIT_"):
+                del os.environ[key]
+        os.environ.update(saved)
+
+
 def create_demo_env() -> DemoEnv:
-    """Build a complete showcase repository for ``atb serve --demo``."""
-    root = Path(tempfile.mkdtemp(prefix="atb-demo-")).resolve()
+    """Build a disposable showcase even when started inside a Git hook."""
+    directory = tempfile.TemporaryDirectory(prefix="atb-demo-", ignore_cleanup_errors=True)
+    try:
+        with isolated_git_environment():
+            return _populate_demo(directory)
+    except BaseException:
+        directory.cleanup()
+        raise
+
+
+def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
+    root = Path(directory.name).resolve()
     repo = root / "showcase-app"
     wt_root = root / "showcase-app-tasks"
     repo.mkdir(parents=True)
     wt_root.mkdir(parents=True)
 
-    env = dict(gitops.git_env())
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_CONFIG_SYSTEM"] = os.devnull
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env = gitops.git_env()
     env["HOME"] = str(root)
 
     now = datetime.now(timezone.utc)
@@ -520,4 +549,4 @@ def create_demo_env() -> DemoEnv:
         "ATB_WINDSURF_HOME": str(empty_store),
         "ATB_CACHE_DIR": str(root / "cache"),
     }
-    return DemoEnv(root=root, repo_root=repo, sessions_env=sessions_env)
+    return DemoEnv(root=root, repo_root=repo, sessions_env=sessions_env, _directory=directory)

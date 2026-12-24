@@ -98,15 +98,29 @@ def last_test_result(repo_root: Path, task_id: str) -> str | None:
     return "ok" if record.get("exit_code") == 0 else "fail"
 
 
-def compute_conflicts(
-    active_sheets: list[Sheet], cfg: config.Config, repo_root: Path
-) -> dict[str, list[dict[str, Any]]]:
-    """Compute the three conflict categories across active tasks.
+def record_overlap(
+    result: dict, a: str, b: str, common: set[str], dirty: set[str], conflicts: list[str]
+) -> None:
+    """Git verifies committed tips only. Keep pending paths out of clean results."""
+    if conflicts:
+        result["conflicts"].append({"a": a, "b": b, "files": sorted(set(conflicts))})
+    elif clean := common - dirty:
+        result["mergeable"].append({"a": a, "b": b, "files": sorted(clean)})
+    if pending := common & dirty:
+        result["pending"].append({"a": a, "b": b, "files": sorted(pending)})
 
-    Returns ``{"conflicts": [...], "mergeable": [...], "drift": [...],
+
+def compute_conflicts(
+    active_sheets: list[Sheet], cfg: config.Config, repo_root: Path,
+    *, changes: dict[str, tuple[list[str], list[str]]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Compute conflict and overlap categories across active tasks.
+
+    Returns ``{"conflicts": [...], "mergeable": [...], "pending": [...], "drift": [...],
     "errors": [...]}`` where ``conflicts`` entries are ``{"a", "b", "files"}``
     (real merge conflicts), ``mergeable`` entries are ``{"a", "b", "files"}``
-    (same files but a clean auto-merge), ``drift`` entries are
+    (committed overlap with clean auto-merge), "pending" entries are
+    pairs with at least one overlapping uncommitted change, ``drift`` entries are
     ``{"task", "files"}`` (target moved files the task also touched after its
     baseline) and ``errors`` entries are ``{"tasks", "message"}`` for tasks or
     pairs whose state could not be determined (e.g. a deleted branch).
@@ -114,11 +128,13 @@ def compute_conflicts(
     result: dict[str, list[dict[str, Any]]] = {
         "conflicts": [],
         "mergeable": [],
+        "pending": [],
         "drift": [],
         "errors": [],
     }
 
-    files_by_id: dict[str, list[str]] = {}
+    files_by_id: dict[str, set[str]] = {}
+    dirty_by_id: dict[str, set[str]] = {}
     sheets_by_id: dict[str, Sheet] = {}
     for sheet in active_sheets:
         if not sheet.base or not sheet.branch:
@@ -127,7 +143,13 @@ def compute_conflicts(
             )
             continue
         try:
-            files_by_id[sheet.id] = task_changed_paths(sheet, cfg, repo_root)
+            if changes is not None and sheet.id in changes:
+                committed, dirty = changes[sheet.id]
+            else:
+                committed = task_committed(sheet, cfg, repo_root)
+                dirty = task_uncommitted(sheet, cfg)
+            dirty_by_id[sheet.id] = set(dirty)
+            files_by_id[sheet.id] = set(committed) | dirty_by_id[sheet.id]
         except gitops.GitError as exc:
             result["errors"].append({"tasks": [sheet.id], "message": str(exc)})
             continue
@@ -137,7 +159,7 @@ def compute_conflicts(
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
             a, b = ids[i], ids[j]
-            common = sorted(set(files_by_id[a]) & set(files_by_id[b]))
+            common = files_by_id[a] & files_by_id[b]
             if not common:
                 continue
             try:
@@ -147,12 +169,7 @@ def compute_conflicts(
             except gitops.GitError as exc:
                 result["errors"].append({"tasks": [a, b], "message": str(exc)})
                 continue
-            if conflicts:
-                result["conflicts"].append(
-                    {"a": a, "b": b, "files": sorted(set(conflicts))}
-                )
-            else:
-                result["mergeable"].append({"a": a, "b": b, "files": common})
+            record_overlap(result, a, b, common, dirty_by_id[a] | dirty_by_id[b], conflicts)
 
     try:
         target_head = gitops.rev_parse(cfg.target, cwd=repo_root)

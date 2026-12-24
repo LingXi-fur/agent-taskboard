@@ -1645,6 +1645,7 @@ def _task_board_row(
     lang: str = "zh",
     session_info: dict | None = None,
     now: float | None = None,
+    changes: dict[str, tuple[list[str], list[str]]] | None = None,
 ) -> dict:
     row: dict = {
         "id": sheet.id,
@@ -1693,7 +1694,13 @@ def _task_board_row(
             ahead, behind = gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo_root)
         entries = gitops.uncommitted_entries(worktree)
         uncommitted_paths = [path for _status, paths in entries for path in paths]
-        committed = checks.task_committed(sheet, cfg, repo_root)
+        if branches is not None and cfg.target in branches:
+            # Pin the diff to the same tips as the batched ahead/behind counts.
+            committed = gitops.changed_files(branches[cfg.target]["tip"], entry["tip"], cwd=repo_root)
+        else:
+            committed = checks.task_committed(sheet, cfg, repo_root)
+        if changes is not None:
+            changes[sheet.id] = (committed, uncommitted_paths)
         all_paths = list(dict.fromkeys(committed + uncommitted_paths))
         denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
         row["ahead"] = ahead
@@ -1769,33 +1776,39 @@ def _build_board_rows(
     *,
     lang: str = "zh",
     conflicts: dict | None = None,
+    live: bool = False,
 ) -> tuple[list[dict], dict | None]:
     """Collect status/board rows and merge active-task conflicts into review readiness."""
     branches = _branch_snapshot(cfg, repo_root, ahead_behind=True)
     activity = _session_activity_by_task(cfg, repo_root, sheets)
     current = time.time()
+    # Reuse each worktree's status and diff when comparing active pairs.
+    changes = {}
     rows = [
         _task_board_row(
             sheet, cfg, repo_root, branches=branches, lang=lang,
-            session_info=activity.get(sheet.id), now=current,
+            session_info=activity.get(sheet.id), now=current, changes=changes,
         )
         for sheet in sheets
     ]
     has_review = any(s.status == "review" for s in sheets)
-    if conflicts is None and has_review:
+    if conflicts is None and (live or has_review):
         active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
-        conflicts = checks.compute_conflicts(active, cfg, repo_root)
-    if conflicts and conflicts.get("conflicts") and has_review:
+        if has_review or len(active) > 1:
+            conflicts = checks.compute_conflicts(active, cfg, repo_root, changes=changes)
+    if conflicts and (conflicts.get("conflicts") or conflicts.get("pending")) and has_review:
         for row in rows:
             if row["status"] != "review" or row["ready"] is None:
                 continue
             task_conflicts, _, _ = _conflicts_for(row["id"], conflicts)
-            if not task_conflicts:
+            pending = _pending_for(row["id"], conflicts)
+            if not task_conflicts and not pending:
                 continue
             _, _extra_blockers, extra_warnings = render.evaluate_readiness(
                 task_id=row["id"],
                 test_result="ok",
                 conflicts=task_conflicts,
+                pending=pending,
                 lang=lang,
             )
             row["warnings"].extend(extra_warnings)
@@ -1928,6 +1941,7 @@ def _print_sync_hint(rows: list[dict]) -> None:
 def _print_conflicts(result: dict) -> None:
     sections = (
         ("真实冲突:", result["conflicts"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
+        ("未提交重叠（提交后复查）:", result["pending"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
         ("同文件但能自动合并:", result["mergeable"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
         ("基线漂移:", result["drift"], lambda e: f"{e['task']}: {', '.join(e['files'])}"),
         ("无法判断:", result["errors"], lambda e: f"{' <-> '.join(e['tasks'])}: {e['message']}"),
@@ -1939,6 +1953,12 @@ def _print_conflicts(result: dict) -> None:
             continue
         for entry in entries:
             print("  " + fmt(entry))
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    from .scan import run_scan
+
+    return run_scan(args)
 
 
 def cmd_conflicts(args: argparse.Namespace) -> int:
@@ -1967,6 +1987,10 @@ def cmd_conflicts(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 # review
 # --------------------------------------------------------------------------- #
+
+def _pending_for(sheet_id: str, result: dict) -> list[dict]:
+    return [e for e in result.get("pending", []) if sheet_id in (e["a"], e["b"])]
+
 
 def _conflicts_for(sheet_id: str, result: dict) -> tuple[list, list, list]:
     conflicts = [e for e in result["conflicts"] if e["a"] == sheet_id or e["b"] == sheet_id]
@@ -2041,6 +2065,7 @@ def _review_info(sheet: Sheet, cfg: config.Config, repo_root: Path) -> dict:
         ),
         "conflicts": conflicts,
         "mergeable": mergeable,
+        "pending": _pending_for(sheet.id, result),
         "drift": drift,
         "acceptance": _acceptance_text(sheet.body),
         "notes": notes.load_notes(repo_root, sheet.id)[-3:],
@@ -3509,6 +3534,8 @@ def cmd_sessions(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    from contextlib import nullcontext
+
     observe = bool(args.observe)
     use_demo = bool(getattr(args, "demo", False))
     ws_arg = getattr(args, "workspace", None)
@@ -3559,18 +3586,20 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     )
                     observe = True
 
-        return serve.run(
-            repo_root,
-            host=args.host,
-            port=args.port,
-            poll=args.poll,
-            read_only=bool(args.read_only),
-            observe=observe,
-            redact=args.redact,
-            open_browser=open_browser,
-            demo=use_demo,
-            workspace=ws_repos,
-        )
+        # Keep repository overrides out of the running demo as well as setup.
+        with demo.isolated_git_environment() if use_demo else nullcontext():
+            return serve.run(
+                repo_root,
+                host=args.host,
+                port=args.port,
+                poll=args.poll,
+                read_only=bool(args.read_only),
+                observe=observe,
+                redact=args.redact,
+                open_browser=open_browser,
+                demo=use_demo,
+                workspace=ws_repos,
+            )
     except OSError as exc:
         raise AtbError(f"cannot start server on {args.host}:{args.port}: {exc}") from exc
     finally:
@@ -4014,6 +4043,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--version", action="version", version=f"atb {get_version()}"
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_scan = sub.add_parser("scan", help="check existing Git worktrees for collisions without atb init")
+    p_scan.add_argument("--target", type=_nonempty_arg, help="local comparison ref (default: main, master or primary checkout)")
+    p_scan.add_argument("--lang", choices=("en", "zh"), default="en")
+    p_scan.add_argument("--json", action="store_true", help="emit machine-readable results")
+    p_scan.add_argument("--summary", action="store_true", help="only show counts, without names, paths or commit IDs")
+    p_scan.add_argument("--html", metavar="FILE", type=_nonempty_arg, help="also write a new standalone HTML report")
+    p_scan.add_argument("--fail-on", choices=("conflict", "overlap", "never"), default="conflict",
+                        help="exit 1 on conflicts (default), any overlap, or neither. Incomplete checks always exit 2")
+    p_scan.set_defaults(func=cmd_scan)
 
     p_init = sub.add_parser("init", help="create .taskboard/ and auto-detected config")
     p_init.add_argument("--target", type=_nonempty_arg, help="merge target branch (default: auto-detected)")

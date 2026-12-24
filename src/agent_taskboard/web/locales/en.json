@@ -34,9 +34,11 @@
     "reasonGeneric": "Inactive past the configured stale threshold"
   },
   "conflicts": {
-    "heading": "{count} parallel conflict detected",
-    "headingPlural": "{count} parallel conflicts detected",
-    "sub": "Verified via read-only git merge-tree without modifying any worktree.",
+    "heading": "{count} item to check",
+    "headingPlural": "{count} items to check",
+    "sub": "Git checks committed changes. Coordinate overlapping edits and recheck after committing.",
+    "pendingTag": "Uncommitted overlap",
+    "unknown": "Check incomplete. Run atb conflicts for details.",
     "realTag": "Conflict",
     "driftTag": "Baseline drift",
     "mergeableTag": "Auto-mergeable",
@@ -78,8 +80,16 @@
     "onlyStale": "Stale",
     "onlyReady": "Ready"
   },
+  "tour": {
+    "title": "From a blocked change to a ready PR",
+    "intro": "Check why T003 conflicts with T004, then preview the PR for T002. This repository is temporary. To check your own worktrees, run the copied command in your repository.",
+    "inspect": "Inspect T003",
+    "pr": "Preview PR for T002",
+    "copy": "Copy atb scan",
+    "copied": "Command copied. Run it in your own Git repository."
+  },
   "modes": {
-    "demo": "Demo",
+    "demo": "Demo guide",
     "readOnly": "Read-only"
   },
   "workspace": {
@@ -239,7 +249,7 @@
     "testOk": "Passed",
     "testBad": "Exit {code}",
     "testNone": "No record",
-    "conflict": "Merge",
+    "conflict": "Target merge",
     "conflictOk": "Clean",
     "conflictBad": "Conflicts",
     "dirty": "Working tree",

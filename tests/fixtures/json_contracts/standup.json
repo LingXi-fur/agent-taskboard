@@ -44,6 +44,10 @@
         "mergeable": {
           "items": null,
           "type": "array"
+        },
+        "pending": {
+          "items": null,
+          "type": "array"
         }
       },
       "type": "object"
