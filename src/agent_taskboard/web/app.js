@@ -4128,12 +4128,64 @@ function showError(error) {
     `<span class="error">${escapeHTML(String(error && error.message || error))}</span>`;
 }
 
+function initLiquidGlint() {
+  if (typeof window.matchMedia === "function") {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (window.matchMedia("(pointer: coarse)").matches) return;
+  }
+  let activeCard = null;
+  let rafId = 0;
+  let pointerX = 0;
+  let pointerY = 0;
+
+  const clearGlint = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (activeCard) {
+      activeCard.classList.remove("is-glint");
+      activeCard = null;
+    }
+  };
+
+  const paintGlint = () => {
+    rafId = 0;
+    if (!activeCard || !activeCard.isConnected) {
+      activeCard = null;
+      return;
+    }
+    const rect = activeCard.getBoundingClientRect();
+    activeCard.style.setProperty("--gx", `${Math.round(pointerX - rect.left)}px`);
+    activeCard.style.setProperty("--gy", `${Math.round(pointerY - rect.top)}px`);
+    activeCard.classList.add("is-glint");
+  };
+
+  document.addEventListener("pointermove", (event) => {
+    if (event.pointerType === "touch") return;
+    const target = event.target;
+    const card = target && target.closest ? target.closest(".stat-card, .kanban-card, .standup-kpi, .workspace-repo-btn") : null;
+    if (card !== activeCard) {
+      if (activeCard) activeCard.classList.remove("is-glint");
+      activeCard = card;
+    }
+    if (!activeCard) return;
+    pointerX = event.clientX;
+    pointerY = event.clientY;
+    if (!rafId) rafId = requestAnimationFrame(paintGlint);
+  }, { passive: true });
+
+  document.addEventListener("pointerleave", clearGlint);
+  window.addEventListener("blur", clearGlint);
+}
+
 /* ------------------------------------------------------------------- main */
 
 async function main() {
   readActionToken();
   applyUrlOverrides();
   applyTheme();
+  initLiquidGlint();
   await loadTexts();
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("lang-toggle").addEventListener("click", () => {
