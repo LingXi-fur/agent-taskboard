@@ -80,6 +80,7 @@ export = _LazyModule("export")
 gc = _LazyModule("gc")
 history = _LazyModule("history")
 hooks = _LazyModule("hooks")
+issues = _LazyModule("issues")
 lint = _LazyModule("lint")
 mcp_server = _LazyModule("mcp_server")
 next_cmd = _LazyModule("next_cmd")
@@ -509,8 +510,22 @@ def cmd_new(args: argparse.Namespace) -> int:
             print(f"warning: {err}", file=sys.stderr)
         return 0
 
-    if not args.title:
-        raise AtbError("atb new requires a task title (or pass --list-templates)")
+    issue_data: dict[str, object] | None = None
+    from_issue = getattr(args, "from_issue", None)
+    if from_issue:
+        issue_data = issues.fetch_issue(
+            from_issue,
+            repo=getattr(args, "issue_repo", None),
+            cwd=repo_root,
+        )
+
+    title = args.title
+    if not title and issue_data is not None:
+        title = f"#{issue_data['number']} {issue_data['title']}"
+    if not title:
+        raise AtbError(
+            "atb new requires a task title (or pass --from-issue / --list-templates)"
+        )
 
     if args.like and getattr(args, "template", None):
         raise AtbError("--like and --template cannot be used together")
@@ -570,6 +585,8 @@ def cmd_new(args: argparse.Namespace) -> int:
         body = _like_body(template, task_id, args.body)
     elif args.body is not None:
         body = normalize_body(_read_body_argument(args.body))
+    elif issue_data is not None:
+        body = normalize_body(issues.render_issue_body(issue_data))
     elif named_tpl is not None and named_tpl.body.strip():
         body = normalize_body(named_tpl.body)
     else:
@@ -580,10 +597,16 @@ def cmd_new(args: argparse.Namespace) -> int:
         if template is not None
         else (named_tpl.test if named_tpl is not None else "")
     )
+    extra_meta: dict[str, object] = {}
+    if issue_data is not None:
+        if issue_data.get("ref"):
+            extra_meta["issue"] = str(issue_data["ref"])
+        if issue_data.get("url"):
+            extra_meta["issue_url"] = str(issue_data["url"])
 
     sheet = Sheet(
         id=task_id,
-        title=args.title,
+        title=title,
         agent=agent,
         status="todo",
         allow=allow,
@@ -591,6 +614,7 @@ def cmd_new(args: argparse.Namespace) -> int:
         test=sheet_test,
         depends=list(args.depends),
         created=datetime.now(timezone.utc).replace(microsecond=0),
+        extra=extra_meta,
         body=body,
     )
     path = tasks_dir / f"{task_id}.md"
@@ -601,7 +625,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             payload = {
                 "id": task_id,
                 "path": str(path),
-                "title": args.title,
+                "title": title,
                 "dry_run": True,
                 "sheet": text,
             }
@@ -609,6 +633,10 @@ def cmd_new(args: argparse.Namespace) -> int:
                 payload["like"] = template.id
             if named_tpl is not None:
                 payload["template"] = named_tpl.name
+            if issue_data is not None:
+                payload["issue"] = str(issue_data["ref"])
+                if issue_data.get("url"):
+                    payload["issue_url"] = str(issue_data["url"])
             print(json.dumps(payload, ensure_ascii=False))
         else:
             print(text, end="" if text.endswith("\n") else "\n")
@@ -622,12 +650,16 @@ def cmd_new(args: argparse.Namespace) -> int:
         payload = {
             "id": task_id,
             "path": str(path),
-            "title": args.title,
+            "title": title,
         }
         if template is not None:
             payload["like"] = template.id
         if named_tpl is not None:
             payload["template"] = named_tpl.name
+        if issue_data is not None:
+            payload["issue"] = str(issue_data["ref"])
+            if issue_data.get("url"):
+                payload["issue_url"] = str(issue_data["url"])
         if copy_path is not None:
             payload["copy_path"] = str(copy_path)
         print(json.dumps(payload, ensure_ascii=False))
@@ -3916,8 +3948,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=cmd_init)
 
     p_new = sub.add_parser("new", help="create a task sheet")
-    p_new.add_argument("title", nargs="?", help="task title (omit with --list-templates)")
+    p_new.add_argument("title", nargs="?", help="task title (omit with --from-issue or --list-templates)")
     p_new.add_argument("--agent", type=_nonempty_arg, help="agent name (opencode/claude/...); required unless --like or --template supplies one")
+    p_new.add_argument("--from-issue", metavar="REF", help="pre-fill title, body, and acceptance checklist from a GitHub Issue (#42, 42, owner/repo#42, or URL via gh)")
+    p_new.add_argument("--issue-repo", metavar="OWNER/REPO", help="explicit GitHub repository for --from-issue")
     p_new.add_argument("--allow", action="append", default=[], help="allowed glob (repeatable; replaces --like/--template values)")
     p_new.add_argument("--deny", action="append", default=[], help="denied glob (repeatable; replaces --like/--template values)")
     p_new.add_argument("--add-allow", action="append", default=[], metavar="GLOB", help="add an allowed glob on top of --like/--template (repeatable)")

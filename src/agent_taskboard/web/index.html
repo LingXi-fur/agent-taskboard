@@ -32,6 +32,7 @@
             <select id="workspace-select" class="workspace-select" aria-label="Workspace repository" hidden></select>
             <span id="demo-badge" class="mode-pill mode-pill-demo" hidden></span>
             <span id="readonly-badge" class="mode-pill mode-pill-muted" hidden></span>
+            <span id="live-indicator" class="mode-pill live-pill" role="status" aria-live="polite" hidden><span class="live-dot" aria-hidden="true"></span><span id="live-label" class="live-label"></span></span>
             <span id="observe-notice" class="observe-notice" hidden></span>
           </div>
           <p id="upstream" class="brand-meta"></p>
@@ -114,6 +115,11 @@
           <div id="task-filter-bar" class="filter-bar" hidden>
             <span id="task-filter-label" class="filter-label num"></span>
             <button id="task-filter-clear" class="text-action" type="button"></button>
+          </div>
+          <div id="task-quick-actions" class="task-quick-actions" hidden>
+            <button id="batch-check-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
+            <button id="batch-sync-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
+            <button id="archive-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
           </div>
           <div class="segmented" role="group" aria-label="View mode">
             <button id="view-list-btn" class="seg-btn" type="button" aria-pressed="true"></button>
@@ -357,6 +363,34 @@
           <div class="standup-foot-actions">
             <button id="standup-refresh-btn" class="ctrl-btn" type="button"></button>
             <button id="standup-copy-btn" class="ctrl-btn ctrl-btn-accent" type="button"></button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="archive-modal" class="modal-overlay archive-overlay" role="dialog" aria-modal="true" aria-labelledby="archive-heading" hidden>
+    <div id="archive-backdrop" class="detail-backdrop"></div>
+    <div class="modal-card archive-card" tabindex="-1">
+      <div class="detail-head">
+        <div class="standup-head-copy">
+          <h2 id="archive-heading" class="detail-title"></h2>
+          <p id="archive-sub" class="card-sub"></p>
+        </div>
+        <button id="archive-close" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body archive-body">
+        <p id="archive-error" class="form-error" hidden></p>
+        <div id="archive-content" class="archive-sections" aria-live="polite"></div>
+        <div class="modal-foot standup-foot">
+          <span id="archive-status" class="detail-copy-msg" aria-live="polite"></span>
+          <div class="standup-foot-actions">
+            <button id="archive-refresh-btn" class="ctrl-btn" type="button"></button>
+            <button id="archive-apply-btn" class="ctrl-btn ctrl-btn-accent" type="button" hidden></button>
           </div>
         </div>
       </div>

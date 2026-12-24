@@ -68,7 +68,9 @@
   "hideExtraCompleted": "收起更多已完成",
   "view": {
     "list": "列表",
-    "board": "看板"
+    "board": "看板",
+    "switchedBoard": "已切换到看板视图",
+    "switchedList": "已切换到列表视图"
   },
   "toolbar": {
     "searchPlaceholder": "按编号、标题、Agent 或分支搜索… (/)",
@@ -271,7 +273,7 @@
     "merge": "已合并",
     "note": "备注"
   },
-  "keyboardHint": "⌘K 命令面板 · / 搜索 · n 新建 · s 站会摘要 · ? 快捷键 · t 主题",
+  "keyboardHint": "⌘K 命令面板 · / 搜索 · n 新建 · s 站会摘要 · v 视图 · ? 快捷键 · t 主题",
   "laneEvents": "{count} 个事件",
   "laneRange": "{from} — {to}（最近 {days} 天）",
   "completedToggle": "已完成（{count}）",
@@ -307,6 +309,9 @@
     "hint": "↑/↓ 选择 · Enter 执行 · Esc 关闭",
     "actNewTask": "新建任务单",
     "actStandup": "打开每日站会摘要",
+    "actArchive": "打开归档管理",
+    "actBatchCheck": "批量检查所有活跃任务",
+    "actBatchSync": "预演所有活跃任务与目标分支同步",
     "actViewBoard": "切换到看板视图",
     "actViewList": "切换到列表视图",
     "actTheme": "切换界面主题（暗色 / 柔和浅色 / 跟随系统）",
@@ -320,6 +325,7 @@
     "search": "聚焦任务搜索框",
     "newTask": "新建任务单",
     "standup": "打开每日站会摘要",
+    "toggleView": "切换列表 / 看板视图",
     "arrows": "上下选择任务",
     "open": "打开选中任务详情",
     "close": "关闭抽屉或弹窗",
@@ -379,6 +385,40 @@
     "refresh": "刷新",
     "copyMarkdown": "复制 Markdown",
     "copied": "站会摘要 Markdown 已复制到剪贴板。"
+  },
+  "live": {
+    "connected": "实时",
+    "reconnecting": "重连中",
+    "connectedTooltip": "SSE 实时数据流已连接",
+    "reconnectingTooltip": "正在重新连接 SSE 实时数据流…"
+  },
+  "archive": {
+    "button": "归档",
+    "tooltip": "管理任务单归档与恢复",
+    "heading": "任务单归档管理",
+    "sub": "预览可归档的已完成任务，或将已归档任务单恢复回看板",
+    "loading": "正在加载归档预览…",
+    "loadFailed": "加载归档信息失败：{error}",
+    "eligibleHeading": "可归档预览",
+    "eligibleEmpty": "当前没有符合归档条件的已完成任务。",
+    "skippedNote": "已跳过（{count}）：{items}",
+    "applyButton": "归档可移入任务（{count}）",
+    "applyOk": "已归档 {count} 个任务单。",
+    "applyPartial": "已归档 {count} 个任务单，另有 {errors} 项失败。",
+    "applyNone": "没有需要归档的任务单。",
+    "archivedHeading": "已归档任务单",
+    "archivedEmpty": "暂无已归档的任务单。",
+    "restoreButton": "恢复",
+    "restoredOk": "已将 {id} 恢复到任务看板。",
+    "refresh": "刷新"
+  },
+  "batch": {
+    "checkAll": "批量检查",
+    "checkAllTooltip": "对所有活跃任务执行范围与测试检查",
+    "checkSummary": "已检查 {total} 个活跃任务：{ok} 个通过，{failed} 个存在问题",
+    "syncPreview": "同步预演",
+    "syncPreviewTooltip": "只读预演各活跃任务与目标分支的同步状态",
+    "syncPreviewSummary": "与 {target} 同步预演：{clean} 个可干净同步，{upToDate} 个已最新，{conflicts} 个冲突"
   },
   "budgetHeading": "Token 预算"
 }

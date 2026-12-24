@@ -44,7 +44,9 @@ repository and no `.taskboard/` are needed.
   `/api/v1/tasks/{id}/prompt`, `/api/v1/tasks/{id}/diff`,
   `/api/v1/tasks/{id}/pr`, `/api/v1/tasks/{id}/run-log`,
   `/api/v1/conflicts`, `/api/v1/templates`, `/api/v1/standup`, `/api/v1/stats`,
-  `/api/v1/events`) returns `404` with
+  `/api/v1/events`, `/api/v1/archive`, `/api/v1/archive/restore`,
+  `/api/v1/batch/check`, `/api/v1/batch/sync-preview`, `/api/v1/runners` —
+  both `GET` and `POST`) returns `404` with
   `{"error": "task endpoints are unavailable in observe mode ..."}`.
 - `GET /api/v1/stream` keeps sending `refresh` events; in observe mode the
   page refreshes once per poll interval (no repository state to hash).
@@ -162,6 +164,48 @@ Configured `[templates.<name>]` presets from `.taskboard/config.toml`:
 "generated_at"}`. Invalid entries are listed in `errors` and skipped so valid
 templates remain usable.
 
+## `GET /api/v1/archive`
+
+Read-only archive preview and archived-sheet listing (returns `404` in observe
+mode; works in `--read-only` mode; accepts `?repo=<name>` in workspace mode):
+`{"candidates", "skipped", "archived", "count", "candidate_count"}`.
+
+- `candidates[]` — eligible `done`/`dropped` sheets safe to archive:
+  `{id, status, title, agent, source, destination, created}`.
+- `skipped[]` — finished sheets blocked by safety guards (leftover
+  worktree/branch or referenced by an active task's `depends`):
+  `{id, status, reason}`.
+- `archived[]` — task sheets currently under `.taskboard/archive/`:
+  `{id, status, agent, title, created, path}`.
+- `count` — number of sheets in `archived`; `candidate_count` — number of
+  sheets in `candidates`.
+
+## `GET /api/v1/batch/sync-preview`
+
+Strictly read-only dry-run sync prediction across all active tasks (`doing`,
+`review`, `rework`) against the repository's configured target branch using
+`git merge-tree` without mutating any worktree (returns `404` in observe mode;
+works in `--read-only` mode; accepts `?repo=<name>` in workspace mode):
+`{"target", "total", "clean", "conflicts", "up_to_date", "results"}`.
+
+- `target` — configured target branch name.
+- `total`, `clean`, `conflicts`, `up_to_date` — summary counts across active
+  tasks.
+- `results[]` — `{id, branch, ahead, behind, state, conflicts}` where `state`
+  is `"clean"`, `"conflict"`, `"up_to_date"`, or `"missing"`, and `conflicts`
+  is a sorted list of conflicting file paths.
+
+## `GET /api/v1/runners`
+
+Read-only metadata about configured `[runners.<agent>]` entries and built-in
+runner presets (returns `404` in observe mode; works in `--read-only` mode;
+accepts `?repo=<name>` in workspace mode):
+`{"configured": [{agent, timeout, has_command}], "presets": [...]}`.
+
+- Raw `command` strings and any embedded environment variables or secrets are
+  **never** returned — only the agent name, numeric `timeout`, boolean
+  `has_command`, and sorted built-in preset names (`presets`).
+
 ## `GET /api/v1/standup?since=24h&lang=en&agent=NAME`
 
 Strictly read-only daily multi-agent standup digest matching `atb standup --json`
@@ -217,11 +261,14 @@ parameters return `400`.
 
 Strictly read-only evidence-backed GitHub Pull Request description payload
 matching `atb pr ID --json`: `{"id", "title", "status", "agent", "target",
-"base", "base_ref", "branch", "pr_title", "gh_command", "ready", "blockers",
-"summary", "commits", "diffstat", "scope", "test", "merge",
-"target_conflicts", "acceptance", "notes", "markdown"}`. Internal
-`## 返工` / `## Rework` sections are stripped from `summary` and `markdown`;
-blockers emit a GitHub `> [!WARNING]` block. Defaults to `lang=en`.
+"base", "base_ref", "branch", "pr_title", "gh_command", "closes", "ready",
+"blockers", "summary", "commits", "diffstat", "scope", "test", "merge",
+"target_conflicts", "acceptance", "notes", "markdown"}`. `closes` is `"#N"` or
+`"owner/repo#N"` when the task sheet links a GitHub issue via `issue` /
+`issue_url` (for example from `atb new --from-issue`), or `null` otherwise; when
+present, `markdown` automatically appends `Closes <ref>`. Internal `## 返工` /
+`## Rework` sections are stripped from `summary` and `markdown`; blockers emit a
+GitHub `> [!WARNING]` block. Defaults to `lang=en`.
 
 ## `GET /api/v1/tasks/{id}/run-log`
 
@@ -247,16 +294,18 @@ Server capabilities and multi-repository workspace command-center summary:
 - `generated_at` — ISO-8601 UTC timestamp when the summary was collected.
 
 When `atb serve --workspace FILE` is active, any task/overview/events/
-conflicts/templates/standup/stats or write endpoint accepts `?repo=<name>` to
-select one configured repository by name (unknown names return `404`; arbitrary
-filesystem paths are rejected).
+conflicts/templates/standup/stats/archive/batch/runners or write endpoint
+accepts `?repo=<name>` to select one configured repository by name (unknown
+names return `404`; arbitrary filesystem paths are rejected).
 
 ## Interactive write endpoints (`POST`, loopback only)
 
-Disabled when `--read-only`, `--observe`, or a non-loopback `--host` is active
-(returning `501`). When enabled, every `POST` requires the per-run CSRF token
-from `<meta name="atb-token">` in header `X-ATB-Token` alongside the existing
-Host, Origin, and `Sec-Fetch-Site` checks:
+In observe mode, all `POST` task endpoints return `404` (`task endpoints are
+unavailable in observe mode ...`). When `--read-only` or a non-loopback
+`--host` is active, write endpoints return `501`. When enabled, every `POST`
+requires the per-run CSRF token from `<meta name="atb-token">` in header
+`X-ATB-Token` alongside the existing Host, Origin, and `Sec-Fetch-Site` checks
+(and supports `?repo=<name>` in workspace mode):
 
 - `POST /api/v1/tasks` — create a task sheet (`title`, optional `template`
   referencing `[templates.<name>]`, `agent` required unless supplied by
@@ -278,6 +327,20 @@ Host, Origin, and `Sec-Fetch-Site` checks:
 - `POST /api/v1/tasks/{id}/done` — verify readiness and optionally `--merge`
   / `--clean` locally (never pushes; returns `409` with `blockers` when not
   ready).
+- `POST /api/v1/archive` — apply safe archiving of eligible `done`/`dropped`
+  sheets into `.taskboard/archive/` (never auto-commits or pushes). Optional
+  JSON body: `{ids?: string[], older_than_days?: int >= 0, keep_recent?: int >= 0}`
+  (invalid IDs or field types return `400`). Returns `200 {"applied": true,
+  "moved", "candidates", "skipped", "errors"}`.
+- `POST /api/v1/archive/restore` — restore one archived task sheet back to
+  `.taskboard/tasks/`. JSON body: `{"id": "T001"}` (malformed or traversal IDs
+  return `400 {"error": "invalid task id"}`; missing archived sheet returns
+  `404`). Returns `200 {"id", "source", "destination", "restored": true}`.
+- `POST /api/v1/batch/check` — run scope & dirty checks (and optional tests)
+  across all active tasks (`doing`, `review`, `rework`). Optional JSON body:
+  `{run_tests?: bool, strict?: bool}` (both default to `false`). Returns
+  `200 {"total", "ok", "failed", "results": [{id, status, ok, ahead, behind,
+  changed_files, denied, outside, uncommitted, error, test?}]}`.
 
 ## Native MCP server (`atb mcp`)
 
@@ -325,9 +388,11 @@ was passed).
 
 Object: `id`, `path` (new task sheet), `title`; optional `like` (source task
 id when `--like` was used), `template` (named template when `--template` was
-used), and `copy_path` (when `--copy-to` copied the sheet). With `--dry-run`
+used), `issue` and `issue_url` (when `--from-issue` linked a GitHub issue),
+and `copy_path` (when `--copy-to` copied the sheet). With `--dry-run`
 the payload instead has `dry_run: true` and `sheet` (complete sheet text)
-alongside `id`, `path`, `title`. With `--list-templates --json`, returns
+alongside `id`, `path`, `title` (and optional `like`/`template`/`issue`/
+`issue_url`). With `--list-templates --json`, returns
 `{"templates": [{name, agent, allow, deny, test, body}], "errors": [...]}`.
 
 ## `atb list --json`
@@ -525,7 +590,8 @@ entry in `files` / `uncommitted_files` includes `path`, `old_path`, `status`,
 
 Read-only PR description payload matching `GET /api/v1/tasks/{id}/pr`:
 `id`, `title`, `status`, `agent`, `target`, `base`, `base_ref`, `branch`,
-`pr_title`, `gh_command`, `ready`, `blockers`, `summary`, `commits`
+`pr_title`, `gh_command`, `closes` (`"#N"`, `"owner/repo#N"`, or `null` when
+no issue is linked), `ready`, `blockers`, `summary`, `commits`
 (`[{hash, subject}]`), `diffstat` (`{files, totals}`), `scope` (`{ok,
 committed, uncommitted, denied, outside, allow, deny}`), `test` (`{ok, result,
 last_run}`), `merge` (`{target, clean, conflicts, error}`),

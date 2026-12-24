@@ -39,7 +39,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import budgets, checks, config, diffview, gitops, history, lint, notes, pr, prompts, runner, scope, standup, stats
+from . import archive, budgets, checks, config, diffview, gitops, history, lint, notes, pr, prompts, runner, scope, standup, stats
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
@@ -267,6 +267,127 @@ def _payload_templates(cfg: config.Config) -> dict:
         "templates": [templates[name].to_dict() for name in sorted(templates)],
         "errors": errors,
         "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def _payload_archive(
+    repo_root: Path, cfg: config.Config, sheets: list[Sheet]
+) -> dict[str, Any]:
+    plan = archive.collect_archive_candidates(repo_root, cfg, sheets)
+    archived = archive.list_archived(repo_root)
+    return {
+        "candidates": plan["candidates"],
+        "skipped": plan["skipped"],
+        "archived": archived,
+        "count": len(archived),
+        "candidate_count": len(plan["candidates"]),
+    }
+
+
+def _payload_runners(cfg: config.Config) -> dict[str, Any]:
+    runners_map, _errors = runner.configured_runners(cfg)
+    configured = [
+        {
+            "agent": name,
+            "timeout": spec.timeout,
+            "has_command": bool(spec.command),
+        }
+        for name, spec in sorted(runners_map.items())
+    ]
+    return {
+        "configured": configured,
+        "presets": sorted(runner.PRESETS.keys()),
+    }
+
+
+def _payload_batch_sync_preview(
+    repo_root: Path, cfg: config.Config, sheets: list[Sheet]
+) -> dict[str, Any]:
+    """Read-only dry-run sync prediction across active tasks against ``cfg.target``."""
+    try:
+        local_branches = set(gitops.branch_snapshot(cwd=repo_root))
+    except GitError:
+        local_branches = set()
+    target_exists = bool(cfg.target) and cfg.target in local_branches
+
+    active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
+    results: list[dict[str, Any]] = []
+    for sheet in active:
+        branch = sheet.branch or ""
+        if not branch or branch not in local_branches or not target_exists:
+            results.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": 0,
+                "behind": 0,
+                "state": "missing",
+                "conflicts": [],
+            })
+            continue
+        try:
+            ahead, behind = gitops.rev_list_count(
+                cfg.target, branch, cwd=repo_root
+            )
+        except GitError:
+            results.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": 0,
+                "behind": 0,
+                "state": "missing",
+                "conflicts": [],
+            })
+            continue
+        if behind == 0:
+            results.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": ahead,
+                "behind": 0,
+                "state": "up_to_date",
+                "conflicts": [],
+            })
+            continue
+        try:
+            conflicts = gitops.merge_tree_conflicts(
+                branch, cfg.target, cwd=repo_root
+            )
+        except GitError:
+            results.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": ahead,
+                "behind": behind,
+                "state": "missing",
+                "conflicts": [],
+            })
+            continue
+        if conflicts:
+            results.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": ahead,
+                "behind": behind,
+                "state": "conflict",
+                "conflicts": sorted(set(conflicts)),
+            })
+        else:
+            results.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": ahead,
+                "behind": behind,
+                "state": "clean",
+                "conflicts": [],
+            })
+
+    return {
+        "target": cfg.target,
+        "total": len(results),
+        "clean": sum(1 for item in results if item["state"] == "clean"),
+        "conflicts": sum(1 for item in results if item["state"] == "conflict"),
+        "up_to_date": sum(1 for item in results if item["state"] == "up_to_date"),
+        "results": results,
     }
 
 
@@ -921,6 +1042,133 @@ def _action_sync_task(
     }
 
 
+def _action_archive_apply(
+    repo_root: Path, cfg: config.Config, data: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    cli = _cli()
+    ids: list[str] | None = None
+    if "ids" in data and data.get("ids") is not None:
+        raw_ids = data.get("ids")
+        if not isinstance(raw_ids, list) or not all(
+            isinstance(item, str) for item in raw_ids
+        ):
+            raise AtbError("ids must be a list of strings")
+        for item in raw_ids:
+            if (
+                not cli._TASK_ID_RE.fullmatch(item)
+                or not archive._TASK_ID_RE.fullmatch(item)
+            ):
+                raise AtbError("invalid task id")
+        ids = raw_ids or None
+
+    raw_older = data.get("older_than_days")
+    older_than_days: int | None
+    if raw_older is None:
+        older_than_days = None
+    elif (
+        not isinstance(raw_older, int)
+        or isinstance(raw_older, bool)
+        or raw_older < 0
+    ):
+        raise AtbError("older_than_days must be a non-negative integer")
+    else:
+        older_than_days = raw_older
+
+    raw_keep = data.get("keep_recent", 0)
+    if raw_keep is None:
+        keep_recent = 0
+    elif (
+        not isinstance(raw_keep, int)
+        or isinstance(raw_keep, bool)
+        or raw_keep < 0
+    ):
+        raise AtbError("keep_recent must be a non-negative integer")
+    else:
+        keep_recent = raw_keep
+
+    sheets = _sheets(repo_root)
+    result = archive.apply_archive(
+        repo_root,
+        cfg,
+        sheets,
+        older_than_days=older_than_days,
+        keep_recent=keep_recent,
+        ids=ids,
+        apply=True,
+    )
+    return 200, result
+
+
+def _action_archive_restore(
+    repo_root: Path, data: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    cli = _cli()
+    task_id = data.get("id")
+    if (
+        not isinstance(task_id, str)
+        or not cli._TASK_ID_RE.fullmatch(task_id)
+        or not archive._TASK_ID_RE.fullmatch(task_id)
+    ):
+        raise AtbError("invalid task id")
+    return 200, archive.restore_archived(repo_root, task_id)
+
+
+def _action_batch_check(
+    repo_root: Path, cfg: config.Config, data: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    run_tests = bool(data.get("run_tests", False))
+    strict = bool(data.get("strict", False))
+    sheets = _sheets(repo_root)
+    active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
+
+    results: list[dict[str, Any]] = []
+    for sheet in active:
+        try:
+            _status_code, payload = _action_check_task(
+                repo_root,
+                cfg,
+                sheet.id,
+                {"run_tests": run_tests, "strict": strict},
+            )
+            entry: dict[str, Any] = {
+                "id": sheet.id,
+                "status": sheet.status,
+                "ok": bool(payload["ok"]),
+                "ahead": payload["ahead"],
+                "behind": payload["behind"],
+                "changed_files": payload["changed_files"],
+                "denied": payload["denied"],
+                "outside": payload["outside"],
+                "uncommitted": payload["uncommitted"],
+                "error": None,
+            }
+            if "test" in payload:
+                entry["test"] = payload["test"]
+            results.append(entry)
+        except (AtbError, GitError) as exc:
+            msg = str(exc)
+            if os.sep in msg or (os.altsep and os.altsep in msg):
+                msg = "check failed"
+            results.append({
+                "id": sheet.id,
+                "status": sheet.status,
+                "ok": False,
+                "denied": [],
+                "outside": [],
+                "uncommitted": [],
+                "error": msg,
+            })
+
+    total = len(results)
+    ok_count = sum(1 for item in results if item["ok"])
+    return 200, {
+        "total": total,
+        "ok": ok_count,
+        "failed": total - ok_count,
+        "results": results,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
@@ -1449,6 +1697,15 @@ class _RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/templates":
                 repo_root, cfg, _sheets_list, _ = self._context(query)
                 self._send_json(_payload_templates(cfg))
+            elif path == "/api/v1/archive":
+                repo_root, cfg, sheets, _ = self._context(query)
+                self._send_json(_payload_archive(repo_root, cfg, sheets))
+            elif path == "/api/v1/batch/sync-preview":
+                repo_root, cfg, sheets, _ = self._context(query)
+                self._send_json(_payload_batch_sync_preview(repo_root, cfg, sheets))
+            elif path == "/api/v1/runners":
+                repo_root, cfg, _sheets_list, _ = self._context(query)
+                self._send_json(_payload_runners(cfg))
             elif path == "/api/v1/standup":
                 repo_root, cfg, sheets, _ = self._context(query)
                 since_raw = (query.get("since") or ["24h"])[0]
@@ -1593,7 +1850,17 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "internal server error"}, status=500)
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
-        if self.server.read_only or self.server.observe:
+        if self.server.observe:
+            self._send_json(
+                {
+                    "error": "task endpoints are unavailable in observe "
+                             "mode (no .taskboard/); only /api/v1/overview, "
+                             "/api/v1/sessions and /api/v1/stream work"
+                },
+                status=404,
+            )
+            return
+        if self.server.read_only:
             self._send_json(
                 {"error": "write endpoints are disabled in read-only mode"},
                 status=501,
@@ -1615,6 +1882,21 @@ class _RequestHandler(BaseHTTPRequestHandler):
             with self.server._write_lock:
                 if path == "/api/v1/tasks":
                     status, payload = _action_create_task(repo_root, cfg, body)
+                    self._send_json(payload, status=status)
+                    return
+
+                if path == "/api/v1/archive":
+                    status, payload = _action_archive_apply(repo_root, cfg, body)
+                    self._send_json(payload, status=status)
+                    return
+
+                if path == "/api/v1/archive/restore":
+                    status, payload = _action_archive_restore(repo_root, body)
+                    self._send_json(payload, status=status)
+                    return
+
+                if path == "/api/v1/batch/check":
+                    status, payload = _action_batch_check(repo_root, cfg, body)
                     self._send_json(payload, status=status)
                     return
 

@@ -159,6 +159,9 @@ class ObserveModeTests(unittest.TestCase):
             "/api/v1/stats",
             "/api/v1/conflicts",
             "/api/v1/templates",
+            "/api/v1/archive",
+            "/api/v1/batch/sync-preview",
+            "/api/v1/runners",
         ):
             status, payload = self._get(path)
             self.assertEqual(status, 404, path)

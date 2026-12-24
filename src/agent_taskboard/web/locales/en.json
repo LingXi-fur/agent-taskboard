@@ -68,7 +68,9 @@
   "hideExtraCompleted": "Show fewer completed",
   "view": {
     "list": "List",
-    "board": "Kanban"
+    "board": "Kanban",
+    "switchedBoard": "Switched to Kanban board view",
+    "switchedList": "Switched to List view"
   },
   "toolbar": {
     "searchPlaceholder": "Search tasks by ID, title, agent, branch… (/)",
@@ -271,7 +273,7 @@
     "merge": "Merged",
     "note": "Note"
   },
-  "keyboardHint": "⌘K commands · / search · n new · s standup · ? shortcuts · t theme",
+  "keyboardHint": "⌘K commands · / search · n new · s standup · v view · ? shortcuts · t theme",
   "laneEvents": "{count} event(s)",
   "laneRange": "{from} — {to} (last {days} days)",
   "completedToggle": "Completed ({count})",
@@ -307,6 +309,9 @@
     "hint": "↑/↓ navigate · Enter run · Esc close",
     "actNewTask": "Create new task sheet",
     "actStandup": "Open Daily Standup Digest",
+    "actArchive": "Open Archive Manager",
+    "actBatchCheck": "Check all active tasks",
+    "actBatchSync": "Preview sync for all active tasks",
     "actViewBoard": "Switch to Kanban board view",
     "actViewList": "Switch to List view",
     "actTheme": "Cycle theme (Dark / Soft Light / System)",
@@ -320,6 +325,7 @@
     "search": "Focus task search",
     "newTask": "Create new task sheet",
     "standup": "Open Daily Standup Digest",
+    "toggleView": "Toggle List / Kanban view",
     "arrows": "Move task selection",
     "open": "Open selected task drawer",
     "close": "Close drawer or dialog",
@@ -379,6 +385,40 @@
     "refresh": "Refresh",
     "copyMarkdown": "Copy Markdown",
     "copied": "Standup Markdown copied to clipboard."
+  },
+  "live": {
+    "connected": "Live",
+    "reconnecting": "Reconnecting",
+    "connectedTooltip": "Live SSE stream connected",
+    "reconnectingTooltip": "Live SSE stream reconnecting…"
+  },
+  "archive": {
+    "button": "Archive",
+    "tooltip": "Manage archived task sheets",
+    "heading": "Archive manager",
+    "sub": "Preview eligible completed tasks and restore archived sheets",
+    "loading": "Loading archive preview…",
+    "loadFailed": "Failed to load archive status: {error}",
+    "eligibleHeading": "Eligible to archive",
+    "eligibleEmpty": "No completed tasks are currently eligible to archive.",
+    "skippedNote": "Skipped ({count}): {items}",
+    "applyButton": "Archive eligible ({count})",
+    "applyOk": "Archived {count} task sheet(s).",
+    "applyPartial": "Archived {count} task sheet(s) with {errors} error(s).",
+    "applyNone": "No task sheets were archived.",
+    "archivedHeading": "Archived sheets",
+    "archivedEmpty": "No archived task sheets yet.",
+    "restoreButton": "Restore",
+    "restoredOk": "Restored {id} back to active tasks.",
+    "refresh": "Refresh"
+  },
+  "batch": {
+    "checkAll": "Check all",
+    "checkAllTooltip": "Run scope & test checks on all active tasks",
+    "checkSummary": "Checked {total} active task(s): {ok} ok, {failed} with issues",
+    "syncPreview": "Sync preview",
+    "syncPreviewTooltip": "Dry-run merge preview against target branch",
+    "syncPreviewSummary": "Sync preview vs {target}: {clean} clean, {upToDate} up-to-date, {conflicts} conflict(s)"
   },
   "budgetHeading": "Token budgets"
 }

@@ -1,0 +1,458 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" width="1200" height="420" role="img" aria-labelledby="arch-title arch-desc" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <title id="arch-title">agent-taskboard (atb) — 4-Stage Multi-Agent Git-Worktree Control Plane</title>
+  <desc id="arch-desc">Architecture diagram of agent-taskboard showing Spec and Intake, Isolated Execution in per-task git worktrees, Verification and Observability with merge-tree conflict radar and 19 MCP tools, and Human Control and Merge via Liquid Glass Web Console and Terminal TUI.</desc>
+
+  <defs>
+    <!-- Clipping paths -->
+    <clipPath id="canvas-clip">
+      <rect x="0.75" y="0.75" width="1198.5" height="418.5" rx="24"/>
+    </clipPath>
+    <clipPath id="card1-clip"><rect x="24" y="76" width="267" height="280" rx="18"/></clipPath>
+    <clipPath id="card2-clip"><rect x="319" y="76" width="267" height="280" rx="18"/></clipPath>
+    <clipPath id="card3-clip"><rect x="614" y="76" width="267" height="280" rx="18"/></clipPath>
+    <clipPath id="card4-clip"><rect x="909" y="76" width="267" height="280" rx="18"/></clipPath>
+
+    <!-- Soft ambient liquid-glass blur filter -->
+    <filter id="orb-blur" x="-60%" y="-60%" width="220%" height="220%">
+      <feGaussianBlur stdDeviation="66"/>
+    </filter>
+    <filter id="soft-glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="24"/>
+    </filter>
+    <filter id="card-shadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.46"/>
+    </filter>
+    <filter id="node-shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Base obsidian canvas gradient -->
+    <linearGradient id="bg-canvas" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B0D14"/>
+      <stop offset="50%" stop-color="#090A0F"/>
+      <stop offset="100%" stop-color="#06070B"/>
+    </linearGradient>
+
+    <!-- Outer glass rim -->
+    <linearGradient id="outer-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.22)"/>
+      <stop offset="28%" stop-color="rgba(255,255,255,0.12)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0.08)"/>
+    </linearGradient>
+
+    <!-- Header bar glass surface -->
+    <linearGradient id="header-glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(34,36,44,0.74)"/>
+      <stop offset="100%" stop-color="rgba(22,23,29,0.68)"/>
+    </linearGradient>
+
+    <!-- Bento card translucent surface -->
+    <linearGradient id="card-glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(32,33,41,0.82)"/>
+      <stop offset="100%" stop-color="rgba(22,22,28,0.76)"/>
+    </linearGradient>
+
+    <!-- Specular top-down glass border -->
+    <linearGradient id="card-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.22)"/>
+      <stop offset="22%" stop-color="rgba(255,255,255,0.12)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0.07)"/>
+    </linearGradient>
+
+    <!-- Inner row glass well -->
+    <linearGradient id="row-glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(255,255,255,0.055)"/>
+      <stop offset="100%" stop-color="rgba(255,255,255,0.028)"/>
+    </linearGradient>
+
+    <!-- Stage top ambient washes -->
+    <radialGradient id="wash-blue" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#0A84FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="wash-indigo" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#5E5CE6" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#64D2FF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#5E5CE6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="wash-amber" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#FF9F0A" stop-opacity="0.20"/>
+      <stop offset="55%" stop-color="#30D158" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#FF9F0A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="wash-emerald" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#30D158" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#30D158" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Stage top edge accent hairlines -->
+    <linearGradient id="accent-1" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#0A84FF" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#64D2FF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#64D2FF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="accent-2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#5E5CE6" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#7D7AFF" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#64D2FF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#64D2FF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="accent-3" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF9F0A" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#FF9F0A" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#30D158" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#30D158" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="accent-4" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#30D158" stop-opacity="0"/>
+      <stop offset="30%" stop-color="#30D158" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#5EEAD4" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#5EEAD4" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Flow connector line gradients -->
+    <linearGradient id="flow-12" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#7D7AFF"/>
+    </linearGradient>
+    <linearGradient id="flow-23" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#64D2FF"/>
+      <stop offset="100%" stop-color="#FF9F0A"/>
+    </linearGradient>
+    <linearGradient id="flow-34" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FF9F0A"/>
+      <stop offset="100%" stop-color="#30D158"/>
+    </linearGradient>
+
+    <!-- Brand mark background -->
+    <linearGradient id="brand-tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="rgba(10,132,255,0.34)"/>
+      <stop offset="100%" stop-color="rgba(94,92,230,0.28)"/>
+    </linearGradient>
+
+    <!-- Trust pill fill -->
+    <linearGradient id="pill-glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="rgba(34,35,43,0.78)"/>
+      <stop offset="100%" stop-color="rgba(22,23,29,0.72)"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer dark obsidian frame -->
+  <rect x="0.75" y="0.75" width="1198.5" height="418.5" rx="24" fill="url(#bg-canvas)"/>
+
+  <!-- Ambient Liquid Glass blurred orbs -->
+  <g clip-path="url(#canvas-clip)">
+    <ellipse cx="148" cy="68" rx="235" ry="135" fill="#0A84FF" opacity="0.24" filter="url(#orb-blur)"/>
+    <ellipse cx="485" cy="42" rx="240" ry="125" fill="#5E5CE6" opacity="0.21" filter="url(#orb-blur)"/>
+    <ellipse cx="835" cy="96" rx="220" ry="130" fill="#64D2FF" opacity="0.15" filter="url(#orb-blur)"/>
+    <ellipse cx="1065" cy="336" rx="230" ry="140" fill="#30D158" opacity="0.17" filter="url(#orb-blur)"/>
+    <ellipse cx="215" cy="378" rx="195" ry="95" fill="#0A84FF" opacity="0.11" filter="url(#orb-blur)"/>
+    <ellipse cx="735" cy="365" rx="185" ry="90" fill="#FF9F0A" opacity="0.08" filter="url(#orb-blur)"/>
+  </g>
+
+  <!-- Crisp outer hairline glass border -->
+  <rect x="0.75" y="0.75" width="1198.5" height="418.5" rx="24" fill="none" stroke="url(#outer-rim)" stroke-width="1.2"/>
+
+  <!-- ==================== TOP FLOATING HEADER BAR ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="24" y="16" width="1152" height="46" rx="16" fill="url(#header-glass)" stroke="rgba(255,255,255,0.14)" stroke-width="1"/>
+    <!-- Specular top glint -->
+    <line x1="48" y1="16.8" x2="1152" y2="16.8" stroke="rgba(255,255,255,0.22)" stroke-width="0.9"/>
+  </g>
+
+  <!-- Brand icon tile (matches atb console mark) -->
+  <rect x="36" y="25" width="28" height="28" rx="8" fill="url(#brand-tile)" stroke="rgba(100,210,255,0.34)" stroke-width="1"/>
+  <g transform="translate(42.5, 31.5) scale(0.625)" fill="none" stroke="#F5F5F7" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="4" width="7" height="7" rx="1.5"/>
+    <rect x="14" y="4" width="7" height="7" rx="1.5"/>
+    <rect x="3" y="14" width="7" height="6" rx="1.5"/>
+    <path d="M14 17h7"/>
+  </g>
+
+  <!-- Title & subtitle -->
+  <text x="74" y="44" fill="#F5F5F7" font-size="14.5" font-weight="700" letter-spacing="-0.2">agent-taskboard <tspan fill="#64D2FF" font-weight="600">(atb)</tspan></text>
+  <circle cx="240" cy="39" r="2" fill="#6E6E73"/>
+  <text x="252" y="43.5" fill="#B4B4BC" font-size="12.5" font-weight="500" letter-spacing="-0.1">Zero-Dependency Git-Worktree Control Plane for Parallel Coding Agents</text>
+
+  <!-- Right live status pill -->
+  <rect x="1004" y="27" width="160" height="24" rx="12" fill="rgba(48,209,88,0.10)" stroke="rgba(48,209,88,0.34)" stroke-width="0.9"/>
+  <circle cx="1018" cy="39" r="5" fill="#30D158" opacity="0.22"/>
+  <circle cx="1018" cy="39" r="3" fill="#30D158"/>
+  <text x="1029" y="42.8" fill="#E5E5EA" font-size="11" font-weight="600">4-Stage Control Plane</text>
+
+  <!-- ==================== STAGE 1: SPEC & INTAKE ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="24" y="76" width="267" height="280" rx="18" fill="url(#card-glass)"/>
+  </g>
+  <g clip-path="url(#card1-clip)">
+    <rect x="24" y="76" width="267" height="120" fill="url(#wash-blue)"/>
+    <rect x="42" y="76" width="231" height="2.2" rx="1.1" fill="url(#accent-1)"/>
+  </g>
+  <rect x="24" y="76" width="267" height="280" rx="18" fill="none" stroke="url(#card-rim)" stroke-width="1"/>
+
+  <!-- Stage 1 Header -->
+  <rect x="38" y="90" width="66" height="20" rx="10" fill="rgba(10,132,255,0.18)" stroke="rgba(10,132,255,0.42)" stroke-width="0.9"/>
+  <text x="71" y="103.5" text-anchor="middle" fill="#64D2FF" font-size="9.5" font-weight="700" letter-spacing="0.6">STAGE 01</text>
+
+  <!-- Stage 1 Icon Chip -->
+  <rect x="251" y="88" width="26" height="26" rx="8" fill="rgba(10,132,255,0.14)" stroke="rgba(10,132,255,0.32)" stroke-width="0.9"/>
+  <g transform="translate(256.5, 93.5)" fill="none" stroke="#64D2FF" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 1.5h6.5L13 5v8.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1Z"/>
+    <path d="M9.5 1.5V5H13"/>
+    <path d="M4.8 8.2h5.4M4.8 11h3.6"/>
+  </g>
+
+  <text x="38" y="131" fill="#F5F5F7" font-size="14.5" font-weight="700" letter-spacing="-0.25">Spec &amp; Intake</text>
+  <line x1="38" y1="141" x2="277" y2="141" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+
+  <!-- Stage 1 Rows (4 × 42px, gap 8px, y=149..341) -->
+  <g>
+    <!-- Row 1 -->
+    <rect x="38" y="149" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="39.5" y="157" width="2.8" height="26" rx="1.4" fill="#0A84FF"/>
+    <text x="51" y="166.5" fill="#F5F5F7" font-size="11.4" font-weight="600">Task Sheets</text>
+    <text x="51" y="182" fill="#98989D" font-size="10" font-weight="500">.taskboard/tasks/*.md</text>
+
+    <!-- Row 2 -->
+    <rect x="38" y="199" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="39.5" y="207" width="2.8" height="26" rx="1.4" fill="#0A84FF" opacity="0.82"/>
+    <text x="51" y="216.5" fill="#F5F5F7" font-size="11.4" font-weight="600">GitHub Issues</text>
+    <text x="51" y="232" fill="#98989D" font-size="10" font-weight="500">Import directly via --from-issue</text>
+
+    <!-- Row 3 -->
+    <rect x="38" y="249" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="39.5" y="257" width="2.8" height="26" rx="1.4" fill="#38BDF8" opacity="0.82"/>
+    <text x="51" y="266.5" fill="#F5F5F7" font-size="11.4" font-weight="600">Templates &amp; Lint</text>
+    <text x="51" y="282" fill="#98989D" font-size="10" font-weight="500">Structured specs &amp; preflight lint</text>
+
+    <!-- Row 4 -->
+    <rect x="38" y="299" width="239" height="42" rx="10" fill="rgba(10,132,255,0.09)" stroke="rgba(100,210,255,0.22)" stroke-width="0.9"/>
+    <rect x="39.5" y="307" width="2.8" height="26" rx="1.4" fill="#64D2FF"/>
+    <text x="51" y="316.5" fill="#F5F5F7" font-size="11.4" font-weight="600">File Scope Boundaries</text>
+    <text x="51" y="332" fill="#64D2FF" font-size="10" font-weight="500">allow / deny scope globs</text>
+  </g>
+
+  <!-- ==================== STAGE 2: ISOLATED EXECUTION ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="319" y="76" width="267" height="280" rx="18" fill="url(#card-glass)"/>
+  </g>
+  <g clip-path="url(#card2-clip)">
+    <rect x="319" y="76" width="267" height="120" fill="url(#wash-indigo)"/>
+    <rect x="337" y="76" width="231" height="2.2" rx="1.1" fill="url(#accent-2)"/>
+  </g>
+  <rect x="319" y="76" width="267" height="280" rx="18" fill="none" stroke="url(#card-rim)" stroke-width="1"/>
+
+  <!-- Stage 2 Header -->
+  <rect x="333" y="90" width="66" height="20" rx="10" fill="rgba(94,92,230,0.22)" stroke="rgba(125,122,255,0.45)" stroke-width="0.9"/>
+  <text x="366" y="103.5" text-anchor="middle" fill="#A5B4FC" font-size="9.5" font-weight="700" letter-spacing="0.6">STAGE 02</text>
+
+  <!-- Stage 2 Icon Chip (Git Worktree Branch) -->
+  <rect x="546" y="88" width="26" height="26" rx="8" fill="rgba(94,92,230,0.18)" stroke="rgba(125,122,255,0.34)" stroke-width="0.9"/>
+  <g transform="translate(551.5, 93.5)" fill="none" stroke="#A5B4FC" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="4" cy="3.5" r="1.8"/>
+    <circle cx="11" cy="3.5" r="1.8"/>
+    <circle cx="4" cy="12" r="1.8"/>
+    <path d="M4 5.3v4.9M11 5.3c0 2.5-1.5 3.6-4.2 3.8L4 9.3"/>
+  </g>
+
+  <text x="333" y="131" fill="#F5F5F7" font-size="14.5" font-weight="700" letter-spacing="-0.25">Isolated Execution</text>
+  <line x1="333" y1="141" x2="572" y2="141" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+
+  <!-- Stage 2 Rows (3 × 39px + 1 × 54px, gap 7px, y=149..341) -->
+  <g>
+    <!-- Row 1 -->
+    <rect x="333" y="149" width="239" height="39" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="334.5" y="156.5" width="2.8" height="24" rx="1.4" fill="#7D7AFF"/>
+    <text x="346" y="165.5" fill="#F5F5F7" font-size="11.3" font-weight="600">Per-Task Git Worktrees</text>
+    <text x="346" y="180" fill="#98989D" font-size="9.9" font-weight="500">Isolated branch &amp; working directory</text>
+
+    <!-- Row 2 -->
+    <rect x="333" y="195" width="239" height="39" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="334.5" y="202.5" width="2.8" height="24" rx="1.4" fill="#818CF8"/>
+    <text x="346" y="211.5" fill="#F5F5F7" font-size="11.1" font-weight="600">Worktree pre-commit Scope Guard</text>
+    <text x="346" y="226" fill="#98989D" font-size="9.9" font-weight="500">Blocks out-of-scope edits at commit</text>
+
+    <!-- Row 3 -->
+    <rect x="333" y="241" width="239" height="39" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="334.5" y="248.5" width="2.8" height="24" rx="1.4" fill="#64D2FF"/>
+    <text x="346" y="257.5" fill="#F5F5F7" font-size="11.3" font-weight="600">pre-push No-Push Seatbelt</text>
+    <text x="346" y="272" fill="#98989D" font-size="9.9" font-weight="500">Stops agents from pushing remotes</text>
+
+    <!-- Row 4: 8 Coding Agents Bento Tile -->
+    <rect x="333" y="287" width="239" height="54" rx="10" fill="rgba(94,92,230,0.12)" stroke="rgba(100,210,255,0.24)" stroke-width="0.9"/>
+    <rect x="334.5" y="295" width="2.8" height="38" rx="1.4" fill="#64D2FF"/>
+    <text x="346" y="302.5" fill="#7DD3FC" font-size="9" font-weight="700" letter-spacing="0.55">8 PARALLEL CODING AGENTS</text>
+    <text x="346" y="317.5" fill="#F5F5F7" font-size="9.8" font-weight="500">Claude · Codex · Cursor · Windsurf</text>
+    <text x="346" y="331.5" fill="#E5E5EA" font-size="9.8" font-weight="500">Cline · OpenCode · Gemini · Antigravity</text>
+  </g>
+
+  <!-- ==================== STAGE 3: VERIFICATION & OBSERVABILITY ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="614" y="76" width="267" height="280" rx="18" fill="url(#card-glass)"/>
+  </g>
+  <g clip-path="url(#card3-clip)">
+    <rect x="614" y="76" width="267" height="120" fill="url(#wash-amber)"/>
+    <rect x="632" y="76" width="231" height="2.2" rx="1.1" fill="url(#accent-3)"/>
+  </g>
+  <rect x="614" y="76" width="267" height="280" rx="18" fill="none" stroke="url(#card-rim)" stroke-width="1"/>
+
+  <!-- Stage 3 Header -->
+  <rect x="628" y="90" width="66" height="20" rx="10" fill="rgba(255,159,10,0.18)" stroke="rgba(255,159,10,0.42)" stroke-width="0.9"/>
+  <text x="661" y="103.5" text-anchor="middle" fill="#FFBE55" font-size="9.5" font-weight="700" letter-spacing="0.6">STAGE 03</text>
+
+  <!-- Stage 3 Icon Chip (Radar / Telemetry) -->
+  <rect x="841" y="88" width="26" height="26" rx="8" fill="rgba(255,159,10,0.14)" stroke="rgba(255,159,10,0.34)" stroke-width="0.9"/>
+  <g transform="translate(846.5, 93.5)" fill="none" stroke="#FFBE55" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="7.5" cy="7.5" r="5.5"/>
+    <circle cx="7.5" cy="7.5" r="2.2"/>
+    <path d="M7.5 7.5 11.4 3.6"/>
+  </g>
+
+  <text x="628" y="131" fill="#F5F5F7" font-size="14.5" font-weight="700" letter-spacing="-0.25">Verification &amp; Observability</text>
+  <line x1="628" y1="141" x2="867" y2="141" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+
+  <!-- Stage 3 Rows (4 × 42px, gap 8px, y=149..341) -->
+  <g>
+    <!-- Row 1 -->
+    <rect x="628" y="149" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="629.5" y="157" width="2.8" height="26" rx="1.4" fill="#FF9F0A"/>
+    <text x="641" y="166.5" fill="#F5F5F7" font-size="11.2" font-weight="600">git merge-tree Conflict Radar</text>
+    <text x="641" y="182" fill="#98989D" font-size="10" font-weight="500">Zero-touch parallel conflict scan</text>
+
+    <!-- Row 2 -->
+    <rect x="628" y="199" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="629.5" y="207" width="2.8" height="26" rx="1.4" fill="#FFB340"/>
+    <text x="641" y="216.5" fill="#F5F5F7" font-size="11.4" font-weight="600">Stale / Idle Detection</text>
+    <text x="641" y="232" fill="#98989D" font-size="10" font-weight="500">Flags quiet runs &amp; missing checks</text>
+
+    <!-- Row 3 -->
+    <rect x="628" y="249" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="629.5" y="257" width="2.8" height="26" rx="1.4" fill="#34D399"/>
+    <text x="641" y="266.5" fill="#F5F5F7" font-size="11.2" font-weight="600">8 Read-Only Session Adapters</text>
+    <text x="641" y="282" fill="#98989D" font-size="10" font-weight="500">Live transcript &amp; activity signals</text>
+
+    <!-- Row 4 -->
+    <rect x="628" y="299" width="239" height="42" rx="10" fill="rgba(255,159,10,0.09)" stroke="rgba(255,190,85,0.24)" stroke-width="0.9"/>
+    <rect x="629.5" y="307" width="2.8" height="26" rx="1.4" fill="#FF9F0A"/>
+    <text x="641" y="316.5" fill="#F5F5F7" font-size="11.4" font-weight="600">19 Native MCP Tools</text>
+    <text x="641" y="332" fill="#FFBE55" font-size="10" font-weight="500">atb mcp · JSON-RPC stdio server</text>
+  </g>
+
+  <!-- ==================== STAGE 4: HUMAN CONTROL & MERGE ==================== -->
+  <g filter="url(#card-shadow)">
+    <rect x="909" y="76" width="267" height="280" rx="18" fill="url(#card-glass)"/>
+  </g>
+  <g clip-path="url(#card4-clip)">
+    <rect x="909" y="76" width="267" height="120" fill="url(#wash-emerald)"/>
+    <rect x="927" y="76" width="231" height="2.2" rx="1.1" fill="url(#accent-4)"/>
+  </g>
+  <rect x="909" y="76" width="267" height="280" rx="18" fill="none" stroke="url(#card-rim)" stroke-width="1"/>
+
+  <!-- Stage 4 Header -->
+  <rect x="923" y="90" width="66" height="20" rx="10" fill="rgba(48,209,88,0.18)" stroke="rgba(48,209,88,0.42)" stroke-width="0.9"/>
+  <text x="956" y="103.5" text-anchor="middle" fill="#4ADE80" font-size="9.5" font-weight="700" letter-spacing="0.6">STAGE 04</text>
+
+  <!-- Stage 4 Icon Chip (Verified Merge Shield) -->
+  <rect x="1136" y="88" width="26" height="26" rx="8" fill="rgba(48,209,88,0.14)" stroke="rgba(48,209,88,0.34)" stroke-width="0.9"/>
+  <g transform="translate(1141.5, 93.5)" fill="none" stroke="#4ADE80" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M7.5 1.5 12.8 3.6v3.7c0 3.2-2.2 5.7-5.3 6.7-3.1-1-5.3-3.5-5.3-6.7V3.6L7.5 1.5Z"/>
+    <path d="m5.2 7.7 1.6 1.6 3.2-3.3"/>
+  </g>
+
+  <text x="923" y="131" fill="#F5F5F7" font-size="14.5" font-weight="700" letter-spacing="-0.25">Human Control &amp; Merge</text>
+  <line x1="923" y1="141" x2="1162" y2="141" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+
+  <!-- Stage 4 Rows (4 × 42px, gap 8px, y=149..341) -->
+  <g>
+    <!-- Row 1 -->
+    <rect x="923" y="149" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="924.5" y="157" width="2.8" height="26" rx="1.4" fill="#30D158"/>
+    <text x="936" y="166.5" fill="#F5F5F7" font-size="11.3" font-weight="600">Liquid Glass Web Console</text>
+    <text x="936" y="182" fill="#98989D" font-size="10" font-weight="500">atb serve · Kanban, diff &amp; review</text>
+
+    <!-- Row 2 -->
+    <rect x="923" y="199" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="924.5" y="207" width="2.8" height="26" rx="1.4" fill="#34D399"/>
+    <text x="936" y="216.5" fill="#F5F5F7" font-size="11.4" font-weight="600">Terminal TUI</text>
+    <text x="936" y="232" fill="#98989D" font-size="10" font-weight="500">atb top · Live keyboard monitor</text>
+
+    <!-- Row 3 -->
+    <rect x="923" y="249" width="239" height="42" rx="10" fill="url(#row-glass)" stroke="rgba(255,255,255,0.085)" stroke-width="0.9"/>
+    <rect x="924.5" y="257" width="2.8" height="26" rx="1.4" fill="#2DD4BF"/>
+    <text x="936" y="266.5" fill="#F5F5F7" font-size="11.2" font-weight="600">Daily Standup &amp; Evidence PR</text>
+    <text x="936" y="282" fill="#98989D" font-size="10" font-weight="500">atb standup · atb pr proof packs</text>
+
+    <!-- Row 4 -->
+    <rect x="923" y="299" width="239" height="42" rx="10" fill="rgba(48,209,88,0.10)" stroke="rgba(48,209,88,0.26)" stroke-width="0.9"/>
+    <rect x="924.5" y="307" width="2.8" height="26" rx="1.4" fill="#30D158"/>
+    <text x="936" y="316.5" fill="#F5F5F7" font-size="11.4" font-weight="600">Local --no-ff Merge</text>
+    <text x="936" y="332" fill="#4ADE80" font-size="10" font-weight="500">Human-gated · Never Auto-Pushes</text>
+  </g>
+
+  <!-- ==================== DIRECTIONAL FLOW CONNECTORS ==================== -->
+  <!-- Connector 1 -> 2 (x = 291 .. 319, center = 305, y = 216) -->
+  <g>
+    <line x1="291" y1="216" x2="319" y2="216" stroke="url(#flow-12)" stroke-width="2" opacity="0.8"/>
+    <circle cx="291" cy="216" r="2.2" fill="#0A84FF"/>
+    <circle cx="319" cy="216" r="2.2" fill="#7D7AFF"/>
+    <g filter="url(#node-shadow)">
+      <circle cx="305" cy="216" r="10.5" fill="#171923" stroke="url(#flow-12)" stroke-width="1.2"/>
+    </g>
+    <path d="M301.2 216h7.2m-2.8-3 3 3-3 3" fill="none" stroke="#E5E5EA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Connector 2 -> 3 (x = 586 .. 614, center = 600, y = 216) -->
+  <g>
+    <line x1="586" y1="216" x2="614" y2="216" stroke="url(#flow-23)" stroke-width="2" opacity="0.8"/>
+    <circle cx="586" cy="216" r="2.2" fill="#64D2FF"/>
+    <circle cx="614" cy="216" r="2.2" fill="#FF9F0A"/>
+    <g filter="url(#node-shadow)">
+      <circle cx="600" cy="216" r="10.5" fill="#171923" stroke="url(#flow-23)" stroke-width="1.2"/>
+    </g>
+    <path d="M596.2 216h7.2m-2.8-3 3 3-3 3" fill="none" stroke="#E5E5EA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Connector 3 -> 4 (x = 881 .. 909, center = 895, y = 216) -->
+  <g>
+    <line x1="881" y1="216" x2="909" y2="216" stroke="url(#flow-34)" stroke-width="2" opacity="0.8"/>
+    <circle cx="881" cy="216" r="2.2" fill="#FF9F0A"/>
+    <circle cx="909" cy="216" r="2.2" fill="#30D158"/>
+    <g filter="url(#node-shadow)">
+      <circle cx="895" cy="216" r="10.5" fill="#171923" stroke="url(#flow-34)" stroke-width="1.2"/>
+    </g>
+    <path d="M891.2 216h7.2m-2.8-3 3 3-3 3" fill="none" stroke="#E5E5EA" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- ==================== BOTTOM TRUST PILL BAR ==================== -->
+  <!-- Aligned to exact 4-column Bento grid (y=370..404, h=34) -->
+  <g>
+    <!-- Pill 1: Python 3.11+ Stdlib Only -->
+    <rect x="24" y="370" width="267" height="34" rx="17" fill="url(#pill-glass)" stroke="rgba(10,132,255,0.28)" stroke-width="1"/>
+    <line x1="44" y1="370.8" x2="271" y2="370.8" stroke="rgba(255,255,255,0.14)" stroke-width="0.8"/>
+    <circle cx="84" cy="387" r="5.5" fill="#0A84FF" opacity="0.22"/>
+    <circle cx="84" cy="387" r="3.2" fill="#0A84FF"/>
+    <text x="96.5" y="391" fill="#E5E5EA" font-size="11.5" font-weight="600">Python 3.11+ Stdlib Only</text>
+
+    <!-- Pill 2: Strictly Local-First -->
+    <rect x="319" y="370" width="267" height="34" rx="17" fill="url(#pill-glass)" stroke="rgba(100,210,255,0.28)" stroke-width="1"/>
+    <line x1="339" y1="370.8" x2="566" y2="370.8" stroke="rgba(255,255,255,0.14)" stroke-width="0.8"/>
+    <circle cx="395" cy="387" r="5.5" fill="#64D2FF" opacity="0.22"/>
+    <circle cx="395" cy="387" r="3.2" fill="#64D2FF"/>
+    <text x="407.5" y="391" fill="#E5E5EA" font-size="11.5" font-weight="600">Strictly Local-First</text>
+
+    <!-- Pill 3: Never Auto-Pushes -->
+    <rect x="614" y="370" width="267" height="34" rx="17" fill="url(#pill-glass)" stroke="rgba(255,159,10,0.28)" stroke-width="1"/>
+    <line x1="634" y1="370.8" x2="861" y2="370.8" stroke="rgba(255,255,255,0.14)" stroke-width="0.8"/>
+    <circle cx="688" cy="387" r="5.5" fill="#FF9F0A" opacity="0.22"/>
+    <circle cx="688" cy="387" r="3.2" fill="#FF9F0A"/>
+    <text x="700.5" y="391" fill="#E5E5EA" font-size="11.5" font-weight="600">Never Auto-Pushes</text>
+
+    <!-- Pill 4: macOS / Linux / Windows -->
+    <rect x="909" y="370" width="267" height="34" rx="17" fill="url(#pill-glass)" stroke="rgba(48,209,88,0.28)" stroke-width="1"/>
+    <line x1="929" y1="370.8" x2="1156" y2="370.8" stroke="rgba(255,255,255,0.14)" stroke-width="0.8"/>
+    <circle cx="967" cy="387" r="5.5" fill="#30D158" opacity="0.22"/>
+    <circle cx="967" cy="387" r="3.2" fill="#30D158"/>
+    <text x="979.5" y="391" fill="#E5E5EA" font-size="11.5" font-weight="600">macOS / Linux / Windows</text>
+  </g>
+</svg>

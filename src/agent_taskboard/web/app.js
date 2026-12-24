@@ -36,7 +36,9 @@ const state = {
   lastFocus: null,
   lastFocusId: null,
   stream: null,
+  liveState: null, // "live" | "reconnecting" | "off" | null
   actionBusy: false,
+  batchBusy: false,
   dragTask: null,
   dragJustEnded: false,
   dndModal: null,
@@ -48,6 +50,11 @@ const state = {
   standupLoading: false,
   standupToken: null,
   standupReturnFocus: null,
+  archiveData: null,
+  archiveLoading: false,
+  archiveBusy: false,
+  archiveToken: null,
+  archiveReturnFocus: null,
   repoSwitchToken: null,
   themes: ["dark", "light", "auto"],
 };
@@ -162,6 +169,10 @@ function svgIcon(name, size) {
     close: `<path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/>`,
     copy: `<rect x="5.5" y="5.5" width="7.5" height="8" rx="1.5"/><path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5.5A1.5 1.5 0 0 0 4 11h1.5"/>`,
     digest: `<rect x="3" y="2.2" width="10" height="11.6" rx="1.6"/><path d="M5.5 5.5h5M5.5 8h5M5.5 10.5h3.2"/>`,
+    archive: `<rect x="2.2" y="3" width="11.6" height="3" rx="1"/><path d="M3.4 6v6.2A1.3 1.3 0 0 0 4.7 13.5h6.6a1.3 1.3 0 0 0 1.3-1.3V6"/><path d="M6.4 9h3.2"/>`,
+    checkAll: `<path d="M2.5 8.5 5 11l5-5.5"/><path d="M7.8 10.2 9.4 11.6 13.8 6.4"/>`,
+    sync: `<path d="M13 6.2A5.2 5.2 0 0 0 4.2 4.6L3 5.8"/><path d="M3 3.2v2.6h2.6"/><path d="M3 9.8a5.2 5.2 0 0 0 8.8 1.6L13 10.2"/><path d="M13 12.8v-2.6h-2.6"/>`,
+    restore: `<path d="M4.2 6.2A4.8 4.8 0 1 1 4.6 11"/><path d="M3.2 3.2v3.2h3.2"/>`,
     link: `<path d="M6.8 9.2 9.2 6.8"/><path d="M9.6 10.2 8.2 11.6a2.6 2.6 0 0 1-3.7-3.7l1.4-1.4"/><path d="M6.4 5.8 7.8 4.4a2.6 2.6 0 0 1 3.7 3.7l-1.4 1.4"/>`,
     plus: `<path d="M8 3.2v9.6M3.2 8h9.6"/>`,
     play: `<path d="M5 3.6 12.6 8 5 12.4V3.6Z" fill="currentColor" stroke="none"/>`,
@@ -444,6 +455,13 @@ async function loadTexts() {
   $("standup-windows").setAttribute("aria-label", t("standup.windowLabel"));
   $("standup-refresh-btn").textContent = t("standup.refresh");
   $("standup-copy-btn").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("standup.copyMarkdown"))}</span>`;
+  $("archive-heading").textContent = t("archive.heading");
+  $("archive-sub").textContent = t("archive.sub");
+  $("archive-close").title = `${t("close")} (Esc)`;
+  $("archive-close").setAttribute("aria-label", t("close"));
+  $("archive-refresh-btn").textContent = t("archive.refresh");
+  renderBatchButtons();
+  if (state.liveState) setLiveState(state.liveState);
   $("new-task-btn").innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("actions.newTask"))}</span>`;
   $("cmdk-btn").textContent = t("cmdk.button");
   $("cmdk-btn").title = t("cmdk.tooltip");
@@ -645,14 +663,44 @@ async function fetchAll() {
   fetchSessionsAsync();
 }
 
+function setLiveState(mode) {
+  state.liveState = mode || null;
+  const pill = $("live-indicator");
+  const label = $("live-label");
+  if (!pill || !label) return;
+  if (!mode || mode === "off") {
+    pill.hidden = true;
+    pill.classList.remove("is-live", "is-reconnecting");
+    return;
+  }
+  pill.hidden = false;
+  const isLive = mode === "live";
+  pill.classList.toggle("is-live", isLive);
+  pill.classList.toggle("is-reconnecting", !isLive);
+  const text = isLive ? t("live.connected") : t("live.reconnecting");
+  const tip = isLive ? t("live.connectedTooltip") : t("live.reconnectingTooltip");
+  label.textContent = text;
+  pill.title = tip;
+  pill.setAttribute("aria-label", tip);
+}
+
 function startStream() {
   if (state.stream) {
     try { state.stream.close(); } catch (e) { /* ignore */ }
     state.stream = null;
   }
+  setLiveState("reconnecting");
   const source = new EventSource(apiUrl("/api/v1/stream"));
-  source.addEventListener("refresh", () => { fetchAll().catch(showError); });
-  source.onerror = () => { /* EventSource retries on its own */ };
+  source.onopen = () => {
+    if (state.stream === source) setLiveState("live");
+  };
+  source.addEventListener("refresh", () => {
+    if (state.stream === source) setLiveState("live");
+    fetchAll().catch(showError);
+  });
+  source.onerror = () => {
+    if (state.stream === source) setLiveState("reconnecting");
+  };
   state.stream = source;
 }
 
@@ -667,6 +715,8 @@ function switchRepo(repoName, options) {
   $("task-search").value = "";
   closeStandupModal();
   state.standupData = null;
+  closeArchiveModal();
+  state.archiveData = null;
   closeDndModal();
   closeDetail();
   const reqToken = Symbol("switch-repo");
@@ -719,6 +769,25 @@ function renderModeBadges() {
     standupBtn.disabled = Boolean(state.observe);
   }
   newBtn.hidden = state.observe || state.readOnly || !state.actionToken;
+
+  const quickActions = $("task-quick-actions");
+  const checkBtn = $("batch-check-btn");
+  const syncBtn = $("batch-sync-btn");
+  const archiveBtn = $("archive-btn");
+  const canWrite = !state.observe && !state.readOnly && Boolean(state.actionToken);
+  if (quickActions) quickActions.hidden = Boolean(state.observe);
+  if (checkBtn) {
+    checkBtn.hidden = !canWrite;
+    checkBtn.disabled = !canWrite || Boolean(state.batchBusy);
+  }
+  if (syncBtn) {
+    syncBtn.hidden = Boolean(state.observe);
+    syncBtn.disabled = Boolean(state.observe) || Boolean(state.batchBusy);
+  }
+  if (archiveBtn) {
+    archiveBtn.hidden = Boolean(state.observe);
+    archiveBtn.disabled = Boolean(state.observe);
+  }
 }
 
 function workspaceAttentionKindMeta(kind) {
@@ -860,6 +929,8 @@ function renderAll() {
   if (observe) {
     closeStandupModal();
     state.standupData = null;
+    closeArchiveModal();
+    state.archiveData = null;
     $("detail-sec").hidden = true;
     renderObserveLanes();
     renderSessions();
@@ -1645,6 +1716,7 @@ function updateSelectionHighlight(id) {
 
 function openDetail(id, triggerEl) {
   closeStandupModal();
+  closeArchiveModal();
   if (!state.detail || state.detail.id !== id) {
     state.diffCache = {};
     state.diffOpenFiles = new Set();
@@ -2605,7 +2677,7 @@ async function copyPrMarkdown() {
 }
 
 function syncBodyScrollLock() {
-  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal"]
+  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "archive-modal"]
     .some((id) => {
       const el = $(id);
       return el && !el.hidden;
@@ -2638,6 +2710,8 @@ function closeDetail() {
 
 function openCreateModal() {
   if (state.readOnly || state.observe || !state.actionToken) return;
+  closeStandupModal();
+  closeArchiveModal();
   $("create-form").reset();
   $("create-error").hidden = true;
   $("create-modal").hidden = false;
@@ -2926,8 +3000,19 @@ function buildCmdkItems(query) {
   if (!state.observe) {
     actions.push(
       { title: t("cmdk.actStandup"), meta: "s", run: () => openStandupModal() },
-      { title: t("cmdk.actViewBoard"), meta: t("view.board"), run: () => setViewMode("board") },
-      { title: t("cmdk.actViewList"), meta: t("view.list"), run: () => setViewMode("list") },
+      { title: t("cmdk.actArchive"), meta: t("archive.button"), run: () => openArchiveModal($("cmdk-btn")) },
+    );
+    if (!state.readOnly && state.actionToken) {
+      actions.push({
+        title: t("cmdk.actBatchCheck"),
+        meta: t("batch.checkAll"),
+        run: () => runBatchCheck(),
+      });
+    }
+    actions.push(
+      { title: t("cmdk.actBatchSync"), meta: t("batch.syncPreview"), run: () => runBatchSyncPreview() },
+      { title: t("cmdk.actViewBoard"), meta: "v", run: () => setViewMode("board") },
+      { title: t("cmdk.actViewList"), meta: "v", run: () => setViewMode("list") },
     );
   }
   actions.push(
@@ -2966,7 +3051,7 @@ function buildCmdkItems(query) {
     }
   }
 
-  return items.slice(0, 18);
+  return items.slice(0, 24);
 }
 
 function renderCmdkResults() {
@@ -3050,6 +3135,7 @@ function openHelp() {
     ["/", t("help.search")],
     ["n", t("help.newTask")],
     ["s", t("help.standup")],
+    ["v", t("help.toggleView")],
     ["↑ / ↓", t("help.arrows")],
     ["Enter", t("help.open")],
     ["Esc", t("help.close")],
@@ -3225,6 +3311,7 @@ function openStandupModal(triggerEl) {
   const modal = $("standup-modal");
   if (!modal) return;
   closeHelp();
+  closeArchiveModal();
   state.standupReturnFocus = triggerEl || document.activeElement;
   modal.hidden = false;
   syncBodyScrollLock();
@@ -3272,6 +3359,380 @@ async function copyStandupMarkdown() {
       statusEl.classList.add("error");
     }
     showToast(msg, "error");
+  }
+}
+
+/* ------------------------------------------- batch actions & archive modal */
+
+function renderBatchButtons() {
+  const checkBtn = $("batch-check-btn");
+  if (checkBtn) {
+    const label = state.batchBusy === "check" ? t("actions.working") : t("batch.checkAll");
+    checkBtn.innerHTML = `${svgIcon("checkAll", 13)}<span>${escapeHTML(label)}</span>`;
+    checkBtn.title = t("batch.checkAllTooltip");
+    checkBtn.setAttribute("aria-label", t("batch.checkAllTooltip"));
+    checkBtn.disabled = state.observe || state.readOnly || !state.actionToken || Boolean(state.batchBusy);
+  }
+  const syncBtn = $("batch-sync-btn");
+  if (syncBtn) {
+    const label = state.batchBusy === "sync" ? t("actions.working") : t("batch.syncPreview");
+    syncBtn.innerHTML = `${svgIcon("sync", 13)}<span>${escapeHTML(label)}</span>`;
+    syncBtn.title = t("batch.syncPreviewTooltip");
+    syncBtn.setAttribute("aria-label", t("batch.syncPreviewTooltip"));
+    syncBtn.disabled = Boolean(state.observe) || Boolean(state.batchBusy);
+  }
+  const archiveBtn = $("archive-btn");
+  if (archiveBtn) {
+    archiveBtn.innerHTML = `${svgIcon("archive", 13)}<span>${escapeHTML(t("archive.button"))}</span>`;
+    archiveBtn.title = t("archive.tooltip");
+    archiveBtn.setAttribute("aria-label", t("archive.tooltip"));
+    archiveBtn.disabled = Boolean(state.observe);
+  }
+}
+
+async function runBatchCheck() {
+  if (state.observe || state.readOnly || !state.actionToken || state.batchBusy) return;
+  state.batchBusy = "check";
+  renderBatchButtons();
+  try {
+    const res = await postJSON(apiUrl("/api/v1/batch/check"), {});
+    await fetchAll();
+    if (state.detail && !$("detail-sec").hidden) {
+      await renderDetail(state.detail.id, { preserveFocus: true });
+    }
+    const total = Number((res && res.total) || 0);
+    const ok = Number((res && res.ok) || 0);
+    const failed = Number((res && res.failed) || 0);
+    const msg = fmt(t("batch.checkSummary"), { total, ok, failed });
+    showToast(msg, failed > 0 ? "warn" : "ok");
+  } catch (error) {
+    showToast(fmt(t("actions.actionFailed"), { error: error.message || error }), "error");
+  } finally {
+    state.batchBusy = false;
+    renderBatchButtons();
+    renderModeBadges();
+  }
+}
+
+async function runBatchSyncPreview() {
+  if (state.observe || state.batchBusy) return;
+  state.batchBusy = "sync";
+  renderBatchButtons();
+  try {
+    const res = await fetchJSON(apiUrl("/api/v1/batch/sync-preview"));
+    const target = (res && res.target) || (state.overview && state.overview.target) || "main";
+    const clean = Number((res && res.clean) || 0);
+    const upToDate = Number((res && res.up_to_date) || 0);
+    const conflicts = Number((res && res.conflicts) || 0);
+    const msg = fmt(t("batch.syncPreviewSummary"), { target, clean, upToDate, conflicts });
+    showToast(msg, conflicts > 0 ? "warn" : "ok");
+  } catch (error) {
+    showToast(fmt(t("actions.actionFailed"), { error: error.message || error }), "error");
+  } finally {
+    state.batchBusy = false;
+    renderBatchButtons();
+    renderModeBadges();
+  }
+}
+
+function canMutateArchive() {
+  return !state.observe && !state.readOnly && Boolean(state.actionToken);
+}
+
+function setArchiveStatus(message, isError) {
+  const el = $("archive-status");
+  if (!el) return;
+  el.textContent = message || "";
+  el.classList.toggle("error", Boolean(isError));
+}
+
+function archiveStatusValue(raw) {
+  return ["todo", "doing", "review", "rework", "done", "dropped"].includes(raw) ? raw : "done";
+}
+
+function buildArchiveRow(item, options) {
+  const row = document.createElement("div");
+  row.className = "archive-row";
+
+  const main = document.createElement("div");
+  main.className = "archive-row-main";
+
+  const top = document.createElement("div");
+  top.className = "archive-row-top";
+
+  const idEl = document.createElement("span");
+  idEl.className = "archive-row-id num";
+  idEl.textContent = String((item && item.id) || "");
+
+  const stBadge = statusBadge(archiveStatusValue(item && item.status));
+
+  const titleEl = document.createElement("span");
+  titleEl.className = "archive-row-title";
+  titleEl.textContent = String((item && item.title) || (item && item.id) || "");
+  titleEl.title = titleEl.textContent;
+
+  top.append(idEl, stBadge, titleEl);
+
+  const metaParts = [];
+  if (item && item.agent) metaParts.push(String(item.agent));
+  if (item && item.created) metaParts.push(String(item.created));
+
+  main.append(top);
+  if (metaParts.length) {
+    const meta = document.createElement("div");
+    meta.className = "archive-row-meta num";
+    meta.textContent = metaParts.join(" · ");
+    main.append(meta);
+  }
+  row.append(main);
+
+  if (options && options.restorable && canMutateArchive()) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "archive-restore-btn";
+    btn.dataset.restoreId = String((item && item.id) || "");
+    const restoringThis = state.archiveBusy === `restore:${item.id}`;
+    btn.disabled = Boolean(state.archiveBusy || state.archiveLoading);
+    btn.innerHTML = `${svgIcon("restore", 12)}<span>${escapeHTML(restoringThis ? t("actions.working") : t("archive.restoreButton"))}</span>`;
+    btn.addEventListener("click", () => restoreArchivedTask(item.id));
+    row.append(btn);
+  }
+
+  return row;
+}
+
+function renderArchivePayload(payload) {
+  const box = $("archive-content");
+  const applyBtn = $("archive-apply-btn");
+  const refreshBtn = $("archive-refresh-btn");
+  if (!box) return;
+  box.textContent = "";
+
+  const candidates = (payload && Array.isArray(payload.candidates)) ? payload.candidates : [];
+  const skipped = (payload && Array.isArray(payload.skipped)) ? payload.skipped : [];
+  const archived = (payload && Array.isArray(payload.archived)) ? payload.archived : [];
+  const candidateCount = (payload && payload.candidate_count != null)
+    ? Number(payload.candidate_count)
+    : candidates.length;
+  const archivedCount = (payload && payload.count != null)
+    ? Number(payload.count)
+    : archived.length;
+
+  // Section 1: Eligible to archive (dry-run preview)
+  const eligibleSec = document.createElement("div");
+  eligibleSec.className = "archive-section";
+  const eligibleHead = document.createElement("div");
+  eligibleHead.className = "archive-section-head";
+  eligibleHead.innerHTML =
+    `<h3 class="archive-section-title">${escapeHTML(t("archive.eligibleHeading"))}</h3>` +
+    `<span class="archive-section-count num">${escapeHTML(String(candidateCount))}</span>`;
+  eligibleSec.append(eligibleHead);
+
+  if (candidates.length) {
+    const list = document.createElement("div");
+    list.className = "archive-list";
+    for (const item of candidates) {
+      list.append(buildArchiveRow(item, { restorable: false }));
+    }
+    eligibleSec.append(list);
+  } else {
+    const empty = document.createElement("p");
+    empty.className = "archive-empty";
+    empty.textContent = t("archive.eligibleEmpty");
+    eligibleSec.append(empty);
+  }
+
+  if (skipped.length) {
+    const skippedItems = skipped.map((item) => {
+      const id = item && item.id ? String(item.id) : "?";
+      const reason = item && item.reason ? String(item.reason) : "";
+      return reason ? `${id} (${reason})` : id;
+    }).join(", ");
+    const note = document.createElement("p");
+    note.className = "archive-skipped-note";
+    note.textContent = fmt(t("archive.skippedNote"), {
+      count: skipped.length,
+      items: skippedItems,
+    });
+    eligibleSec.append(note);
+  }
+  box.append(eligibleSec);
+
+  // Section 2: Archived sheets
+  const archivedSec = document.createElement("div");
+  archivedSec.className = "archive-section";
+  const archivedHead = document.createElement("div");
+  archivedHead.className = "archive-section-head";
+  archivedHead.innerHTML =
+    `<h3 class="archive-section-title">${escapeHTML(t("archive.archivedHeading"))}</h3>` +
+    `<span class="archive-section-count num">${escapeHTML(String(archivedCount))}</span>`;
+  archivedSec.append(archivedHead);
+
+  if (archived.length) {
+    const list = document.createElement("div");
+    list.className = "archive-list";
+    for (const item of archived) {
+      list.append(buildArchiveRow(item, { restorable: true }));
+    }
+    archivedSec.append(list);
+  } else {
+    const empty = document.createElement("p");
+    empty.className = "archive-empty";
+    empty.textContent = t("archive.archivedEmpty");
+    archivedSec.append(empty);
+  }
+  box.append(archivedSec);
+
+  const writable = canMutateArchive();
+  if (applyBtn) {
+    applyBtn.hidden = !writable;
+    applyBtn.disabled = !writable || candidateCount === 0 || Boolean(state.archiveBusy) || Boolean(state.archiveLoading);
+    applyBtn.textContent = state.archiveBusy === "apply"
+      ? t("actions.working")
+      : fmt(t("archive.applyButton"), { count: candidateCount });
+  }
+  if (refreshBtn) {
+    refreshBtn.disabled = Boolean(state.archiveLoading || state.archiveBusy);
+  }
+}
+
+async function fetchArchive(options) {
+  if (state.observe) {
+    closeArchiveModal();
+    return;
+  }
+  const quiet = Boolean(options && options.quiet);
+  const token = Symbol("archive");
+  state.archiveToken = token;
+  state.archiveLoading = true;
+
+  const errEl = $("archive-error");
+  const content = $("archive-content");
+  const applyBtn = $("archive-apply-btn");
+  const refreshBtn = $("archive-refresh-btn");
+
+  if (errEl) {
+    errEl.hidden = true;
+    errEl.textContent = "";
+  }
+  if (!quiet) setArchiveStatus("", false);
+  if (refreshBtn) refreshBtn.disabled = true;
+  if (applyBtn) applyBtn.disabled = true;
+  if (!quiet && content && !state.archiveData) {
+    content.innerHTML = `<p class="archive-empty">${escapeHTML(t("archive.loading"))}</p>`;
+  }
+
+  try {
+    const payload = await fetchJSON(apiUrl("/api/v1/archive"));
+    if (state.archiveToken !== token || $("archive-modal").hidden) return;
+    state.archiveData = payload;
+    state.archiveLoading = false;
+    renderArchivePayload(payload);
+  } catch (error) {
+    if (state.archiveToken !== token || $("archive-modal").hidden) return;
+    state.archiveLoading = false;
+    if (errEl) {
+      errEl.textContent = fmt(t("archive.loadFailed"), { error: error.message || error });
+      errEl.hidden = false;
+    }
+    if (content && !state.archiveData) {
+      content.textContent = "";
+    }
+    if (refreshBtn) refreshBtn.disabled = false;
+    if (applyBtn) {
+      applyBtn.hidden = !canMutateArchive();
+      applyBtn.disabled = true;
+    }
+  }
+}
+
+async function applyArchiveEligible() {
+  if (!canMutateArchive() || state.archiveBusy || state.archiveLoading) return;
+  const candidates = (state.archiveData && Array.isArray(state.archiveData.candidates))
+    ? state.archiveData.candidates
+    : [];
+  if (!candidates.length) return;
+
+  state.archiveBusy = "apply";
+  if (state.archiveData) renderArchivePayload(state.archiveData);
+  setArchiveStatus(t("actions.working"), false);
+
+  try {
+    const res = await postJSON(apiUrl("/api/v1/archive"), {});
+    const moved = Array.isArray(res && res.moved) ? res.moved.length : 0;
+    const errors = Array.isArray(res && res.errors) ? res.errors.length : 0;
+    let msg;
+    let tone = "ok";
+    if (errors > 0) {
+      msg = fmt(t("archive.applyPartial"), { count: moved, errors });
+      tone = "warn";
+    } else if (moved > 0) {
+      msg = fmt(t("archive.applyOk"), { count: moved });
+    } else {
+      msg = t("archive.applyNone");
+    }
+    setArchiveStatus(msg, errors > 0);
+    showToast(msg, tone);
+    state.archiveBusy = false;
+    await Promise.all([fetchArchive({ quiet: true }), fetchAll()]);
+  } catch (error) {
+    const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+    setArchiveStatus(msg, true);
+    showToast(msg, "error");
+    state.archiveBusy = false;
+    if (state.archiveData) renderArchivePayload(state.archiveData);
+  }
+}
+
+async function restoreArchivedTask(taskId) {
+  if (!canMutateArchive() || state.archiveBusy || state.archiveLoading || !taskId) return;
+  state.archiveBusy = `restore:${taskId}`;
+  if (state.archiveData) renderArchivePayload(state.archiveData);
+  setArchiveStatus(t("actions.working"), false);
+
+  try {
+    await postJSON(apiUrl("/api/v1/archive/restore"), { id: taskId });
+    const msg = fmt(t("archive.restoredOk"), { id: taskId });
+    setArchiveStatus(msg, false);
+    showToast(msg, "ok");
+    state.archiveBusy = false;
+    await Promise.all([fetchArchive({ quiet: true }), fetchAll()]);
+  } catch (error) {
+    const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+    setArchiveStatus(msg, true);
+    showToast(msg, "error");
+    state.archiveBusy = false;
+    if (state.archiveData) renderArchivePayload(state.archiveData);
+  }
+}
+
+function openArchiveModal(triggerEl) {
+  if (state.observe) return;
+  const modal = $("archive-modal");
+  if (!modal) return;
+  closeHelp();
+  closeStandupModal();
+  state.archiveReturnFocus = triggerEl || document.activeElement;
+  modal.hidden = false;
+  syncBodyScrollLock();
+  $("archive-close").focus();
+  fetchArchive();
+}
+
+function closeArchiveModal() {
+  const modal = $("archive-modal");
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  state.archiveToken = null;
+  state.archiveLoading = false;
+  syncBodyScrollLock();
+  const prev = state.archiveReturnFocus;
+  state.archiveReturnFocus = null;
+  if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body && !prev.hidden) {
+    prev.focus();
+  } else {
+    const fallback = $("archive-btn");
+    if (fallback && !fallback.hidden) fallback.focus();
   }
 }
 
@@ -4017,6 +4478,19 @@ function onKeyDown(event) {
     return;
   }
 
+  if (!$("archive-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeArchiveModal();
+      return;
+    }
+    if (event.key === "Tab") {
+      trapFocusInContainer($("archive-modal").querySelector(".modal-card"), event);
+      return;
+    }
+    return;
+  }
+
   if (!$("dnd-modal").hidden) {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -4098,6 +4572,19 @@ function onKeyDown(event) {
     if (!state.observe) {
       event.preventDefault();
       openStandupModal();
+    }
+    return;
+  }
+
+  if (event.key === "v" || event.key === "V") {
+    if (!state.observe) {
+      event.preventDefault();
+      const next = state.viewMode === "board" ? "list" : "board";
+      setViewMode(next);
+      showToast(
+        next === "board" ? t("view.switchedBoard") : t("view.switchedList"),
+        "ok",
+      );
     }
     return;
   }
@@ -4200,10 +4687,21 @@ async function main() {
       } else {
         state.standupData = null;
       }
+      if (!state.observe && !$("archive-modal").hidden) {
+        if (state.archiveData) renderArchivePayload(state.archiveData);
+        else fetchArchive();
+      }
     }).catch(showError);
   });
   $("view-list-btn").addEventListener("click", () => setViewMode("list"));
   $("view-board-btn").addEventListener("click", () => setViewMode("board"));
+  $("batch-check-btn").addEventListener("click", runBatchCheck);
+  $("batch-sync-btn").addEventListener("click", runBatchSyncPreview);
+  $("archive-btn").addEventListener("click", () => openArchiveModal($("archive-btn")));
+  $("archive-close").addEventListener("click", closeArchiveModal);
+  $("archive-backdrop").addEventListener("click", closeArchiveModal);
+  $("archive-refresh-btn").addEventListener("click", () => fetchArchive());
+  $("archive-apply-btn").addEventListener("click", applyArchiveEligible);
   $("task-search").addEventListener("input", (event) => {
     state.searchQuery = event.target.value || "";
     renderTaskList();
