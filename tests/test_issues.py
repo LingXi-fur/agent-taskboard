@@ -116,7 +116,7 @@ class FetchIssueTests(unittest.TestCase):
         mock_run.assert_called_once()
         call_args, call_kwargs = mock_run.call_args
         self.assertEqual(call_args[0], ["gh", "issue", "view", "42"])
-        self.assertEqual(call_kwargs["cwd"], "/tmp")
+        self.assertEqual(call_kwargs["cwd"], str(Path("/tmp")))
 
     def test_fetch_issue_local_repo_normalizes_payload_and_labels(self) -> None:
         recorded: list[tuple[list[str], Path | None]] = []

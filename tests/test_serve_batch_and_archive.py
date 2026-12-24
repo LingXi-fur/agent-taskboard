@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -334,8 +335,8 @@ class ServeBatchAndArchiveTests(unittest.TestCase):
     def test_batch_check_reports_ok_and_scope_violations(self):
         sentinel = self.base / "test-ran-sentinel.txt"
         test_cmd = (
-            f'python3 -c "from pathlib import Path; '
-            f'Path({str(sentinel)!r}).write_text(\'ran\')"'
+            f'"{sys.executable}" -c "from pathlib import Path; '
+            f'Path({sentinel.as_posix()!r}).write_text(\'ran\')"'
         )
         repo = self._make_repo("batch-check-repo")
         (repo / ".taskboard" / "config.toml").write_text(
