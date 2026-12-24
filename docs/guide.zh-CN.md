@@ -421,7 +421,7 @@ atb pr T002 --json
 - **自动关联关闭 GitHub Issue（`Closes #N`）**：当任务单关联了 GitHub Issue（通过 `atb new --from-issue` 创建或头部带有 `issue` / `issue_url`）时，`atb pr` 会自动在 Markdown 正文追加 `Closes #42`（或 `Closes owner/repo#42`），并在 `--json` 中返回 `"closes"` 字段。
 - **阻塞项高亮警示**：当分支未达可合并状态（`ready: false`）时，顶部自动插入 GitHub `> [!WARNING]` 警示块列出所有阻塞代码与说明。
 - 选项：`--lang en|zh`（默认 `en`）、`--copy`（复制到剪贴板）、`--out FILE`（写入文件）、`--no-notes`（省略可折叠进度备注）、`--json`。
-- 同步开放于 `GET /api/v1/tasks/{id}/pr?lang=en|zh` 与 MCP 工具 `atb_pr`。
+- 同步开放于 `GET /api/v1/tasks/{id}/pr?lang=en|zh`、Web 控制台任务详情抽屉的只读磨砂液态玻璃 **PR 描述预览弹窗**（点击「PR 描述」或按 `p`——内置实时「可合并 / 需处理」状态胶囊、可选 `Closes #N` 徽章、EN/中文 实时切换、阻塞项汇总、可复制建议 PR 标题、完整可滚动 Markdown 预览、可复制 `gh pr create` 命令栏及一键复制 Markdown / gh 命令按钮，严格只读）与 MCP 工具 `atb_pr`。
 
 ### 7. 打回返工或确认合并（`atb rework` / `atb done`）
 
@@ -499,7 +499,7 @@ WARN  leftovers: 1 done/dropped task(s) still have worktree or branch: T002 (hin
 OK    orphans: no orphan worktrees under /tmp/.../demo-repo-tasks
 ```
 
-`atb doctor` 完全只读，逐项检查 git ≥ 2.38、配置与父目录可写性、任务单解析与依赖、活跃任务 worktree/分支一致性、`done`/`dropped` 残留（复用 `gc`）、孤儿 worktree、`.gitignore` 安全性（含存在 runner 日志或 `[runners.*]` 配置时的 `.taskboard/agent-runs/` 忽略卫生检查）、`.taskboard/archive/` 目录完整性与归档数量、`[budgets.*]` 与 `[templates.*]` 配置合法性、可选 git 钩子状态（`atb hooks`）以及本机各会话适配器。存在 `FAIL` 时退出码 1，否则 0。
+`atb doctor` 完全只读，逐项检查 git ≥ 2.38、配置与父目录可写性、任务单解析与依赖、活跃任务 worktree/分支一致性、`done`/`dropped` 残留（复用 `gc`）、孤儿 worktree、`.gitignore` 安全性（含存在 runner 日志或 `[runners.*]` 配置时的 `.taskboard/agent-runs/` 忽略卫生检查）、`.taskboard/archive/` 目录完整性与归档数量、`[budgets.*]` 与 `[templates.*]` 配置合法性、已配置的 `[runners.<agent>]` 只读诊断（校验命令语法、占位符与引号，非法时报 `WARN` 并附修复提示；通过 `shutil.which` 严格只读检测可执行文件是否在 `PATH` 上——全部存在报 `OK`、缺失时报 `INFO` 以保持 CI 与 `--demo` 零告警零失败，未配置 runner 时静默跳过）、可选 git 钩子状态（`atb hooks`）以及本机各会话适配器。存在 `FAIL` 时退出码 1，否则 0。
 
 ### 10. 按时间线追溯任务历史（`atb log`）
 
@@ -634,13 +634,13 @@ stateDiagram-v2
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 和分支；`--foreign` 检查非 atb 创建的 worktree。 |
 | `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | 默认 dry-run 预览：安全将符合条件的 `done`/`dropped` 任务单移入 `.taskboard/archive/`，支持 `--list` 查看归档与 `--restore ID` 恢复。 |
 | `atb workspace (init [DIR ...] [--out FILE] [--max-depth N] [--force] \| status [--file FILE]) [--lang en\|zh] [--json]` | 自动扫描已初始化仓库生成 `workspace.toml`（`init`），并输出跨仓库汇总表与按优先级排序的待处理队列（`status`）。 |
-| `atb doctor [--json]` | 一次性只读环境体检（含模板配置、git 钩子、`.taskboard/agent-runs/` `.gitignore` 卫生、`.taskboard/archive/` 目录完整性及每个会话 adapter 状态）。 |
+| `atb doctor [--json]` | 一次性只读环境体检（含模板配置、已配置 `[runners.*]` 语法校验与 `PATH` 可用性检测、git 钩子、`.taskboard/agent-runs/` `.gitignore` 卫生、`.taskboard/archive/` 目录完整性及每个会话 adapter 状态）。 |
 | `atb lint [ID ...] [--json]` | 只读检查任务单（默认检查所有 `todo` 任务单）：编号写错、allow 路径不存在、规则段文件不在 allow 内、allow/deny 重叠、缺少验收项、依赖不存在、allow 为空。有 `error` 时退出 1，否则 0。 |
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | 追加一条简短任务备注；省略 TEXT 则列出备注；备注出现在 `atb log` 时间线，`atb review` 显示最近三条。 |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | 带 schema 版本的只读 JSON 导出：任务、原生 agent 会话 ID 与 token 用量（见 `docs/export.zh-CN.md`）。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、升级版 `--demo` 演示仓库、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、升级版 `--demo` 演示仓库、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 | `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
@@ -788,7 +788,7 @@ atb serve --read-only                  # 关闭写操作接口（纯只读控制
 
 - 在本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）上，`atb serve` 默认启用带一次性 CSRF Token 防护的交互操作（新建/编辑任务单——其中 `+ 新建任务` 弹窗内置 **GitHub Issue 快速导入栏**，输入 `#42`、`owner/repo#42` 或完整 Issue URL，调用只读 `POST /api/v1/issues/preview` / `gh issue view` 自动回填建议标题、背景/验收项并持久化已校验的 `issue`/`issue_url` 供 `atb pr` 自动追加 `Closes #N`，在 `--demo`/`--read-only` 下自动隐藏——开工建 worktree、同步目标分支与预演、运行 `check --test`、追加备注、提交审查、打回返工、本地 `done --merge`——绝不自动 push）。传入 `--read-only` 可关闭写接口；绑定非本机 `--host` 时会强制进入 `--read-only`。
 - **带工程门禁的看板拖拽（Guarded Kanban Drag-and-Drop）**：在可写看板视图中，直接拖拽任务卡片即可触发合法状态流转：`todo → doing` 自动开工建 worktree、`rework → doing` 恢复 worktree、`doing`/`rework → review` 提交审查、`doing`/`review → rework` 弹出必填返工意见弹窗（下次交接自动置顶）、`review → done` 弹出合并确认框并实时刷新就绪状态/阻塞项，确认后仅在本地 `--no-ff` 合并到目标分支（绝不 push）。非法拖拽（如从 `done` 拖出、跳过 `review` 直接合并、已开工退回 `todo`）会被自动拦截并弹出原因 Toast。
-- 控制台配备悬浮液态玻璃顶栏与 **SSE 实时连接指示胶囊**（已连接 `/api/v1/stream` 时呈翡翠绿发光圆点，重连中为琥珀色）、5 列看板 / 列表双视图（按 `v` 键即可一键切换列表 ↔ 看板）、激活态筛选汇总条（显示 `显示 X / 共 Y` 与一键重置）、看板与列表卡片上的前置依赖数徽章、任务抽屉内嵌可点击展开的 unified git diff 阅读器（逐文件标注 `范围内` / `超出范围` / `禁止路径` 范围徽章）、任务抽屉内点击即复制分支名卡片与**可点击的「关联 Issue」磨砂玻璃卡片**（严格校验仅允许 `https://github.com/<owner>/<repo>/issues/<n>` 安全链接并在新标签页以 `rel="noopener noreferrer"` 打开，非法/不安全 URL 自动清洗为 `null`）、纯 SVG 依赖关系图（DAG）、按 Agent 效能分析表、**每日站会摘要弹窗**（点击顶栏「站会摘要」按钮、按 `s` 键或在 `⌘K` 中运行「打开每日站会摘要」，支持 `12h`/`24h`/`3d`/`7d` 窗口切换、KPI 概览条、Markdown 预览与一键复制 Markdown）、**任务单归档管理液态玻璃弹窗**（点击顶栏「归档」按钮、按 `a` 键或 `⌘K` → 「打开归档管理」，可预览可归档/被跳过的已完成任务、通过 `POST /api/v1/archive` 一键归档，并通过 `POST /api/v1/archive/restore` 一键恢复）、**一键批量操作**（**批量检查** `POST /api/v1/batch/check` 与只读**同步预演** `GET /api/v1/batch/sync-preview`，工具栏与 `⌘K` 均支持触发）、窄屏响应式布局优化（`<= 720px`）以及 **Linear/Raycast 键盘优先导航**：列表与看板视图均支持 `j`/`k` + `Enter` 移动聚焦并打开任务详情抽屉，`a` 打开归档管理，详情抽屉内按 `p` 一键复制 PR 描述、按 `c` 复制交接文本，配合 `⌘K` / `Ctrl+K`（命令面板）、`/`（搜索）、`v`（列表 ↔ 看板）、`n`（新建任务）、`s`（每日站会摘要）、`t`（切换主题）、随中英切换实时刷新的 `?` 快捷键帮助与 `Esc`（关闭抽屉或弹窗）。
+- 控制台配备悬浮液态玻璃顶栏与 **SSE 实时连接指示胶囊**（已连接 `/api/v1/stream` 时呈翡翠绿发光圆点，重连中为琥珀色）、5 列看板 / 列表双视图（按 `v` 键即可一键切换列表 ↔ 看板）、激活态筛选汇总条（显示 `显示 X / 共 Y` 与一键重置）、看板与列表卡片上的前置依赖数徽章、任务抽屉内嵌可点击展开的 unified git diff 阅读器（逐文件标注 `范围内` / `超出范围` / `禁止路径` 范围徽章）、任务抽屉内点击即复制分支名卡片与**可点击的「关联 Issue」磨砂玻璃卡片**（严格校验仅允许 `https://github.com/<owner>/<repo>/issues/<n>` 安全链接并在新标签页以 `rel="noopener noreferrer"` 打开，非法/不安全 URL 自动清洗为 `null`）、只读磨砂液态玻璃 **PR 描述预览弹窗**（在详情抽屉内点击「PR 描述」或按 `p`，由 `GET /api/v1/tasks/{id}/pr?lang=en|zh` 驱动——内置实时「可合并 / 需处理」状态胶囊、可选 `Closes #N` 徽章、EN/中文 实时切换、阻塞项汇总、可复制的建议 PR 标题、完整可滚动 Markdown 预览、可复制 `gh pr create` 命令栏及一键「复制 Markdown」+「复制 gh 命令」按钮；严格只读，绝不推送或创建 PR）、纯 SVG 依赖关系图（DAG）、按 Agent 效能分析表、**每日站会摘要弹窗**（点击顶栏「站会摘要」按钮、按 `s` 键或在 `⌘K` 中运行「打开每日站会摘要」，支持 `12h`/`24h`/`3d`/`7d` 窗口切换、KPI 概览条、Markdown 预览与一键复制 Markdown）、**任务单归档管理液态玻璃弹窗**（点击顶栏「归档」按钮、按 `a` 键或 `⌘K` → 「打开归档管理」，可预览可归档/被跳过的已完成任务、通过 `POST /api/v1/archive` 一键归档，并通过 `POST /api/v1/archive/restore` 一键恢复）、**一键批量操作**（**批量检查** `POST /api/v1/batch/check` 与只读**同步预演** `GET /api/v1/batch/sync-preview`，工具栏与 `⌘K` 均支持触发）、窄屏响应式布局优化（`<= 720px`）以及 **Linear/Raycast 键盘优先导航**：列表与看板视图均支持 `j`/`k` + `Enter` 移动聚焦并打开任务详情抽屉，`a` 打开归档管理，详情抽屉内按 `p` 打开只读液态玻璃 PR 描述预览弹窗、按 `c` 复制交接文本，配合 `⌘K` / `Ctrl+K`（命令面板）、`/`（搜索）、`v`（列表 ↔ 看板）、`n`（新建任务）、`s`（每日站会摘要）、`t`（切换主题）、随中英切换实时刷新的 `?` 快捷键帮助与 `Esc`（关闭抽屉或弹窗）。
 - **零活跃 / 全部完成优雅空状态**：当仓库没有活跃任务（全部任务已完成，或全新空看板）时，看板居中呈现 Apple 液态玻璃主卡片，全部完成态提供一键「新建任务」「展开已完成 (N)」「归档管理」按钮，空仓库态提供「创建第一个任务」按钮与可一键复制的 `atb new --from-issue` 快捷命令提示。
 - **抽屉内安全配置化 Runner 控制与实时状态**：当任务对应 Agent 已在 `.taskboard/config.toml` 配置 `[runners.<agent>]` 时，任务详情抽屉提供**「预演命令」**（`POST /api/v1/tasks/{id}/run`，默认 `dry_run: true` 仅预览命令与 worktree）和**「运行 Agent」**（`dry_run: false`，对 `todo`/`rework` 任务自动附带 `start: true`）。出于安全边界，HTTP 接口严格仅执行预先配置的 `[runners.<agent>]`——请求体中任何 `cmd` / `command` / `cmd_override` 都会被明确拒绝（`400`），`--demo` 模式禁止实跑（`400`），同一任务重复并发启动返回 `409`。运行期间抽屉会展示脉冲式「运行中…」胶囊并每 2.5 秒轮询 `GET /api/v1/tasks/{id}/run-log`（含 `running: bool`）直至完成。
 - 若指定端口已被占用，`atb serve` 会给出清晰错误提示（`cannot listen on ... try --port <other>`）并以退出码 2 干净退出，不再输出 Python 堆栈。
@@ -915,6 +915,7 @@ atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang zh --timeout 1800 -
 - `--dry-run` 只写入 `{prompt_file}` 并打印解析后的命令，不实际执行。
 - `--json` 输出结构化 JSON（包含最终命令、退出码、耗时、日志路径、日志尾部及可选 `check` 结果）。
 - 已配置在 `.taskboard/config.toml` 中的 `[runners.<agent>]` 也可在 `atb serve` 任务详情抽屉中安全预演（`dry_run: true`）并启动（`POST /api/v1/tasks/{id}/run` 严格拒绝 HTTP 自定义命令覆盖、`--demo` 下禁止实跑，并轮询 `GET /api/v1/tasks/{id}/run-log` 直至结束）。
+- `atb doctor` 只读诊断：在 `.taskboard/config.toml` 中配置了 `[runners.<agent>]` 时，`atb doctor` 会自动校验命令语法、占位符与引号（异常时报 `WARN` 并附修复提示），并通过 `shutil.which` 严格只读检查可执行文件是否在 `PATH` 上（全部存在报 `OK`，缺失时报 `INFO` 以保持 CI 与 `--demo` 零告警零失败；未配置任何 runner 时静默跳过）。
 
 ## 实时 Worktree 感知 Git 钩子（`atb hooks`）
 

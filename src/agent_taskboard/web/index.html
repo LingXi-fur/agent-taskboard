@@ -410,6 +410,61 @@
     </div>
   </section>
 
+  <section id="pr-modal" class="modal-overlay pr-overlay" role="dialog" aria-modal="true" aria-labelledby="pr-heading" hidden>
+    <div id="pr-backdrop" class="detail-backdrop"></div>
+    <div class="modal-card pr-card" tabindex="-1">
+      <div class="detail-head pr-head">
+        <div class="pr-head-copy">
+          <div class="pr-head-title-row">
+            <span id="pr-task-id" class="detail-id num"></span>
+            <h2 id="pr-heading" class="detail-title"></h2>
+          </div>
+          <p id="pr-sub" class="card-sub pr-sub num"></p>
+        </div>
+        <div class="pr-head-controls">
+          <div id="pr-lang-group" class="segmented pr-lang-switch" role="group" aria-label="PR description language">
+            <button id="pr-lang-en" class="seg-btn pr-lang-btn" type="button" aria-pressed="true">EN</button>
+            <button id="pr-lang-zh" class="seg-btn pr-lang-btn" type="button" aria-pressed="false">中文</button>
+          </div>
+          <button id="pr-close" class="icon-btn" type="button" aria-label="Close">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M4 4l8 8M12 4l-8 8"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div id="pr-body" class="modal-body pr-body">
+        <div id="pr-meta-strip" class="pr-meta-strip" aria-live="polite"></div>
+        <div id="pr-blockers" class="pr-blockers" hidden></div>
+        <p id="pr-error" class="form-error" hidden></p>
+        <div id="pr-title-row" class="pr-title-row" hidden>
+          <div class="pr-title-copy">
+            <span id="pr-title-label" class="pr-field-label"></span>
+            <span id="pr-title-value" class="pr-title-value"></span>
+          </div>
+          <button id="pr-copy-title" class="ctrl-btn ctrl-btn-compact pr-title-copy-btn" type="button"></button>
+        </div>
+        <div class="pr-md-wrap">
+          <pre id="pr-md-pre" class="standup-md-pre"></pre>
+        </div>
+        <div id="pr-gh-box" class="pr-gh-box" hidden>
+          <div class="pr-gh-head">
+            <span id="pr-gh-label" class="pr-field-label"></span>
+            <span id="pr-readonly-note" class="pr-readonly-note"></span>
+          </div>
+          <pre id="pr-gh-cmd" class="pr-gh-cmd num"></pre>
+        </div>
+      </div>
+      <div class="modal-foot standup-foot pr-foot">
+        <span id="pr-status" class="detail-copy-msg" aria-live="polite"></span>
+        <div class="standup-foot-actions pr-foot-actions">
+          <button id="pr-copy-gh" class="ctrl-btn" type="button" disabled></button>
+          <button id="pr-copy-md" class="ctrl-btn ctrl-btn-accent" type="button" disabled></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 
   <footer class="site-footer">

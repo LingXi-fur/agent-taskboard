@@ -122,7 +122,7 @@
   "detail": "Task detail",
   "close": "Close",
   "copyHandoff": "Copy handoff text",
-  "copyPr": "Copy PR markdown",
+  "copyPr": "PR description",
   "copied": "Handoff text copied to clipboard.",
   "copiedPr": "GitHub PR Markdown copied to clipboard.",
   "copiedBranch": "Copied branch: {branch}",
@@ -342,7 +342,7 @@
     "open": "Open focused task drawer",
     "close": "Close drawer or dialog",
     "copy": "Copy handoff prompt (in drawer)",
-    "copyPr": "Copy PR description (in drawer)",
+    "copyPr": "Open PR description preview (in drawer)",
     "theme": "Cycle theme",
     "help": "Toggle shortcuts help"
   },
@@ -463,6 +463,30 @@
     "finishedGeneric": "Agent run finished for {id}.",
     "waitingOutput": "Agent is running… waiting for output.",
     "emptyOutput": "No log output captured."
+  },
+  "pr": {
+    "heading": "PR description preview",
+    "subDefault": "Local read-only GitHub PR preview",
+    "langSwitchLabel": "PR description language",
+    "ready": "Ready to open PR",
+    "needsAttention": "Needs attention",
+    "closesBadge": "Closes {ref}",
+    "commitsOne": "{count} commit",
+    "commitsMany": "{count} commits",
+    "filesOne": "{count} file",
+    "filesMany": "{count} files",
+    "blockersHeading": "Blockers ({count})",
+    "suggestedTitle": "Suggested PR title",
+    "copyTitle": "Copy title",
+    "copiedTitle": "PR title copied to clipboard.",
+    "loading": "Building read-only PR preview…",
+    "empty": "No PR description generated.",
+    "loadFailed": "Failed to build PR preview: {error}",
+    "ghCommandLabel": "Suggested gh CLI command",
+    "readOnlyNote": "Local preview only — never pushes or opens a PR automatically",
+    "copyMarkdown": "Copy Markdown",
+    "copyGh": "Copy gh command",
+    "copiedGh": "gh pr create command copied to clipboard."
   },
   "budgetHeading": "Token budgets"
 }

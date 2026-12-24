@@ -122,7 +122,7 @@
   "detail": "任务详情",
   "close": "关闭",
   "copyHandoff": "复制交接文本",
-  "copyPr": "复制 PR 描述",
+  "copyPr": "PR 描述",
   "copied": "交接文本已复制到剪贴板。",
   "copiedPr": "GitHub PR Markdown 已复制到剪贴板。",
   "copiedBranch": "已复制分支：{branch}",
@@ -342,7 +342,7 @@
     "open": "打开聚焦任务详情",
     "close": "关闭抽屉或弹窗",
     "copy": "复制交接文本（详情抽屉内）",
-    "copyPr": "复制 PR 描述（详情抽屉内）",
+    "copyPr": "打开 PR 描述预览（详情抽屉内）",
     "theme": "切换主题",
     "help": "显示 / 隐藏快捷键说明"
   },
@@ -463,6 +463,30 @@
     "finishedGeneric": "{id} 的 Agent 运行已结束。",
     "waitingOutput": "Agent 正在运行中……等待输出日志。",
     "emptyOutput": "暂未捕获到输出日志。"
+  },
+  "pr": {
+    "heading": "PR 描述预览",
+    "subDefault": "本地只读 GitHub PR 描述预览",
+    "langSwitchLabel": "PR 描述语言",
+    "ready": "可创建 PR",
+    "needsAttention": "需要处理",
+    "closesBadge": "自动关闭 {ref}",
+    "commitsOne": "{count} 个提交",
+    "commitsMany": "{count} 个提交",
+    "filesOne": "{count} 个文件",
+    "filesMany": "{count} 个文件",
+    "blockersHeading": "阻塞项（{count}）",
+    "suggestedTitle": "建议 PR 标题",
+    "copyTitle": "复制标题",
+    "copiedTitle": "PR 标题已复制到剪贴板。",
+    "loading": "正在生成只读 PR 预览…",
+    "empty": "暂无可展示的 PR 描述。",
+    "loadFailed": "生成 PR 预览失败：{error}",
+    "ghCommandLabel": "建议 gh CLI 命令",
+    "readOnlyNote": "仅本地只读预览 — 绝不会自动推送或创建 PR",
+    "copyMarkdown": "复制 Markdown",
+    "copyGh": "复制 gh 命令",
+    "copiedGh": "gh pr create 命令已复制到剪贴板。"
   },
   "budgetHeading": "Token 预算"
 }

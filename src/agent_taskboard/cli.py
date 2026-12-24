@@ -1146,10 +1146,97 @@ def _last_4kb(text: str) -> str:
     return data[-4096:].decode("utf-8", errors="replace")
 
 
+def _split_windows_command(command: str) -> list[str]:
+    """Tokenize a test command string on Windows without stripping path backslashes.
+
+    Follows Windows ``CommandLineToArgvW`` backslash rules (backslashes are
+    literal unless immediately followed by ``"``) while also supporting
+    single-quoted arguments (e.g. ``python -c 'pass'``) commonly written in
+    cross-platform ``.taskboard/config.toml`` files.
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_token = False
+    quote: str | None = None
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "\\":
+            start = i
+            while i < n and command[i] == "\\":
+                i += 1
+            count = i - start
+            in_token = True
+            if i < n and command[i] == '"':
+                buf.append("\\" * (count // 2))
+                if count % 2 == 1:
+                    buf.append('"')
+                    i += 1
+            else:
+                buf.append("\\" * count)
+            continue
+
+        if quote == '"':
+            if ch == '"':
+                quote = None
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+
+        if ch.isspace():
+            if in_token:
+                tokens.append("".join(buf))
+                buf.clear()
+                in_token = False
+            i += 1
+        elif ch in ('"', "'"):
+            quote = ch
+            in_token = True
+            i += 1
+        else:
+            buf.append(ch)
+            in_token = True
+            i += 1
+
+    if quote is not None:
+        raise ValueError("No closing quotation")
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _split_test_command(
+    command: str, *, is_windows: bool | None = None
+) -> list[str]:
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    if not is_windows:
+        return shlex.split(command, posix=True)
+    return _split_windows_command(command)
+
+
 def _run_test(
     command: str, worktree: Path, timeout: int, env: dict | None = None
 ) -> dict:
-    argv = shlex.split(command)
+    try:
+        argv = _split_test_command(command)
+    except ValueError as exc:
+        return {
+            "exit_code": 2,
+            "duration": 0.0,
+            "output": f"invalid test command: {exc}",
+        }
     start = time.monotonic()
     if not argv:
         return {"exit_code": 2, "duration": 0.0, "output": "(empty test command)"}

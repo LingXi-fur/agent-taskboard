@@ -70,6 +70,12 @@ const state = {
   archiveBusy: false,
   archiveToken: null,
   archiveReturnFocus: null,
+  prTaskId: null,
+  prLang: null,
+  prData: null,
+  prLoading: false,
+  prToken: null,
+  prReturnFocus: null,
   repoSwitchToken: null,
   themes: ["dark", "light", "auto"],
 };
@@ -464,6 +470,7 @@ async function loadTexts() {
   $("detail-close").setAttribute("aria-label", t("close"));
   $("copy-handoff").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("copyHandoff"))}</span>`;
   $("copy-pr").innerHTML = `${svgIcon("branch", 15)}<span>${escapeHTML(t("copyPr"))}</span>`;
+  $("copy-pr").title = `${t("copyPr")} (p)`;
   $("lbl-template").textContent = t("create.template");
   $("standup-btn").innerHTML = `${svgIcon("digest", 15)}<span>${escapeHTML(t("standup.button"))}</span>`;
   $("standup-btn").title = t("standup.tooltip");
@@ -480,6 +487,16 @@ async function loadTexts() {
   $("archive-close").title = `${t("close")} (Esc)`;
   $("archive-close").setAttribute("aria-label", t("close"));
   $("archive-refresh-btn").textContent = t("archive.refresh");
+  $("pr-heading").textContent = t("pr.heading");
+  $("pr-lang-group").setAttribute("aria-label", t("pr.langSwitchLabel"));
+  $("pr-close").title = `${t("close")} (Esc)`;
+  $("pr-close").setAttribute("aria-label", t("close"));
+  $("pr-title-label").textContent = t("pr.suggestedTitle");
+  $("pr-copy-title").innerHTML = `${svgIcon("copy", 13)}<span>${escapeHTML(t("pr.copyTitle"))}</span>`;
+  $("pr-gh-label").textContent = t("pr.ghCommandLabel");
+  $("pr-readonly-note").innerHTML = `${svgIcon("eye", 12)}<span>${escapeHTML(t("pr.readOnlyNote"))}</span>`;
+  $("pr-copy-gh").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("pr.copyGh"))}</span>`;
+  $("pr-copy-md").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("pr.copyMarkdown"))}</span>`;
   renderBatchButtons();
   if (state.liveState) setLiveState(state.liveState);
   $("new-task-btn").innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("actions.newTask"))}</span>`;
@@ -783,6 +800,7 @@ function switchRepo(repoName, options) {
   state.standupData = null;
   closeArchiveModal();
   state.archiveData = null;
+  closePrModal({ skipFocus: true });
   closeDndModal();
   closeDetail();
   const reqToken = Symbol("switch-repo");
@@ -1001,6 +1019,7 @@ function renderAll() {
     state.standupData = null;
     closeArchiveModal();
     state.archiveData = null;
+    closePrModal({ skipFocus: true });
     stopRunLogPolling();
     $("detail-sec").hidden = true;
     renderObserveLanes();
@@ -1980,6 +1999,7 @@ function updateSelectionHighlight(id) {
 function openDetail(id, triggerEl) {
   closeStandupModal();
   closeArchiveModal();
+  closePrModal({ skipFocus: true });
   if (!state.detail || state.detail.id !== id) {
     stopRunLogPolling();
     state.diffCache = {};
@@ -3361,25 +3381,333 @@ async function copyHandoff() {
   }
 }
 
-async function copyPrMarkdown() {
-  const id = state.detail && state.detail.id;
-  if (!id) return;
+function setPrStatus(message, isError) {
+  const statusEl = $("pr-status");
+  if (!statusEl) return;
+  statusEl.textContent = message || "";
+  statusEl.classList.toggle("error", Boolean(isError));
+}
+
+function syncPrLangButtons() {
+  const enBtn = $("pr-lang-en");
+  const zhBtn = $("pr-lang-zh");
+  const isZh = state.prLang === "zh";
+  if (enBtn) enBtn.setAttribute("aria-pressed", String(!isZh));
+  if (zhBtn) zhBtn.setAttribute("aria-pressed", String(isZh));
+}
+
+function renderPrModalPayload(payload) {
+  const taskIdEl = $("pr-task-id");
+  if (taskIdEl) taskIdEl.textContent = (payload && payload.id) || state.prTaskId || "";
+
+  const subEl = $("pr-sub");
+  if (subEl) {
+    if (payload && payload.branch && payload.target) {
+      subEl.textContent = fmt(t("dnd.branchFlow"), {
+        branch: payload.branch,
+        target: payload.target,
+      });
+    } else {
+      subEl.textContent = t("pr.subDefault");
+    }
+  }
+
+  const metaStrip = $("pr-meta-strip");
+  if (metaStrip) {
+    if (!payload) {
+      metaStrip.textContent = "";
+    } else {
+      const pills = [];
+      if (payload.ready) {
+        pills.push(
+          `<span class="pr-pill pr-pill-ready">${svgIcon("check", 12)}<span>${escapeHTML(t("pr.ready"))}</span></span>`
+        );
+      } else {
+        pills.push(
+          `<span class="pr-pill pr-pill-warn">${svgIcon("warn", 12)}<span>${escapeHTML(t("pr.needsAttention"))}</span></span>`
+        );
+      }
+      if (payload.closes) {
+        pills.push(
+          `<span class="pr-pill pr-pill-closes num">${svgIcon("issue", 12)}<span>${escapeHTML(t("pr.closesBadge", { ref: payload.closes }))}</span></span>`
+        );
+      }
+      const commitsCount = Array.isArray(payload.commits) ? payload.commits.length : 0;
+      const totals = (payload.diffstat && payload.diffstat.totals) || {};
+      const filesCount = Number(totals.files || 0);
+      const ins = Number(totals.insertions || 0);
+      const del = Number(totals.deletions || 0);
+      const commitsLabel = commitsCount === 1
+        ? t("pr.commitsOne", { count: commitsCount })
+        : t("pr.commitsMany", { count: commitsCount });
+      const filesLabel = filesCount === 1
+        ? t("pr.filesOne", { count: filesCount })
+        : t("pr.filesMany", { count: filesCount });
+      pills.push(
+        `<span class="pr-pill pr-pill-stats num">` +
+          `<span>${escapeHTML(commitsLabel)}</span>` +
+          `<span aria-hidden="true">·</span>` +
+          `<span>${escapeHTML(filesLabel)}</span>` +
+          `<span aria-hidden="true">·</span>` +
+          `<span class="pr-stat-ins">+${escapeHTML(String(ins))}</span>` +
+          `<span class="pr-stat-del">−${escapeHTML(String(del))}</span>` +
+        `</span>`
+      );
+      metaStrip.innerHTML = pills.join("");
+    }
+  }
+
+  const blockersEl = $("pr-blockers");
+  const blockers = payload && Array.isArray(payload.blockers) ? payload.blockers : [];
+  if (blockersEl) {
+    if (blockers.length) {
+      blockersEl.hidden = false;
+      blockersEl.innerHTML =
+        `<div class="pr-blockers-head">${svgIcon("warn", 13)}<span>${escapeHTML(t("pr.blockersHeading", { count: blockers.length }))}</span></div>` +
+        `<ul class="pr-blockers-list">` +
+          blockers.map((item) => {
+            const code = item && typeof item === "object" && item.code ? String(item.code) : "";
+            const msg = item && typeof item === "object" ? String(item.message || "") : String(item || "");
+            const codeHtml = code ? `<span class="pr-blocker-code num">${escapeHTML(code)}</span>` : "";
+            return `<li class="pr-blocker-item">${codeHtml}<span>${escapeHTML(msg)}</span></li>`;
+          }).join("") +
+        `</ul>`;
+    } else {
+      blockersEl.hidden = true;
+      blockersEl.textContent = "";
+    }
+  }
+
+  const titleRow = $("pr-title-row");
+  const titleValue = $("pr-title-value");
+  const copyTitleBtn = $("pr-copy-title");
+  const prTitle = payload && typeof payload.pr_title === "string" ? payload.pr_title.trim() : "";
+  if (titleRow && titleValue) {
+    if (prTitle) {
+      titleValue.textContent = prTitle;
+      titleRow.hidden = false;
+      if (copyTitleBtn) copyTitleBtn.disabled = false;
+    } else {
+      titleValue.textContent = "";
+      titleRow.hidden = true;
+      if (copyTitleBtn) copyTitleBtn.disabled = true;
+    }
+  }
+
+  const md = payload && typeof payload.markdown === "string" ? payload.markdown : "";
+  const mdPre = $("pr-md-pre");
+  if (mdPre) {
+    mdPre.classList.remove("is-loading");
+    mdPre.textContent = md || t("pr.empty");
+  }
+
+  const ghBox = $("pr-gh-box");
+  const ghCmdEl = $("pr-gh-cmd");
+  const ghCmd = payload && typeof payload.gh_command === "string" ? payload.gh_command.trim() : "";
+  if (ghBox && ghCmdEl) {
+    if (ghCmd) {
+      ghCmdEl.textContent = ghCmd;
+      ghBox.hidden = false;
+    } else {
+      ghCmdEl.textContent = "";
+      ghBox.hidden = true;
+    }
+  }
+
+  const copyMdBtn = $("pr-copy-md");
+  if (copyMdBtn) copyMdBtn.disabled = !md;
+  const copyGhBtn = $("pr-copy-gh");
+  if (copyGhBtn) copyGhBtn.disabled = !ghCmd;
+}
+
+async function fetchPrPreview(taskId, lang) {
+  if (state.observe || !taskId) {
+    closePrModal({ skipFocus: true });
+    return;
+  }
+  const chosenLang = lang === "zh" ? "zh" : "en";
+  state.prTaskId = taskId;
+  state.prLang = chosenLang;
+  syncPrLangButtons();
+
+  const token = Symbol("pr");
+  state.prToken = token;
+  state.prLoading = true;
+
+  const errEl = $("pr-error");
+  const mdPre = $("pr-md-pre");
+  const copyMdBtn = $("pr-copy-md");
+  const copyGhBtn = $("pr-copy-gh");
+  const copyTitleBtn = $("pr-copy-title");
+  if (errEl) {
+    errEl.hidden = true;
+    errEl.textContent = "";
+  }
+  setPrStatus("", false);
+  if (copyMdBtn) copyMdBtn.disabled = true;
+  if (copyGhBtn) copyGhBtn.disabled = true;
+  if (copyTitleBtn) copyTitleBtn.disabled = true;
+  if (mdPre) {
+    mdPre.classList.add("is-loading");
+    mdPre.textContent = t("pr.loading");
+  }
+  if (!state.prData) {
+    const taskIdEl = $("pr-task-id");
+    if (taskIdEl) taskIdEl.textContent = taskId;
+    const subEl = $("pr-sub");
+    if (subEl) {
+      const targetBranch = (state.overview && state.overview.target) || "main";
+      if (state.detail && state.detail.id === taskId && state.detail.branch) {
+        subEl.textContent = fmt(t("dnd.branchFlow"), {
+          branch: state.detail.branch,
+          target: targetBranch,
+        });
+      } else {
+        subEl.textContent = t("pr.subDefault");
+      }
+    }
+    const metaStrip = $("pr-meta-strip");
+    if (metaStrip) metaStrip.textContent = "";
+    const blockersEl = $("pr-blockers");
+    if (blockersEl) {
+      blockersEl.hidden = true;
+      blockersEl.textContent = "";
+    }
+    const titleRow = $("pr-title-row");
+    if (titleRow) titleRow.hidden = true;
+    const ghBox = $("pr-gh-box");
+    if (ghBox) ghBox.hidden = true;
+  }
+
   try {
     const payload = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/pr`, { lang: state.lang || "en" })
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/pr`, { lang: chosenLang })
     );
-    await copyTextToClipboard(payload.markdown || "");
-    setActionStatus(t("copiedPr"), false);
-    showToast(t("copiedPr"), "ok");
+    if (state.prToken !== token || $("pr-modal").hidden) return;
+    state.prData = payload;
+    state.prLoading = false;
+    renderPrModalPayload(payload);
+  } catch (error) {
+    if (state.prToken !== token || $("pr-modal").hidden) return;
+    state.prData = null;
+    state.prLoading = false;
+    const metaStrip = $("pr-meta-strip");
+    if (metaStrip) metaStrip.textContent = "";
+    const blockersEl = $("pr-blockers");
+    if (blockersEl) {
+      blockersEl.hidden = true;
+      blockersEl.textContent = "";
+    }
+    const titleRow = $("pr-title-row");
+    if (titleRow) titleRow.hidden = true;
+    const ghBox = $("pr-gh-box");
+    if (ghBox) ghBox.hidden = true;
+    if (errEl) {
+      errEl.textContent = t("pr.loadFailed", { error: error.message || error });
+      errEl.hidden = false;
+    }
+    if (mdPre) {
+      mdPre.classList.remove("is-loading");
+      mdPre.textContent = "";
+    }
+    if (copyMdBtn) copyMdBtn.disabled = true;
+    if (copyGhBtn) copyGhBtn.disabled = true;
+    if (copyTitleBtn) copyTitleBtn.disabled = true;
+  }
+}
+
+function openPrModal(taskId, triggerEl) {
+  if (state.observe) return;
+  const id = taskId || (state.detail && state.detail.id);
+  if (!id) return;
+  const modal = $("pr-modal");
+  if (!modal) return;
+  closeHelp();
+  state.prReturnFocus = triggerEl || $("copy-pr") || document.activeElement;
+  state.prData = null;
+  state.prTaskId = id;
+  state.prLang = state.lang === "zh" ? "zh" : "en";
+  const taskIdEl = $("pr-task-id");
+  if (taskIdEl) taskIdEl.textContent = id;
+  syncPrLangButtons();
+  modal.hidden = false;
+  syncBodyScrollLock();
+  $("pr-close").focus();
+  fetchPrPreview(id, state.prLang);
+}
+
+function closePrModal(options) {
+  const skipFocus = Boolean(options && options.skipFocus);
+  const modal = $("pr-modal");
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  state.prToken = null;
+  state.prLoading = false;
+  state.prTaskId = null;
+  state.prData = null;
+  syncBodyScrollLock();
+  const prev = state.prReturnFocus;
+  state.prReturnFocus = null;
+  if (!skipFocus && !$("detail-sec").hidden) {
+    const copyPrBtn = $("copy-pr");
+    if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body && !prev.hidden) {
+      prev.focus();
+    } else if (copyPrBtn && !copyPrBtn.hidden) {
+      copyPrBtn.focus();
+    } else {
+      const detailClose = $("detail-close");
+      if (detailClose) detailClose.focus();
+    }
+  }
+}
+
+async function copyPrTitle() {
+  const prTitle = state.prData && typeof state.prData.pr_title === "string" ? state.prData.pr_title.trim() : "";
+  if (!prTitle) return;
+  try {
+    await copyTextToClipboard(prTitle);
+    const msg = t("pr.copiedTitle");
+    setPrStatus(msg, false);
+    showToast(msg, "ok");
   } catch (error) {
     const msg = fmt(t("copyFailed"), { error: error.message || error });
-    setActionStatus(msg, true);
+    setPrStatus(msg, true);
+    showToast(msg, "error");
+  }
+}
+
+async function copyPrMarkdown() {
+  const md = state.prData && typeof state.prData.markdown === "string" ? state.prData.markdown : "";
+  if (!md) return;
+  try {
+    await copyTextToClipboard(md);
+    const msg = t("copiedPr");
+    setPrStatus(msg, false);
+    showToast(msg, "ok");
+  } catch (error) {
+    const msg = fmt(t("copyFailed"), { error: error.message || error });
+    setPrStatus(msg, true);
+    showToast(msg, "error");
+  }
+}
+
+async function copyPrGhCommand() {
+  const ghCmd = state.prData && typeof state.prData.gh_command === "string" ? state.prData.gh_command.trim() : "";
+  if (!ghCmd) return;
+  try {
+    await copyTextToClipboard(ghCmd);
+    const msg = t("pr.copiedGh");
+    setPrStatus(msg, false);
+    showToast(msg, "ok");
+  } catch (error) {
+    const msg = fmt(t("copyFailed"), { error: error.message || error });
+    setPrStatus(msg, true);
     showToast(msg, "error");
   }
 }
 
 function syncBodyScrollLock() {
-  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "archive-modal"]
+  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "archive-modal", "pr-modal"]
     .some((id) => {
       const el = $(id);
       return el && !el.hidden;
@@ -3388,6 +3716,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
+  closePrModal({ skipFocus: true });
   stopRunLogPolling();
   state.runLogData = null;
   state.runLogFetchToken = null;
@@ -3547,6 +3876,7 @@ function openCreateModal() {
   if (state.readOnly || state.observe || !state.actionToken) return;
   closeStandupModal();
   closeArchiveModal();
+  closePrModal({ skipFocus: true });
   $("create-form").reset();
   resetCreateIssueState();
   const issueField = $("issue-import-field");
@@ -4164,6 +4494,7 @@ function openStandupModal(triggerEl) {
   if (!modal) return;
   closeHelp();
   closeArchiveModal();
+  closePrModal({ skipFocus: true });
   state.standupReturnFocus = triggerEl || document.activeElement;
   modal.hidden = false;
   syncBodyScrollLock();
@@ -4564,6 +4895,7 @@ function openArchiveModal(triggerEl) {
   if (!modal) return;
   closeHelp();
   closeStandupModal();
+  closePrModal({ skipFocus: true });
   state.archiveReturnFocus = triggerEl || document.activeElement;
   modal.hidden = false;
   syncBodyScrollLock();
@@ -5254,7 +5586,10 @@ function trapFocusInContainer(container, event) {
   if (!focusables.length) return;
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
+  if (!focusables.includes(document.activeElement)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  } else if (event.shiftKey && document.activeElement === first) {
     event.preventDefault();
     last.focus();
   } else if (!event.shiftKey && document.activeElement === last) {
@@ -5313,6 +5648,19 @@ function onKeyDown(event) {
     if (event.key === "Escape" || event.key === "?") {
       event.preventDefault();
       closeHelp();
+    }
+    return;
+  }
+
+  if (!$("pr-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closePrModal();
+      return;
+    }
+    if (event.key === "Tab") {
+      trapFocusInContainer($("pr-modal").querySelector(".modal-card"), event);
+      return;
     }
     return;
   }
@@ -5395,9 +5743,9 @@ function onKeyDown(event) {
     }
     if (event.key === "p" || event.key === "P") {
       const copyPrBtn = $("copy-pr");
-      if (copyPrBtn && !copyPrBtn.hidden) {
+      if (copyPrBtn && !copyPrBtn.hidden && state.detail && state.detail.id) {
         event.preventDefault();
-        copyPrMarkdown();
+        openPrModal(state.detail.id, copyPrBtn);
       }
       return;
     }
@@ -5608,6 +5956,11 @@ async function main() {
         if (state.archiveData) renderArchivePayload(state.archiveData);
         else fetchArchive();
       }
+      if (!state.observe && !$("pr-modal").hidden && state.prTaskId) {
+        fetchPrPreview(state.prTaskId, state.lang === "zh" ? "zh" : "en");
+      } else {
+        state.prData = null;
+      }
       if (!$("help-modal").hidden) {
         renderHelp();
       }
@@ -5671,7 +6024,25 @@ async function main() {
   $("detail-close").addEventListener("click", closeDetail);
   $("detail-backdrop").addEventListener("click", closeDetail);
   $("copy-handoff").addEventListener("click", copyHandoff);
-  $("copy-pr").addEventListener("click", copyPrMarkdown);
+  $("copy-pr").addEventListener("click", () => {
+    const id = state.detail && state.detail.id;
+    if (id) openPrModal(id, $("copy-pr"));
+  });
+  $("pr-close").addEventListener("click", () => closePrModal());
+  $("pr-backdrop").addEventListener("click", () => closePrModal());
+  $("pr-lang-en").addEventListener("click", () => {
+    if (!state.prTaskId) return;
+    if (state.prLang === "en" && state.prData && !state.prLoading) return;
+    fetchPrPreview(state.prTaskId, "en");
+  });
+  $("pr-lang-zh").addEventListener("click", () => {
+    if (!state.prTaskId) return;
+    if (state.prLang === "zh" && state.prData && !state.prLoading) return;
+    fetchPrPreview(state.prTaskId, "zh");
+  });
+  $("pr-copy-title").addEventListener("click", copyPrTitle);
+  $("pr-copy-md").addEventListener("click", copyPrMarkdown);
+  $("pr-copy-gh").addEventListener("click", copyPrGhCommand);
   $("rework-cancel").addEventListener("click", () => {
     $("rework-box").hidden = true;
     $("rework-note-input").value = "";

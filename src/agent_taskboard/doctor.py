@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import os
+import re
+import shlex
+import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gc, gitops, hooks
+from . import checks, config, gc, gitops, hooks, runner
 from .errors import AtbError
 from .sheet import Sheet, parse
 
 MIN_GIT_VERSION = (2, 38)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_RUNNERS_FIX_HINT = (
+    "fix [runners.<agent>] entries in .taskboard/config.toml "
+    "(run atb run --list-presets for examples)"
+)
 
 
 def _check_entry(
@@ -358,6 +366,101 @@ def _check_templates(cfg: config.Config | None) -> dict[str, Any]:
     )
 
 
+def _extract_runner_binary(command: str, *, posix: bool | None = None) -> str:
+    """Return the first executable token from a runner command template.
+
+    Skips leading ``KEY=VAL`` env-var prefixes and strips surrounding quotes
+    on non-POSIX (Windows) splits. Raises ``ValueError`` when shell quoting is
+    unbalanced or no executable token is present.
+    """
+    use_posix = (os.name != "nt") if posix is None else posix
+    tokens = shlex.split(command, posix=use_posix)
+    for token in tokens:
+        if _ENV_ASSIGN_RE.match(token):
+            continue
+        if (
+            not use_posix
+            and len(token) >= 2
+            and token[0] == token[-1]
+            and token[0] in ('"', "'")
+        ):
+            token = token[1:-1]
+        if not token:
+            raise ValueError("empty executable token")
+        return token
+    raise ValueError("no executable token found")
+
+
+def _check_runners(cfg: config.Config | None) -> list[dict[str, Any]]:
+    """Validate configured ``[runners.*]`` entries and check PATH availability (read-only)."""
+    if cfg is None:
+        return []
+    runners_map, errors = runner.configured_runners(cfg)
+    if not runners_map and not errors:
+        return []
+
+    issues: list[str] = list(errors)
+    ready: list[str] = []
+    missing: list[tuple[str, str]] = []
+
+    for agent in sorted(runners_map):
+        spec = runners_map[agent]
+        try:
+            runner.render_command(spec.command, {})
+        except AtbError as exc:
+            issues.append(f"runners.{agent}: {exc}")
+            continue
+        try:
+            binary = _extract_runner_binary(spec.command)
+        except ValueError as exc:
+            issues.append(f"runners.{agent}: malformed command ({exc})")
+            continue
+        probe = os.path.expanduser(binary) if binary.startswith("~") else binary
+        if shutil.which(probe):
+            ready.append(agent)
+        else:
+            missing.append((agent, binary))
+
+    if issues:
+        return [
+            _check_entry(
+                "runners",
+                "WARN",
+                "; ".join(issues),
+                _RUNNERS_FIX_HINT,
+            )
+        ]
+
+    if missing:
+        missing_desc = ", ".join(f"{agent} ({binary})" for agent, binary in missing)
+        if ready:
+            msg = (
+                f"{len(ready)}/{len(runners_map)} configured runner(s) ready on PATH "
+                f"({', '.join(ready)}); missing from PATH: {missing_desc}"
+            )
+        else:
+            msg = (
+                f"{len(missing)} configured runner(s) not found on PATH: "
+                f"{missing_desc}"
+            )
+        return [
+            _check_entry(
+                "runners",
+                "INFO",
+                msg,
+                "install the runner CLI(s) onto PATH or update [runners.<agent>].command in .taskboard/config.toml",
+            )
+        ]
+
+    return [
+        _check_entry(
+            "runners",
+            "OK",
+            f"{len(runners_map)} configured runner(s) ready on PATH: {', '.join(ready)}",
+        )
+    ]
+
+
 def _check_hooks(repo_root: Path) -> dict[str, Any]:
     """Report status of optional atb git hooks without failing when absent."""
     try:
@@ -619,6 +722,7 @@ def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
     archive_item = _check_archive(repo_root)
     budget_item = _check_budgets(cfg)
     templates_item = _check_templates(cfg)
+    runner_items = _check_runners(cfg)
     hooks_item = _check_hooks(repo_root)
     adapter_items = _check_adapters()
 
@@ -639,8 +743,9 @@ def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
     items.extend([
         budget_item,
         templates_item,
-        hooks_item,
     ])
+    items.extend(runner_items)
+    items.append(hooks_item)
     items.extend(adapter_items)
     has_fail = any(item["status"] == "FAIL" for item in items)
     has_warn = any(item["status"] == "WARN" for item in items)
