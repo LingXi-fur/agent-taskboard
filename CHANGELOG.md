@@ -12,6 +12,7 @@ All notable changes to `atb` are documented in this file.
 - `atb mcp --scan-only` exposes `atb_scan`, `atb_handoff` and `atb://scan` without board access. Both `atb mcp --demo` and `atb scan --demo` use five disposable worktrees. / MCP 提供仅扫描模式和统计资源。命令行与 MCP 均可使用 5 个临时工作树试用，无需初始化看板。
 - The `atb_review_file` MCP prompt walks through one file in English or Chinese. Both tools accept `current_only` to keep focused handoffs within the same review budget. / 新增双语文件复核模板。扫描和交接都能限定到当前工作树。
 - `--print-config opencode` now uses the OpenCode 2 `mcp.servers` layout. Select `opencode-v1` for the previous format. / OpenCode 默认输出新版配置，旧版使用 `--print-config opencode-v1`。
+- Cancelling a task edit closes the form immediately and keeps any unsent progress note, even if Git is unavailable. / 取消任务编辑时即刻关闭表单，保留未发送的进度备注，无需等待 Git 返回。
 
 ### Worktree scans and live overlap warnings / 工作树扫描和实时重叠提醒
 

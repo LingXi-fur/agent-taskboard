@@ -2513,6 +2513,16 @@ async function runTaskAction(labelFn, requestFn) {
   }
 }
 
+function cancelSheetEdit() {
+  // Dismissing an unsaved sheet is local. A slow or failed Git refresh
+  // must not leave the form open or replace a draft in the note composer.
+  state.editOpen = false;
+  $("detail-edit-form")?.remove();
+  const toggle = $("detail-edit-toggle");
+  toggle?.setAttribute("aria-expanded", "false");
+  toggle?.focus();
+}
+
 function renderDetailActions(detail) {
   const box = $("detail-actions");
   if (!box) return;
@@ -2646,14 +2656,14 @@ function renderDetailActions(detail) {
   }
 
   if (status !== "done" && status !== "dropped") {
-    box.append(makeBtn(
-      t("actions.editSheet"),
-      "",
-      () => {
-        state.editOpen = !state.editOpen;
-        renderDetail(id, { preserveFocus: true });
-      },
-    ));
+    const edit = makeBtn(t("actions.editSheet"), "", () => {
+      if (state.editOpen) return cancelSheetEdit();
+      state.editOpen = true;
+      renderDetail(id, { preserveFocus: true });
+    });
+    edit.id = "detail-edit-toggle";
+    edit.setAttribute("aria-expanded", String(state.editOpen));
+    box.append(edit);
   }
 }
 
@@ -3315,13 +3325,7 @@ async function renderDetail(id, options) {
         },
       );
     });
-    const editCancel = $("edit-cancel");
-    if (editCancel) {
-      editCancel.addEventListener("click", () => {
-        state.editOpen = false;
-        renderDetail(detail.id, { preserveFocus: true });
-      });
-    }
+    $("edit-cancel").addEventListener("click", cancelSheetEdit);
   }
 
   // Wire inline file diff toggles

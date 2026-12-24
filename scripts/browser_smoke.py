@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -214,12 +215,22 @@ def run_console(browser, port: int, root: Path) -> None:
     note.press("Enter")
     expect(page.locator("#copy-result")).to_contain_text("test unavailable")
     expect(note).to_have_value("preserve this draft")
-    page.locator("#detail-actions").get_by_text("Edit sheet", exact=True).click()
+    edit = page.locator("#detail-actions").get_by_text("Edit sheet", exact=True)
+    edit.click()
     page.locator("#edit-title").fill("unsaved task title")
     page.evaluate("fetchSessionsAsync()")
     expect(page.locator("#edit-title")).to_have_value("unsaved task title")
+    expect(edit).to_have_attribute("aria-expanded", "true")
+    # Cancellation must work even when a new task detail request would fail.
+    detail_url = re.compile(r"/api/v1/tasks/T005(?:\?.*)?$")
+    page.route(detail_url, lambda route: route.fulfill(status=503, json={"error": "offline"}))
+    before = page.evaluate("state.detailRequest")
     page.locator("#edit-cancel").click()
     expect(page.locator("#edit-title")).to_have_count(0)
+    expect(edit).to_be_focused()
+    expect(edit).to_have_attribute("aria-expanded", "false")
+    assert page.evaluate("state.detailRequest") == before
+    page.unroute(detail_url)
     expect(note).to_have_value("preserve this draft")
     note.press("Enter")
     expect(page.locator("#copy-result")).to_have_text("Note saved.", timeout=20000)
