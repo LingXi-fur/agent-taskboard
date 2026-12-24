@@ -106,7 +106,7 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             base = Path(tmp)
             repo = self._make_repo(base)
 
-            # Write mode exposes 21 tools (13 read-only + 8 write)
+            # Write mode exposes 23 tools (15 read-only + 8 write)
             rw_server = mcp_server.McpServer(repo, read_only=False)
             rw_list = rw_server.handle_message(
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
@@ -114,7 +114,8 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             assert rw_list is not None
             rw_tools = rw_list["result"]["tools"]
             rw_names = {t["name"] for t in rw_tools}
-            self.assertEqual(len(rw_tools), 21)
+            self.assertEqual(len(rw_tools), 23)
+            self.assertTrue({"atb_scan", "atb_handoff"} <= rw_names)
             self.assertIn("atb_archive_list", rw_names)
             self.assertIn("atb_archive_apply", rw_names)
             self.assertIn("atb_new", rw_names)
@@ -126,7 +127,7 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             self.assertIn("issue_repo", atb_new_schema["properties"])
             self.assertNotIn("title", atb_new_schema.get("required", []))
 
-            # Read-only mode exposes 13 read-only tools only
+            # Read-only mode includes the two Git worktree tools
             ro_server = mcp_server.McpServer(repo, read_only=True)
             ro_list = ro_server.handle_message(
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
@@ -134,7 +135,8 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             assert ro_list is not None
             ro_tools = ro_list["result"]["tools"]
             ro_names = {t["name"] for t in ro_tools}
-            self.assertEqual(len(ro_tools), 13)
+            self.assertEqual(len(ro_tools), 15)
+            self.assertTrue({"atb_scan", "atb_handoff"} <= ro_names)
             self.assertIn("atb_archive_list", ro_names)
             self.assertNotIn("atb_archive_apply", ro_names)
 

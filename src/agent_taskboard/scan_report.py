@@ -11,9 +11,29 @@ from .errors import AtbError
 
 def render_report(data: dict, lang: str, *, demo: bool = False) -> str:
     template = files("agent_taskboard").joinpath("web/scan.html").read_text(encoding="utf-8")
+    report = {"data": data, "lang": lang, "demo": demo}
+    if "reviews" in data or "file" in data:
+        from .scan import summary_counts
+
+        report["counts"] = summary_counts(data)
+    if data.get("reviews") and not data.get("errors"):
+        # A static report can only preview proposals from its original scan.
+        # Keep language, task rules and owner choices identical to the CLI.
+        from .handoff import draft
+
+        report["drafts"] = {
+            row["id"]: {
+                locale: {
+                    owner or "joint": draft(data, row, owner, locale)["draft"]
+                    for owner in (None, *row["owners"])
+                }
+                for locale in ("en", "zh")
+            }
+            for row in data["reviews"] if "id" in row
+        }
     # JSON inside a script element still passes through the HTML parser.
     # Prevent both end tags and comment openers, including in hostile filenames.
-    payload = json.dumps({"data": data, "lang": lang, "demo": demo}, ensure_ascii=True)
+    payload = json.dumps(report, ensure_ascii=True)
     return template.replace("<!--SCAN_DATA-->", payload.replace("<", r"\u003c"))
 
 

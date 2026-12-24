@@ -39,7 +39,9 @@ Security fixes are applied to the latest release series and the `main` branch:
 - **Never auto-pushes**: `atb done --merge` performs a local `--no-ff` merge only; pushing requires an explicit `--push` flag on the CLI, and `atb serve` never pushes to any git remote. `atb` never runs `git push --force` or `git reset --hard`.
 - **Non-mutating reads**: read-only git calls set `GIT_OPTIONAL_LOCKS=0`, and cross-task conflict checks use read-only `git merge-tree --write-tree` without modifying any worktree.
 - **Read-only session observers**: built-in adapters open local coding-agent stores read-only (SQLite `mode=ro`) and never write to or lock third-party databases.
-- **Read-only MCP mode**: `atb mcp --read-only` restricts MCP clients to read-only tools and resources.
+- **MCP access**. Use `atb mcp --demo` for disposable worktrees or pin a trusted checkout with `--repo PATH --scan-only`. This restricts the host to scan counts, worktree findings and unsent drafts. Without a board, the server starts in scan-only mode automatically. Restarting after initialization can enable board access unless you set `--scan-only` explicitly. On a board, `--read-only` disables writes but still allows task and diff reads.
+- **Scan data**. Counts omit identifiers. Details and HTML may include branch names, filenames, positions and draft text. Opt-in task matches include IDs, agents and scope results. Treat names as untrusted data and review the draft before sharing it with a person or model. References check for stale evidence and convey no permissions. Static HTML cannot revalidate a live checkout.
+- **Trusted checkouts**. Line inspection disables external diffs and text conversion. Git itself may still run locally configured filters, file system monitors or merge drivers, and `merge-tree` may store unreferenced Git objects. Only scan repositories and registered worktrees you trust.
 
 ## Reporting a Vulnerability
 

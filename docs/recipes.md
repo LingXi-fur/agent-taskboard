@@ -168,13 +168,15 @@ atb prompt T002 --lang en --copy
 
 ## Recipe 3 — Native MCP Setup Across Claude Code, Cursor, Windsurf, Codex, OpenCode & Antigravity
 
-**Goal**: Connect your coding agents directly to `agent-taskboard` via its zero-dependency stdio **Model Context Protocol (MCP)** server (`atb mcp` — **21 tools** and **5 resources**) so agents can check status, verify scope/tests, log milestone notes, draft PRs, pull standups, and inspect archives natively without brittle shell scraping.
+Try a handoff in a disposable repository, then choose how much of a trusted project the client can see. Install `atb` where the host can find it on PATH.
 
 ### 1. Generate ready-to-paste configs for your editor or CLI
 
 ```bash
 # Print snippets for every built-in target (claude, cursor, codex, antigravity, opencode)
 atb mcp --print-config all
+atb mcp --demo --print-config codex
+atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 
 # Or target a single client pinned to a specific repo (optionally read-only)
 atb mcp --print-config claude --repo /path/to/your-repo
@@ -210,14 +212,16 @@ command = "atb"
 args = ["mcp", "--repo", "/path/to/your-repo"]
 ```
 
-**OpenCode** (`opencode.json`):
+**OpenCode 2** reads a project or global `opencode.json`. Generate JSON with `atb mcp --repo /path/to/your-repo --print-config opencode` and merge the entry under [`mcp.servers`](https://opencode.ai/docs/mcp-servers/). For OpenCode 1, use `--print-config opencode-v1` to put the entry directly under `mcp`. Use one format and keep the other servers.
 
 ```json
 {
   "mcp": {
-    "agent-taskboard": {
-      "type": "local",
-      "command": ["atb", "mcp", "--repo", "/path/to/your-repo"]
+    "servers": {
+      "agent-taskboard": {
+        "type": "local",
+        "command": ["atb", "mcp", "--repo", "/path/to/your-repo"]
+      }
     }
   }
 }
@@ -233,10 +237,15 @@ atb mcp --repo /path/to/your-repo --read-only
 
 | Mode | Exposed Capabilities |
 |---|---|
-| **`--read-only`** | **13 read-only tools**: `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list` + **5 read-only resources** (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://standup`, `atb://tasks/<ID>`). |
-| **Default (read + write)** | All 13 read-only tools + **8 write tools**: `atb_new` (supports `template` and `from_issue`), `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync` (`dry_run: true` by default), `atb_archive_apply`. Local merges (`done --merge`) and `git push` are **never** exposed over MCP. |
+| `--demo` or `--scan-only` | `atb_scan`, `atb_handoff` and the counts resource `atb://scan`. Repos without boards start in scan-only mode. |
+| Board with `--read-only` | 15 read tools including `atb_scan`, `atb_handoff`, `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list`. Fixed resources include `atb://scan`, `atb://status`, `atb://conflicts`, `atb://stats` and `atb://standup`, plus `atb://tasks/<ID>` per task. |
+| **Board default (read + write)** | All 15 read-only tools + **8 write tools**: `atb_new` (supports `template` and `from_issue`), `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync` (`dry_run: true` by default), `atb_archive_apply`. Local merges (`done --merge`) and `git push` are **never** exposed over MCP. |
 
 ### 4. Copy-pasteable agent prompts using MCP tools
+
+In a client with MCP prompts, select `atb_review_file` with `file=src/cart.ts` for a guided review. Otherwise try this request.
+
+> Before I edit `src/cart.ts`, use `atb_scan` with that file and `details=true`. Look at `edits` even if I haven't started. If `findings` contains an overlap, pass that record's `file` and `id` to `atb_handoff` as `file` and `finding`. Show a joint review draft. Keep both versions. Don't send anything. If the reference is stale, scan again.
 
 - **Pre-flight board & conflict check**:
   > "Call `atb_status` and `atb_conflicts` to see what is active and whether any files overlap, then inspect `T001` with `atb_show` before touching code."

@@ -19,6 +19,10 @@ from typing import Any
 from . import gitops
 from .errors import ConfigError
 
+# Shared by the lightweight argument parser and the lazily imported stdio server.
+MCP_CLIENTS = ("claude", "cursor", "codex", "antigravity", "opencode")
+MCP_CONFIG_CHOICES = (*MCP_CLIENTS, "opencode-v1", "all")
+
 #: Default values for the known configuration keys (DESIGN.md section 3).
 DEFAULTS: dict[str, Any] = {
     "target": "main",
@@ -257,7 +261,9 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
         raise ConfigError(
             f"could not locate repository root: {detail or 'unknown error'}"
         )
-    return Path(proc.stdout.strip()).resolve()
+    # Preserve directory names with trailing spaces. Stripping them can
+    # redirect a scan or MCP server to a different, adjacent checkout.
+    return Path(proc.stdout.removesuffix("\n")).resolve()
 
 
 @dataclass

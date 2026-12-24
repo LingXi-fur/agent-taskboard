@@ -50,8 +50,11 @@ def git_env() -> dict[str, str]:
     """
     env = os.environ.copy()
     if _PER_WORKTREE.get():
-        for key in _REPO_OVERRIDES:
+        for key in (*_REPO_OVERRIDES, "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF",
+                    "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
+                    "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
             env.pop(key, None)
+        env["GIT_NO_LAZY_FETCH"] = "1"
     env["GIT_OPTIONAL_LOCKS"] = "0"
     return env
 
@@ -63,18 +66,29 @@ def _run(
     check: bool = True,
     stdin: str | None = None,
 ) -> subprocess.CompletedProcess:
+    # Universal newline conversion can silently alias two distinct Git paths
+    # (CR versus LF). Preserve bytes until after reading a NUL-delimited list.
+    nul = "-z" in args
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd is not None else None,
         env=git_env(),
-        input=stdin,
+        input=stdin.encode() if nul and stdin is not None else stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        text=not nul,
+        encoding=None if nul else "utf-8",
+        errors=None if nul else "replace",
         check=False,
     )
+    if nul:
+        # Replacement characters could turn two different byte names into an
+        # apparent match. An incomplete scan is preferable to a false handoff.
+        try:
+            proc.stdout = proc.stdout.decode("utf-8", errors="strict" if _PER_WORKTREE.get() else "replace")
+        except UnicodeDecodeError:
+            raise GitError("cannot compare non-UTF-8 Git paths safely") from None
+        proc.stderr = proc.stderr.decode("utf-8", errors="replace")
     if check and proc.returncode != 0:
         detail = proc.stderr.strip() or "command failed"
         raise GitError(f"git {' '.join(args)} failed: {detail}")
@@ -210,6 +224,51 @@ def merge_base(a: str, b: str, cwd: str | Path | None = None) -> str:
     """Return the merge base of revs ``a`` and ``b``."""
     proc = _run(["merge-base", a, b], cwd=cwd)
     return proc.stdout.strip()
+
+
+def unique_merge_base(a: str, b: str, cwd: Path) -> str | None:
+    """Line numbers require one unambiguous common ancestor."""
+    if a == b:
+        return a
+    oid = _run(["merge-base", "--all", a, b], cwd=cwd).stdout.strip()
+    return oid if _HEX_OID_RE.fullmatch(oid) else None
+
+
+def _inspect_bytes(cwd: Path, args: list[str]) -> bytes:
+    """Only used for bounded, literal line probes. Never put patches in errors."""
+    env = git_env()
+    env["LC_ALL"] = "C"
+    try:
+        return subprocess.run(
+            ["git", "--literal-pathspecs", *args], cwd=cwd, env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=8, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitError("line inspection unavailable") from exc
+
+
+def blob_sizes(cwd: Path, oid: str, names: list[str]) -> dict[bytes, int]:
+    """Only regular files, with raw names for exact matching."""
+    data = _inspect_bytes(cwd, ["ls-tree", "-l", "-z", oid, "--", *names])
+    sizes = {}
+    for item in data.split(b"\0"):
+        header, _, name = item.partition(b"\t")
+        meta = header.split()
+        if (len(meta) == 4 and meta[0] in (b"100644", b"100755")
+                and meta[1] == b"blob" and meta[3].isdigit()):
+            sizes[name] = int(meta[3])
+    return sizes
+
+
+def line_diff(cwd: Path, base: str, tip: str | None, names: list[str]) -> bytes:
+    """Zero-context Git hunks from a common base to a commit or working tree."""
+    return _inspect_bytes(cwd, [
+        "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv",
+        "--no-color", "--no-renames", "--full-index", "--src-prefix=a/", "--dst-prefix=b/",
+        "--no-relative", "--unified=0", "--inter-hunk-context=0", "--no-indent-heuristic",
+        "--diff-algorithm=histogram", base, *([tip] if tip else []), "--", *names,
+    ])
 
 
 def merge_tree_conflicts(

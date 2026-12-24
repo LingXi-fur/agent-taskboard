@@ -7,7 +7,8 @@ import json
 from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import combinations
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from time import sleep as wait_between_scans
 
 from . import checks, config, gitops
 from .errors import AtbError, GitError
@@ -25,7 +26,7 @@ def _target(root: Path, entries: list[dict], ref: str | None) -> tuple[str, str]
     return first.get("branch") or first["head"][:12], first["head"]
 
 
-def _collect_row(root: Path, entry: dict, key: str, base: str) -> dict:
+def _collect_row(root: Path, entry: dict, key: str, base: str, statuses: dict | None) -> dict:
     path = Path(entry["path"])
     head = entry.get("head")
     row = {
@@ -41,6 +42,8 @@ def _collect_row(root: Path, entry: dict, key: str, base: str) -> dict:
     else:
         try:
             changes = gitops.uncommitted_entries(path)
+            if statuses is not None:
+                statuses[key] = {p: xy for xy, paths in changes for p in paths}
             row["uncommitted"] = sorted({p for _, paths in changes for p in paths})
             row["unmerged"] = sorted({
                 p for xy, paths in changes if "U" in xy or xy in ("AA", "DD") for p in paths
@@ -56,8 +59,21 @@ def _collect_row(root: Path, entry: dict, key: str, base: str) -> dict:
     return row
 
 
+def validate_file(file: str) -> None:
+    """Require an exact Git path. Never interpret a caller's input as a pathspec."""
+    if (not isinstance(file, str) or not file or len(file) > 4096 or "\0" in file
+            or PureWindowsPath(file).anchor or "\\" in file
+            or any(p in {"", ".", "..", ".git"} for p in file.split("/"))
+            or any(0xD800 <= ord(c) <= 0xDFFF for c in file)):
+        raise AtbError("file must be a repository-relative Git path using /")
+
+
 @gitops.per_worktree()
-def collect_scan(root: Path | None = None, target: str | None = None) -> dict:
+def collect_scan(
+    root: Path | None = None, target: str | None = None, *,
+    lines: bool = False, file: str | None = None, current_only: bool = False,
+    with_tasks: bool = False, sample: bool = False,
+) -> dict:
     """Compare pinned tips and flag overlaps with local changes separately.
 
     A target without its own checkout gets a synthetic BASE endpoint. A
@@ -65,11 +81,14 @@ def collect_scan(root: Path | None = None, target: str | None = None) -> dict:
     """
     if root is None:
         root = config.find_repo_root()
+    if file is not None:
+        validate_file(file)
     entries = [e for e in gitops.worktree_list(cwd=root) if not e.get("bare")]
     if not entries:
         raise GitError("no Git working trees found")
     ref, base = _target(root, entries, target)
-    rows = [_collect_row(root, e, f"W{i}", base) for i, e in enumerate(entries, 1)]
+    statuses = {} if lines or with_tasks else None
+    rows = [_collect_row(root, e, f"W{i}", base, statuses) for i, e in enumerate(entries, 1)]
     active = [r for r in rows if not r["error"]]
     baseline = next((
         r for r in active
@@ -87,8 +106,15 @@ def collect_scan(root: Path | None = None, target: str | None = None) -> dict:
         "errors": [{"tasks": [r["id"]], "code": r["error"]} for r in rows if r["error"]],
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    if sample:
+        result["demo"] = True
     workers = [r for r in active if r is not baseline]
     pairs = [(baseline, w) for w in workers] + list(combinations(workers, 2))
+    if current_only:
+        pairs = [(a, b) for a, b in pairs if a.get("current") or b.get("current")]
+        if not any(row["current"] for row in rows):
+            raise AtbError("cannot identify the current worktree")
+        result["current_only"] = True
     # Do not prefilter on path intersection. File/directory conflicts and
     # renames can affect disjoint sets of paths. Deduplicate detached tips.
     probes: set[tuple[str, str]] = set()
@@ -137,10 +163,36 @@ def collect_scan(root: Path | None = None, target: str | None = None) -> dict:
                 common.clear()
         checks.record_overlap(result, a, b, common, local_a | local_b, verdict)
 
+    # Scope the result *after* Git's verdict. A rename or file/directory collision
+    # can conflict without a common path. Retain errors and blockers for handoffs.
+    blocked = {(p["a"], p["b"]) for p in result["conflicts"]}
+    unresolved = {row["id"] for row in rows if row["unmerged"]}
+    if file is not None:
+        result["file"] = file
+        for row in rows:
+            for key in ("uncommitted", "committed", "unmerged"):
+                row[key] = [file] if file in row[key] else []
+        for key in ("conflicts", "pending", "mergeable"):
+            result[key] = [dict(p, files=[file]) for p in result[key] if file in p["files"]]
+    if current_only:
+        for row in rows:
+            if not row["current"]:
+                row["unmerged"] = []
+    if statuses is not None:
+        from .handoff import add_reviews
+
+        add_reviews(result, root, entries, statuses, blocked, unresolved, with_tasks=with_tasks)
+
     # Don't report a green snapshot across a concurrent commit or checkout.
     current = [e for e in gitops.worktree_list(cwd=root) if not e.get("bare")]
     if current != entries or _target(root, current, target) != (ref, base):
         result["errors"].append({"tasks": [], "code": "worktrees_changed"})
+    if result["errors"]:
+        # Partial evidence can still guide a review. It cannot authorize a draft.
+        for item in result.get("reviews", ()):
+            item.pop("id", None)
+            item.pop("suggested_owner", None)
+            item["owners"] = []
     return result
 
 
@@ -162,6 +214,12 @@ def render_text(data: dict, lang: str) -> str:
     target = data["target"]
     title = "个工作树" if zh else ("worktree" if len(rows) == 1 else "worktrees")
     lines = [f"{len(rows)} {title}  ·  {target['id']} = {_display(target['ref'])} @ {target['head'][:10]}"]
+    if data.get("demo"):
+        lines.insert(0, "示例仓库 · 临时工作树" if zh else "Sample repository · disposable worktrees")
+    if "file" in data:
+        lines.append(("当前文件 " if zh else "File ") + _display(data["file"]))
+    if data.get("current_only"):
+        lines.append("仅检查与当前工作树相关的组合。" if zh else "Only pairs involving this checkout.")
     for row in rows:
         label = row["branch"] or f"detached @ {(row['head'] or '')[:10]}"
         mark = "*" if row["current"] else " "
@@ -169,6 +227,15 @@ def render_text(data: dict, lang: str) -> str:
             f"{len(row['uncommitted'])} 未提交" if zh else f"{len(row['uncommitted'])} dirty"
         )
         lines.append(f" {mark} {row['id']}  {_display(label)}  ({_display(row['name'])})  {row['error'] or counts}")
+        if "file" in data and (row["uncommitted"] or row["committed"]):
+            state = []
+            if row["committed"]:
+                state.append("已提交" if zh else "committed")
+            if row["uncommitted"]:
+                state.append("未提交" if zh else "pending")
+            if task := row.get("task"):
+                state.extend((_display(task["id"]), _display(task["agent"]), task["scope"]))
+            lines.append("      " + " · ".join(state))
         if row["unmerged"]:
             lines.append("      " + ("未解决" if zh else "UNMERGED") + "  " +
                          ", ".join(map(_display, row["unmerged"])))
@@ -183,6 +250,10 @@ def render_text(data: dict, lang: str) -> str:
     for error in data["errors"]:
         lines.append((" 未完成" if zh else " INCOMPLETE") + "  " +
                      " ↔ ".join(error["tasks"]) + "  " + error["code"])
+    if "reviews" in data:
+        from .handoff import render_reviews
+
+        lines.extend(render_reviews(data, lang))
     if data["errors"]:
         lines.append("请检查本地工作树和目标分支后重试。" if zh else
                      "Check local worktrees and target, then retry.")
@@ -203,7 +274,7 @@ def render_text(data: dict, lang: str) -> str:
 
 def summary_counts(data: dict) -> dict[str, int]:
     """An allowlist of aggregate counts for sharing, never raw repository data."""
-    return {
+    counts = {
         "worktrees": len(data["worktrees"]),
         "conflicting_pairs": len(data["conflicts"]),
         "pending_pairs": len(data["pending"]),
@@ -211,30 +282,116 @@ def summary_counts(data: dict) -> dict[str, int]:
         "unmerged_worktrees": sum(bool(w["unmerged"]) for w in data["worktrees"]),
         "errors": len(data["errors"]),
     }
+    if "file" in data:
+        counts["editing_worktrees"] = sum(
+            bool(w["uncommitted"] or w["committed"]) for w in data["worktrees"]
+        )
+    if "reviews" in data:
+        from .handoff import POSITIONS
+
+        for position in POSITIONS:
+            counts[position] = sum(r["position"] == position for r in data["reviews"])
+        counts["unreviewed"] = data["unreviewed"]
+    return counts
 
 
 def render_summary(counts: dict[str, int], lang: str) -> str:
+    extra = ""
+    if "editing_worktrees" in counts:
+        label = "涉及本文件的工作树 " if lang == "zh" else "Checkouts with edits to this file "
+        extra += "\n" + label + str(counts["editing_worktrees"])
+    if "unreviewed" in counts:
+        from .handoff import LABELS
+
+        parts = [f"{label[lang == 'zh']} {counts[key]}" for key, label in LABELS.items()]
+        parts.append(("超出范围 " if lang == "zh" else "Over limit ") + str(counts["unreviewed"]))
+        extra += "\n" + " · ".join(parts)
     if lang == "zh":
         return (
             "atb scan · {worktrees} 个工作树\n"
             "提交冲突 {conflicting_pairs} 对 · 未提交重叠 {pending_pairs} 对 · 可自动合并重叠 {mergeable_pairs} 对\n"
             "存在未解决冲突的工作树 {unmerged_worktrees} · 未完成检查 {errors}"
-        ).format(**counts)
+        ).format(**counts) + extra
     return (
         "atb scan · Worktrees {worktrees}\n"
         "Conflicting pairs {conflicting_pairs} · Pending pairs {pending_pairs} · Clean overlaps {mergeable_pairs}\n"
         "Checkouts with unresolved conflicts {unmerged_worktrees} · Incomplete checks {errors}"
-    ).format(**counts)
+    ).format(**counts) + extra
 
 
-def run_scan(args: argparse.Namespace) -> int:
+def _watch_key(data: dict, summary: bool) -> str:
+    """Emit a new ID when a draft goes stale, even for a same-line revision."""
+    if summary:
+        return json.dumps(summary_counts(data))
+    result = {k: data[k] for k in ("pending", "mergeable", "conflicts", "errors")}
+    result["trees"] = [
+        (r["id"], r["name"], r["branch"], r["unmerged"],
+         (r["uncommitted"], r["committed"], r.get("task")) if "file" in data else None)
+        for r in data["worktrees"]
+    ]
+    result["signals"] = data["reviews"]
+    return json.dumps(result, sort_keys=True)
+
+
+def _emit(args: argparse.Namespace, data: dict) -> None:
+    if args.summary:
+        counts = summary_counts(data)
+        print(json.dumps(counts) if args.json else render_summary(counts, args.lang), flush=True)
+        return
+    if args.handoff is not None:
+        from .handoff import find_draft
+
+        proposal = find_draft(data, args.handoff, args.owner, args.lang)
+        print(json.dumps(proposal, ensure_ascii=False) if args.json else proposal["draft"])
+        return
+    if args.html:
+        from .scan_report import write_report
+
+        write_report(data, Path(args.html), args.lang)
+    if args.json:
+        print(json.dumps(data, indent=None if args.watch else 2, ensure_ascii=False), flush=True)
+    else:
+        print(render_text(data, args.lang), flush=True)
+        if args.html:
+            print(("已保存报告 " if args.lang == "zh" else "Report saved to ") + _display(args.html))
+
+
+def run_scan(args: argparse.Namespace, *, sample_root: Path | None = None) -> int:
     if args.summary and args.html:
         raise AtbError(
             "HTML 报告包含名称和路径，--summary 不能与 --html 同用。" if args.lang == "zh" else
             "--summary cannot be combined with --html because reports contain names and paths."
         )
+    if args.handoff is not None and (args.file is None or args.summary or args.html or args.watch is not None):
+        raise AtbError("--handoff requires --file and cannot be combined with --summary, --html or --watch.")
+    if args.owner is not None and args.handoff is None:
+        raise AtbError("--owner requires --handoff.")
+    if args.watch is not None and (args.html or not 2 <= args.watch <= 300):
+        raise AtbError("--watch requires 2 to 300 seconds and cannot be combined with --html.")
+    if args.cycles is not None and (args.watch is None or args.cycles < 1):
+        raise AtbError("--cycles requires --watch and a positive integer.")
+    if args.summary and args.with_tasks:
+        raise AtbError("--with-tasks cannot be combined with --summary.")
+    previous = None
+    count = 0
     try:
-        data = collect_scan(target=args.target)
+        while True:
+            data = collect_scan(
+                root=sample_root, sample=sample_root is not None,
+                target=args.target, file=args.file, current_only=args.current,
+                lines=args.lines or args.file is not None or args.watch is not None or sample_root is not None,
+                with_tasks=args.with_tasks,
+            )
+            current = _watch_key(data, args.summary) if args.watch else ""
+            if current != previous:
+                _emit(args, data)
+                previous = current
+            count += 1
+            if not args.watch or (args.cycles and count >= args.cycles):
+                return exit_code(data, args.fail_on)
+            wait_between_scans(args.watch)
+    except KeyboardInterrupt:
+        return 130
     except (AtbError, OSError) as exc:
         # Git errors can contain a local path, branch or commit ID.
         if args.summary:
@@ -245,18 +402,3 @@ def run_scan(args: argparse.Namespace) -> int:
         if isinstance(exc, AtbError):
             raise
         raise AtbError(f"cannot scan repository: {exc.strerror}") from exc
-    if args.summary:
-        counts = summary_counts(data)
-        print(json.dumps(counts) if args.json else render_summary(counts, args.lang))
-        return exit_code(data, args.fail_on)
-    if args.html:
-        from .scan_report import write_report
-
-        write_report(data, Path(args.html), args.lang)
-    if args.json:
-        print(json.dumps(data, indent=2, ensure_ascii=False))
-    else:
-        print(render_text(data, args.lang))
-        if args.html:
-            print(("已保存报告 " if args.lang == "zh" else "Report saved to ") + _display(args.html))
-    return exit_code(data, args.fail_on)

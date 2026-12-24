@@ -26,6 +26,46 @@ atb scan --json --fail-on overlap
 
 已有任务单时，`atb conflicts` 只检查活跃任务。未提交重叠会显示在 `atb review`、`atb top` 和 Web 控制台中，作为提醒。实时控制台还会检查活跃分支的最新提交、文件路径和状态，多标签页共用结果，最短间隔 5 秒。同一路径再次编辑且状态未变时，可能需要手动刷新。
 
+### 动手前先查一个文件
+
+```bash
+atb scan --demo --html sample.html --fail-on never --lang zh
+atb scan --file src/cart.ts --lang zh
+atb scan --lines --current --html review.html --lang zh
+atb scan --file src/cart.ts --watch 8 --cycles 5 --json
+```
+
+`--demo` 在临时目录里创建 5 个工作树，分别展示一对提交冲突、一对未提交重叠和一对可自动合并的修改。在仓库外也能运行。打开 `sample.html`，点击 `src/cart.ts` 旁的「交接」。加 `--file src/cart.ts` 可只看购物车文件。完整示例有一处真实提交冲突，默认返回 1，可用 `--fail-on never` 关闭。示例的目标分支固定，没有任务单。
+
+`--file 路径` 只接受用正斜杠分隔的仓库相对路径，精确匹配。即使你还没有改动，也能查看哪些工作树已改过此文件。`--current` 将成对检查限定到包含当前工作树的组合，清单仍保留其他工作树。筛选会影响退出码，合并前请再跑一次不加筛选的全量扫描。
+
+`--lines` 增加行级提示。使用 `--file`、`--with-tasks` 或 `--watch` 时会自动开启。假设双方分别改动第 9–12 行和第 11–14 行，重叠处是**共同祖先版本中的第 11–12 行**。即使有人在文件开头插入内容，也不直接套用当前文件的行号。插入点单独标记，可以位于第一行之前。
+
+| 提示 | 怎么做 |
+|---|---|
+| 修改位置重叠 | 先协调共同涉及的部分，其他位置可以继续。 |
+| 改动相邻 | 一起检查边界，相邻改动也可能产生冲突。 |
+| 改法一致 | 商量由谁提交，避免重复劳动。 |
+| 位置分开 | 可以分别推进，合并后还要一起验证。 |
+| 仅确认路径重叠 | 无法可靠定位，手动核对双方版本。 |
+
+提交冲突以 Git 结果为准，行级提示不会改写判定。每次优先分析未提交改动，最多分析 80 个「工作树对和文件」组合。若超过上限，用 `--file` 缩小范围。二进制、新增、删除、非常规文件、多个合并基准、同一文件同时有暂存和未暂存版本、文件超过 512 KiB 或任一方改动超过 120 处时，可能只能提示路径。Git 属性、过滤器和差异算法也会影响定位。
+
+### 起草交接说明
+
+```bash
+atb scan --file src/cart.ts --with-tasks --lang zh
+atb scan --file src/cart.ts --with-tasks --handoff ID --owner W2 --lang zh
+```
+
+将 `ID` 和 `W2` 换成上次扫描给出的发现编号和可选工作树。省略 `--owner` 就是共同复核。普通 Git 仓库两条命令都去掉 `--with-tasks`，试用示例时两次都加 `--demo`。保持 `--target`、`--current` 和任务设置一致。
+
+`--with-tasks` 使用当前工作树的看板，只关联分支唯一匹配的活跃任务（`doing`、`review`、`rework`）。若任务明确禁止修改或超出允许范围，该工作树不能作为建议负责人。仅在双方任务都能确定且只有一方在范围内时，才建议由这一方负责。若双方任务都不允许改这个文件，请先暂停编辑、共同核对分工。此时即使可以起草，也只能生成共同复核的草稿。未匹配或存在歧义时请自行核对分工。
+
+`--handoff` 会重新扫描。若证据已变、扫描不完整或负责人不符合条件，请重新扫描后使用新编号。索引尚有未解决冲突、未提交改动无法可靠定位时，不提供交接草稿。退出码仍遵循原扫描规则，确认存在提交冲突时，即使草稿生成成功也可能返回 1。草稿不会自动发送、派单、执行测试或改代码。离线报告只预览生成当时的结果，转发前请复查。
+
+`--watch [秒数]` 在前台运行，间隔 2–300 秒，默认 8 秒。首次输出后只在变化时输出。`--cycles N` 限制扫描次数，静默轮次也计入。`--json` 每条结果输出一行 JSON，`--summary` 只在计数变化时更新。停止时返回最后一轮的退出码，Ctrl-C 返回 130。监听不能同时导出 HTML 或起草交接说明。`--summary` 也不能与 `--with-tasks`、`--handoff` 同用。
+
 ## 角色
 
 | 角色 | 职责 |
@@ -650,7 +690,7 @@ stateDiagram-v2
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 校验并收尾；`--merge` 用与 `review --json` 相同的 blocker 拒绝不 ready 的任务（`--force` 列出并忽略，或配置 `require_ready_for_done = false` 只警告）；`--reviewed FILE` 在互审结论判定可合并时允许 `doing`/`review` 收尾，其余 blocker 照常生效；可选清理与非强推。 |
 | `atb sync (ID \| --all) [--rebase \| --merge] [--dry-run] [--json]` | 在单个或 `--all` 全部活跃任务 worktree 内同步目标分支（默认 `--rebase`；脏 worktree 拒绝、冲突自动 abort 复原、`--dry-run` 用 merge-tree 预测）。 |
 | `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test`。 |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（21 工具、5 资源），支持一键打印各宿主配置片段。 |
+| `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | 输出客户端配置或启动 stdio MCP 服务。可仅开放两个扫描工具 |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | 按 agent 汇总产出、返工率、周期与测试健康度。 |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Antigravity / Claude Code / Cline & Roo Code / Codex / Cursor / Gemini CLI / OpenCode / Windsurf 会话并对应到任务。 |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 和分支；`--foreign` 检查非 atb 创建的 worktree。 |
@@ -904,18 +944,21 @@ atb workspace status --json
 
 ## 零依赖原生 MCP 服务（`atb mcp`）
 
-`atb mcp` 提供纯 Python 标准库实现的 stdio MCP 服务（**21 个工具**、**5 个资源**），让 Claude Code、Cursor、Antigravity、Codex、OpenCode 等宿主原生调用 `atb`：
+服务通过标准输入输出通信，只使用 Python 标准库。先生成并检查配置。若客户端的启动目录与项目不同，请显式指定仓库。
 
 ```bash
-atb mcp
-atb mcp --repo /path/to/repo --read-only
-atb mcp --print-config claude          # 输出可直接粘贴的宿主配置（claude|cursor|codex|antigravity|opencode|all）
+atb mcp --demo --print-config codex
+atb mcp --repo /path/to/repo --scan-only --print-config claude
+atb mcp --repo /path/to/repo --read-only --print-config cursor
 ```
 
-- `--repo PATH` 显式指定仓库路径（默认定位当前所在 git 仓库）。
-- `--read-only` 仅暴露 **13 个只读工具**（`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`），关闭 **8 个写工具**（支持可选 `template`、`from_issue`、`issue_repo` 的 `atb_new`——传 `from_issue` 时可省略 `title`，并自动持久化 `issue`/`issue_url` 供 `atb_pr` 生成 `Closes #N`；以及 `atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`、`atb_archive_apply`）。
-- `--print-config [CLIENT]` 为 `claude`、`cursor`、`codex`、`antigravity`、`opencode` 或 `all` 打印开箱即用的 JSON/TOML MCP 配置片段并直接退出。
-- 同时暴露 **5 个 MCP 资源**：`atb://status`、`atb://conflicts`、`atb://stats`、`atb://standup`、`atb://tasks/<ID>`。
+- `--print-config [CLIENT]` 输出配置后退出，支持 `claude`、`cursor`、`codex`、`antigravity`、`opencode`、`all`。不加这个参数时，由客户端启动 `atb mcp` 服务。
+- `opencode` 默认生成 OpenCode 2 的 `mcp.servers` 配置，OpenCode 1 请改用 `opencode-v1`，服务条目直接置于 `mcp` 下。`all` 只展示各客户端的当前格式。将选中条目合并到已有配置时，请保留其他服务。
+- `--demo` 为这个服务创建 5 个临时工作树。试着用 `{"file":"src/cart.ts","details":true}` 调用 `atb_scan`。将返回的 `file` 和 `id` 作为 `file` 和 `finding` 交给 `atb_handoff`。结果会标明示例，服务退出时清理。演示时不要同时指定 `--repo`。
+- `--repo PATH` 选择本地工作树，默认使用当前所在工作树。`--scan-only` 将仓库访问限定在 `atb_scan`、`atb_handoff` 和统计资源 `atb://scan`。尚未初始化看板时自动进入该模式，权限在本次启动期间固定。显式指定后，即使执行 `atb init` 再重启也只开放扫描。
+- 在已有看板的工作树，`--read-only` 只开放 15 个只读工具，禁用 8 个写工具。看板默认开放 23 个工具。两种看板模式都支持 5 个固定资源及各任务单对应的资源。详见[工具清单和返回值](api.md#native-mcp-server-atb-mcp)。
+- 如果客户端支持 MCP 提示词，选择 `atb_review_file`，将 `file` 设为仓库相对路径，中文用 `lang=zh`。演示仓库默认使用 `src/cart.ts`。预览模板不会扫描，使用模板时会请助手请求该文件的详细结果。
+- `atb_scan` 默认只返回统计。确认允许客户端查看名称和路径后，再设置 `details=true`。如果多处同时改同一文件，想聚焦当前工作树，在 `atb_scan` 和 `atb_handoff` 两次调用中都加 `current_only=true`。需要关联任务时，两次调用都加 `with_tasks=true`。名称与草稿都属于仓库数据，转发前请核对范围和分工。`atb` 不会写入客户端设置。
 
 ## 可选无头 Agent 启动器（`atb run`）
 

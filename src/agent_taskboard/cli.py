@@ -237,7 +237,9 @@ def _load_task(repo_root: Path, task_id: str) -> Sheet:
         raise SheetError(f"{path.name}: cannot read task sheet") from exc
 
 
-def _load_tasks(repo_root: Path, status: str | None = None) -> list[Sheet]:
+def _load_tasks(
+    repo_root: Path, status: str | None = None, *, match_id: bool = False,
+) -> list[Sheet]:
     board_dir = repo_root / ".taskboard"
     tasks_dir = _tasks_dir(repo_root)
     sheets: list[Sheet] = []
@@ -259,6 +261,8 @@ def _load_tasks(repo_root: Path, status: str | None = None) -> list[Sheet]:
             sheet = parse(path.read_text(encoding="utf-8"))
         except (AtbError, UnicodeDecodeError, OSError):
             continue  # skip sheets that cannot be read or do not parse
+        if match_id and (sheet.id != path.stem or not _TASK_ID_RE.fullmatch(sheet.id)):
+            continue
         if status is not None and sheet.status != status:
             continue
         sheets.append(sheet)
@@ -1958,6 +1962,11 @@ def _print_conflicts(result: dict) -> None:
 def cmd_scan(args: argparse.Namespace) -> int:
     from .scan import run_scan
 
+    if args.demo:
+        if args.with_tasks or args.watch is not None or args.target or args.current:
+            raise AtbError("--demo has a fixed sample. Omit --with-tasks, --target, --current and --watch.")
+        with demo.scan_repository() as repo:
+            return run_scan(args, sample_root=repo)
     return run_scan(args)
 
 
@@ -3622,9 +3631,10 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         repo_root: Path | None = None
         if getattr(args, "repo", None):
             repo_root = Path(args.repo).expanduser().resolve()
-        else:
+        elif not args.demo:
             try:
-                repo_root = config.find_repo_root()
+                with gitops.per_worktree():
+                    repo_root = config.find_repo_root()
             except AtbError:
                 repo_root = None
         sys.stdout.write(
@@ -3632,13 +3642,22 @@ def cmd_mcp(args: argparse.Namespace) -> int:
                 args.print_config,
                 repo_root,
                 read_only=bool(args.read_only),
+                scan_only=bool(args.scan_only),
+                sample=args.demo,
             )
         )
         return 0
+    if args.demo:
+        with demo.scan_repository() as repo:
+            return mcp_server.serve_stdio(repo, sample=True)
     start = Path(args.repo).expanduser() if getattr(args, "repo", None) else None
-    repo_root = config.find_repo_root(start)
-    _require_initialized(repo_root)
-    return mcp_server.serve_stdio(repo_root, read_only=bool(args.read_only))
+    if start is not None and not start.is_dir():
+        raise AtbError("--repo must point to an existing Git checkout or a directory inside it.")
+    with gitops.per_worktree():
+        repo_root = config.find_repo_root(start)
+    return mcp_server.serve_stdio(
+        repo_root, read_only=bool(args.read_only), scan_only=bool(args.scan_only)
+    )
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -4045,10 +4064,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_scan = sub.add_parser("scan", help="check existing Git worktrees for collisions without atb init")
+    p_scan.add_argument("--demo", action="store_true", help="try line hints on five disposable sample worktrees")
     p_scan.add_argument("--target", type=_nonempty_arg, help="local comparison ref (default: main, master or primary checkout)")
     p_scan.add_argument("--lang", choices=("en", "zh"), default="en")
     p_scan.add_argument("--json", action="store_true", help="emit machine-readable results")
     p_scan.add_argument("--summary", action="store_true", help="only show counts, without names, paths or commit IDs")
+    p_scan.add_argument("--lines", action="store_true", help="compare changed line ranges on a common base")
+    p_scan.add_argument("--file", metavar="PATH", help="check one exact repository-relative path, including line hints")
+    p_scan.add_argument("--current", action="store_true", help="only check pairs involving this checkout")
+    p_scan.add_argument("--with-tasks", action="store_true", help="include active task and scope matches in line hints")
+    p_scan.add_argument("--handoff", metavar="ID", help="recheck a finding from --lines and draft a handoff for --file")
+    p_scan.add_argument("--owner", metavar="Wn", help="propose an eligible checkout to lead the handoff")
+    p_scan.add_argument("--watch", type=int, metavar="SECONDS", nargs="?", const=8,
+                        help="repeat in the foreground and only report changes (2-300 seconds, default 8)")
+    p_scan.add_argument("--cycles", type=int, metavar="N", help="stop watching after N scans")
     p_scan.add_argument("--html", metavar="FILE", type=_nonempty_arg, help="also write a new standalone HTML report")
     p_scan.add_argument("--fail-on", choices=("conflict", "overlap", "never"), default="conflict",
                         help="exit 1 on conflicts (default), any overlap, or neither. Incomplete checks always exit 2")
@@ -4485,7 +4514,9 @@ def build_parser() -> argparse.ArgumentParser:
         "mcp",
         help="run the zero-dependency stdio MCP server for AI coding hosts",
     )
-    p_mcp.add_argument(
+    mcp_source = p_mcp.add_mutually_exclusive_group()
+    mcp_source.add_argument("--demo", action="store_true", help="try scan-only tools on five disposable worktrees")
+    mcp_source.add_argument(
         "--repo",
         metavar="PATH",
         help="repository path (default: enclosing git repository)",
@@ -4496,12 +4527,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="expose read-only MCP tools only (disable mutating tools)",
     )
     p_mcp.add_argument(
+        "--scan-only",
+        action="store_true",
+        help="expose only the read-only worktree tools and counts, also in initialized projects",
+    )
+    p_mcp.add_argument(
         "--print-config",
         nargs="?",
         const="all",
-        choices=["claude", "cursor", "codex", "antigravity", "opencode", "all"],
+        choices=config.MCP_CONFIG_CHOICES,
         metavar="CLIENT",
-        help="print ready-to-paste MCP host configuration (claude, cursor, codex, antigravity, opencode, all) and exit",
+        help="print MCP host settings (" + ", ".join(config.MCP_CONFIG_CHOICES) + ") and exit",
     )
     p_mcp.set_defaults(func=cmd_mcp)
 

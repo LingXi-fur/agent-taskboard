@@ -8,26 +8,30 @@
 
 > [English](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.md) · [多 Agent 实战菜谱 (Cookbook)](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.zh-CN.md) · [协作指南](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.zh-CN.md) · [JSON API 与契约](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md) · [示例与 CI 模板](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md) · [控制台设计](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/design/console.zh-CN.md)
 
-**合并之前，先看清哪些 AI 编程助手正在改同一份文件。**
+**让并行开发的 AI 助手在提交前就知道，双方改到了哪几行。**
 
-`atb scan` 直接检查现有的 Git 工作树，也能识别 Codex 创建的 detached HEAD。它会列出已确认的提交冲突、尚未提交的重叠修改和 Git 能自动合并的改动。继续使用 Claude Code、Cursor 或你熟悉的编辑器。扫描无需注册账号、配置模型密钥、写任务单或安装钩子。
+在你信任的 Git 仓库运行 `atb scan --lines`。它会对比已登记的工作树，包括 detached HEAD，标出共同改动的位置。你可以选一方负责，也可以让双方共同复核。草稿由你决定是否发送，扫描无需账号、任务单、模型密钥或钩子。
 
 ## 立即试用
 
-在你信任的本地仓库里运行。需要 **Python 3.11+**、**Git 2.38+** 和 [pipx](https://pipx.pypa.io/)。
-
-```bash
-pipx run --spec git+https://github.com/LingXi-fur/agent-taskboard atb scan --lang zh
-```
-
-**只有一个工作树？** 可以在临时仓库里试用完整看板。先打开 `T003` 查看越界修改和它与 `T004` 的冲突，再打开 `T002` 预览可合并任务的 PR 描述。按 Ctrl-C 退出。
+准备 **Python 3.11+**、**Git 2.38+** 和 [pipx](https://pipx.pypa.io/)。在任意目录运行示例。
 
 ```bash
 pipx install git+https://github.com/LingXi-fur/agent-taskboard
-atb serve --demo --open
+atb scan --demo --lang zh --html sample.html --fail-on never
 ```
 
-![工作树扫描示例，展示提交冲突、未提交重叠和可自动合并的改动](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/scan-zh.png)
+打开 `sample.html`，点击 `src/cart.ts` 旁的**交接**。两边分别改动基准文件的第 9–12 行和第 11–14 行，共同涉及**第 11–12 行**。选一方负责，看看交接草稿怎么变。也可以[生成 MCP 配置](#零依赖原生-mcp-服务atb-mcp)，直接在编辑器里体验。
+
+![购物车文件重叠行和交接草稿](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/handoff-zh.png)
+
+然后在真实工作树里试一下。
+
+```bash
+atb scan --file src/cart.ts --lang zh      # 动手前，查看其他工作树是否改过这个文件
+atb scan --lines --html review.html --lang zh
+atb scan --current --watch 8 --lang zh    # 只看涉及当前工作树的组合，Ctrl-C 停止
+```
 
 | 看到什么 | 接下来怎么做 |
 |---|---|
@@ -38,7 +42,7 @@ atb serve --demo --open
 
 ```bash
 atb scan --lang zh --summary          # 只看统计，不含分支、路径和提交编号
-atb scan --lang zh --html review.html  # 筛选离线报告，复制统计或当前详情
+atb serve --demo --open                 # 试用完整看板和任务审查
 atb scan --target main --json          # 在脚本中读取结果
 atb scan --fail-on overlap             # 未提交重叠、自动合并重叠也返回 1
 ```
@@ -210,36 +214,29 @@ timeout = 1800
 
 ## 零依赖原生 MCP 服务（`atb mcp`）
 
-`atb mcp` 内置纯标准库 stdio **Model Context Protocol** 服务（**21 个工具**、**5 个资源**），让各家 AI 编程工具直接调用 `atb` 查询看板、拉取每日站会摘要、查看结构化 Git Diff、生成 PR 描述、导入 GitHub Issue、管理任务归档、做范围与冲突检查、读取 Agent 效能统计、安全同步分支、记进度备注及管理任务。
-
-**一键输出各宿主可直接粘贴的 MCP 配置：**
+先用示例仓库试，再连接你信任的工作树。下列命令只打印配置，不修改客户端设置。按需将 `codex` 换成 `claude`、`cursor`、`antigravity`、`opencode` 或 `all`。
 
 ```bash
-atb mcp --print-config claude     # 同时支持：cursor、codex、antigravity、opencode、all
+atb mcp --demo --print-config codex
+atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 ```
 
-**Claude Code：**
+OpenCode 2 使用 `--print-config opencode`。OpenCode 1 请选择 `--print-config opencode-v1`。
 
-```bash
-claude mcp add agent-taskboard -- atb mcp --repo /path/to/your-repo
-```
+在支持 MCP 提示词的客户端选择 `atb_review_file`，填写仓库相对路径，设置 `lang=zh`。示例默认使用 `src/cart.ts`。也可以直接试这段话。
 
-**Cursor / Antigravity / Codex / OpenCode（`mcp.json`）：**
+> 我准备修改 `src/cart.ts`。请调用 `atb_scan`，将 `file` 设为该路径，`details` 设为 true，告诉我还有哪些工作树改过它。若有重叠位置，用对应的发现编号调用 `atb_handoff`，设置 `lang=zh`，起草一份共同复核说明。保留双方改动，把草稿给我看。
 
-```json
-{
-  "mcpServers": {
-    "agent-taskboard": {
-      "command": "atb",
-      "args": ["mcp", "--repo", "/path/to/your-repo"]
-    }
-  }
-}
-```
+这两个工具都是只读的。`atb_scan` 默认仅返回统计，按需显示路径、分支和基准行号。`atb_handoff` 会重新扫描文件并拒绝过期结果，不会发送消息或改动分工。
 
-- **13 个只读工具**（加 `--read-only` 时同样可用）：`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`（`{before?, older_than_days?, keep_recent?}`）。
-- **8 个写工具**（`--read-only` 下关闭）：`atb_new`（支持可选 `template`、`from_issue`、`issue_repo`，传 `from_issue` 时可省略 `title`）、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）、`atb_archive_apply`（`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`）。
-- **5 个资源**：`atb://status`、`atb://conflicts`、`atb://stats`、`atb://standup`、`atb://tasks/<ID>`。
+| 服务模式 | 客户端能访问什么 |
+|---|---|
+| `--demo` | 5 个临时工作树、两个扫描工具及统计资源 `atb://scan`。 |
+| `--scan-only` 或未初始化看板的仓库 | 对真实仓库开放同样的两个工具和统计资源，不开放任务或会话。 |
+| 已有看板，加 `--read-only` | 15 个只读工具，包括扫描、任务详情、差异和站会。 |
+| 已有看板，默认配置 | 23 个工具，含 8 个写工具。两种看板模式都提供 5 个固定资源及每张任务单对应的资源。 |
+
+希望重启后也只保留扫描权限，请显式使用 `--scan-only`。完整工具清单见 [MCP 实战菜谱](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.zh-CN.md) 和 [API 契约](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md#native-mcp-server-atb-mcp)。
 
 ## 内置 8 大本机会话适配器
 
@@ -331,7 +328,7 @@ created = 2026-11-14T08:00:00Z
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | 终端彩色 unified diff 或 `--stat` 汇总表，自动标注 `[ok]` / `[OUTSIDE]` / `[DENIED]` 范围徽章 |
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | 严格只读生成带验证证据的 GitHub PR Markdown 描述（剥离返工、为关联 Issue 任务单自动附加 `Closes #N`、阻塞警示、`gh pr create` 提示，绝不 push） |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 直通） |
-| `atb scan [--target REF] [--lang en/zh] [--json] [--summary \| --html FILE] [--fail-on MODE]` | 直接检查已有工作树，支持 detached HEAD 和独立离线报告 |
+| `atb scan [--demo] [--lines] [--file PATH] [--current] [--watch [SEC]] [--html FILE]` | 扫描现有工作树，查看重叠行，使用 `--handoff ID` 复核并起草交接说明 |
 | `atb status [--stale] [--json]` | 终端看板：领先/落后、脏文件、越界、空闲/卡住提醒、最近测试与 `READY` 门禁 |
 | `atb top [--interval S] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`d`/`Enter` 任务详情面板（范围/依赖/Issue/测试/阻塞/备注）、`u` 实时 24h 每日站会摘要浮层、`s` 仅卡住、`r` 刷新、`l` 中/英、`?` 帮助、`q` 退出；支持 `--once` / 非 TTY 快照） |
 | `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务 |
@@ -343,7 +340,7 @@ created = 2026-11-14T08:00:00Z
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 通过就绪门禁后本地 `--no-ff` 合并，可选清理 worktree/分支 |
 | `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test` |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡、归档管理弹窗、一键批量检查/同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、升级版 `--demo` 演示仓库、CSRF 防护写操作）与 JSON API v1 |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（21 工具、5 资源），支持一键打印各宿主配置片段 |
+| `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | 输出客户端配置或启动 stdio MCP 服务。可仅开放两个扫描工具 |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | 导出离线单文件静态 HTML 看板 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | 监听（或 `--loop` 持续流式输出 / NDJSON）状态/提交/可审/测试失败/卡住/活动变化并支持中英桌面通知 |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json]` / `atb log ID [--verbose] [--json]` | 追加/查看里程碑备注与完整任务时间线 |

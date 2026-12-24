@@ -8,26 +8,30 @@
 
 > [中文文档](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.zh-CN.md) · [Multi-Agent Cookbook](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md) · [Workflow Guide](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.md) · [JSON API & Contracts](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md) · [Examples & CI](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md) · [Console Design](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/design/console.md)
 
-**See which AI coding agents are changing the same files, before you merge.**
+**Catch overlapping edits while your coding agents are still working.**
 
-`atb scan` checks the Git worktrees you already have, including detached checkouts from Codex. See which commits conflict, which edits are still in progress, and which overlaps Git can merge. Keep using Claude Code, Cursor or any other editor. No account, model key, task sheet or hook is required for a scan.
+Run `atb scan --lines` in a trusted Git repo. It compares registered worktrees, including detached checkouts, and shows which edits touch the same lines. Pick a lead or ask both sides to review. Nothing is sent automatically. No account, task sheet, model key or hook required.
 
 ## Try it
 
-In a trusted local repository, with **Python 3.11+**, **Git 2.38+** and [pipx](https://pipx.pypa.io/):
-
-```bash
-pipx run --spec git+https://github.com/LingXi-fur/agent-taskboard atb scan
-```
-
-**Only one checkout?** Try the interactive board in a temporary repository. Open `T003` to see a scope violation and a conflict with `T004`, then `T002` to preview a ready PR. Stop the server with Ctrl-C.
+With **Python 3.11+**, **Git 2.38+** and [pipx](https://pipx.pypa.io/), open a terminal and run the sample from any directory.
 
 ```bash
 pipx install git+https://github.com/LingXi-fur/agent-taskboard
-atb serve --demo --open
+atb scan --demo --html sample.html --fail-on never
 ```
 
-![Sample worktree scan with committed conflicts, pending edits and clean overlaps](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/scan.png)
+Open `sample.html` and click **Handoff** beside `src/cart.ts`. The checkouts edit base lines 9–12 and 11–14. Only lines **11–12** overlap. Pick a lead and see the draft change. To try this inside an editor, [print an MCP config](#native-mcp-server-atb-mcp).
+
+![Handoff draft for two overlapping edits to the cart](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/handoff.png)
+
+Then run these from a real checkout.
+
+```bash
+atb scan --file src/cart.ts       # see edits in other worktrees before you start
+atb scan --lines --html review.html
+atb scan --current --watch 8      # only pairs involving this checkout, Ctrl-C to stop
+```
 
 | In your own repo | What to do next |
 |---|---|
@@ -38,7 +42,7 @@ atb serve --demo --open
 
 ```bash
 atb scan --summary                # counts only, without paths, branches or commit IDs
-atb scan --html review.html       # filter findings and copy counts or details
+atb serve --demo --open            # explore the full board and review workflow
 atb scan --target main --json      # machine-readable snapshot
 atb scan --fail-on overlap         # also flag pending edits and clean overlaps
 ```
@@ -211,36 +215,29 @@ Pass `--cmd TEMPLATE` for one-off CLI overrides and `--json` for structured mach
 
 ## Native MCP Server (`atb mcp`)
 
-`atb mcp` exposes a zero-dependency stdio **Model Context Protocol** server (**21 tools** and **5 resources**) so your AI coding agents can inspect status, pull daily standup digests, review inline diffs, generate PR descriptions, import GitHub Issues, manage archives, check scope violations and conflicts, read performance stats, sync branches safely, add progress notes, and manage tasks natively.
-
-**Print ready-to-paste client configs for your editor or CLI:**
+Start with a sample, then point the server at a trusted checkout. These commands print configurations. They leave your client settings alone. Use `claude`, `cursor`, `antigravity`, `opencode` or `all` in place of `codex` where appropriate.
 
 ```bash
-atb mcp --print-config claude     # also supports: cursor, codex, antigravity, opencode, all
+atb mcp --demo --print-config codex
+atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 ```
 
-**Claude Code:**
+For OpenCode 2 use `--print-config opencode`. For OpenCode 1 select `--print-config opencode-v1`.
 
-```bash
-claude mcp add agent-taskboard -- atb mcp --repo /path/to/your-repo
-```
+In clients that support MCP prompts, select `atb_review_file` and enter a repository-relative path. The demo defaults to `src/cart.ts`. You can also paste this request.
 
-**Cursor / Antigravity / Codex / OpenCode (`mcp.json`):**
+> Before I edit `src/cart.ts`, call `atb_scan` with `file` set to that path and `details` set to true. Show who else has changes. For a shared range, use its finding ID with `atb_handoff` to draft a joint review. Keep both edits and show me the draft.
 
-```json
-{
-  "mcpServers": {
-    "agent-taskboard": {
-      "command": "atb",
-      "args": ["mcp", "--repo", "/path/to/your-repo"]
-    }
-  }
-}
-```
+Both tools are read-only. `atb_scan` returns counts by default. Details can include paths, branches and base line ranges. `atb_handoff` rescans the file and rejects stale results. It never sends a message or changes ownership.
 
-- **13 read-only tools** (always available, including with `--read-only`): `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list` (`{before?, older_than_days?, keep_recent?}`).
-- **8 write tools** (disabled under `--read-only`): `atb_new` (supports optional `template`, `from_issue`, and `issue_repo` — `title` is optional when `from_issue` is provided), `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync` (defaults to `dry_run: true`), `atb_archive_apply` (`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`).
-- **5 resources**: `atb://status`, `atb://conflicts`, `atb://stats`, `atb://standup`, `atb://tasks/<ID>`.
+| Server mode | What the host can access |
+|---|---|
+| `--demo` | Five temporary worktrees, two scan tools and `atb://scan`. |
+| `--scan-only` or a repo without a board | The same two tools and counts resource on your checkout. No task or session access. |
+| Board with `--read-only` | 15 read tools including scans, task details, diffs and standups. |
+| Board with default settings | All 23 tools including 8 write tools. Both board modes have five fixed resources plus one per task. |
+
+Use `--scan-only` to keep access limited across restarts. For board access and the full tool list see the [MCP cookbook](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md) and [API contract](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md#native-mcp-server-atb-mcp).
 
 ## Built-in Local Session Observers
 
@@ -332,7 +329,7 @@ created = 2026-11-14T08:00:00Z
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | Terminal unified diff or `--stat` table with `[ok]` / `[OUTSIDE]` / `[DENIED]` scope badges |
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | Read-only evidence-backed GitHub PR Markdown description (strips rework notes, auto-emits `Closes #N` for issue-linked sheets, warns on blockers, prints `gh pr create` hint; never pushes) |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | Opt-in worktree-aware git `pre-commit` scope guard & `pre-push` protection (no-op on main worktree) |
-| `atb scan [--target REF] [--lang en/zh] [--json] [--summary \| --html FILE] [--fail-on MODE]` | Inspect existing worktrees, including detached heads, without initializing a board |
+| `atb scan [--demo] [--lines] [--file PATH] [--current] [--watch [SEC]] [--html FILE]` | Check existing worktrees, inspect shared lines and use `--handoff ID` to recheck and draft |
 | `atb status [--stale] [--json]` | Show board with ahead/behind, dirty count, violations, idle/stale flags, test result, and `READY` gate |
 | `atb top [--interval S] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (read-only; `↑/↓`/`j/k` select, `d`/`Enter` task detail inspector with scopes/depends/issue/test/blockers/notes, `u` live 24h daily standup overlay, `s` stale-only, `r` refresh, `l` zh/en, `?` help, `q` quit; `--once` / non-TTY snapshot) |
 | `atb next [--agent NAME] [--json]` | Fast read-only triage: awaiting review, in progress, dispatchable |
@@ -344,7 +341,7 @@ created = 2026-11-14T08:00:00Z
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | Verify readiness gate, merge locally with `--no-ff`, optionally clean worktree/branch |
 | `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`) |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | Local Liquid Glass Web Console (Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, inline git diff, DAG, Daily Standup modal `s`, analytics, upgraded `--demo` showcase, CSRF-protected actions) & JSON API v1 |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | Zero-dependency stdio MCP server (21 tools, 5 resources) + ready-to-paste client config printer |
+| `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | Print client settings or start a stdio server. Optionally expose only the two worktree tools |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | Export standalone offline static HTML board |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | Wait for (or continuously stream with `--loop` / NDJSON) status/commit/ready/test_fail/stall/activity changes with localized desktop notifications |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json]` / `atb log ID [--verbose] [--json]` | Append/list milestone notes and view chronological task history |

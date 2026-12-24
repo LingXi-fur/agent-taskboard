@@ -391,11 +391,73 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
 
 ## Native MCP server (`atb mcp`)
 
-`atb mcp [--repo PATH] [--read-only]` exposes **21 tools** and **5 resources**
-over stdio JSON-RPC 2.0 (supporting both newline-delimited and
-`Content-Length` framing):
+`atb mcp` serves JSON-RPC 2.0 over stdio, with newline-delimited JSON and
+legacy `Content-Length` framing. Clients can use the `initialize` handshake
+(2024-11-05, 2025-03-26, 2025-06-18 and 2025-11-25) or per-request metadata
+and `server/discover` (2026-07-28). Discovery and resource reads in the latter
+mode return `ttlMs=0` and `cacheScope="private"`.
 
-- **13 read-only tools** (always enabled, including with `--read-only`):
+### File review prompt
+
+All server modes advertise `prompts`. Clients can discover `atb_review_file`
+with `prompts/list` and request one text message with `prompts/get`.
+
+```json
+{"name":"atb_review_file","arguments":{"file":"src/cart.ts","lang":"zh"}}
+```
+
+`file` must be a printable, repository-relative path. Only `--demo` supplies
+a default (`src/cart.ts`). `lang` accepts `en` (default) or `zh`. Bad arguments
+and unknown templates return `-32602`. Fetching a template reads no checkout
+data and runs no tools. Using the message asks the host for a detailed file
+scan, an explanation of partial results, and a joint draft when there is
+one eligible finding. Review the message and the host's access before use.
+
+### Scan tools
+
+`atb mcp --repo PATH --scan-only` exposes just two read-only tools and one
+resource. This also applies automatically to a checkout without a board at
+startup. `atb mcp --demo` creates a disposable repository, limits access to
+the same tools, and includes `demo: true` in successful results. A host can
+use `--print-config CLIENT` with either mode. It does not edit host settings.
+`--print-config opencode` emits JSON with `mcp.servers.agent-taskboard` for
+OpenCode 2. `--print-config opencode-v1` retains `mcp.agent-taskboard`.
+Both use an argv array. `all` shows the current format for each client.
+
+| Call | Arguments | Result |
+|---|---|---|
+| `atb_scan` | `{file?, current_only?, details?, offset?, with_tasks?}` | `{counts, exit_code}` plus the fields below when `details=true` |
+| `atb_handoff` | `{file, finding, owner?, lang?, current_only?, with_tasks?}` | A freshly checked [draft](#atb-scan---file-path---handoff-id---json) |
+| `resources/read` | `{"uri":"atb://scan"}` | The default scan result as JSON text |
+
+Both tools return the same JSON object as `structuredContent` and as JSON
+text in `content[0].text`. Invalid arguments or stale proposals set `isError`.
+A committed conflict is a successful scan with `exit_code=1`. An incomplete
+scan reports `exit_code=2` and cannot produce a draft.
+
+Boolean options default to false. `current_only` restricts pairs to those
+involving the server's checkout. Reuse it on both calls to keep the same
+line budget for that checkout, especially when many worktrees touch one file.
+`file` is an exact relative Git path. A detailed result adds the following fields.
+
+- `edits[]` contains `{id, pending, committed}` for checkouts touching the requested file, including single-sided edits.
+- `findings[]` pages all pair/file matches with confirmed conflicts first. Analyzed files follow the [review schema](#atb-scan---lines---json). `unreviewed` counts comparisons beyond the line budget. Their records retain `kind`, `a`, `b` and `file` with `position: "unknown"`, `reason: "budget"`, `action: "scan_file"`, empty `owners` and no draft ID. Retry with the exact file. If many pairs still share that file, use `current_only=true` for pairs involving the server's checkout. Other pairs can still require manual review.
+- `unmerged[]` lists `{id, file}` index conflicts. `errors[]` contains unique error codes.
+- `worktrees[]` includes `{id, branch, current, task?}` for this page and the server checkout. A detached checkout has `branch: null`. Absolute directories, commit IDs and code are omitted.
+- `next_offset` is null or the next nonnegative integer to send as `offset` with identical filters. Each of `edits`, `findings` and `unmerged` returns up to ten entries per call. Each page rescans, so recheck after concurrent changes.
+
+For example, call `atb_scan` with `{"file":"src/cart.ts","details":true}`.
+Copy the chosen record's `id` to `finding` and reuse its `file` for `atb_handoff`.
+Set `lang` to `en` (default) or `zh`. Omit `owner` for joint review.
+`with_tasks` is available only in board mode and requires `details=true`
+on the scan. Use the same value on the handoff. It can add task IDs, agent
+names and scope matches. A scan never returns task bodies or session records.
+
+### Board tools
+
+With a board and no `--scan-only` flag, the server exposes up to 23 tools.
+
+- **15 read-only tools** available with `--read-only`, including `atb_scan` and `atb_handoff`,
   `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`,
   `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`
   (`{id, lang?, include_notes?}`), `atb_standup` (`{since?, agent?, lang?}`),
@@ -413,9 +475,9 @@ over stdio JSON-RPC 2.0 (supporting both newline-delimited and
   older_than_days?, keep_recent?, restore_id?}` — moves eligible
   `done`/`dropped` sheets into `.taskboard/archive/`, or restores an archived
   sheet back to `.taskboard/tasks/` when `restore_id` is provided).
-- **5 resources**: `atb://status`, `atb://conflicts`, `atb://stats`,
-  `atb://standup` (24h standup digest with `markdown` and `text`),
-  `atb://tasks/<ID>`.
+- **5 fixed resources** include `atb://scan`, `atb://status`, `atb://conflicts`, `atb://stats` and
+  `atb://standup` (24h standup digest with `markdown` and `text`).
+  Each task also exposes `atb://tasks/<ID>`.
 
 # CLI `--json` output contracts
 
@@ -524,7 +586,7 @@ Object: `agent` (filter, or null), `awaiting_review`, `in_progress`,
 
 ## `atb scan --json`
 
-Independent of `.taskboard`. Output includes `generated_at` (UTC),
+Independent of `.taskboard` unless `--with-tasks` is requested. Output includes `generated_at` (UTC),
 `target: {id, ref, head}`, `worktrees[]`, `conflicts[]`, `pending[]`,
 `mergeable[]` and `errors[]`.
 
@@ -532,6 +594,39 @@ Independent of `.taskboard`. Output includes `generated_at` (UTC),
 - Pair lists use `{a, b, files}`. `conflicts` reports Git merge failures with file names. `pending` reports common paths with uncommitted edits. `mergeable` reports committed overlap for clean pairs, excluding pending paths. A pair can have both a committed conflict and pending edits. No file contents or agent messages are included.
 - `errors[]` contains `{tasks: [id, ...], code}`. Missing checkouts remain in `worktrees`. A changed checkout list invalidates the snapshot. Incomplete results exit 2 even with `--fail-on never`. Setup errors such as invalid targets instead return `{"error": "..."}` on stderr and exit 2.
 - With no errors, the default `--fail-on conflict` exits 1 on merge conflicts or unmerged entries. `overlap` also includes pending and clean overlaps. `never` always exits 0 on complete results. `--html FILE` can be combined with `--json` without adding text to stdout.
+
+### `atb scan --lines --json`
+
+`--lines` adds `reviews[]` and `unreviewed`. Each review is a single pair and path.
+The scanner considers up to 80 such combinations, prioritizing pending edits.
+All original pair lists are retained. A line hint never replaces the merge verdict.
+
+| Field | Meaning |
+|---|---|
+| `a`, `b`, `file`, `kind` | Endpoints, literal Git path and pair list (`pending`, `conflicts`, `mergeable`) |
+| `position` | `overlap`, `adjacent`, `identical`, `separate` or `unknown` with a `reason` |
+| `a_ranges`, `b_ranges`, `shared` | When available, lists of `[start, count]` on the unique common ancestor. `[11,2]` covers lines 11–12. `[11,0]` inserts after 11. `[0,0]` inserts before the first line. |
+| `action` | `coordinate`, `check_neighbors`, `confirm_submitter`, `compare`, `test`, `resolve_conflict` or `resolve_index` |
+| `pair_conflict`, `index_blocked` | Committed conflict in this pair or unresolved index on either endpoint, including outside the file filter |
+| `file_conflict?`, `local_edits?` | A pending comparison can also have a confirmed conflict on that file. A committed finding with newer local edits loses its draft ID. Recheck the pending version for a single up-to-date proposal. |
+| `owners`, `suggested_owner?`, `tasks?` | Eligible checkout IDs, optional scope-based suggestion and task matches keyed by checkout ID (`id`, `agent`, `scope`) |
+| `scope_blocked?` | Both matched tasks exclude the file. Pause edits and review together. Neither checkout can be proposed as lead. |
+| `id?` | Opaque 20-character reference for revalidation. Missing for incomplete scans, unresolved indexes and pending changes without reliable positions. |
+
+`--file PATH` adds `file` and restricts path lists. `--current` adds
+`current_only: true` and restricts pairs and unmerged paths. `--with-tasks`
+adds `with_tasks: true` and can include a `task` field on editing worktrees
+for single-file results. `--demo` adds `demo: true` to detailed results.
+`--watch [SECONDS] --json` emits one complete snapshot per line on changes.
+`--cycles N` counts scans, including those that produce no output.
+
+### `atb scan --file PATH --handoff ID --json`
+
+Returns `{id, action, owner, recipient, draft, sent: false}`. Without `--owner`
+both checkout fields are null. With an eligible lead the other checkout
+becomes the proposed recipient. Nothing is dispatched. The scan exit policy
+still applies. An invalid request, stale ID or incomplete scan exits 2.
+Keep any `--with-tasks`, `--current` and `--target` options consistent.
 
 ### `atb scan --summary --json`
 
@@ -542,6 +637,10 @@ A counts-only alternative for sharing results. It preserves the exit policy and 
 ```
 
 The three pair counts refer to the corresponding lists in the detailed output. A pair can appear in multiple categories. `unmerged_worktrees` counts checkouts with unresolved index entries. `errors` counts incomplete checks. A setup failure still exits 2 and produces a generic JSON error on stderr.
+
+File queries add `editing_worktrees`. Line review adds counts for `overlap`,
+`adjacent`, `identical`, `separate`, `unknown` and `unreviewed`. These count
+pair/file comparisons. `--summary` cannot include task details or drafts.
 
 ## `atb conflicts --json`
 
