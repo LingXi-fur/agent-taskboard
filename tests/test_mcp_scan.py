@@ -392,7 +392,7 @@ class McpScanTests(WorktreeFixture):
     def test_config_printing_round_trips_without_shell_expansion(self):
         path = self.home / "project $cash 'quoted' 🐱"
         args = ["mcp", "--repo", str(path), "--scan-only"]
-        for client in ("codex", "claude", "cursor", "antigravity", "opencode"):
+        for client in ("codex", "claude", "cursor", "antigravity", "opencode", "opencode-v1"):
             output = mcp_server.format_client_config(client, path, scan_only=True)
             if client == "codex":
                 self.assertEqual(tomllib.loads(output)["mcp_servers"]["agent-taskboard"]["args"], args)
@@ -400,11 +400,23 @@ class McpScanTests(WorktreeFixture):
             if client == "claude":
                 command = shlex.split(output.splitlines()[1].removeprefix("#"))
                 self.assertEqual(command[-len(args):], args)
-            doc = json.loads(output[output.index("{"):])
-            if client == "opencode":
-                self.assertEqual(doc["mcp"]["agent-taskboard"]["command"], ["atb", *args])
+            if client in ("opencode", "opencode-v1"):
+                servers = {"agent-taskboard": {"type": "local", "command": ["atb", *args]}}
+                expected = {"servers": servers} if client == "opencode" else servers
+                self.assertEqual(json.loads(output), {"mcp": expected})
             else:
+                doc = json.loads(output[output.index("{"):])
                 self.assertEqual(doc["mcpServers"]["agent-taskboard"]["args"], args)
+
+    def test_opencode_demo_config_is_json_and_uses_one_version_at_a_time(self):
+        command = {"agent-taskboard": {"type": "local", "command": ["atb", "mcp", "--demo"]}}
+        current = self.cli("mcp", "--demo", "--print-config", "opencode").stdout
+        legacy = self.cli("mcp", "--demo", "--print-config", "opencode-v1").stdout
+        self.assertEqual(json.loads(current), {"mcp": {"servers": command}})
+        self.assertEqual(json.loads(legacy), {"mcp": command})
+        snippets = self.cli("mcp", "--demo", "--print-config", "all").stdout
+        self.assertIn(current.strip(), snippets)
+        self.assertNotIn(legacy.strip(), snippets)
 
 
 if __name__ == "__main__":

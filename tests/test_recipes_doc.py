@@ -16,13 +16,14 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import json
 import re
 import shlex
 import unittest
 from pathlib import Path
 
 from agent_taskboard.cli import build_parser
-from agent_taskboard.mcp_server import McpServer
+from agent_taskboard.mcp_server import McpServer, format_client_config
 
 ROOT = Path(__file__).resolve().parents[1]
 RECIPES = ROOT / "docs" / "recipes.md"
@@ -276,6 +277,17 @@ class _RecipesDocMixin:
             f"{self.doc_label} invokes atb commands rejected by build_parser():\n"
             + "\n".join(parse_failures),
         )
+
+    def test_opencode_example_uses_the_generated_v2_layout(self):
+        block = re.search(r"(?ms)^\*\*OpenCode 2\*\*.*?^```json\n(.*?)\n```", self.text)
+        self.assertIsNotNone(block)
+        sample = json.loads(block[1])
+        # Keep the documented POSIX placeholder stable on Windows runners.
+        rendered = json.loads(format_client_config("opencode", Path("/path/to/your-repo")))
+        command = rendered["mcp"]["servers"]["agent-taskboard"]["command"]
+        command[-1] = Path(command[-1]).as_posix()
+        self.assertEqual(sample, rendered)
+        self.assertIn("--print-config opencode-v1", self.text)
 
     def test_every_cited_mcp_tool_exists_in_mcp_server(self):
         server = McpServer(ROOT, read_only=False)

@@ -95,6 +95,9 @@ def preview_check(browser, preview: Path) -> None:
         page.locator("#copyConfig").click()
         command = page.evaluate("window.lastCopy")
         assert command.startswith("pipx install ") and command.endswith("atb mcp --demo --print-config claude")
+        for host in ("opencode", "opencode-v1"):
+            page.locator("#host").select_option(host)
+            assert page.locator("#configCommand").inner_text().endswith("--print-config " + host)
         page.locator("#copyPrompt").click()
         prompt = page.evaluate("window.lastCopy")
         expect(page.locator("#templateTip")).to_contain_text("atb_review_file")

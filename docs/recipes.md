@@ -212,14 +212,16 @@ command = "atb"
 args = ["mcp", "--repo", "/path/to/your-repo"]
 ```
 
-**OpenCode** (`opencode.json`):
+**OpenCode 2** reads a project or global `opencode.json`. Generate JSON with `atb mcp --repo /path/to/your-repo --print-config opencode` and merge the entry under [`mcp.servers`](https://opencode.ai/docs/mcp-servers/). For OpenCode 1, use `--print-config opencode-v1` to put the entry directly under `mcp`. Use one format and keep the other servers.
 
 ```json
 {
   "mcp": {
-    "agent-taskboard": {
-      "type": "local",
-      "command": ["atb", "mcp", "--repo", "/path/to/your-repo"]
+    "servers": {
+      "agent-taskboard": {
+        "type": "local",
+        "command": ["atb", "mcp", "--repo", "/path/to/your-repo"]
+      }
     }
   }
 }

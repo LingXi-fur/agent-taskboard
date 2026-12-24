@@ -4535,9 +4535,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--print-config",
         nargs="?",
         const="all",
-        choices=["claude", "cursor", "codex", "antigravity", "opencode", "all"],
+        choices=config.MCP_CONFIG_CHOICES,
         metavar="CLIENT",
-        help="print ready-to-paste MCP host configuration (claude, cursor, codex, antigravity, opencode, all) and exit",
+        help="print MCP host settings (" + ", ".join(config.MCP_CONFIG_CHOICES) + ") and exit",
     )
     p_mcp.set_defaults(func=cmd_mcp)
 

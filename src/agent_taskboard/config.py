@@ -19,6 +19,10 @@ from typing import Any
 from . import gitops
 from .errors import ConfigError
 
+# Shared by the lightweight argument parser and the lazily imported stdio server.
+MCP_CLIENTS = ("claude", "cursor", "codex", "antigravity", "opencode")
+MCP_CONFIG_CHOICES = (*MCP_CLIENTS, "opencode-v1", "all")
+
 #: Default values for the known configuration keys (DESIGN.md section 3).
 DEFAULTS: dict[str, Any] = {
     "target": "main",

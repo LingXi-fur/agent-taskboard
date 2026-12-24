@@ -11,6 +11,7 @@ All notable changes to `atb` are documented in this file.
 - `--handoff` rechecks a finding before producing a bilingual draft. Optional task scopes constrain lead choices. The offline report previews the same drafts. / `--handoff` 复核后起草中英文交接说明，可按任务范围限制负责人选项，也能在离线报告中预览。
 - `atb mcp --scan-only` exposes `atb_scan`, `atb_handoff` and `atb://scan` without board access. Both `atb mcp --demo` and `atb scan --demo` use five disposable worktrees. / MCP 提供仅扫描模式和统计资源。命令行与 MCP 均可使用 5 个临时工作树试用，无需初始化看板。
 - The `atb_review_file` MCP prompt walks through one file in English or Chinese. Both tools accept `current_only` to keep focused handoffs within the same review budget. / 新增双语文件复核模板。扫描和交接都能限定到当前工作树。
+- `--print-config opencode` now uses the OpenCode 2 `mcp.servers` layout. Select `opencode-v1` for the previous format. / OpenCode 默认输出新版配置，旧版使用 `--print-config opencode-v1`。
 
 ### Worktree scans and live overlap warnings / 工作树扫描和实时重叠提醒
 

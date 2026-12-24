@@ -213,14 +213,16 @@ command = "atb"
 args = ["mcp", "--repo", "/path/to/your-repo"]
 ```
 
-**OpenCode**（`opencode.json`）：
+**OpenCode 2** 使用项目目录或全局的 `opencode.json`。用 `atb mcp --repo /path/to/your-repo --print-config opencode` 生成 JSON，并将条目合并到 [`mcp.servers`](https://opencode.ai/docs/mcp-servers/) 下。旧版 OpenCode 1 用 `--print-config opencode-v1` 生成直接放在 `mcp` 下的格式。只选一个版本，保留原有服务。
 
 ```json
 {
   "mcp": {
-    "agent-taskboard": {
-      "type": "local",
-      "command": ["atb", "mcp", "--repo", "/path/to/your-repo"]
+    "servers": {
+      "agent-taskboard": {
+        "type": "local",
+        "command": ["atb", "mcp", "--repo", "/path/to/your-repo"]
+      }
     }
   }
 }

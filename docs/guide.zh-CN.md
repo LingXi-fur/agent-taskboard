@@ -953,6 +953,7 @@ atb mcp --repo /path/to/repo --read-only --print-config cursor
 ```
 
 - `--print-config [CLIENT]` 输出配置后退出，支持 `claude`、`cursor`、`codex`、`antigravity`、`opencode`、`all`。不加这个参数时，由客户端启动 `atb mcp` 服务。
+- `opencode` 默认生成 OpenCode 2 的 `mcp.servers` 配置，OpenCode 1 请改用 `opencode-v1`，服务条目直接置于 `mcp` 下。`all` 只展示各客户端的当前格式。将选中条目合并到已有配置时，请保留其他服务。
 - `--demo` 为这个服务创建 5 个临时工作树。试着用 `{"file":"src/cart.ts","details":true}` 调用 `atb_scan`。将返回的 `file` 和 `id` 作为 `file` 和 `finding` 交给 `atb_handoff`。结果会标明示例，服务退出时清理。演示时不要同时指定 `--repo`。
 - `--repo PATH` 选择本地工作树，默认使用当前所在工作树。`--scan-only` 将仓库访问限定在 `atb_scan`、`atb_handoff` 和统计资源 `atb://scan`。尚未初始化看板时自动进入该模式，权限在本次启动期间固定。显式指定后，即使执行 `atb init` 再重启也只开放扫描。
 - 在已有看板的工作树，`--read-only` 只开放 15 个只读工具，禁用 8 个写工具。看板默认开放 23 个工具。两种看板模式都支持 5 个固定资源及各任务单对应的资源。详见[工具清单和返回值](api.md#native-mcp-server-atb-mcp)。

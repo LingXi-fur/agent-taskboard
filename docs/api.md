@@ -420,6 +420,9 @@ resource. This also applies automatically to a checkout without a board at
 startup. `atb mcp --demo` creates a disposable repository, limits access to
 the same tools, and includes `demo: true` in successful results. A host can
 use `--print-config CLIENT` with either mode. It does not edit host settings.
+`--print-config opencode` emits JSON with `mcp.servers.agent-taskboard` for
+OpenCode 2. `--print-config opencode-v1` retains `mcp.agent-taskboard`.
+Both use an argv array. `all` shows the current format for each client.
 
 | Call | Arguments | Result |
 |---|---|---|

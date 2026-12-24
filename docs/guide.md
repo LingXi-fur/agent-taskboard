@@ -967,6 +967,7 @@ atb mcp --repo /path/to/repo --read-only --print-config cursor
 ```
 
 - `--print-config [CLIENT]` prints configuration and exits. Choose `claude`, `cursor`, `codex`, `antigravity`, `opencode` or `all`. Without this flag the host starts `atb mcp` and communicates over standard input and output.
+- `opencode` emits OpenCode 2 JSON with `mcp.servers`. Select `opencode-v1` for the older `mcp` layout. `all` prints the current version for each client. Merge the selected entry into your settings, keeping other servers.
 - `--demo` creates five disposable worktrees for this server. Try `atb_scan` with `{"file":"src/cart.ts","details":true}`. Pass the returned `file` and `id` as `file` and `finding` to `atb_handoff`. The sample is labeled and cleaned up when the server exits. Omit `--repo` in demo mode.
 - `--repo PATH` selects a local checkout. Without it the enclosing checkout is used. `--scan-only` limits repository access to `atb_scan`, `atb_handoff` and the counts resource `atb://scan`. A checkout without a board starts in this mode automatically. The mode is fixed until restart. Use the explicit flag to keep it after `atb init`.
 - In a board checkout `--read-only` exposes 15 read tools and disables all 8 write tools. The default board mode exposes 23 tools. Both board modes offer five fixed resources plus a resource per task. See the [tool list and result formats](api.md#native-mcp-server-atb-mcp).

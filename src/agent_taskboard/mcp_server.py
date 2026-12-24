@@ -987,14 +987,7 @@ def serve_stdio(
             _write_framed_message(out_stream, response, framing)
 
 
-PRINT_CONFIG_CLIENTS: tuple[str, ...] = (
-    "claude",
-    "cursor",
-    "codex",
-    "antigravity",
-    "opencode",
-    "all",
-)
+PRINT_CONFIG_CLIENTS = config.MCP_CONFIG_CHOICES
 
 
 def _mcp_args(repo_root: Path | None, *, read_only: bool = False, scan_only: bool = False) -> list[str]:
@@ -1031,14 +1024,9 @@ def format_client_config(
             }
         }
     }
-    opencode_entry = {
-        "mcp": {
-            "agent-taskboard": {
-                "type": "local",
-                "command": ["atb", *args],
-            }
-        }
-    }
+    # OpenCode 2 nests servers under mcp.servers. Keep the v1 shape opt-in
+    # so a client never sees two entries for the same process.
+    opencode_servers = {"agent-taskboard": {"type": "local", "command": ["atb", *args]}}
     toml_args = ", ".join(json.dumps(item, ensure_ascii=False) for item in args)
     codex_snippet = (
         "# ~/.codex/config.toml\n"
@@ -1064,19 +1052,19 @@ def format_client_config(
         + json.dumps(json_entry, ensure_ascii=False, indent=2)
         + "\n"
     )
-    opencode_snippet = (
-        "# opencode.json\n"
-        + json.dumps(opencode_entry, ensure_ascii=False, indent=2)
-        + "\n"
-    )
+    opencode_v2 = json.dumps({"mcp": {"servers": opencode_servers}}, ensure_ascii=False, indent=2)
+    if chosen == "opencode-v1":
+        return json.dumps({"mcp": opencode_servers}, ensure_ascii=False, indent=2) + "\n"
+    if chosen == "opencode":
+        return opencode_v2 + "\n"
 
     snippets = {
         "claude": claude_snippet,
         "cursor": cursor_snippet,
         "codex": codex_snippet,
         "antigravity": antigravity_snippet,
-        "opencode": opencode_snippet,
+        "opencode": "# opencode.json (OpenCode 2, use --print-config opencode-v1 for v1)\n" + opencode_v2 + "\n",
     }
     if chosen != "all":
         return snippets[chosen]
-    return "\n".join(snippets[name] for name in ("claude", "cursor", "codex", "antigravity", "opencode"))
+    return "\n".join(snippets[name] for name in config.MCP_CLIENTS)

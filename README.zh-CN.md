@@ -221,6 +221,8 @@ atb mcp --demo --print-config codex
 atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 ```
 
+OpenCode 2 使用 `--print-config opencode`。OpenCode 1 请选择 `--print-config opencode-v1`。
+
 在支持 MCP 提示词的客户端选择 `atb_review_file`，填写仓库相对路径，设置 `lang=zh`。示例默认使用 `src/cart.ts`。也可以直接试这段话。
 
 > 我准备修改 `src/cart.ts`。请调用 `atb_scan`，将 `file` 设为该路径，`details` 设为 true，告诉我还有哪些工作树改过它。若有重叠位置，用对应的发现编号调用 `atb_handoff`，设置 `lang=zh`，起草一份共同复核说明。保留双方改动，把草稿给我看。
