@@ -21,6 +21,7 @@ const state = {
   selected: null,
   focusedTaskId: null,
   detail: null,
+  detailRequest: 0,
   createIssue: null,
   createIssueAutoTitle: null,
   createIssueBusy: false,
@@ -726,8 +727,8 @@ async function fetchAll() {
   state.conflicts = tasksPayload.conflicts || { conflicts: [], mergeable: [], drift: [] };
 
   renderAll();
-  if (state.detail && !$("detail-sec").hidden) {
-    renderDetail(state.detail.id, { preserveFocus: true });
+  if (state.detail && !$("detail-sec").hidden && !hasDetailDraft()) {
+    renderDetail(state.detail.id, { preserveFocus: true, background: true });
   }
   fetchEventsAsync();
   fetchStatsAsync();
@@ -1137,7 +1138,10 @@ function renderConflictsBanner() {
   list.textContent = "";
   const realConflicts = (state.conflicts && state.conflicts.conflicts) || [];
   const drift = (state.conflicts && state.conflicts.drift) || [];
-  const total = realConflicts.length + drift.length;
+  const pending = state.conflicts.pending || [];
+  const errors = state.conflicts.errors || [];
+  const total = realConflicts.length + drift.length + pending.length + errors.length;
+  sec.classList.toggle("is-advisory", !realConflicts.length);
   if (!total) {
     sec.hidden = true;
     return;
@@ -1147,7 +1151,8 @@ function renderConflictsBanner() {
   $("conflicts-heading").textContent = fmt(t(headingKey), { count: total });
   $("conflicts-sub").textContent = t("conflicts.sub");
 
-  for (const entry of realConflicts) {
+  for (const entry of [...realConflicts, ...pending]) {
+    const uncommitted = pending.includes(entry);
     const row = document.createElement("div");
     row.className = "conflict-item";
     const left = document.createElement("div");
@@ -1176,8 +1181,16 @@ function renderConflictsBanner() {
     left.append(btnA, sep, btnB, files);
     const tag = document.createElement("span");
     tag.className = "conflict-tag";
-    tag.textContent = t("conflicts.realTag");
+    if (uncommitted) tag.classList.add("is-drift");
+    tag.textContent = uncommitted ? t("conflicts.pendingTag") : t("conflicts.realTag");
     row.append(left, tag);
+    list.append(row);
+  }
+
+  for (const entry of errors) {
+    const row = document.createElement("div");
+    row.className = "conflict-item";
+    row.textContent = (entry.tasks || []).join(" ↔ ") + " · " + t("conflicts.unknown");
     list.append(row);
   }
 
@@ -2777,12 +2790,19 @@ async function loadFileDiff(taskId, filePath, viewerEl) {
   }
 }
 
+function hasDetailDraft() {
+  return state.editOpen || !$("rework-box").hidden || Boolean($("detail-note-input")?.value);
+}
+
 async function renderDetail(id, options) {
+  const request = ++state.detailRequest;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
-    state.detail = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`));
+    const data = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`));
+    if (request !== state.detailRequest || (options?.background && hasDetailDraft())) return;
+    state.detail = data;
   } catch (error) {
-    showError(error);
+    if (request === state.detailRequest) showError(error);
     return;
   }
 
@@ -3072,9 +3092,10 @@ async function renderDetail(id, options) {
 
   // Conflicts & drift inside detail drawer
   const dConflicts = detail.conflicts || [];
+  const dPending = detail.pending || [];
   const dMergeable = detail.mergeable || [];
   const dDrift = detail.drift || [];
-  if (dConflicts.length || dMergeable.length || dDrift.length) {
+  if (dConflicts.length || dPending.length || dMergeable.length || dDrift.length) {
     const itemsHtml = [];
     for (const c of dConflicts) {
       const other = c.a === detail.id ? c.b : c.a;
@@ -3082,10 +3103,10 @@ async function renderDetail(id, options) {
         `<div class="conflict-item"><span class="conflict-files">↔ ${escapeHTML(other)}: ${escapeHTML((c.files || []).join(", "))}</span><span class="conflict-tag">${escapeHTML(t("conflicts.realTag"))}</span></div>`
       );
     }
-    for (const m of dMergeable) {
+    for (const m of [...dPending, ...dMergeable]) {
       const other = m.a === detail.id ? m.b : m.a;
       itemsHtml.push(
-        `<div class="conflict-item"><span class="conflict-files">↔ ${escapeHTML(other)}: ${escapeHTML((m.files || []).join(", "))}</span><span class="conflict-tag is-drift">${escapeHTML(t("conflicts.mergeableTag"))}</span></div>`
+        `<div class="conflict-item"><span class="conflict-files">↔ ${escapeHTML(other)}: ${escapeHTML((m.files || []).join(", "))}</span><span class="conflict-tag is-drift">${escapeHTML(dPending.includes(m) ? t("conflicts.pendingTag") : t("conflicts.mergeableTag"))}</span></div>`
       );
     }
     for (const d of dDrift) {
@@ -3716,6 +3737,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
+  state.detailRequest++;
   closePrModal({ skipFocus: true });
   stopRunLogPolling();
   state.runLogData = null;

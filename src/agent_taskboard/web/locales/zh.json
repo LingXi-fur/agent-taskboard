@@ -34,9 +34,11 @@
     "reasonGeneric": "超过设定阈值无新活动"
   },
   "conflicts": {
-    "heading": "检测到 {count} 处并行冲突",
-    "headingPlural": "检测到 {count} 处并行冲突",
-    "sub": "通过只读 git merge-tree 检测，不改动任何 worktree。",
+    "heading": "{count} 项需要关注",
+    "headingPlural": "{count} 项需要关注",
+    "sub": "Git 仅验证已提交的改动。如有未提交重叠，请先协调分工，提交后复查。",
+    "pendingTag": "未提交重叠",
+    "unknown": "未能完成检查，请运行 atb conflicts 查看详情。",
     "realTag": "真实冲突",
     "driftTag": "基线漂移",
     "mergeableTag": "可自动合并",
@@ -239,7 +241,7 @@
     "testOk": "通过",
     "testBad": "退出码 {code}",
     "testNone": "无记录",
-    "conflict": "合并",
+    "conflict": "合入目标分支",
     "conflictOk": "无冲突",
     "conflictBad": "存在冲突",
     "dirty": "工作区",

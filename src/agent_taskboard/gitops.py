@@ -126,10 +126,10 @@ def worktree_list(cwd: str | Path | None = None) -> list[dict[str, str]]:
     Each dict has ``path`` and ``head`` keys, plus ``branch`` when the worktree
     is on a branch (short name, without ``refs/heads/``).
     """
-    proc = _run(["worktree", "list", "--porcelain"], cwd=cwd)
+    proc = _run(["worktree", "list", "--porcelain", "-z"], cwd=cwd)
     result: list[dict[str, str]] = []
     current: dict[str, str] = {}
-    for line in proc.stdout.splitlines():
+    for line in proc.stdout.split("\0"):
         if line == "":
             if current:
                 result.append(current)
@@ -145,6 +145,8 @@ def worktree_list(cwd: str | Path | None = None) -> list[dict[str, str]]:
             if branch.startswith("refs/heads/"):
                 branch = branch[len("refs/heads/"):]
             current["branch"] = branch
+        elif key == "bare":
+            current["bare"] = "true"
         elif key == "detached":
             current["detached"] = "true"
         elif key == "locked":
@@ -189,15 +191,18 @@ def merge_tree_conflicts(
     :class:`GitError` carrying git's stderr.
     """
     proc = _run(
-        ["merge-tree", "--write-tree", "--name-only", "--no-messages", a, b],
+        ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", a, b],
         cwd=cwd,
         check=False,
     )
     if proc.returncode == 0:
         return []
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    if not lines or not _HEX_OID_RE.fullmatch(lines[0]):
-        detail = proc.stderr.strip() or "merge-tree failed"
+    # -z preserves whitespace, non-ASCII and newlines in conflict paths.
+    # Git may report a directory conflict with no individual file names.
+    # Never turn an unsuccessful merge into a clean verdict.
+    lines = [line for line in proc.stdout.split("\0") if line]
+    if proc.returncode != 1 or len(lines) < 2 or not _HEX_OID_RE.fullmatch(lines[0]):
+        detail = proc.stderr.strip() or "merge-tree failed or reported a conflict without file names"
         raise GitError(f"git merge-tree {a} {b} failed: {detail}")
     return lines[1:]
 
@@ -425,7 +430,7 @@ def uncommitted_entries(
             continue
         xy = entry[:2]
         paths = [entry[3:]]  # skip the two status chars and the separating space
-        if xy[0] in ("R", "C") and i < len(tokens):
+        if ("R" in xy or "C" in xy) and i < len(tokens):
             paths.append(tokens[i])  # original path
             i += 1
         entries.append((xy, paths))

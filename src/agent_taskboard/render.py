@@ -26,6 +26,10 @@ def _conflict_lines(info: dict, zh: bool) -> list[str]:
             other = entry["b"] if entry["a"] == info["id"] else entry["a"]
             label = "真实冲突" if zh else "real conflict"
             lines.append(f"- {label} <-> {other}: {', '.join(entry['files'])}")
+    for entry in info.get("pending", []):
+        other = entry["b"] if entry["a"] == info["id"] else entry["a"]
+        label = "未提交重叠，提交后复查" if zh else "uncommitted overlap, recheck after commit"
+        lines.append(f"- {label} <-> {other}: {', '.join(entry['files'])}")
     if info["mergeable"]:
         for entry in info["mergeable"]:
             other = entry["b"] if entry["a"] == info["id"] else entry["a"]
@@ -35,7 +39,7 @@ def _conflict_lines(info: dict, zh: bool) -> list[str]:
         for entry in info["drift"]:
             label = "基线漂移" if zh else "baseline drift"
             lines.append(f"- {label}: {', '.join(entry['files'])}")
-    if not (info["conflicts"] or info["mergeable"] or info["drift"]):
+    if not lines:
         lines.append("- 无" if zh else "- none")
     return lines
 
@@ -344,6 +348,7 @@ def evaluate_readiness(
     target_conflicts: list[str] | tuple[str, ...] = (),
     target_merge_error: str | None = None,
     conflicts: list[dict] | tuple[dict, ...] = (),
+    pending: list[dict] | tuple[dict, ...] = (),
     doctor_fails: list[str] | tuple[str, ...] = (),
     missing_reason: str | None = None,
     lang: str = "zh",
@@ -417,6 +422,15 @@ def evaluate_readiness(
     warning_message = _task_conflict_message(task_id, conflicts, zh)
     if warning_message is not None:
         warnings.append({"code": "task_conflict", "message": warning_message})
+    if pending:
+        others = ", ".join(sorted({p["a"] if p["b"] == task_id else p["b"] for p in pending}))
+        warnings.append({
+            "code": "pending_overlap",
+            "message": (
+                f"与 {others} 修改的文件重叠，含未提交改动。请协调后再检查。"
+                if zh else f"Uncommitted overlap with {others}. Coordinate and recheck after commit."
+            ),
+        })
     if doctor_fails:
         desc = "；".join(doctor_fails) if zh else "; ".join(doctor_fails)
         blockers.append({
@@ -448,6 +462,7 @@ def readiness_from_info(
         target_conflicts=list(info.get("target_conflicts") or []),
         target_merge_error=info.get("target_merge_error"),
         conflicts=list(info["conflicts"]),
+        pending=list(info.get("pending") or []),
         doctor_fails=list(info.get("doctor_fails") or []),
         lang=lang,
     )
@@ -505,6 +520,7 @@ def build_review_json(info: dict, *, lang: str = "zh") -> dict:
         "diffstat": info.get("structured_diffstat") or {"files": [], "totals": {"files": 0, "insertions": 0, "deletions": 0}},
         "conflicts": conflicts,
         "mergeable": list(info["mergeable"]),
+        "pending": list(info.get("pending") or []),
         "drift": list(info["drift"]),
         "acceptance": parse_acceptance_items(info.get("acceptance") or ""),
         "notes": list(info.get("notes") or []),
@@ -718,6 +734,7 @@ _BOARD_I18N: dict[str, dict[str, Any]] = {
         "threshold_fmt": "（阈值 {minutes} 分钟）",
         "stall_summary": "可能卡住：",
         "conflicts_real": "真实冲突",
+        "conflicts_pending": "未提交重叠，提交后复查",
         "conflicts_mergeable": "同文件（可自动合并）",
         "conflicts_drift": "基线漂移",
         "conflicts_errors": "无法判断",
@@ -745,6 +762,7 @@ _BOARD_I18N: dict[str, dict[str, Any]] = {
         "threshold_fmt": " (stall threshold {minutes}m)",
         "stall_summary": "Possibly stalled: ",
         "conflicts_real": "Real conflicts",
+        "conflicts_pending": "Uncommitted overlap, recheck after commit",
         "conflicts_mergeable": "Same files (auto-mergeable)",
         "conflicts_drift": "Baseline drift",
         "conflicts_errors": "Unable to determine",
@@ -906,6 +924,11 @@ def render_board_html(
             _conflict_list_html(conflicts["drift"], "task", empty_text=empty_text),
         ),
     ]
+    if conflicts.get("pending"):
+        sections.insert(1, (
+            i18n["conflicts_pending"],
+            _conflict_list_html(conflicts["pending"], "pair", empty_text=empty_text),
+        ))
     if conflicts.get("errors"):
         sections.append((
             i18n["conflicts_errors"],

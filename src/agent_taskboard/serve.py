@@ -217,7 +217,10 @@ def _merged_today(repo_root: Path, cfg: config.Config) -> int:
 
 def _payload_tasks(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict:
     cli = _cli()
-    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang="en")
+    # Show collisions before the first task enters review, too.
+    active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
+    pairs = checks.compute_conflicts(active, cfg, repo_root) if len(active) > 1 else None
+    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang="en", conflicts=pairs)
     by_id = {sheet.id: sheet for sheet in sheets}
     for row in rows:
         sheet = by_id.get(row["id"])
@@ -244,6 +247,7 @@ def _payload_conflicts(repo_root: Path, cfg: config.Config, sheets: list[Sheet])
     return {
         "conflicts": result["conflicts"],
         "mergeable": result["mergeable"],
+        "pending": result["pending"],
         "drift": result["drift"],
         "errors": result["errors"],
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -1589,6 +1593,26 @@ def _state_checksum(repo_root: Path | None) -> str:
 # HTTP plumbing
 # --------------------------------------------------------------------------- #
 
+def _worktree_checksum(repo_root: Path, cfg: config.Config) -> str:
+    """Fingerprint active tips and local path/status changes for SSE, not file contents."""
+    parts = []
+    try:
+        active = [s for s in _sheets(repo_root) if s.status in checks.ACTIVE_STATUSES]
+        if active:
+            branches = gitops.branch_snapshot(cwd=repo_root)
+            parts.append(branches.get(cfg.target, {}).get("tip"))
+            for sheet in active:
+                wt = checks.resolve_worktree(cfg, sheet)
+                try:
+                    entries = gitops.uncommitted_entries(wt) if wt.exists() else None
+                except (AtbError, OSError):
+                    entries = None
+                parts.append((sheet.id, branches.get(sheet.branch, {}).get("tip"), entries))
+    except (AtbError, OSError):
+        parts.append("unavailable")
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
 def _parse_ip_address(
     host: str,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -1690,6 +1714,8 @@ class _ServeServer(ThreadingHTTPServer):
         self._sessions_cache: dict[tuple, tuple[float, dict]] = {}
         self._events_cache_lock = threading.Lock()
         self._events_cache: dict[tuple, dict] = {}
+        self._worktree_lock = threading.Lock()
+        self._worktree_cache: dict[Path, tuple[float, str]] = {}
         self._stats_cache_lock = threading.Lock()
         self._stats_cache: dict[tuple, dict] = {}
         if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
@@ -1704,6 +1730,23 @@ class _ServeServer(ThreadingHTTPServer):
         key = self._run_key(repo_root, task_id)
         with self._runner_lock:
             return key in self._active_runs
+
+    def stream_checksum(self, repo_root: Path | None) -> str:
+        state = _state_checksum(repo_root)
+        if repo_root is None:
+            return state
+        # Share the more expensive Git checks across tabs. Keep fast sheet
+        # updates independent of this throttle and out of stats cache keys.
+        with self._worktree_lock:
+            cached = self._worktree_cache.get(repo_root)
+            if cached is None or time.monotonic() >= cached[0]:
+                try:
+                    tip = _worktree_checksum(repo_root, config.load_config(repo_root))
+                except (AtbError, OSError):
+                    tip = "unavailable"
+                cached = (time.monotonic() + 5, tip)
+                self._worktree_cache[repo_root] = cached
+        return hashlib.sha256((state + cached[1]).encode()).hexdigest()
 
     def cached_stats(
         self,
@@ -2087,8 +2130,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(_payload_observe_overview())
             elif path == "/api/v1/overview":
                 repo_root, cfg, sheets, _ = self._context(query)
-                payload = _payload_tasks(repo_root, cfg, sheets)
-                overview = _payload_overview(repo_root, cfg, payload["tasks"])
+                # Overview only needs status counts. Avoid a second full review,
+                # session scan and pairwise merge simulation on every refresh.
+                overview = _payload_overview(repo_root, cfg, [{"status": s.status} for s in sheets])
                 self._send_json(overview)
             elif path == "/api/v1/tasks":
                 repo_root, cfg, sheets, _ = self._context(query)
@@ -2429,7 +2473,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             while not stop_event.is_set():
                 if self._client_disconnected():
                     break
-                checksum = _state_checksum(repo_root)
+                checksum = self.server.stream_checksum(repo_root)
                 now = time.monotonic()
                 if checksum != last:
                     last = checksum

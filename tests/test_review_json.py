@@ -126,10 +126,11 @@ class ReviewJsonTests(unittest.TestCase):
             expected_top = {
                 "id", "title", "agent", "status", "branch", "base",
                 "scope", "test", "activity", "doctor_fails", "diffstat",
-                "conflicts", "mergeable", "drift", "acceptance", "notes", "ready",
+                "conflicts", "mergeable", "pending", "drift", "acceptance", "notes", "ready",
                 "blockers", "warnings", "usage",
             }
             self.assertEqual(set(data), expected_top)
+            self.assertEqual(data["pending"], [])
             self.assertEqual(data["id"], tid)
             self.assertEqual(data["status"], "review")
             self.assertEqual(data["scope"], {"denied": [], "outside": [], "uncommitted": []})

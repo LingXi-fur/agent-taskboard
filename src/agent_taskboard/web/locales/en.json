@@ -34,9 +34,11 @@
     "reasonGeneric": "Inactive past the configured stale threshold"
   },
   "conflicts": {
-    "heading": "{count} parallel conflict detected",
-    "headingPlural": "{count} parallel conflicts detected",
-    "sub": "Verified via read-only git merge-tree without modifying any worktree.",
+    "heading": "{count} item to check",
+    "headingPlural": "{count} items to check",
+    "sub": "Git checks committed changes. Coordinate overlapping edits and recheck after committing.",
+    "pendingTag": "Uncommitted overlap",
+    "unknown": "Check incomplete. Run atb conflicts for details.",
     "realTag": "Conflict",
     "driftTag": "Baseline drift",
     "mergeableTag": "Auto-mergeable",
@@ -239,7 +241,7 @@
     "testOk": "Passed",
     "testBad": "Exit {code}",
     "testNone": "No record",
-    "conflict": "Merge",
+    "conflict": "Target merge",
     "conflictOk": "Clean",
     "conflictBad": "Conflicts",
     "dirty": "Working tree",

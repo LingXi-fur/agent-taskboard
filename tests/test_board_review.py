@@ -168,6 +168,50 @@ class BoardReviewTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("无法判断", result.stdout)
 
+    def test_uncommitted_overlap_is_not_a_clean_merge(self):
+        from unittest.mock import patch
+        from agent_taskboard import config, serve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_repo(root)
+            for tid in ("T001", "T002"):
+                self._write_sheet(root, tid, tid)
+                self.assertEqual(self._atb(root, "start", tid).returncode, 0)
+                wt = root / "worktrees" / tid
+                self._edit_line(wt / "f.txt", "l1", tid)
+                (wt / "shared.txt").write_text(tid, encoding="utf-8")
+            self._git(wt, "add", "f.txt")
+            self._git(wt, "commit", "-qm", "only one side committed")
+
+            result = self._atb(root, "conflicts", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual(data["mergeable"], [])
+            self.assertEqual(data["conflicts"], [])
+            expected = [{"a": "T001", "b": "T002", "files": ["f.txt", "shared.txt"]}]
+            self.assertEqual(data["pending"], expected)
+            cfg = config.load_config(root)
+            sheets = serve._sheets(root)
+            # Both tasks are still doing, before anyone requests review.
+            with patch.dict(os.environ, self._env(root)):
+                tasks = serve._payload_tasks(root, cfg, sheets)
+                self.assertEqual(tasks["conflicts"]["pending"], expected)
+                self.assertEqual(serve._payload_conflicts(root, cfg, sheets)["pending"], expected)
+                detail = serve._payload_task(root, cfg, "T001")
+            stamp = serve._worktree_checksum(root, cfg)
+            (wt / "new.txt").write_text("hello", encoding="utf-8")
+            self.assertNotEqual(stamp, serve._worktree_checksum(root, cfg))
+            self.assertEqual(detail["pending"], expected)
+            self.assertIn("pending_overlap", {w["code"] for w in detail["warnings"]})
+
+            # A real conflict must survive even when another overlap is pending.
+            wt = root / "worktrees" / "T001"
+            self._git(wt, "commit", "-qam", "other side")
+            data = json.loads(self._atb(root, "conflicts", "--json").stdout)
+            self.assertEqual(data["conflicts"][0]["files"], ["f.txt"])
+            self.assertEqual(data["pending"][0]["files"], ["shared.txt"])
+
     def test_conflicts_mergeable(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

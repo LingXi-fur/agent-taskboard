@@ -99,7 +99,7 @@ The `atb review --json` payload, plus the full event list:
 has_runner, last_agent_run, issue, issue_url, scope{denied, outside,
 uncommitted}, test{result, last_run}, activity{dirty, idle_seconds,
 rework_count, status_history}, doctor_fails, diffstat{files, totals},
-conflicts, mergeable, drift, acceptance[{text, checked}], notes, usage,
+conflicts, pending, mergeable, drift, acceptance[{text, checked}], notes, usage,
 ready, blockers, warnings, events}`. `issue` and `issue_url` expose optional
 GitHub issue metadata with the same strict sanitization (`issue_url` accepts
 only `https://github.com/<owner>/<repo>/issues/<n>`; invalid or unsafe URLs
@@ -150,7 +150,7 @@ is `false` and the API returns the truncated summaries as before.
 ## `GET /api/v1/stream`
 
 Server-sent events. The server re-checks `.taskboard/` (file mtimes/sizes)
-and the target's `HEAD` every `--poll` seconds (default 5) and emits:
+and the current `HEAD` every `--poll` seconds (default 5) and emits:
 
 ```
 event: refresh
@@ -158,13 +158,15 @@ data: {"type": "refresh", "checksum": "…"}
 ```
 
 whenever anything changes (also once immediately on connect). Clients refetch
-the endpoints they care about; `EventSource` reconnects by itself.
+the endpoints they care about. Active branch tips and dirty path/status sets
+are sampled at most once per five seconds across tabs for each repo. Consecutive
+edits with the same paths and statuses may require manual refresh. Browser EventSource reconnects by itself.
 
 ## `GET /api/v1/conflicts`
 
 Cross-task conflicts and baseline drift across active tasks (same payload as
 `atb conflicts --json` plus `generated_at`): `{"conflicts", "mergeable",
-"drift", "errors", "generated_at"}`.
+"pending", "drift", "errors", "generated_at"}`.
 
 ## `GET /api/v1/templates`
 
@@ -243,7 +245,7 @@ Strictly read-only daily multi-agent standup digest matching `atb standup --json
   `{id, title, agent, depends}`; `waiting_on_deps` counts remaining `todo`
   tasks waiting on unfinished dependencies.
 - `conflicts` — same structure as `atb conflicts --json` (`{conflicts,
-  mergeable, drift, errors}` when active tasks exist, or `{conflicts: [],
+  mergeable, pending, drift, errors}` when active tasks exist, or `{conflicts: [],
   drift: []}` when none).
 - `markdown` / `text` — pre-rendered copy-ready Markdown and terminal text in
   the requested `lang`.
@@ -523,7 +525,9 @@ Object: `agent` (filter, or null), `awaiting_review`, `in_progress`,
 ## `atb conflicts --json`
 
 Object: `conflicts` (`[{a, b, files}]` — branches that would conflict),
-`mergeable` (`[{a, b, files}]` — overlapping but mergeable files), `drift`
+`mergeable` (`[{a, b, files}]` — committed overlap with clean merge),
+`pending` (`[{a, b, files}]` — overlap involving uncommitted changes,
+advisory only, also exposed as a pending_overlap review warning), `drift`
 (`[{task, files}]` — task branch changed since inspection), `errors`
 (`[{tasks, message}]`). Exit code is 1 when `conflicts` is non-empty and 2
 when `errors` is non-empty.

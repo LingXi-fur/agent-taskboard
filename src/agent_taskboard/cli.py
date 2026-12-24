@@ -1785,17 +1785,19 @@ def _build_board_rows(
     if conflicts is None and has_review:
         active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
         conflicts = checks.compute_conflicts(active, cfg, repo_root)
-    if conflicts and conflicts.get("conflicts") and has_review:
+    if conflicts and (conflicts.get("conflicts") or conflicts.get("pending")) and has_review:
         for row in rows:
             if row["status"] != "review" or row["ready"] is None:
                 continue
             task_conflicts, _, _ = _conflicts_for(row["id"], conflicts)
-            if not task_conflicts:
+            pending = _pending_for(row["id"], conflicts)
+            if not task_conflicts and not pending:
                 continue
             _, _extra_blockers, extra_warnings = render.evaluate_readiness(
                 task_id=row["id"],
                 test_result="ok",
                 conflicts=task_conflicts,
+                pending=pending,
                 lang=lang,
             )
             row["warnings"].extend(extra_warnings)
@@ -1928,6 +1930,7 @@ def _print_sync_hint(rows: list[dict]) -> None:
 def _print_conflicts(result: dict) -> None:
     sections = (
         ("真实冲突:", result["conflicts"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
+        ("未提交重叠（提交后复查）:", result["pending"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
         ("同文件但能自动合并:", result["mergeable"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
         ("基线漂移:", result["drift"], lambda e: f"{e['task']}: {', '.join(e['files'])}"),
         ("无法判断:", result["errors"], lambda e: f"{' <-> '.join(e['tasks'])}: {e['message']}"),
@@ -1967,6 +1970,10 @@ def cmd_conflicts(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 # review
 # --------------------------------------------------------------------------- #
+
+def _pending_for(sheet_id: str, result: dict) -> list[dict]:
+    return [e for e in result.get("pending", []) if sheet_id in (e["a"], e["b"])]
+
 
 def _conflicts_for(sheet_id: str, result: dict) -> tuple[list, list, list]:
     conflicts = [e for e in result["conflicts"] if e["a"] == sheet_id or e["b"] == sheet_id]
@@ -2041,6 +2048,7 @@ def _review_info(sheet: Sheet, cfg: config.Config, repo_root: Path) -> dict:
         ),
         "conflicts": conflicts,
         "mergeable": mergeable,
+        "pending": _pending_for(sheet.id, result),
         "drift": drift,
         "acceptance": _acceptance_text(sheet.body),
         "notes": notes.load_notes(repo_root, sheet.id)[-3:],
