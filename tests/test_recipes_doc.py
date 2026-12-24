@@ -7,8 +7,8 @@ Pure stdlib regression guard verifying for both English and Simplified Chinese c
   (including CJK headings).
 - Every ``atb <subcommand> ...`` command in fenced shell code blocks uses a
   real subcommand and valid options accepted by ``cli.build_parser()``.
-- Every ``atb_<tool>`` MCP tool name cited in each cookbook exists in
-  ``McpServer``'s live ``tools/list`` output.
+- The tool tables cover exactly ``tools/list``. All other MCP names in the
+  cookbook must cover exactly the templates returned by ``prompts/list``.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ RECIPES_ZH = ROOT / "docs" / "recipes.zh-CN.md"
 _LINK_RE = re.compile(r"\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(([^)]+)\)")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*([^\s`~]*)\s*$")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
-_MCP_TOOL_RE = re.compile(r"`(atb_[a-z][a-z0-9_]*)`")
+_MCP_NAME_RE = re.compile(r"`(atb_[a-z][a-z0-9_]*)`")
 _SHELL_LANGS = frozenset({"", "bash", "sh", "zsh", "shell", "console"})
 _CMD_SEPARATORS = frozenset({"&&", "||", ";", "|"})
 
@@ -283,19 +283,24 @@ class _RecipesDocMixin:
         self.assertIsNotNone(resp)
         live_tools = {tool["name"] for tool in resp["result"]["tools"]}
 
-        cited_tools = sorted(set(_MCP_TOOL_RE.findall(self.text)))
-        self.assertGreater(len(cited_tools), 0, f"expected MCP tool references in {self.doc_label}")
-
-        missing = [name for name in cited_tools if name not in live_tools]
+        # Templates are user-selected prompts. They must not appear in the
+        # tool inventory, even though they use the same atb_ prefix.
+        table = "\n".join(line for line in self.text.splitlines() if line.startswith("|"))
+        self.assertTrue(live_tools)
         self.assertEqual(
-            missing,
-            [],
-            f"{self.doc_label} references non-existent MCP tools: {missing}",
-        )
-        self.assertEqual(
-            set(cited_tools),
+            set(_MCP_NAME_RE.findall(table)),
             live_tools,
-            f"{self.doc_label} should document all {len(live_tools)} live MCP tools",
+            f"{self.doc_label} tool tables must match tools/list",
+        )
+        resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "prompts/list"})
+        self.assertIsNotNone(resp)
+        live_prompts = {prompt["name"] for prompt in resp["result"]["prompts"]}
+        self.assertTrue(live_prompts)
+        self.assertTrue(live_tools.isdisjoint(live_prompts))
+        self.assertEqual(
+            set(_MCP_NAME_RE.findall(self.text)) - live_tools,
+            live_prompts,
+            f"{self.doc_label} must document all prompts and contain no unknown MCP names",
         )
 
 
