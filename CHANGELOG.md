@@ -13,6 +13,8 @@ All notable changes to `atb` are documented in this file.
 - Pending notes and edits survive delayed session updates. A failed note or rework request keeps its text for retry. / 会话延迟刷新时保留未保存的备注和编辑内容，备注或返工提交失败后可直接重试。
 - Scans use each checkout’s own Git index. The temporary demo ignores inherited Git repository and configuration overrides during setup and use. / 扫描使用各工作树自己的索引，临时演示在创建和运行期间会隔离继承的 Git 仓库及配置变量。
 
+- Demo cleanup handles read-only Git files on Windows, including interrupted setup. / Windows 退出演示或中断初始化时也会处理只读 Git 文件。
+
 ### Added / 新增
 
 - **Apple Liquid Glass PR Description Preview Modal (`#pr-modal`) in Web Console**: Clicking `PR description` (`#copy-pr`) or pressing `p` inside the Task Detail Drawer now opens a read-only frosted Liquid Glass PR Description Preview Modal backed by `GET /api/v1/tasks/{id}/pr?lang=en|zh`, featuring a live `Ready` / `Needs attention` readiness badge, optional `Closes #N` pill, commit/file diffstat pill, live `EN` / `中文` language toggle, blocker summary list, copyable suggested PR title, full scrollable Markdown preview, copyable `gh pr create` command bar, and one-click `Copy Markdown` + `Copy gh command` buttons (strictly read-only — never pushes or creates PRs). / **Web 控制台 Apple 液态玻璃 PR 描述预览弹窗（`#pr-modal`）**：在任务详情抽屉内点击「PR 描述」（`#copy-pr`）或按 `p` 键现会弹出只读磨砂液态玻璃 PR 描述预览弹窗（由 `GET /api/v1/tasks/{id}/pr?lang=en|zh` 驱动），内置实时「可合并 / 需处理」状态胶囊、可选 `Closes #N` 徽章、提交/文件 diffstat 统计胶囊、实时 `EN` / `中文` 切换、阻塞项汇总列表、可一键复制的建议 PR 标题、完整可滚动 Markdown 预览、可复制的 `gh pr create` 命令栏以及一键「复制 Markdown」+「复制 gh 命令」按钮（严格只读——绝不推送或创建 PR）。

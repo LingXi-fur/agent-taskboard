@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import tempfile
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -32,9 +32,13 @@ class DemoEnv:
     root: Path
     repo_root: Path
     sessions_env: dict[str, str]
+    _directory: tempfile.TemporaryDirectory[str]
 
     def cleanup(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
+        # TemporaryDirectory retries read-only Git objects on Windows.
+        self._directory.cleanup()
+        if self.root.exists():
+            warnings.warn(f"Some demo files could not be removed from {self.root}", RuntimeWarning, stacklevel=2)
 
 
 def _git(cwd: Path, env: dict[str, str], *args: str, date_iso: str | None = None) -> str:
@@ -175,16 +179,17 @@ def isolated_git_environment() -> Iterator[None]:
 
 def create_demo_env() -> DemoEnv:
     """Build a disposable showcase even when started inside a Git hook."""
-    root = Path(tempfile.mkdtemp(prefix="atb-demo-")).resolve()
+    directory = tempfile.TemporaryDirectory(prefix="atb-demo-", ignore_cleanup_errors=True)
     try:
         with isolated_git_environment():
-            return _populate_demo(root)
+            return _populate_demo(directory)
     except BaseException:
-        shutil.rmtree(root, ignore_errors=True)
+        directory.cleanup()
         raise
 
 
-def _populate_demo(root: Path) -> DemoEnv:
+def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
+    root = Path(directory.name).resolve()
     repo = root / "showcase-app"
     wt_root = root / "showcase-app-tasks"
     repo.mkdir(parents=True)
@@ -544,4 +549,4 @@ def _populate_demo(root: Path) -> DemoEnv:
         "ATB_WINDSURF_HOME": str(empty_store),
         "ATB_CACHE_DIR": str(root / "cache"),
     }
-    return DemoEnv(root=root, repo_root=repo, sessions_env=sessions_env)
+    return DemoEnv(root=root, repo_root=repo, sessions_env=sessions_env, _directory=directory)

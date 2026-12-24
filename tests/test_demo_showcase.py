@@ -41,6 +41,9 @@ class DemoIsolationTests(unittest.TestCase):
                 self.assertNotEqual(os.environ["ATB_CODEX_HOME"], str(caller))
                 self.assertEqual(len(gitops.worktree_list(repo)), 6)
                 self.assertTrue((repo / ".taskboard/notes/T002.jsonl").exists())
+                marker = repo / ".git" / "read-only-fixture"
+                marker.write_bytes(b"fixture")
+                marker.chmod(0o444)
                 raise RuntimeError("stop demo")
 
             args = cli.build_parser().parse_args(["serve", "--demo"])
@@ -51,11 +54,15 @@ class DemoIsolationTests(unittest.TestCase):
                     self.assertEqual(os.environ.get(key), value)
             self.assertEqual(list(caller.iterdir()), [])
             self.assertFalse(seen[0].exists())
+            self.assertFalse(seen[0].parent.exists())
 
     def test_interrupted_setup_removes_partial_demo(self):
         with tempfile.TemporaryDirectory() as tmp:
             partial = Path(tmp) / "partial"
             partial.mkdir()
+            marker = partial / "read-only-fixture"
+            marker.write_bytes(b"fixture")
+            marker.chmod(0o444)
             with patch.object(demo.tempfile, "mkdtemp", return_value=str(partial)), \
                     patch.object(demo, "_git", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
