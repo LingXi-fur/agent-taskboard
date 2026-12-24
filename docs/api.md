@@ -43,9 +43,10 @@ repository and no `.taskboard/` are needed.
 - Every task endpoint (`/api/v1/tasks`, `/api/v1/tasks/{id}`,
   `/api/v1/tasks/{id}/prompt`, `/api/v1/tasks/{id}/diff`,
   `/api/v1/tasks/{id}/pr`, `/api/v1/tasks/{id}/run-log`,
-  `/api/v1/conflicts`, `/api/v1/templates`, `/api/v1/standup`, `/api/v1/stats`,
-  `/api/v1/events`, `/api/v1/archive`, `/api/v1/archive/restore`,
-  `/api/v1/batch/check`, `/api/v1/batch/sync-preview`, `/api/v1/runners` —
+  `/api/v1/tasks/{id}/run`, `/api/v1/conflicts`, `/api/v1/templates`,
+  `/api/v1/standup`, `/api/v1/stats`, `/api/v1/events`, `/api/v1/archive`,
+  `/api/v1/archive/restore`, `/api/v1/batch/check`,
+  `/api/v1/batch/sync-preview`, `/api/v1/runners` —
   both `GET` and `POST`) returns `404` with
   `{"error": "task endpoints are unavailable in observe mode ..."}`.
 - `GET /api/v1/stream` keeps sending `refresh` events; in observe mode the
@@ -81,20 +82,28 @@ The summary strip: `{"mode", "target", "repo_root", "upstream", "summary",
 `{"tasks": [...], "summary": {...}, "upstream": {...}, "generated_at"}` —
 one row per task, the same shape `atb status --json` uses: `id`, `status`,
 `agent`, `title`, `branch`, `missing`, `ahead`, `behind`, `changed_files`,
-`violations`, `dirty`, `idle_seconds`, `last_test`, `ready` (`true`/`false`/
+`violations`, `dirty`, `idle_seconds`, `last_test`, `depends`, `issue`,
+`issue_url`, `ready` (`true`/`false`/
 `null` outside review), `blockers` (`[{code, message}]`, stable codes:
 `missing_branch`, `scope_violation`, `uncommitted`, `test_not_passed`,
 `merge_conflict`, `doctor_fail`), plus `status_history` for review tasks.
+`issue` is the optional linked GitHub issue reference (or `null`);
+`issue_url` is strictly sanitized to `https://github.com/<owner>/<repo>/issues/<n>`
+only — any invalid or unsafe URL is sanitized to `null`.
 
 ## `GET /api/v1/tasks/{id}`
 
 The `atb review --json` payload, plus the full event list:
 
-`{id, title, agent, status, branch, base, body, allow, deny, scope{denied, outside,
+`{id, title, agent, status, branch, base, body, allow, deny, depends, blocks,
+has_runner, last_agent_run, issue, issue_url, scope{denied, outside,
 uncommitted}, test{result, last_run}, activity{dirty, idle_seconds,
 rework_count, status_history}, doctor_fails, diffstat{files, totals},
 conflicts, mergeable, drift, acceptance[{text, checked}], notes, usage,
-ready, blockers, warnings, events}`. `usage` is the token usage of the
+ready, blockers, warnings, events}`. `issue` and `issue_url` expose optional
+GitHub issue metadata with the same strict sanitization (`issue_url` accepts
+only `https://github.com/<owner>/<repo>/issues/<n>`; invalid or unsafe URLs
+are sanitized to `null`). `usage` is the token usage of the
 agent sessions mapped to this task: `{sessions, with_usage, missing}` plus
 any of `input`, `output`, `cache_read`, `cache_write`, `total` that were
 recorded (tokens only — atb does not price them; for Codex `input`
@@ -272,8 +281,12 @@ GitHub `> [!WARNING]` block. Defaults to `lang=en`.
 
 ## `GET /api/v1/tasks/{id}/run-log`
 
-Read-only metadata and captured log tail of the most recent `atb run` execution
-for a task: `{"id", "has_run", "last_run", "log_tail"}`.
+Read-only metadata, live execution status, and captured log tail of the most
+recent `atb run` execution for a task: `{"id", "has_run", "last_run",
+"log_tail", "running"}`. `"running"` is a boolean indicating whether a
+background runner launched via `POST /api/v1/tasks/{id}/run` is currently
+active for this task (the Web Console polls this endpoint every 2.5s while
+`"running": true` and displays a pulsing `Running…` badge until completion).
 
 ## `GET /api/v1/workspace`
 
@@ -327,6 +340,22 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
 - `POST /api/v1/tasks/{id}/done` — verify readiness and optionally `--merge`
   / `--clean` locally (never pushes; returns `409` with `blockers` when not
   ready).
+- `POST /api/v1/tasks/{id}/run` — preview or launch a **strictly
+  pre-configured** `[runners.<agent>]` entry from `.taskboard/config.toml`
+  (CSRF-protected, loopback-only, returns `404` in observe mode, `501` under
+  `--read-only`, supports `?repo=<name>`). **Security guard**: any request body
+  containing `cmd`, `command`, or `cmd_override` is explicitly rejected with
+  `400`. Optional JSON body: `{dry_run?: bool, start?: bool, lang?: "en"|"zh"}`:
+  - `dry_run` defaults to `true`: previews the shell-quoted command, prompt
+    path, log path, timeout, and worktree (`worktree_exists: bool`) without
+    executing any process or mutating git state (`200`).
+  - `dry_run: false`: starts the configured runner asynchronously in the task's
+    worktree (`200 {"id", "agent", "dry_run": false, "started": true,
+    "running": true, "worktree_started": bool}`). Passing `start: true`
+    starts/resumes a `todo`/`rework` worktree first. Live execution returns
+    `400` in `--demo` mode, `400` if no `[runners.<agent>]` is configured or
+    the task is not started (when `start` is false), and `409` if a run is
+    already active for that task.
 - `POST /api/v1/archive` — apply safe archiving of eligible `done`/`dropped`
   sheets into `.taskboard/archive/` (never auto-commits or pushes). Optional
   JSON body: `{ids?: string[], older_than_days?: int >= 0, keep_recent?: int >= 0}`
@@ -344,19 +373,28 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
 
 ## Native MCP server (`atb mcp`)
 
-`atb mcp [--repo PATH] [--read-only]` exposes **19 tools** and **5 resources**
+`atb mcp [--repo PATH] [--read-only]` exposes **21 tools** and **5 resources**
 over stdio JSON-RPC 2.0 (supporting both newline-delimited and
 `Content-Length` framing):
 
-- **12 read-only tools** (always enabled, including with `--read-only`):
+- **13 read-only tools** (always enabled, including with `--read-only`):
   `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`,
   `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`
-  (`{id, lang?, include_notes?}`), `atb_standup` (`{since?, agent?, lang?}`).
-- **7 write tools** (disabled under `--read-only`): `atb_new` (accepts
-  `{title, agent?, template?, allow?, deny?, depends?, body?}` — `agent` is
-  optional when `template` defines one), `atb_start`, `atb_check`, `atb_note`
+  (`{id, lang?, include_notes?}`), `atb_standup` (`{since?, agent?, lang?}`),
+  `atb_archive_list` (`{before?, older_than_days?, keep_recent?}` — previews
+  eligible/skipped archive candidates and lists archived sheets under
+  `.taskboard/archive/`).
+- **8 write tools** (disabled under `--read-only`): `atb_new` (accepts
+  `{title?, agent?, template?, from_issue?, issue_repo?, allow?, deny?,
+  depends?, body?}` — `title` is optional when `from_issue` is provided,
+  importing a GitHub Issue via read-only `gh issue view` and persisting
+  `issue`/`issue_url` so `atb_pr` emits `Closes #N`; `agent` is optional when
+  `template` defines one), `atb_start`, `atb_check`, `atb_note`
   (omitting `text` lists notes), `atb_review`, `atb_rework`, `atb_sync`
-  (defaults to `dry_run: true`).
+  (defaults to `dry_run: true`), `atb_archive_apply` (`{ids?, before?,
+  older_than_days?, keep_recent?, restore_id?}` — moves eligible
+  `done`/`dropped` sheets into `.taskboard/archive/`, or restores an archived
+  sheet back to `.taskboard/tasks/` when `restore_id` is provided).
 - **5 resources**: `atb://status`, `atb://conflicts`, `atb://stats`,
   `atb://standup` (24h standup digest with `markdown` and `text`),
   `atb://tasks/<ID>`.

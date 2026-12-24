@@ -14,7 +14,21 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import __version__, checks, config, doctor, history, lint, next_cmd, notes, pr, serve, standup
+from . import (
+    __version__,
+    archive,
+    checks,
+    config,
+    doctor,
+    history,
+    issues,
+    lint,
+    next_cmd,
+    notes,
+    pr,
+    serve,
+    standup,
+)
 from .errors import AtbError, CheckError
 from .sheet import to_dict
 
@@ -184,24 +198,57 @@ _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "atb_archive_list",
+        "description": "Preview eligible done/dropped archive candidates and list already archived task sheets (read-only).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before": {
+                    "type": "string",
+                    "description": "Optional YYYY-MM-DD or ISO-8601 cutoff; select tasks created before this timestamp.",
+                },
+                "older_than_days": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional age threshold in days (>= 0).",
+                },
+                "keep_recent": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional number of most recent eligible finished tasks to keep active (default: 0).",
+                },
+            },
+        },
+    },
 )
 
 _WRITE_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "name": "atb_new",
-        "description": "Create a new task sheet with allow/deny scope globs, optional [templates.<name>], and automatic lint report.",
+        "description": "Create a new task sheet with allow/deny scope globs, optional [templates.<name>], optional GitHub Issue import (from_issue), and automatic lint report.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "title": {"type": "string", "description": "Task title."},
+                "title": {
+                    "type": "string",
+                    "description": "Task title (required unless from_issue is provided).",
+                },
                 "agent": {"type": "string", "description": "Target agent name (optional when template defines one)."},
                 "template": {"type": "string", "description": "Optional [templates.<name>] preset from config.toml."},
+                "from_issue": {
+                    "type": "string",
+                    "description": "Optional GitHub issue reference (#42, 42, owner/repo#42, or issue URL) fetched via read-only gh CLI.",
+                },
+                "issue_repo": {
+                    "type": "string",
+                    "description": "Optional GitHub repository override ('owner/repo') when using from_issue.",
+                },
                 "allow": {"type": "array", "items": {"type": "string"}},
                 "deny": {"type": "array", "items": {"type": "string"}},
                 "depends": {"type": "array", "items": {"type": "string"}},
                 "body": {"type": "string", "description": "Optional Markdown body."},
             },
-            "required": ["title"],
         },
     },
     {
@@ -285,6 +332,38 @@ _WRITE_TOOLS: tuple[dict[str, Any], ...] = (
             "required": ["id"],
         },
     },
+    {
+        "name": "atb_archive_apply",
+        "description": "Move eligible finished (done/dropped) task sheets into .taskboard/archive/, or restore an archived sheet when restore_id is given.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of specific task IDs to archive.",
+                },
+                "before": {
+                    "type": "string",
+                    "description": "Optional YYYY-MM-DD or ISO-8601 cutoff; archive tasks created before this timestamp.",
+                },
+                "older_than_days": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional age threshold in days (>= 0).",
+                },
+                "keep_recent": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional number of most recent eligible finished tasks to keep active (default: 0).",
+                },
+                "restore_id": {
+                    "type": "string",
+                    "description": "When provided, restore this archived task ID back into .taskboard/tasks/ instead of archiving.",
+                },
+            },
+        },
+    },
 )
 
 
@@ -292,6 +371,37 @@ def _cli():
     from . import cli
 
     return cli
+
+
+def _parse_archive_filters(args: dict[str, Any]) -> tuple[Any, int | None, int]:
+    raw_before = args.get("before")
+    if raw_before is None:
+        before_dt = None
+    elif isinstance(raw_before, str):
+        cleaned_before = raw_before.strip()
+        before_dt = (
+            archive.parse_before_date(cleaned_before) if cleaned_before else None
+        )
+    else:
+        raise AtbError("before must be a YYYY-MM-DD or ISO-8601 string")
+
+    raw_older = args.get("older_than_days")
+    if raw_older is None:
+        older_than_days = None
+    elif isinstance(raw_older, bool) or not isinstance(raw_older, int) or raw_older < 0:
+        raise AtbError("older_than_days must be a non-negative integer")
+    else:
+        older_than_days = raw_older
+
+    raw_keep = args.get("keep_recent")
+    if raw_keep is None:
+        keep_recent = 0
+    elif isinstance(raw_keep, bool) or not isinstance(raw_keep, int) or raw_keep < 0:
+        raise AtbError("keep_recent must be a non-negative integer")
+    else:
+        keep_recent = raw_keep
+
+    return before_dt, older_than_days, keep_recent
 
 
 class McpServer:
@@ -353,17 +463,17 @@ class McpServer:
             else:
                 targets = [s for s in sheets if s.status == "todo"]
             known_ids = {s.id for s in sheets}
-            issues = []
+            lint_issues = []
             for sheet in targets:
-                issues.extend(
+                lint_issues.extend(
                     lint.lint_sheet(
                         sheet, self.repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix
                     )
                 )
             return {
                 "checked": [s.id for s in targets],
-                "ok": not any(i.level == "error" for i in issues),
-                "issues": [i.to_dict() for i in issues],
+                "ok": not any(i.level == "error" for i in lint_issues),
+                "issues": [i.to_dict() for i in lint_issues],
             }
 
         if name == "atb_doctor":
@@ -409,11 +519,87 @@ class McpServer:
             digest["text"] = standup.render_standup(digest, lang=lang, fmt="text")
             return digest
 
+        if name == "atb_archive_list":
+            before_dt, older_than_days, keep_recent = _parse_archive_filters(args)
+            plan = archive.collect_archive_candidates(
+                self.repo_root,
+                cfg,
+                sheets,
+                before=before_dt,
+                older_than_days=older_than_days,
+                keep_recent=keep_recent,
+            )
+            archived = archive.list_archived(self.repo_root)
+            candidates = plan["candidates"]
+            return {
+                "candidates": candidates,
+                "skipped": plan["skipped"],
+                "archived": archived,
+                "count": len(archived),
+                "candidate_count": len(candidates),
+            }
+
         if self.read_only:
             raise AtbError(f"tool {name!r} is disabled in --read-only mode")
 
         if name == "atb_new":
-            _status, payload = serve._action_create_task(self.repo_root, cfg, args)
+            raw_from_issue = args.get("from_issue")
+            has_from_issue = raw_from_issue is not None and not (
+                isinstance(raw_from_issue, str) and not raw_from_issue.strip()
+            )
+            if not has_from_issue:
+                if not str(args.get("title") or "").strip():
+                    raise AtbError("title is required (or pass from_issue)")
+                _status, payload = serve._action_create_task(self.repo_root, cfg, args)
+                return payload
+
+            if not isinstance(raw_from_issue, str):
+                raise AtbError("from_issue must be a string")
+            raw_issue_repo = args.get("issue_repo")
+            if raw_issue_repo is None:
+                issue_repo = None
+            elif isinstance(raw_issue_repo, str):
+                issue_repo = raw_issue_repo.strip() or None
+            else:
+                raise AtbError("issue_repo must be a string in 'owner/repo' format")
+
+            issue_data = issues.fetch_issue(
+                raw_from_issue,
+                repo=issue_repo,
+                cwd=self.repo_root,
+            )
+            create_args = {
+                k: v for k, v in args.items() if k not in ("from_issue", "issue_repo")
+            }
+            if not str(args.get("title") or "").strip():
+                issue_title = str(issue_data.get("title") or "").strip()
+                create_args["title"] = (
+                    f"#{issue_data['number']} {issue_title}"
+                    if issue_title
+                    else f"#{issue_data['number']}"
+                )
+            raw_body = args.get("body")
+            if not (isinstance(raw_body, str) and raw_body.strip()):
+                create_args["body"] = issues.render_issue_body(issue_data)
+
+            _status, payload = serve._action_create_task(
+                self.repo_root, cfg, create_args
+            )
+            task_id = payload["task"]["id"]
+            sheet = cli._load_task(self.repo_root, task_id)
+            issue_ref = str(issue_data.get("ref") or "").strip()
+            issue_url = str(issue_data.get("url") or "").strip()
+            if issue_ref:
+                sheet.extra["issue"] = issue_ref
+            if issue_url:
+                sheet.extra["issue_url"] = issue_url
+            path = cli._tasks_dir(self.repo_root) / f"{task_id}.md"
+            path.write_text(cli._dump_checked(sheet), encoding="utf-8")
+            payload["task"] = to_dict(sheet)
+            if issue_ref:
+                payload["issue"] = issue_ref
+            if issue_url:
+                payload["issue_url"] = issue_url
             return payload
 
         if name == "atb_start":
@@ -457,6 +643,38 @@ class McpServer:
             if status_code >= 400:
                 raise CheckError(str(payload.get("error") or "sync failed"))
             return payload
+
+        if name == "atb_archive_apply":
+            if args.get("restore_id") is not None:
+                restore_raw = args.get("restore_id")
+                if not isinstance(restore_raw, str):
+                    raise AtbError("restore_id must be a string")
+                restore_id = self._validate_id(restore_raw)
+                return archive.restore_archived(self.repo_root, restore_id)
+
+            raw_ids = args.get("ids")
+            ids: list[str] | None = None
+            if raw_ids is not None:
+                if not isinstance(raw_ids, list):
+                    raise AtbError("ids must be a list of strings")
+                validated_ids: list[str] = []
+                for item in raw_ids:
+                    if not isinstance(item, str):
+                        raise AtbError("ids entries must be strings")
+                    validated_ids.append(self._validate_id(item))
+                ids = validated_ids or None
+
+            before_dt, older_than_days, keep_recent = _parse_archive_filters(args)
+            return archive.apply_archive(
+                self.repo_root,
+                cfg,
+                sheets,
+                before=before_dt,
+                older_than_days=older_than_days,
+                keep_recent=keep_recent,
+                ids=ids,
+                apply=True,
+            )
 
         raise KeyError(f"unknown tool: {name}")
 

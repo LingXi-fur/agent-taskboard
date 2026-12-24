@@ -6,7 +6,7 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-stdio%20server-0A84FF.svg)](#零依赖原生-mcp-服务atb-mcp)
 [![License: MIT](https://img.shields.io/badge/license-MIT-informational.svg)](https://github.com/LingXi-fur/agent-taskboard/blob/main/LICENSE)
 
-> [English](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.md) · [协作指南](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.zh-CN.md) · [JSON API 与契约](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md) · [示例与 CI 模板](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md) · [控制台设计](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/design/console.zh-CN.md)
+> [English](https://github.com/LingXi-fur/agent-taskboard/blob/main/README.md) · [多 Agent 实战菜谱 (Cookbook)](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md) · [协作指南](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.zh-CN.md) · [JSON API 与契约](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/api.md) · [示例与 CI 模板](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md) · [控制台设计](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/design/console.zh-CN.md)
 
 **多个 AI 编程 Agent（Claude Code、Codex、Cursor、Windsurf、Cline/Roo Code、OpenCode、Gemini CLI、Antigravity 等）并行协作时的工程化任务看板与审查门禁。**
 
@@ -59,7 +59,7 @@ PYTHONPATH=src python3 -m agent_taskboard serve --demo --open
 | **跨 Agent 支持（8 大适配器）** | 内置 8 款 CLI / IDE 工具只读适配器 + 插件扩展 | 手动切换多个终端窗口 | 仅支持单一 IDE / 厂商生态 | 仅限平台自带云端 Agent |
 | **真实 `merge-tree` 冲突雷达** | 全量两两只读 `git merge-tree` 扫描 + 批量 `sync --all` 预演 | 合并时才发现冲突 | 少见合并前自动预测 | 推送后由 PR 检查发现 |
 | **实时范围守卫钩子** | `allow`/`deny` Diff 校验 + 可选 worktree `pre-commit` / `pre-push` 钩子 | 肉眼检查 `git diff` | 仅靠提示词软约束 | 云端容器规则，无本地 Git 钩子 |
-| **原生 MCP 服务** | 零依赖内置 stdio `atb mcp`（19 工具、5 资源） | 无 | 视工具而定 / 需额外配置 | 远程 API / Webhook 集成 |
+| **原生 MCP 服务** | 零依赖内置 stdio `atb mcp`（21 工具、5 资源） | 无 | 视工具而定 / 需额外配置 | 远程 API / Webhook 集成 |
 | **液态玻璃 Web 控制台** | 离线 Apple 液态玻璃控制台（看板、内联 Diff、DAG、归档管理、实时 SSE、`⌘K`）+ `atb top` TUI | 无 | 仅内嵌于单个 IDE 内 | 云端网页看板（需账号与网络） |
 
 ## 架构与工作流一览
@@ -92,9 +92,9 @@ atb serve --observe --open                              # 纯观察模式（无�
 atb serve --read-only                                   # 只读模式（关闭写接口）
 ```
 
-- **看板门禁拖拽 + 列表双视图与依赖 DAG**：一键切换 5 列看板（待办 / 进行中 / 审查中 / 返工 / 完成）与高密度列表视图（按 `v` 键秒切列表 ↔ 看板），支持实时搜索（`/`）、按 Agent 筛选、「仅卡住 / 仅可合并」快捷过滤、激活态筛选汇总条（`显示 X / 共 Y` + 一键重置）以及卡片上的前置依赖数徽章；看板卡片支持带工程门禁的拖拽流转（`待办 → 进行中` 开工、`进行中/返工 → 审查中`、`→ 返工` 弹出必填修改意见框、`审查中 → 完成` 弹出实时就绪检查与本地合并确认框，非法拖拽自动拦截提示）。当任务声明了 `depends` 时，主面板自动呈现纯 SVG **依赖关系图（DAG）**（按拓扑分列、按状态着色的可点击节点）。
-- **液态玻璃增强控制、归档管理弹窗与一键批量操作（CSRF 防护）**：悬浮液态玻璃顶栏内置 **SSE 实时连接指示胶囊**（已连接呈翡翠绿发光圆点、重连中为琥珀色）；点击顶栏「归档」按钮或 `⌘K` 打开**任务单归档管理液态玻璃弹窗**，一键预览/归档已完成任务单或恢复已归档任务单；提供一键**批量检查**（`POST /api/v1/batch/check`）与只读**同步预演**（`GET /api/v1/batch/sync-preview`）；同时支持在控制台直接新建或抽屉内编辑任务单（标题、Agent、`allow`/`deny`、`depends` 与正文）、开工建 worktree、安全同步落后分支（遇冲突自动撤回）、运行 `check --test`、写进度备注、提交审查、打回返工、本地合并完成（绝不自动 push）。绑定非本机 `--host` 时自动强制 `--read-only`。
-- **任务详情抽屉与内联 Git Diff 阅读器**：展示检查证据芯片、点击即复制的分支名卡片、点击任一变更文件即可展开**结构化 unified git diff**（逐文件标注 `范围内` / `超出范围` / `禁止路径` 范围徽章，带行号与 `+`/`−` 高亮，覆盖已提交 + 未提交 worktree 改动，内置二进制与截断保护）、跨任务冲突详情、`allow`/`deny` 范围、可点击跳转的上游 `depends` / 下游 `blocks` 依赖芯片、可展开的最近一次 Agent 运行日志（**Last agent run log**）、关联本机会话、Markdown 正文、验收清单与状态时间线。
+- **看板门禁拖拽 + 列表双视图、零活跃优雅空态与依赖 DAG**：一键切换 5 列看板（待办 / 进行中 / 审查中 / 返工 / 完成）与高密度列表视图（按 `v` 键秒切列表 ↔ 看板），支持实时搜索（`/`）、按 Agent 筛选、「仅卡住 / 仅可合并」快捷过滤、激活态筛选汇总条（`显示 X / 共 Y` + 一键重置）以及卡片上的前置依赖数徽章。当仓库无活跃任务（全部已完成或全新空看板）时，居中展示 Apple 液态玻璃主卡片，提供一键「新建任务」「展开已完成 (N)」「归档管理」（全新空仓库则展示「创建第一个任务」与可一键复制的 `atb new --from-issue` 快捷命令提示）。看板卡片支持带工程门禁的拖拽流转（`待办 → 进行中` 开工、`进行中/返工 → 审查中`、`→ 返工` 弹出必填修改意见框、`审查中 → 完成` 弹出实时就绪检查与本地合并确认框，非法拖拽自动拦截提示）。当任务声明了 `depends` 时，主面板自动呈现纯 SVG **依赖关系图（DAG）**（按拓扑分列、按状态着色的可点击节点）。
+- **液态玻璃增强控制、抽屉内安全配置化 Runner、归档管理弹窗与一键批量操作（CSRF 防护）**：悬浮液态玻璃顶栏内置 **SSE 实时连接指示胶囊**（已连接呈翡翠绿发光圆点、重连中为琥珀色）；点击顶栏「归档」按钮或 `⌘K` 打开**任务单归档管理液态玻璃弹窗**，一键预览/归档已完成任务单或恢复已归档任务单；提供一键**批量检查**（`POST /api/v1/batch/check`）与只读**同步预演**（`GET /api/v1/batch/sync-preview`）；支持在详情抽屉内先预演（`dry_run: true`）再安全启动仅限 `.taskboard/config.toml` 预先配置的 `[runners.<agent>]`（`POST /api/v1/tasks/{id}/run` 严格拒绝 HTTP 自定义命令覆盖，并展示脉冲式「运行中…」实时状态胶囊每 2.5 秒轮询 `/run-log` 直至结束）；同时支持在控制台直接新建或抽屉内编辑任务单（标题、Agent、`allow`/`deny`、`depends` 与正文）、开工建 worktree、安全同步落后分支（遇冲突自动撤回）、运行 `check --test`、写进度备注、提交审查、打回返工、本地合并完成（绝不自动 push）。绑定非本机 `--host` 时自动强制 `--read-only`。
+- **任务详情抽屉与内联 Git Diff 阅读器**：展示检查证据芯片、点击即复制的分支名卡片、可点击的**「关联 Issue」磨砂玻璃卡片**（严格校验仅允许 `https://github.com/<owner>/<repo>/issues/<n>` 安全链接并在新标签页以 `rel="noopener noreferrer"` 打开）、点击任一变更文件即可展开**结构化 unified git diff**（逐文件标注 `范围内` / `超出范围` / `禁止路径` 范围徽章，带行号与 `+`/`−` 高亮，覆盖已提交 + 未提交 worktree 改动，内置二进制与截断保护）、跨任务冲突详情、`allow`/`deny` 范围、可点击跳转的上游 `depends` / 下游 `blocks` 依赖芯片、抽屉内安全配置化 Runner 预演/启动与可展开的 Agent 运行日志（**Agent 运行 / 最近一次 Agent 运行日志**）、关联本机会话、Markdown 正文、验收清单与状态时间线。
 - **多仓库指挥中心与实时 Agent 效能分析卡**：启用 `--workspace FILE` 时展示各仓库的告警芯片（冲突、卡住、被阻塞、可合并）以及可点击的**跨仓库待处理队列**（点击自动切换仓库并打开对应任务抽屉）；异步非阻塞展示各 Agent 的已完成数、进行中、返工率、周期中位/P90 时长、测试失败率及 Token 预算。
 - **Spotlight 命令面板、每日站会摘要弹窗、快捷键与双主题**：按 `s`（或点顶栏「站会摘要」按钮 / `⌘K` → *打开每日站会摘要*）打开支持 `12h`/`24h`/`3d`/`7d` 窗口切换、KPI 卡片、Markdown 预览与一键复制 Markdown 的每日站会摘要弹窗；按 `v` 秒切列表/看板，`⌘K` / `Ctrl+K` 全局命令面板一键跳转任务或触发归档 / 批量 / 站会动作，`?` 打开快捷键速查表，适配 `<= 720px` 窄屏响应式布局，搭配浮动 Toast 反馈、Apple 液态玻璃暗色/柔和浅色/跟随系统/高对比度（按 `t` 切换）、中英一键切换与零外部 CDN。
 
@@ -135,7 +135,7 @@ atb done T001 --merge --clean
 atb archive --older-than 30 --keep-recent 10   # 默认 dry-run 预览，加 --apply 执行归档
 ```
 
-也可以在临时目录完整跑一遍端到端示例脚本（不改动当前仓库），或浏览[示例与 CI 集成模板目录](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md)：
+也可以在临时目录完整跑一遍端到端示例脚本（不改动当前仓库），参考[多 Agent 实战菜谱（`docs/recipes.md`）](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md)中的 6 个可直接复制运行的工程工作流，或浏览[示例与 CI 集成模板目录](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/README.md)：
 
 ```bash
 bash examples/walkthrough.sh
@@ -190,11 +190,11 @@ command = 'claude -p "$(cat {prompt_file})"'
 timeout = 1800
 ```
 
-支持通过 `--cmd TEMPLATE` 临时覆盖命令模板，或传 `--json` 获取结构化结果（命令、退出码、耗时、日志路径、日志尾部及可选 `check` 结果）。
+支持通过 CLI `--cmd TEMPLATE` 临时覆盖命令模板，或传 `--json` 获取结构化结果（命令、退出码、耗时、日志路径、日志尾部及可选 `check` 结果）。已配置在 `.taskboard/config.toml` 中的 `[runners.<agent>]` 也可直接在 Web 控制台任务详情抽屉内先预演（`dry_run: true`）再安全启动（`POST /api/v1/tasks/{id}/run` 严格拒绝 HTTP 传入自定义命令覆盖，并轮询「运行中…」实时状态直至结束）。
 
 ## 零依赖原生 MCP 服务（`atb mcp`）
 
-`atb mcp` 内置纯标准库 stdio **Model Context Protocol** 服务（**19 个工具**、**5 个资源**），让各家 AI 编程工具直接调用 `atb` 查询看板、拉取每日站会摘要、查看结构化 Git Diff、生成 PR 描述、做范围与冲突检查、读取 Agent 效能统计、安全同步分支、记进度备注及管理任务。
+`atb mcp` 内置纯标准库 stdio **Model Context Protocol** 服务（**21 个工具**、**5 个资源**），让各家 AI 编程工具直接调用 `atb` 查询看板、拉取每日站会摘要、查看结构化 Git Diff、生成 PR 描述、导入 GitHub Issue、管理任务归档、做范围与冲突检查、读取 Agent 效能统计、安全同步分支、记进度备注及管理任务。
 
 **一键输出各宿主可直接粘贴的 MCP 配置：**
 
@@ -221,8 +221,8 @@ claude mcp add agent-taskboard -- atb mcp --repo /path/to/your-repo
 }
 ```
 
-- **12 个只读工具**（加 `--read-only` 时同样可用）：`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`。
-- **7 个写工具**（`--read-only` 下关闭）：`atb_new`（支持可选 `template`）、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）。
+- **13 个只读工具**（加 `--read-only` 时同样可用）：`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`（`{before?, older_than_days?, keep_recent?}`）。
+- **8 个写工具**（`--read-only` 下关闭）：`atb_new`（支持可选 `template`、`from_issue`、`issue_repo`，传 `from_issue` 时可省略 `title`）、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）、`atb_archive_apply`（`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`）。
 - **5 个资源**：`atb://status`、`atb://conflicts`、`atb://stats`、`atb://standup`、`atb://tasks/<ID>`。
 
 ## 内置 8 大本机会话适配器
@@ -325,8 +325,8 @@ created = 2026-11-14T08:00:00Z
 | `atb rework ID --note "..."` | 标记返工并追加意见（下次 `atb prompt` 自动置顶） |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 通过就绪门禁后本地 `--no-ff` 合并，可选清理 worktree/分支 |
 | `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test` |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`v` 键切换视图、归档管理弹窗、一键批量检查/同步预演、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、`⌘K`、CSRF 防护写操作）与 JSON API v1 |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（19 工具、5 资源），支持一键打印各宿主配置片段 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`v` 键切换视图、零活跃/全完成液态玻璃空态主卡、归档管理弹窗、一键批量检查/同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、`⌘K`、CSRF 防护写操作）与 JSON API v1 |
+| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（21 工具、5 资源），支持一键打印各宿主配置片段 |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | 导出离线单文件静态 HTML 看板 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | 监听（或 `--loop` 持续流式输出 / NDJSON）状态/提交/可审/测试失败/卡住/活动变化并支持中英桌面通知 |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json]` / `atb log ID [--verbose] [--json]` | 追加/查看里程碑备注与完整任务时间线 |

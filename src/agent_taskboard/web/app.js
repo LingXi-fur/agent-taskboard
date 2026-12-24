@@ -25,6 +25,16 @@ const state = {
   editOpen: false,
   runLogExpanded: false,
   runLogText: null,
+  runners: null,
+  runnersRepo: null,
+  runnersLoading: false,
+  runLogData: null,
+  runLogFetchToken: null,
+  runPreview: null,
+  runBusy: null, // "preview" | "run" | null
+  runPollTimer: null,
+  runPollTaskId: null,
+  runPollToken: null,
   cmdkItems: [],
   cmdkIndex: 0,
   statusFilter: null,
@@ -70,6 +80,8 @@ const ALLOWED_KANBAN_TRANSITIONS = {
   done: {},
 };
 const RECENT_DONE_LIMIT = 6;
+const RUN_POLL_INTERVAL_MS = 2500;
+const EMPTY_BOARD_CLI_TIP = "atb new --from-issue 42 --agent claude";
 let dragEndTimer = null;
 
 /* ---------------------------------------------------------------- helpers */
@@ -176,6 +188,9 @@ function svgIcon(name, size) {
     link: `<path d="M6.8 9.2 9.2 6.8"/><path d="M9.6 10.2 8.2 11.6a2.6 2.6 0 0 1-3.7-3.7l1.4-1.4"/><path d="M6.4 5.8 7.8 4.4a2.6 2.6 0 0 1 3.7 3.7l-1.4 1.4"/>`,
     plus: `<path d="M8 3.2v9.6M3.2 8h9.6"/>`,
     play: `<path d="M5 3.6 12.6 8 5 12.4V3.6Z" fill="currentColor" stroke="none"/>`,
+    eye: `<path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z"/><circle cx="8" cy="8" r="1.8"/>`,
+    issue: `<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none"/>`,
+    board: `<rect x="2.4" y="2.8" width="4.8" height="4.8" rx="1.1"/><rect x="8.8" y="2.8" width="4.8" height="4.8" rx="1.1"/><rect x="2.4" y="9" width="4.8" height="4.2" rx="1.1"/><path d="M9.2 11.1h4.2"/>`,
     working: `<circle cx="8" cy="8" r="5"/><path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none"/>`,
     waiting: `<circle cx="8" cy="8" r="5"/><circle cx="8" cy="8" r="2" fill="currentColor" stroke="none"/>`,
     idle: `<circle cx="8" cy="8" r="5"/>`,
@@ -591,6 +606,32 @@ async function fetchTemplatesAsync() {
   }
 }
 
+async function fetchRunnersAsync() {
+  if (state.observe) return;
+  const repoKey = state.activeRepo || "__default__";
+  if (state.runners && state.runnersRepo === repoKey) return;
+  if (state.runnersLoading === repoKey) return;
+  state.runnersLoading = repoKey;
+  try {
+    const payload = await fetchJSON(apiUrl("/api/v1/runners"));
+    if ((state.activeRepo || "__default__") !== repoKey || state.observe) return;
+    state.runners = payload && typeof payload === "object"
+      ? {
+          configured: Array.isArray(payload.configured) ? payload.configured : [],
+          presets: Array.isArray(payload.presets) ? payload.presets : [],
+        }
+      : { configured: [], presets: [] };
+    state.runnersRepo = repoKey;
+    if (state.detail && !$("detail-sec").hidden) {
+      renderAgentRunSection(state.detail);
+    }
+  } catch (error) {
+    /* non-fatal: runner controls degrade softly */
+  } finally {
+    if (state.runnersLoading === repoKey) state.runnersLoading = false;
+  }
+}
+
 function renderTemplatePresets() {
   const field = $("template-presets-field");
   const box = $("template-presets");
@@ -642,6 +683,10 @@ async function fetchAll() {
     state.conflicts = { conflicts: [], mergeable: [], drift: [] };
     state.events = [];
     state.eventsRange = null;
+    state.runners = null;
+    state.runnersRepo = null;
+    state.runnersLoading = false;
+    stopRunLogPolling();
     renderAll();
     fetchSessionsAsync();
     return;
@@ -660,6 +705,7 @@ async function fetchAll() {
   fetchEventsAsync();
   fetchStatsAsync();
   fetchTemplatesAsync();
+  fetchRunnersAsync();
   fetchSessionsAsync();
 }
 
@@ -712,6 +758,14 @@ function switchRepo(repoName, options) {
   state.agentFilter = null;
   state.quickFilter = null;
   state.searchQuery = "";
+  state.runners = null;
+  state.runnersRepo = null;
+  state.runnersLoading = false;
+  state.runLogData = null;
+  state.runLogFetchToken = null;
+  state.runPreview = null;
+  state.runBusy = null;
+  stopRunLogPolling();
   $("task-search").value = "";
   closeStandupModal();
   state.standupData = null;
@@ -931,6 +985,7 @@ function renderAll() {
     state.standupData = null;
     closeArchiveModal();
     state.archiveData = null;
+    stopRunLogPolling();
     $("detail-sec").hidden = true;
     renderObserveLanes();
     renderSessions();
@@ -1589,6 +1644,144 @@ function renderKanbanBoard(box, rows) {
   box.append(grid);
 }
 
+function canWriteTasks() {
+  return !state.observe && !state.readOnly && Boolean(state.actionToken);
+}
+
+function scrollToElementSmoothly(el) {
+  if (!el || typeof el.scrollIntoView !== "function") return;
+  const reduced = typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+}
+
+function buildEmptyBoardCard() {
+  const card = document.createElement("div");
+  card.className = "empty-hero-card is-welcome";
+  card.dataset.emptyKind = "welcome";
+
+  const emblem = document.createElement("span");
+  emblem.className = "empty-hero-emblem is-accent";
+  emblem.setAttribute("aria-hidden", "true");
+  emblem.innerHTML = svgIcon("board", 24);
+
+  const heading = document.createElement("h3");
+  heading.className = "empty-hero-title";
+  heading.textContent = t("emptyState.welcomeHeading");
+
+  const sub = document.createElement("p");
+  sub.className = "empty-hero-sub";
+  sub.textContent = t("emptyState.welcomeSub");
+
+  card.append(emblem, heading, sub);
+
+  if (canWriteTasks()) {
+    const actions = document.createElement("div");
+    actions.className = "empty-hero-actions";
+
+    const createBtn = document.createElement("button");
+    createBtn.id = "empty-create-btn";
+    createBtn.type = "button";
+    createBtn.className = "ctrl-btn ctrl-btn-accent";
+    createBtn.innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("emptyState.createFirst"))}</span>`;
+    createBtn.addEventListener("click", openCreateModal);
+
+    actions.append(createBtn);
+    card.append(actions);
+  }
+
+  const tip = document.createElement("div");
+  tip.className = "empty-hero-tip";
+
+  const tipLabel = document.createElement("span");
+  tipLabel.className = "empty-hero-tip-label";
+  tipLabel.textContent = t("emptyState.cliTipLabel");
+
+  const cmd = document.createElement("span");
+  cmd.className = "empty-hero-cmd num";
+  cmd.textContent = EMPTY_BOARD_CLI_TIP;
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "empty-hero-copy-btn";
+  copyBtn.title = t("runner.copyCommand");
+  copyBtn.setAttribute("aria-label", t("runner.copyCommand"));
+  copyBtn.innerHTML = svgIcon("copy", 13);
+  copyBtn.addEventListener("click", async () => {
+    try {
+      await copyTextToClipboard(EMPTY_BOARD_CLI_TIP);
+      showToast(t("emptyState.cliTipCopied"), "ok");
+    } catch (error) {
+      showToast(fmt(t("copyFailed"), { error: error.message || error }), "error");
+    }
+  });
+
+  tip.append(tipLabel, cmd, copyBtn);
+  card.append(tip);
+  return card;
+}
+
+function buildAllDoneCard(doneCount, totalFinished) {
+  const card = document.createElement("div");
+  card.className = "empty-hero-card is-done";
+  card.dataset.emptyKind = "all-done";
+
+  const emblem = document.createElement("span");
+  emblem.className = "empty-hero-emblem is-emerald";
+  emblem.setAttribute("aria-hidden", "true");
+  emblem.innerHTML = svgIcon("check", 24);
+
+  const headingKey = doneCount === 1 ? "emptyState.allDoneHeading" : "emptyState.allDoneHeadingPlural";
+  const heading = document.createElement("h3");
+  heading.className = "empty-hero-title num";
+  heading.textContent = fmt(t(headingKey), { count: doneCount });
+
+  const sub = document.createElement("p");
+  sub.className = "empty-hero-sub";
+  sub.textContent = t("emptyState.allDoneSub");
+
+  const actions = document.createElement("div");
+  actions.className = "empty-hero-actions";
+
+  if (canWriteTasks()) {
+    const newBtn = document.createElement("button");
+    newBtn.id = "empty-new-task-btn";
+    newBtn.type = "button";
+    newBtn.className = "ctrl-btn ctrl-btn-accent";
+    newBtn.innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("actions.newTask"))}</span>`;
+    newBtn.addEventListener("click", openCreateModal);
+    actions.append(newBtn);
+  }
+
+  const showBtn = document.createElement("button");
+  showBtn.id = "empty-show-completed-btn";
+  showBtn.type = "button";
+  showBtn.className = "ctrl-btn";
+  showBtn.textContent = state.showCompleted
+    ? t("emptyState.hideCompleted")
+    : fmt(t("emptyState.showCompleted"), { count: totalFinished });
+  showBtn.addEventListener("click", () => {
+    const expanding = !state.showCompleted;
+    state.showCompleted = expanding;
+    renderTaskList();
+    if (expanding) {
+      scrollToElementSmoothly($("completed-toggle-btn"));
+    }
+  });
+  actions.append(showBtn);
+
+  const archiveBtn = document.createElement("button");
+  archiveBtn.id = "empty-archive-btn";
+  archiveBtn.type = "button";
+  archiveBtn.className = "ctrl-btn";
+  archiveBtn.innerHTML = `${svgIcon("archive", 14)}<span>${escapeHTML(t("emptyState.archiveManager"))}</span>`;
+  archiveBtn.addEventListener("click", () => openArchiveModal(archiveBtn));
+  actions.append(archiveBtn);
+
+  card.append(emblem, heading, sub, actions);
+  return card;
+}
+
 function renderTaskList() {
   const box = $("task-rows");
   box.textContent = "";
@@ -1621,10 +1814,14 @@ function renderTaskList() {
   }
 
   if (!state.tasks.length) {
-    const empty = document.createElement("p");
-    empty.className = "empty-state";
-    empty.textContent = t("taskEmpty");
-    box.append(empty);
+    if (hasExplicitFilter) {
+      const empty = document.createElement("p");
+      empty.className = "empty-state";
+      empty.textContent = t("taskFilterEmpty");
+      box.append(empty);
+    } else {
+      box.append(buildEmptyBoardCard());
+    }
     return;
   }
 
@@ -1633,6 +1830,35 @@ function renderTaskList() {
     empty.className = "empty-state";
     empty.textContent = t("taskFilterEmpty");
     box.append(empty);
+    return;
+  }
+
+  const openCount = state.tasks.filter((row) =>
+    ["todo", "doing", "review", "rework"].includes(row.status)
+  ).length;
+  const allFinished = state.tasks
+    .filter((row) => ["done", "dropped"].includes(row.status))
+    .sort((a, b) => String(b.id).localeCompare(String(a.id)));
+  const doneCount = state.tasks.filter((row) => row.status === "done").length;
+
+  if (!hasExplicitFilter && openCount === 0 && allFinished.length > 0) {
+    box.append(buildAllDoneCard(doneCount > 0 ? doneCount : allFinished.length, allFinished.length));
+    const toggle = document.createElement("button");
+    toggle.id = "completed-toggle-btn";
+    toggle.type = "button";
+    toggle.className = "group-toggle-btn";
+    toggle.setAttribute("aria-expanded", String(state.showCompleted));
+    toggle.textContent =
+      (state.showCompleted ? "▾ " : "▸ ") +
+      fmt(t("completedToggle"), { count: allFinished.length });
+    toggle.addEventListener("click", () => {
+      state.showCompleted = !state.showCompleted;
+      renderTaskList();
+    });
+    box.append(toggle);
+    if (state.showCompleted) {
+      for (const row of allFinished) box.append(taskCard(row));
+    }
     return;
   }
 
@@ -1661,33 +1887,8 @@ function renderTaskList() {
   for (const row of unfinished) box.append(taskCard(row));
 
   if (finished.length) {
-    // When no active tasks exist, show the latest completed tasks right away so the page never looks empty.
-    if (!unfinished.length && !state.showCompleted) {
-      const preview = finished.slice(0, RECENT_DONE_LIMIT);
-      const header = document.createElement("div");
-      header.className = "recent-done-header";
-      header.textContent = fmt(t("recentCompleted"), {
-        shown: preview.length,
-        total: finished.length,
-      });
-      box.append(header);
-      for (const row of preview) box.append(taskCard(row));
-      if (finished.length > preview.length) {
-        const toggle = document.createElement("button");
-        toggle.type = "button";
-        toggle.className = "group-toggle-btn";
-        toggle.setAttribute("aria-expanded", "false");
-        toggle.textContent = "▸ " + fmt(t("showAllCompleted"), { count: finished.length });
-        toggle.addEventListener("click", () => {
-          state.showCompleted = true;
-          renderTaskList();
-        });
-        box.append(toggle);
-      }
-      return;
-    }
-
     const toggle = document.createElement("button");
+    toggle.id = "completed-toggle-btn";
     toggle.type = "button";
     toggle.className = "group-toggle-btn";
     toggle.setAttribute("aria-expanded", String(state.showCompleted));
@@ -1718,17 +1919,460 @@ function openDetail(id, triggerEl) {
   closeStandupModal();
   closeArchiveModal();
   if (!state.detail || state.detail.id !== id) {
+    stopRunLogPolling();
     state.diffCache = {};
     state.diffOpenFiles = new Set();
     state.editOpen = false;
     state.runLogExpanded = false;
     state.runLogText = null;
+    state.runLogData = null;
+    state.runLogFetchToken = null;
+    state.runPreview = null;
+    state.runBusy = null;
   }
   state.lastFocus = triggerEl || document.activeElement;
   state.lastFocusId = id;
   updateSelectionHighlight(id);
   $("rework-box").hidden = true;
   renderDetail(id, { preserveFocus: false });
+}
+
+function safeGitHubIssueUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("https://github.com/")) return "";
+  if (/[\s<>"'`]/.test(trimmed)) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || parsed.hostname !== "github.com") return "";
+    return parsed.href;
+  } catch (e) {
+    return "";
+  }
+}
+
+function formatIssueLabel(rawIssue, rawUrl) {
+  const text = rawIssue != null ? String(rawIssue).trim() : "";
+  if (text) return /^\d+$/.test(text) ? `#${text}` : text;
+  const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!url) return "";
+  const match = url.match(/\/issues\/(\d+)(?:[/?#]|$)/);
+  if (match) return `#${match[1]}`;
+  return url;
+}
+
+function getConfiguredRunner(agent) {
+  if (!agent || !state.runners || !Array.isArray(state.runners.configured)) return null;
+  return state.runners.configured.find(
+    (item) => item && item.agent === agent && Boolean(item.has_command)
+  ) || null;
+}
+
+function extractRunLogOutput(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  if (typeof payload.output === "string") return payload.output;
+  if (typeof payload.log_tail === "string") return payload.log_tail;
+  return "";
+}
+
+function extractRunExitCode(payload, detail) {
+  if (payload && payload.exit_code != null) return payload.exit_code;
+  if (payload && payload.last_run && payload.last_run.exit_code != null) return payload.last_run.exit_code;
+  if (detail && detail.last_agent_run && detail.last_agent_run.exit_code != null) return detail.last_agent_run.exit_code;
+  return null;
+}
+
+function stopRunLogPolling() {
+  if (state.runPollTimer) {
+    clearTimeout(state.runPollTimer);
+    state.runPollTimer = null;
+  }
+  state.runPollTaskId = null;
+  state.runPollToken = null;
+}
+
+function startRunLogPolling(taskId) {
+  if (!taskId || state.observe) return;
+  if (state.runPollTaskId === taskId && state.runPollTimer) return;
+  stopRunLogPolling();
+  const token = Symbol("run-poll");
+  state.runPollTaskId = taskId;
+  state.runPollToken = token;
+  let consecutiveErrors = 0;
+
+  const scheduleNext = () => {
+    if (state.runPollToken !== token) return;
+    state.runPollTimer = setTimeout(pollOnce, RUN_POLL_INTERVAL_MS);
+  };
+
+  const pollOnce = async () => {
+    state.runPollTimer = null;
+    if (
+      state.runPollToken !== token
+      || state.observe
+      || $("detail-sec").hidden
+      || !state.detail
+      || state.detail.id !== taskId
+    ) {
+      stopRunLogPolling();
+      return;
+    }
+    try {
+      const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`));
+      if (
+        state.runPollToken !== token
+        || $("detail-sec").hidden
+        || !state.detail
+        || state.detail.id !== taskId
+      ) {
+        return;
+      }
+      consecutiveErrors = 0;
+      const wasRunning = Boolean(
+        state.runLogData && state.runLogData.taskId === taskId && state.runLogData.running
+      );
+      state.runLogData = { ...payload, taskId };
+      state.runLogText = extractRunLogOutput(payload);
+
+      if (payload && payload.running) {
+        renderAgentRunSection(state.detail);
+        scheduleNext();
+        return;
+      }
+
+      stopRunLogPolling();
+      renderAgentRunSection(state.detail);
+      if (wasRunning) {
+        const exitCode = extractRunExitCode(payload, state.detail);
+        if (exitCode === 0) {
+          showToast(fmt(t("runner.finishedOk"), { id: taskId }), "ok");
+        } else if (exitCode != null) {
+          showToast(fmt(t("runner.finishedFail"), { id: taskId, code: exitCode }), "warn");
+        } else {
+          showToast(fmt(t("runner.finishedGeneric"), { id: taskId }), "ok");
+        }
+        fetchAll().catch(() => {});
+      }
+    } catch (error) {
+      if (
+        state.runPollToken !== token
+        || $("detail-sec").hidden
+        || !state.detail
+        || state.detail.id !== taskId
+      ) {
+        stopRunLogPolling();
+        return;
+      }
+      consecutiveErrors += 1;
+      if (consecutiveErrors < 5) {
+        scheduleNext();
+      } else {
+        stopRunLogPolling();
+      }
+    }
+  };
+
+  scheduleNext();
+}
+
+async function fetchRunLogForDetail(taskId, options) {
+  if (!taskId || state.observe) return null;
+  const expandOnDone = Boolean(options && options.expandOnDone);
+  const token = Symbol("run-log-fetch");
+  state.runLogFetchToken = token;
+  try {
+    const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`));
+    if (
+      state.runLogFetchToken !== token
+      || $("detail-sec").hidden
+      || !state.detail
+      || state.detail.id !== taskId
+    ) {
+      return null;
+    }
+    state.runLogData = { ...payload, taskId };
+    const hasLog = Boolean(
+      payload && (payload.exists || payload.has_run || payload.last_run || payload.running || payload.output || payload.log_tail)
+    );
+    state.runLogText = hasLog ? extractRunLogOutput(payload) : null;
+    if (expandOnDone) state.runLogExpanded = true;
+    renderAgentRunSection(state.detail);
+    if (payload && payload.running) {
+      startRunLogPolling(taskId);
+    } else if (state.runPollTaskId === taskId) {
+      stopRunLogPolling();
+    }
+    return payload;
+  } catch (error) {
+    if (
+      expandOnDone
+      && state.runLogFetchToken === token
+      && state.detail
+      && state.detail.id === taskId
+    ) {
+      state.runLogExpanded = true;
+      state.runLogText = String(error.message || error);
+      renderAgentRunSection(state.detail);
+    }
+    return null;
+  }
+}
+
+async function previewTaskRunner(detail) {
+  if (!detail || !canWriteTasks() || state.runBusy) return;
+  const taskId = detail.id;
+  state.runBusy = "preview";
+  renderAgentRunSection(detail);
+  try {
+    const res = await postJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
+      { dry_run: true, lang: state.lang || "en" },
+    );
+    if (!state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    state.runPreview = {
+      taskId,
+      command: String((res && res.command) || ""),
+      worktree: String((res && res.worktree) || ""),
+      agent: String((res && res.agent) || detail.agent || ""),
+    };
+  } catch (error) {
+    const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+    setActionStatus(msg, true);
+    showToast(msg, "error");
+  } finally {
+    if (state.runBusy === "preview") state.runBusy = null;
+    if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
+      renderAgentRunSection(state.detail);
+    }
+  }
+}
+
+async function startTaskRunner(detail) {
+  if (!detail || !canWriteTasks() || state.runBusy) return;
+  const taskId = detail.id;
+  const shouldStart = detail.status === "todo" || detail.status === "rework";
+  state.runBusy = "run";
+  renderAgentRunSection(detail);
+  try {
+    const res = await postJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
+      { dry_run: false, start: shouldStart, lang: state.lang || "en" },
+    );
+    if (!state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    const agentName = (res && res.agent) || detail.agent || "";
+    const msg = fmt(t("runner.startedOk"), { id: taskId, agent: agentName });
+    setActionStatus(msg, false);
+    showToast(msg, "ok");
+
+    if (res && res.running === false) {
+      await fetchRunLogForDetail(taskId);
+      fetchAll().catch(() => {});
+      return;
+    }
+
+    state.runLogData = {
+      taskId,
+      exists: true,
+      running: true,
+      status: "running",
+      exit_code: null,
+      output: "",
+    };
+    state.runLogText = "";
+    state.runLogExpanded = true;
+    renderAgentRunSection(state.detail);
+    startRunLogPolling(taskId);
+    if (shouldStart) {
+      fetchAll().catch(() => {});
+    }
+  } catch (error) {
+    if (error && error.status === 409) {
+      const msg = error.message || fmt(t("runner.alreadyRunning"), { id: taskId });
+      setActionStatus(msg, false);
+      showToast(msg, "warn");
+      fetchRunLogForDetail(taskId);
+    } else {
+      const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+      setActionStatus(msg, true);
+      showToast(msg, "error");
+    }
+  } finally {
+    if (state.runBusy === "run") state.runBusy = null;
+    if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
+      renderAgentRunSection(state.detail);
+    }
+  }
+}
+
+function renderAgentRunSection(detail) {
+  const container = $("detail-agent-run");
+  if (!container || !detail) return;
+
+  const isRunnableStatus = ["todo", "doing", "review", "rework"].includes(detail.status);
+  const runnerSpec = getConfiguredRunner(detail.agent);
+  const canUseRunner = Boolean(isRunnableStatus && runnerSpec && canWriteTasks());
+  const runLog = state.runLogData && state.runLogData.taskId === detail.id ? state.runLogData : null;
+  const isRunning = Boolean(runLog && runLog.running);
+  const preview = state.runPreview && state.runPreview.taskId === detail.id ? state.runPreview : null;
+  const hasRunRecord = Boolean(
+    detail.last_agent_run
+    || (runLog && (runLog.exists || runLog.has_run || runLog.last_run || runLog.output || runLog.log_tail))
+  );
+
+  if (!canUseRunner && !isRunning && !hasRunRecord && !preview) {
+    container.hidden = true;
+    container.textContent = "";
+    return;
+  }
+
+  container.hidden = false;
+
+  const headingLabel = (canUseRunner || isRunning)
+    ? t("detailSections.agentRunSection")
+    : t("detailSections.agentRun");
+
+  const metaParts = [];
+  if (isRunning) {
+    metaParts.push(
+      `<span class="runner-live-pill is-running" role="status" aria-live="polite">` +
+        `<span class="runner-live-dot" aria-hidden="true"></span>` +
+        `<span>${escapeHTML(t("runner.running"))}</span>` +
+      `</span>`
+    );
+  } else if (hasRunRecord) {
+    const exitCode = extractRunExitCode(runLog, detail);
+    const lastRun = (runLog && runLog.last_run) || detail.last_agent_run || null;
+    if (exitCode != null) {
+      const okCls = exitCode === 0 ? "ok" : "bad";
+      metaParts.push(
+        `<span class="chip ${okCls}"><span class="chip-dot" aria-hidden="true"></span><span class="num">${escapeHTML(fmt(t("detailSections.agentRunExit"), { code: exitCode }))}</span></span>`
+      );
+    } else if (runLog && runLog.status) {
+      metaParts.push(
+        `<span class="chip"><span class="chip-dot" aria-hidden="true"></span><span>${escapeHTML(String(runLog.status))}</span></span>`
+      );
+    }
+    if (lastRun && lastRun.duration != null) {
+      metaParts.push(`<span class="num">${escapeHTML(`${lastRun.duration}s`)}</span>`);
+    }
+    if (lastRun && lastRun.timestamp) {
+      metaParts.push(`<span class="num">${escapeHTML(localDateTime(lastRun.timestamp))}</span>`);
+    }
+  } else if (runnerSpec) {
+    const hintText = runnerSpec.timeout != null
+      ? fmt(t("runner.readyHintTimeout"), { agent: runnerSpec.agent, timeout: formatDuration(runnerSpec.timeout) })
+      : fmt(t("runner.readyHint"), { agent: runnerSpec.agent });
+    metaParts.push(`<span class="runner-ready-hint num">${escapeHTML(hintText)}</span>`);
+  }
+
+  const controlParts = [];
+  if (canUseRunner) {
+    const previewBusy = state.runBusy === "preview";
+    const runStarting = state.runBusy === "run";
+    const disablePreview = Boolean(state.runBusy);
+    const disableRun = Boolean(state.runBusy || isRunning);
+    controlParts.push(
+      `<button id="runner-preview-btn" class="ctrl-btn ctrl-btn-compact" type="button"${disablePreview ? " disabled" : ""}>` +
+        `${svgIcon("eye", 13)}<span>${escapeHTML(previewBusy ? t("actions.working") : t("runner.preview"))}</span>` +
+      `</button>`
+    );
+    controlParts.push(
+      `<button id="runner-start-btn" class="ctrl-btn ctrl-btn-compact ctrl-btn-accent" type="button"${disableRun ? " disabled" : ""}>` +
+        `${svgIcon("play", 13)}<span>${escapeHTML(runStarting ? t("actions.working") : t("runner.runAgent"))}</span>` +
+      `</button>`
+    );
+  }
+  if (hasRunRecord || isRunning || (state.runLogText != null && state.runLogText.length > 0)) {
+    controlParts.push(
+      `<button id="run-log-toggle" class="text-action" type="button">${escapeHTML(state.runLogExpanded ? t("detailSections.agentRunHide") : t("detailSections.agentRunExpand"))}</button>`
+    );
+  }
+
+  let previewHtml = "";
+  if (preview) {
+    const worktreeLine = preview.worktree
+      ? `<div class="run-preview-meta num">${escapeHTML(fmt(t("runner.previewWorktree"), { path: preview.worktree }))}</div>`
+      : "";
+    previewHtml =
+      `<div class="run-preview-box">` +
+        `<div class="run-preview-head">` +
+          `<span class="run-preview-title">${escapeHTML(t("runner.previewTitle"))}</span>` +
+          `<span class="run-preview-actions">` +
+            `<button id="runner-preview-copy" class="text-action run-preview-btn" type="button">${escapeHTML(t("runner.copyCommand"))}</button>` +
+            `<button id="runner-preview-close" class="icon-btn run-preview-close" type="button" aria-label="${escapeHTML(t("close"))}">${svgIcon("close", 12)}</button>` +
+          `</span>` +
+        `</div>` +
+        `<pre class="run-preview-cmd num">${escapeHTML(preview.command)}</pre>` +
+        worktreeLine +
+      `</div>`;
+  }
+
+  let runLogPre = "";
+  if (state.runLogExpanded) {
+    const logContent = state.runLogText && state.runLogText.length > 0
+      ? state.runLogText
+      : (isRunning ? t("runner.waitingOutput") : t("runner.emptyOutput"));
+    runLogPre = `<pre id="detail-run-log-pre" class="run-log-pre">${escapeHTML(logContent)}</pre>`;
+  }
+
+  container.innerHTML =
+    `<h3 class="detail-section-title">${escapeHTML(headingLabel)}</h3>` +
+    `<div class="run-log-card">` +
+      `<div class="run-log-head">` +
+        `<span class="run-log-meta">${metaParts.join("")}</span>` +
+        `<span class="run-log-controls">${controlParts.join("")}</span>` +
+      `</div>` +
+      previewHtml +
+      runLogPre +
+    `</div>`;
+
+  const previewBtn = $("runner-preview-btn");
+  if (previewBtn) {
+    previewBtn.addEventListener("click", () => previewTaskRunner(detail));
+  }
+  const startBtn = $("runner-start-btn");
+  if (startBtn) {
+    startBtn.addEventListener("click", () => startTaskRunner(detail));
+  }
+  const copyCmdBtn = $("runner-preview-copy");
+  if (copyCmdBtn && preview) {
+    copyCmdBtn.addEventListener("click", async () => {
+      try {
+        await copyTextToClipboard(preview.command);
+        showToast(t("runner.copiedCommand"), "ok");
+      } catch (error) {
+        showToast(fmt(t("copyFailed"), { error: error.message || error }), "error");
+      }
+    });
+  }
+  const closePreviewBtn = $("runner-preview-close");
+  if (closePreviewBtn) {
+    closePreviewBtn.addEventListener("click", () => {
+      state.runPreview = null;
+      renderAgentRunSection(detail);
+    });
+  }
+  const runLogToggle = $("run-log-toggle");
+  if (runLogToggle) {
+    runLogToggle.addEventListener("click", async () => {
+      if (state.runLogExpanded) {
+        state.runLogExpanded = false;
+        renderAgentRunSection(detail);
+        return;
+      }
+      state.runLogExpanded = true;
+      if (state.runLogText == null || isRunning) {
+        renderAgentRunSection(detail);
+        await fetchRunLogForDetail(detail.id, { expandOnDone: true });
+      } else {
+        renderAgentRunSection(detail);
+      }
+    });
+  }
+  const preEl = $("detail-run-log-pre");
+  if (preEl && isRunning) {
+    preEl.scrollTop = preEl.scrollHeight;
+  }
 }
 
 function setActionStatus(message, isError) {
@@ -2148,8 +2792,35 @@ async function renderDetail(id, options) {
         `<span class="detail-meta-label">${escapeHTML(t("detailSections.branch"))}</span>` +
         `<span class="detail-meta-value" title="${escapeHTML(branchText)}">${escapeHTML(branchText)}</span>` +
       `</div>`;
+
+  const rawIssue = detail.issue != null ? String(detail.issue).trim() : "";
+  const rawIssueUrl = typeof detail.issue_url === "string" ? detail.issue_url.trim() : "";
+  const hasIssue = Boolean(rawIssue || rawIssueUrl);
+  let issueTileHtml = "";
+  if (hasIssue) {
+    const safeIssueUrl = safeGitHubIssueUrl(rawIssueUrl);
+    const issueLabel = formatIssueLabel(rawIssue, rawIssueUrl);
+    if (safeIssueUrl) {
+      const issueTip = fmt(t("detailSections.issueLinkTooltip"), { issue: issueLabel });
+      issueTileHtml =
+        `<a class="detail-meta-tile detail-meta-link" href="${escapeHTML(safeIssueUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHTML(issueTip)}" aria-label="${escapeHTML(issueTip)}">` +
+          `<span class="detail-meta-label-row">` +
+            `<span class="detail-meta-label">${escapeHTML(t("detailSections.issue"))}</span>` +
+            `<span class="detail-meta-link-icon" aria-hidden="true">${svgIcon("issue", 12)}</span>` +
+          `</span>` +
+          `<span class="detail-meta-value detail-meta-issue-value num">${escapeHTML(issueLabel)} ↗</span>` +
+        `</a>`;
+    } else {
+      issueTileHtml =
+        `<div class="detail-meta-tile">` +
+          `<span class="detail-meta-label">${escapeHTML(t("detailSections.issue"))}</span>` +
+          `<span class="detail-meta-value num" title="${escapeHTML(issueLabel)}">${escapeHTML(issueLabel)}</span>` +
+        `</div>`;
+    }
+  }
+
   sections.push(
-    `<div class="detail-meta-grid">` +
+    `<div class="detail-meta-grid${hasIssue ? " has-issue" : ""}">` +
       `<div class="detail-meta-tile">` +
         `<span class="detail-meta-label">${escapeHTML(t("detailSections.agent"))}</span>` +
         `<span class="detail-meta-value">${escapeHTML(detail.agent || t("taskMeta.noAgent"))}</span>` +
@@ -2159,6 +2830,7 @@ async function renderDetail(id, options) {
         `<span class="detail-meta-label">${escapeHTML(t("detailSections.activity"))}</span>` +
         `<span class="detail-meta-value num" title="${escapeHTML(activity.title)}">${escapeHTML(activity.label)}</span>` +
       `</div>` +
+      issueTileHtml +
     `</div>`
   );
 
@@ -2313,31 +2985,8 @@ async function renderDetail(id, options) {
     );
   }
 
-  // Last agent run log (from `atb run`)
-  if (detail.last_agent_run) {
-    const run = detail.last_agent_run;
-    const okCls = run.exit_code === 0 ? "ok" : "bad";
-    const dur = run.duration != null ? `${run.duration}s` : "";
-    const runLogPre = state.runLogExpanded && state.runLogText != null
-      ? `<pre class="run-log-pre">${escapeHTML(state.runLogText)}</pre>`
-      : "";
-    sections.push(
-      `<div class="detail-section">` +
-        `<h3 class="detail-section-title">${escapeHTML(t("detailSections.agentRun"))}</h3>` +
-        `<div class="run-log-card">` +
-          `<div class="run-log-head">` +
-            `<span class="run-log-meta">` +
-              `<span class="chip ${okCls}"><span class="chip-dot" aria-hidden="true"></span><span class="num">${escapeHTML(fmt(t("detailSections.agentRunExit"), { code: run.exit_code }))}</span></span>` +
-              (dur ? `<span class="num">${escapeHTML(dur)}</span>` : "") +
-              `<span class="num">${escapeHTML(localDateTime(run.timestamp))}</span>` +
-            `</span>` +
-            `<button id="run-log-toggle" class="text-action" type="button">${escapeHTML(state.runLogExpanded ? t("detailSections.agentRunHide") : t("detailSections.agentRunExpand"))}</button>` +
-          `</div>` +
-          runLogPre +
-        `</div>` +
-      `</div>`
-    );
-  }
+  // Agent run controls, live status & log output (populated by renderAgentRunSection)
+  sections.push(`<div id="detail-agent-run" class="detail-section" hidden></div>`);
 
   // Conflicts & drift inside detail drawer
   const dConflicts = detail.conflicts || [];
@@ -2600,26 +3249,17 @@ async function renderDetail(id, options) {
     });
   });
 
-  // Wire last agent run log toggle
-  const runLogToggle = $("run-log-toggle");
-  if (runLogToggle) {
-    runLogToggle.addEventListener("click", async () => {
-      if (state.runLogExpanded) {
-        state.runLogExpanded = false;
-        renderDetail(detail.id, { preserveFocus: true });
-        return;
-      }
-      state.runLogExpanded = true;
-      if (state.runLogText == null) {
-        try {
-          const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/run-log`));
-          state.runLogText = payload.log_tail || "";
-        } catch (error) {
-          state.runLogText = String(error.message || error);
-        }
-      }
-      renderDetail(detail.id, { preserveFocus: true });
-    });
+  // Wire agent run controls, live status & log output
+  renderAgentRunSection(detail);
+  if (!state.runners && !state.observe) {
+    fetchRunnersAsync();
+  }
+  const shouldFetchRunLog = (
+    (!state.runLogData || state.runLogData.taskId !== detail.id)
+    && (["todo", "doing", "review", "rework"].includes(detail.status) || Boolean(detail.last_agent_run))
+  );
+  if (shouldFetchRunLog) {
+    fetchRunLogForDetail(detail.id);
   }
 
   const noteForm = $("detail-note-form");
@@ -2686,6 +3326,13 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
+  stopRunLogPolling();
+  state.runLogData = null;
+  state.runLogFetchToken = null;
+  state.runPreview = null;
+  state.runBusy = null;
+  state.runLogExpanded = false;
+  state.runLogText = null;
   const overlay = $("detail-sec");
   if (overlay.hidden) return;
   overlay.hidden = true;
@@ -4651,7 +5298,7 @@ function initLiquidGlint() {
   document.addEventListener("pointermove", (event) => {
     if (event.pointerType === "touch") return;
     const target = event.target;
-    const card = target && target.closest ? target.closest(".stat-card, .kanban-card, .standup-kpi, .workspace-repo-btn") : null;
+    const card = target && target.closest ? target.closest(".stat-card, .kanban-card, .standup-kpi, .workspace-repo-btn, .empty-hero-card") : null;
     if (card !== activeCard) {
       if (activeCard) activeCard.classList.remove("is-glint");
       activeCard = card;

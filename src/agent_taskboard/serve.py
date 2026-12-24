@@ -98,6 +98,36 @@ _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("Referrer-Policy", "no-referrer"),
 )
 
+_GITHUB_ISSUE_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/[1-9][0-9]*(?:/?)$"
+)
+
+
+def _extract_issue_meta(sheet: Sheet | None) -> tuple[str | None, str | None]:
+    """Extract and sanitize optional GitHub issue metadata from ``sheet.extra``."""
+    if sheet is None or not isinstance(sheet.extra, dict):
+        return None, None
+    raw_issue = sheet.extra.get("issue")
+    if raw_issue is None or isinstance(raw_issue, bool):
+        issue = None
+    else:
+        issue = str(raw_issue).strip() or None
+    raw_url = sheet.extra.get("issue_url")
+    if raw_url is None or isinstance(raw_url, bool):
+        issue_url = None
+    else:
+        candidate = str(raw_url).strip()
+        match = _GITHUB_ISSUE_URL_RE.fullmatch(candidate) if candidate else None
+        if (
+            match is not None
+            and match.group(1) not in (".", "..")
+            and match.group(2) not in (".", "..")
+        ):
+            issue_url = candidate
+        else:
+            issue_url = None
+    return issue, issue_url
+
 
 # --------------------------------------------------------------------------- #
 # payload builders (thin adapters over the existing CLI logic)
@@ -187,6 +217,9 @@ def _payload_tasks(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> 
     for row in rows:
         sheet = by_id.get(row["id"])
         row["depends"] = list(sheet.depends or []) if sheet is not None else []
+        issue, issue_url = _extract_issue_meta(sheet)
+        row["issue"] = issue
+        row["issue_url"] = issue_url
     summary = {status: 0 for status in STATUSES}
     for row in rows:
         if row["status"] in summary:
@@ -238,6 +271,9 @@ def _payload_task(repo_root: Path, cfg: config.Config, task_id: str) -> dict:
     payload["has_runner"] = bool(runners_map.get(sheet.agent))
     run_info = runner.read_last_run_log(repo_root, task_id)
     payload["last_agent_run"] = run_info["last_run"]
+    issue, issue_url = _extract_issue_meta(sheet)
+    payload["issue"] = issue
+    payload["issue_url"] = issue_url
     return payload
 
 
@@ -248,9 +284,13 @@ def _payload_diff(
     return diffview.task_diff(repo_root, cfg, sheet, file_path=file_path)
 
 
-def _payload_run_log(repo_root: Path, task_id: str) -> dict:
+def _payload_run_log(
+    repo_root: Path, task_id: str, *, running: bool = False
+) -> dict:
     _cli()._load_task(repo_root, task_id)
-    return runner.read_last_run_log(repo_root, task_id)
+    payload = runner.read_last_run_log(repo_root, task_id)
+    payload["running"] = bool(running)
+    return payload
 
 
 def _payload_pr(
@@ -1169,6 +1209,224 @@ def _action_batch_check(
     }
 
 
+def _record_runner_error(repo_root: Path, sheet: Sheet, exc: Exception) -> None:
+    """Persist an unexpected runner exception to agent-runs so run-log reflects it."""
+    try:
+        runs_dir = runner.agent_runs_dir(repo_root)
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = runs_dir / f"{sheet.id}-agent.log"
+        msg = str(exc)
+        if os.sep in msg or (os.altsep and os.altsep in msg):
+            msg = f"{type(exc).__name__}: runner execution failed"
+        log_path.write_text(f"[atb run error] {msg}\n", encoding="utf-8")
+        record = {
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "id": sheet.id,
+            "agent": sheet.agent,
+            "command": "",
+            "exit_code": 1,
+            "duration": 0.0,
+            "timed_out": False,
+            "log_file": str(log_path),
+        }
+        meta_path = runs_dir / f"{sheet.id}-agent.jsonl"
+        with meta_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _action_run_task(
+    server: _ServeServer,
+    repo_root: Path,
+    cfg: config.Config,
+    task_id: str,
+    data: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    cli = _cli()
+    if not cli._TASK_ID_RE.fullmatch(task_id):
+        return 400, {"error": "invalid task id"}
+
+    # Critical security boundary: never allow command overrides over HTTP.
+    if "cmd" in data or "command" in data or "cmd_override" in data:
+        return 400, {
+            "error": (
+                "custom command overrides are not allowed over HTTP; "
+                "configure [runners.<agent>] in .taskboard/config.toml"
+            )
+        }
+
+    raw_dry_run = data.get("dry_run", True)
+    if raw_dry_run is None:
+        dry_run = True
+    elif not isinstance(raw_dry_run, bool):
+        return 400, {"error": "dry_run must be a boolean"}
+    else:
+        dry_run = raw_dry_run
+
+    raw_start = data.get("start", False)
+    if raw_start is None:
+        start = False
+    elif not isinstance(raw_start, bool):
+        return 400, {"error": "start must be a boolean"}
+    else:
+        start = raw_start
+
+    raw_lang = data.get("lang")
+    lang = raw_lang if raw_lang in ("en", "zh") else "en"
+
+    # Never spawn external processes in --demo mode.
+    if server.demo and not dry_run:
+        return 400, {
+            "error": (
+                "live runner execution is disabled in --demo mode; "
+                "use dry_run=true to preview"
+            )
+        }
+
+    sheet = cli._load_task(repo_root, task_id)
+
+    runners_map, _errs = runner.configured_runners(cfg)
+    spec = runners_map.get(sheet.agent)
+    if spec is None:
+        return 400, {
+            "error": (
+                f"no [runners.{sheet.agent}] configured in "
+                ".taskboard/config.toml"
+            )
+        }
+
+    worktree = config.resolve_worktree_root(cfg) / sheet.id
+
+    if dry_run:
+        if sheet.branch and sheet.base and worktree.is_dir():
+            try:
+                preview = runner.run_agent(
+                    repo_root, cfg, sheet, lang=lang, dry_run=True
+                )
+            except ConfigError as exc:
+                return 400, {"error": str(exc)}
+            preview["worktree_exists"] = True
+            return 200, preview
+
+        # Preview safely without mutating git/worktrees or spawning any process.
+        branch_preview = sheet.branch or cli._render_branch(
+            cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
+        )
+        runs_dir = runner.agent_runs_dir(repo_root)
+        prompt_path = runs_dir / f"{sheet.id}-prompt.md"
+        log_path = runs_dir / f"{sheet.id}-agent.log"
+        try:
+            rendered = runner.render_command(
+                spec.command,
+                {
+                    "prompt_file": str(prompt_path),
+                    "worktree": str(worktree),
+                    "branch": branch_preview,
+                    "id": sheet.id,
+                    "title": sheet.title,
+                },
+            )
+        except ConfigError as exc:
+            return 400, {"error": str(exc)}
+        return 200, {
+            "id": sheet.id,
+            "agent": sheet.agent,
+            "dry_run": True,
+            "worktree": str(worktree),
+            "worktree_exists": False,
+            "prompt_file": str(prompt_path),
+            "command": rendered,
+            "timeout": spec.timeout,
+            "log_file": str(log_path),
+        }
+
+    if server.is_run_active(repo_root, task_id):
+        return 409, {"error": f"runner already active for {task_id}"}
+
+    worktree_started = False
+    if start and sheet.status in ("todo", "rework"):
+        _action_start_task(repo_root, cfg, task_id, {})
+        sheet = cli._load_task(repo_root, task_id)
+        worktree_started = True
+
+    if not sheet.branch or not sheet.base:
+        return 400, {
+            "error": (
+                f"task {task_id} is not started yet; "
+                "start the task first or pass start=true"
+            )
+        }
+    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    if not worktree.is_dir():
+        return 400, {"error": f"worktree for {task_id} does not exist"}
+
+    # Validate runner template placeholders synchronously before spawning thread.
+    try:
+        runner.render_command(
+            spec.command,
+            {
+                "prompt_file": str(
+                    runner.agent_runs_dir(repo_root) / f"{sheet.id}-prompt.md"
+                ),
+                "worktree": str(worktree),
+                "branch": sheet.branch,
+                "id": sheet.id,
+                "title": sheet.title,
+            },
+        )
+    except ConfigError as exc:
+        return 400, {"error": str(exc)}
+
+    key = server._run_key(repo_root, task_id)
+    started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _worker() -> None:
+        try:
+            runner.run_agent(
+                repo_root,
+                cfg,
+                sheet,
+                lang=lang,
+                dry_run=False,
+            )
+        except Exception as exc:
+            _record_runner_error(repo_root, sheet, exc)
+        finally:
+            with server._runner_lock:
+                server._active_runs.pop(key, None)
+
+    thread = threading.Thread(
+        target=_worker,
+        name=f"atb-runner-{task_id}",
+        daemon=True,
+    )
+    with server._runner_lock:
+        if key in server._active_runs:
+            return 409, {"error": f"runner already active for {task_id}"}
+        server._active_runs[key] = {
+            "id": task_id,
+            "agent": sheet.agent,
+            "started_at": started_at,
+            "thread": thread,
+        }
+    try:
+        thread.start()
+    except BaseException:
+        with server._runner_lock:
+            server._active_runs.pop(key, None)
+        raise
+
+    return 200, {
+        "id": sheet.id,
+        "agent": sheet.agent,
+        "dry_run": False,
+        "started": True,
+        "running": True,
+        "worktree_started": worktree_started,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
@@ -1293,6 +1551,8 @@ class _ServeServer(ThreadingHTTPServer):
         self._sse_sem = threading.BoundedSemaphore(self.max_sse_connections)
         self._stop_event = threading.Event()
         self._write_lock = threading.Lock()
+        self._runner_lock = threading.Lock()
+        self._active_runs: dict[tuple[str, str], dict[str, Any]] = {}
         self._sessions_cache_lock = threading.Lock()
         self._sessions_cache: dict[tuple, tuple[float, dict]] = {}
         self._events_cache_lock = threading.Lock()
@@ -1302,6 +1562,15 @@ class _ServeServer(ThreadingHTTPServer):
         if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
             self.address_family = socket.AF_INET6
         super().__init__(address, handler)
+
+    @staticmethod
+    def _run_key(repo_root: Path, task_id: str) -> tuple[str, str]:
+        return (str(repo_root.resolve()), task_id)
+
+    def is_run_active(self, repo_root: Path, task_id: str) -> bool:
+        key = self._run_key(repo_root, task_id)
+        with self._runner_lock:
+            return key in self._active_runs
 
     def cached_stats(
         self,
@@ -1771,7 +2040,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
                         _payload_diff(repo_root, cfg, task_id, file_path=file_path)
                     )
                 elif sub == "run-log":
-                    self._send_json(_payload_run_log(repo_root, task_id))
+                    running = self.server.is_run_active(repo_root, task_id)
+                    self._send_json(
+                        _payload_run_log(repo_root, task_id, running=running)
+                    )
                 elif sub == "pr":
                     lang = (query.get("lang") or ["en"])[0]
                     self._send_json(_payload_pr(repo_root, cfg, task_id, lang=lang))
@@ -1902,9 +2174,24 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
                 if path.startswith("/api/v1/tasks/"):
                     rest = path[len("/api/v1/tasks/"):]
-                    parts = rest.split("/")
-                    if len(parts) == 2:
-                        task_id, action = parts
+                    action: str | None = None
+                    task_id = rest
+                    for suffix, act in (
+                        ("/start", "start"),
+                        ("/check", "check"),
+                        ("/note", "note"),
+                        ("/review", "review"),
+                        ("/rework", "rework"),
+                        ("/done", "done"),
+                        ("/edit", "edit"),
+                        ("/sync", "sync"),
+                        ("/run", "run"),
+                    ):
+                        if rest.endswith(suffix):
+                            task_id = rest[: -len(suffix)]
+                            action = act
+                            break
+                    if action is not None:
                         if not _cli()._TASK_ID_RE.fullmatch(task_id):
                             self._send_json({"error": "invalid task id"}, status=400)
                             return
@@ -1924,9 +2211,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
                             status, payload = _action_edit_task(repo_root, cfg, task_id, body)
                         elif action == "sync":
                             status, payload = _action_sync_task(repo_root, cfg, task_id, body)
-                        else:
-                            self._send_json({"error": "not found"}, status=404)
-                            return
+                        elif action == "run":
+                            status, payload = _action_run_task(
+                                self.server, repo_root, cfg, task_id, body
+                            )
                         self._send_json(payload, status=status)
                         return
 
