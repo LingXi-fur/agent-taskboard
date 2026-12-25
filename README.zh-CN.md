@@ -23,7 +23,7 @@ atb scan --demo --lang zh --html sample.html --fail-on never
 
 打开 `sample.html`，点击 `src/cart.ts` 旁的**交接**。两边分别改动基准文件的第 9–12 行和第 11–14 行，共同涉及**第 11–12 行**。选一方负责，看看交接草稿怎么变。也可以[生成 MCP 配置](#零依赖原生-mcp-服务atb-mcp)，直接在编辑器里体验。
 
-![购物车文件重叠行和交接草稿](docs/assets/handoff-zh.png)
+![购物车文件重叠行和交接草稿](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/85f4b517b4b7281429251034413fe68be8c1ef3d/docs/assets/handoff-zh.png)
 
 回到自己的仓库，先运行全仓扫描。用 `git worktree list` 确认 Git 登记了哪些工作树。只有一个工作树时，没有其他工作树可以对比。要复核单个文件，把实际的仓库相对路径传给 `--file`。
 

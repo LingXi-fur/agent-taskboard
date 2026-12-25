@@ -23,7 +23,7 @@ atb scan --demo --html sample.html --fail-on never
 
 Open `sample.html` and click **Handoff** beside `src/cart.ts`. The checkouts edit base lines 9–12 and 11–14. Only lines **11–12** overlap. Pick a lead and see the draft change. To try this inside an editor, [print an MCP config](#native-mcp-server-atb-mcp).
 
-![Handoff draft for two overlapping edits to the cart](docs/assets/handoff.png)
+![Handoff draft for two overlapping edits to the cart](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/85f4b517b4b7281429251034413fe68be8c1ef3d/docs/assets/handoff.png)
 
 In your project, start with a repository scan. Check `git worktree list` for registered checkouts. A single checkout has no peer to compare. To focus on a file, pass a real repository-relative path to `--file`.
 
