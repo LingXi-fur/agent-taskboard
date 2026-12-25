@@ -708,14 +708,16 @@ def _check_adapters() -> list[dict[str, Any]]:
     return items
 
 
-def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
-    """Run all read-only health checks and return ``(payload, exit_code)``."""
+def run_doctor(repo_root: Path, *, failures_only: bool = False) -> tuple[dict[str, Any], int]:
+    """Run health checks. Review callers may skip expensive advisory-only probes."""
     git_item = _check_git_version()
     cfg_item, cfg = _check_config(repo_root)
     sheets_item, valid_sheets = _check_sheets(repo_root)
     active_item = _check_active_tasks(valid_sheets, cfg, repo_root)
     upstream_item = _check_upstream(cfg, repo_root)
-    leftover_item = _check_gc_leftovers(valid_sheets, cfg, repo_root)
+    # Neither GC suggestions nor optional session adapters can produce a FAIL.
+    # Probing them costs a git process per finished task and a session scan.
+    leftover_item = None if failures_only else _check_gc_leftovers(valid_sheets, cfg, repo_root)
     orphan_item = _check_orphan_worktrees(valid_sheets, cfg, repo_root)
     gitignore_item = _check_gitignore(repo_root)
     agent_runs_item = _check_agent_runs_gitignore(repo_root, cfg)
@@ -724,7 +726,7 @@ def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
     templates_item = _check_templates(cfg)
     runner_items = _check_runners(cfg)
     hooks_item = _check_hooks(repo_root)
-    adapter_items = _check_adapters()
+    adapter_items = [] if failures_only else _check_adapters()
 
     items = [
         git_item,
@@ -732,7 +734,7 @@ def run_doctor(repo_root: Path) -> tuple[dict[str, Any], int]:
         sheets_item,
         active_item,
         upstream_item,
-        leftover_item,
+        *([leftover_item] if leftover_item is not None else []),
         orphan_item,
         gitignore_item,
     ]

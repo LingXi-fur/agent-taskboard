@@ -19,7 +19,7 @@
     "reviewSub": "待审查",
     "reviewReady": "{count} 个可合并",
     "reworkSub": "待修改",
-    "doneSub": "共 {count} 个",
+    "doneSub": "共 {count} 项任务",
     "doneMergedToday": "今日合并 {count}"
   },
   "stale": {
@@ -410,10 +410,25 @@
     "copied": "站会摘要 Markdown 已复制到剪贴板。"
   },
   "live": {
+    "loadingDetail": "正在读取任务历史和 Git 检查结果…",
+    "retryDetail": "未能加载详情，点击重试",
+    "syncing": "同步中",
+    "stale": "数据可能过期",
+    "syncingTooltip": "正在读取任务单和 Git 改动",
+    "staleTooltip": "同步失败，保留上一次成功的数据，稍后自动重试",
+    "lastSync": "上次同步 {time}",
+    "refresh": "点击立即同步",
+    "total": "共 {count} 项任务",
+    "otherWorktrees": "另有 {count} 个工作树未关联任务单",
+    "help": "看板按任务单统计。Git 提交不会自动建单或标记完成。实时会话按工作树或分支关联，用 atb status 查看完整的活动分析。可以用「新建任务」登记工作，或运行下方只读命令检查所有工作树。",
+    "pending": "正在读取会话活动…",
+    "unavailable": "会话活动暂不可用",
+    "noBranch": "没有可用的任务分支，仅显示任务单和历史记录。",
+    "uncommitted": "未提交",
     "connected": "实时",
     "reconnecting": "重连中",
-    "connectedTooltip": "SSE 实时数据流已连接",
-    "reconnectingTooltip": "正在重新连接 SSE 实时数据流…"
+    "connectedTooltip": "实时更新已连接",
+    "reconnectingTooltip": "正在重连，数据可能过期"
   },
   "archive": {
     "button": "归档",
@@ -457,6 +472,9 @@
     "cliTipCopied": "已复制 CLI 命令到剪贴板。"
   },
   "runner": {
+    "agyNotice": "预览只在本机生成。运行时，Antigravity 会将交接内容发送给模型提供方，可能使用工具并消耗账号额度。",
+    "inspectPrompt": "查看将发送给 Antigravity 的内容",
+    "copyPrompt": "复制交接内容",
     "preview": "预演命令",
     "runAgent": "运行 Agent",
     "running": "运行中…",

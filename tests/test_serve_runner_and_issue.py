@@ -462,6 +462,8 @@ class ServeRunnerAndIssueTests(unittest.TestCase):
                 {"command": "echo pwned"},
                 {"cmd": "", "dry_run": True},
                 {"command": None, "dry_run": False},
+                {"preset": "antigravity"},
+                {"protocol": "agy"},
             ):
                 status, err = self._req(
                     port,
@@ -645,6 +647,10 @@ class ServeRunnerAndIssueTests(unittest.TestCase):
             status, active_log = self._req(port, "GET", "/api/v1/tasks/T001/run-log")
             self.assertEqual(status, 200, active_log)
             self.assertTrue(active_log["running"])
+            status, board = self._req(port, "GET", "/api/v1/tasks?activity=deferred")
+            active = next(row for row in board["tasks"] if row["id"] == "T001")
+            self.assertTrue(active["runner_active"])
+            self.assertFalse(active["stale"])
 
             # Concurrent 2nd live trigger is rejected with 409
             status, conflict = self._req(
@@ -675,6 +681,11 @@ class ServeRunnerAndIssueTests(unittest.TestCase):
             self.assertIsNotNone(final_log["last_run"])
             self.assertEqual(final_log["last_run"]["exit_code"], 0)
             self.assertIn("RUNNER_LIVE_OK", final_log["log_tail"])
+            status, board = self._req(port, "GET", "/api/v1/tasks?activity=deferred")
+            finished = next(row for row in board["tasks"] if row["id"] == "T001")
+            self.assertNotIn("runner_active", finished)
+            self.assertEqual(finished["runner_exit"], 0)
+            self.assertNotIn("RUNNER_LIVE_OK", str(finished))
             self.assertTrue(done_flag.exists())
             self.assertEqual(done_flag.read_text(encoding="utf-8"), "T001")
 

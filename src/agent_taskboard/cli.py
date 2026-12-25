@@ -1781,10 +1781,13 @@ def _build_board_rows(
     lang: str = "zh",
     conflicts: dict | None = None,
     live: bool = False,
+    session_activity: dict | None = None,
 ) -> tuple[list[dict], dict | None]:
     """Collect status/board rows and merge active-task conflicts into review readiness."""
     branches = _branch_snapshot(cfg, repo_root, ahead_behind=True)
-    activity = _session_activity_by_task(cfg, repo_root, sheets)
+    activity = session_activity
+    if activity is None:
+        activity = _session_activity_by_task(cfg, repo_root, sheets)
     current = time.time()
     # Reuse each worktree's status and diff when comparing active pairs.
     changes = {}
@@ -2019,7 +2022,7 @@ def _acceptance_text(body: str) -> str:
 
 def _task_doctor_fails(repo_root: Path, task_id: str) -> list[str]:
     """Return doctor FAIL messages specifically mentioning ``task_id``."""
-    doc_payload, _ = doctor.run_doctor(repo_root)
+    doc_payload, _ = doctor.run_doctor(repo_root, failures_only=True)
     pattern = re.compile(rf"\b{re.escape(task_id)}\b")
     fails: list[str] = []
     for item in doc_payload["checks"]:
@@ -2031,22 +2034,11 @@ def _task_doctor_fails(repo_root: Path, task_id: str) -> list[str]:
     return fails
 
 
-def _review_info(sheet: Sheet, cfg: config.Config, repo_root: Path) -> dict:
-    """Gather everything the review template needs into one plain dict."""
-    committed = checks.task_committed(sheet, cfg, repo_root)
-    uncommitted = checks.task_uncommitted(sheet, cfg)
-    all_paths = list(dict.fromkeys(committed + uncommitted))
-    denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
-    all_sheets = _load_tasks(repo_root)
-    other_active = [
-        s for s in all_sheets
-        if s.status in checks.ACTIVE_STATUSES and s.id != sheet.id
-    ]
-    result = checks.compute_conflicts([sheet] + other_active, cfg, repo_root)
-    conflicts, mergeable, drift = _conflicts_for(sheet.id, result)
-    board_row = _task_board_row(sheet, cfg, repo_root)
-    idle_seconds = board_row["idle_seconds"]
-    idle_text = format_idle(idle_seconds) if idle_seconds is not None else "—"
+def _review_record(
+    sheet: Sheet, cfg: config.Config, repo_root: Path, all_sheets: list[Sheet],
+    usage_data: dict | None,
+) -> dict:
+    """Evidence that survives branch cleanup and also exists for non-code tasks."""
     hist = history.collect_task_history(repo_root, cfg, sheet)
     status_events = [e for e in hist["events"] if e["kind"] == "status"][-10:]
     test_events = [e for e in hist["events"] if e["kind"] == "test"]
@@ -2058,16 +2050,48 @@ def _review_info(sheet: Sheet, cfg: config.Config, repo_root: Path) -> dict:
         "status": sheet.status,
         "branch": sheet.branch,
         "base": sheet.base,
+        "test": checks.last_test_result(repo_root, sheet.id),
+        "rework_count": hist["rework_count"],
+        "events": hist["events"],
+        "last_test_detail": last_test_detail,
+        "status_history": status_events,
+        "acceptance": _acceptance_text(sheet.body),
+        "notes": notes.load_notes(repo_root, sheet.id)[-3:],
+        "usage": usage_data if usage_data is not None else usage.task_usage(
+            repo_root, cfg, all_sheets,
+            since=usage.scan_since(sheet), task_id=sheet.id,
+        ),
+    }
+
+
+def _review_info(
+    sheet: Sheet, cfg: config.Config, repo_root: Path, *, usage_data: dict | None = None,
+) -> dict:
+    """Gather everything the review template needs into one plain dict."""
+    committed = checks.task_committed(sheet, cfg, repo_root)
+    uncommitted = checks.task_uncommitted(sheet, cfg)
+    all_paths = list(dict.fromkeys(committed + uncommitted))
+    denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
+    all_sheets = _load_tasks(repo_root)
+    other_active = [
+        s for s in all_sheets
+        if s.status in checks.ACTIVE_STATUSES and s.id != sheet.id
+    ]
+    result = checks.compute_conflicts(
+        [sheet] + other_active, cfg, repo_root, changes={sheet.id: (committed, uncommitted)},
+    )
+    conflicts, mergeable, drift = _conflicts_for(sheet.id, result)
+    board_row = _task_board_row(sheet, cfg, repo_root)
+    idle_seconds = board_row["idle_seconds"]
+    idle_text = format_idle(idle_seconds) if idle_seconds is not None else "—"
+    return {
+        **_review_record(sheet, cfg, repo_root, all_sheets, usage_data),
         "denied": denied,
         "outside": outside,
         "uncommitted": uncommitted,
-        "test": checks.last_test_result(repo_root, sheet.id),
         "dirty": board_row["dirty"],
         "idle": idle_text,
         "idle_seconds": idle_seconds,
-        "rework_count": hist["rework_count"],
-        "last_test_detail": last_test_detail,
-        "status_history": status_events,
         "doctor_fails": _task_doctor_fails(repo_root, sheet.id),
         "diffstat": gitops.diff_stat(
             checks.task_base_rev(sheet, cfg, repo_root), sheet.branch, cwd=repo_root
@@ -2076,12 +2100,6 @@ def _review_info(sheet: Sheet, cfg: config.Config, repo_root: Path) -> dict:
         "mergeable": mergeable,
         "pending": _pending_for(sheet.id, result),
         "drift": drift,
-        "acceptance": _acceptance_text(sheet.body),
-        "notes": notes.load_notes(repo_root, sheet.id)[-3:],
-        "usage": usage.task_usage(
-            repo_root, cfg, all_sheets,
-            since=usage.scan_since(sheet), task_id=sheet.id,
-        ),
     }
 
 
@@ -2146,10 +2164,10 @@ def _structured_diffstat(base: str, branch: str, repo_root: Path) -> dict:
 
 
 def _review_info_with_target(
-    sheet: Sheet, cfg: config.Config, repo_root: Path
+    sheet: Sheet, cfg: config.Config, repo_root: Path, *, usage_data: dict | None = None,
 ) -> dict:
     """``_review_info`` plus the target-conflict inputs readiness needs."""
-    info = _review_info(sheet, cfg, repo_root)
+    info = _review_info(sheet, cfg, repo_root, usage_data=usage_data)
     info["target"] = cfg.target
     try:
         info["target_conflicts"] = gitops.merge_tree_conflicts(
@@ -2162,14 +2180,24 @@ def _review_info_with_target(
     return info
 
 
-def _build_review_json(
-    sheet: Sheet, cfg: config.Config, repo_root: Path, lang: str = "zh"
-) -> str:
-    info = _review_info_with_target(sheet, cfg, repo_root)
+def _review_payload(
+    sheet: Sheet, cfg: config.Config, repo_root: Path, lang: str,
+    *, usage_data: dict | None = None, with_events: bool = False,
+) -> dict:
+    info = _review_info_with_target(sheet, cfg, repo_root, usage_data=usage_data)
     info["structured_diffstat"] = _structured_diffstat(
         checks.task_base_rev(sheet, cfg, repo_root), sheet.branch, repo_root
     )
     payload = render.build_review_json(info, lang=lang)
+    if with_events:
+        payload["events"] = info["events"]
+    return payload
+
+
+def _build_review_json(
+    sheet: Sheet, cfg: config.Config, repo_root: Path, lang: str = "zh"
+) -> str:
+    payload = _review_payload(sheet, cfg, repo_root, lang)
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
 
 
@@ -3597,6 +3625,11 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
         # Keep repository overrides out of the running demo as well as setup.
         with demo.isolated_git_environment() if use_demo else nullcontext():
+            options = {}
+            if args.enable_antigravity:
+                if use_demo or observe or ws_repos or args.read_only:
+                    raise AtbError("--enable-antigravity requires one writable local repository")
+                options["enable_antigravity"] = True
             return serve.run(
                 repo_root,
                 host=args.host,
@@ -3608,6 +3641,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 open_browser=open_browser,
                 demo=use_demo,
                 workspace=ws_repos,
+                **options,
             )
     except OSError as exc:
         raise AtbError(f"cannot start server on {args.host}:{args.port}: {exc}") from exc
@@ -3671,6 +3705,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"# {entry['note']}")
             print(f"[runners.{agent_name}]")
             print(f"command = {json.dumps(entry['command'])}")
+            if "protocol" in entry:
+                print(f"protocol = {json.dumps(entry['protocol'])}")
             print()
         return 0
 
@@ -3693,6 +3729,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cfg,
         sheet,
         cmd_override=args.cmd,
+        preset=args.preset,
         lang=args.lang,
         timeout=args.timeout,
         dry_run=bool(args.dry_run),
@@ -4463,6 +4500,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="disable interactive write endpoints (GET-only console)",
     )
     p_serve.add_argument(
+        "--enable-antigravity", action="store_true",
+        help="offer the opt-in Gemini runner for antigravity tasks in this local server only",
+    )
+    p_serve.add_argument(
         "--observe", action="store_true",
         help="serve local agent sessions only; works in any directory "
              "(no git repository or .taskboard/ needed)",
@@ -4550,10 +4591,15 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         help="task id, e.g. T001 (omit with --list-presets)",
     )
-    p_run.add_argument(
+    run_source = p_run.add_mutually_exclusive_group()
+    run_source.add_argument(
         "--cmd",
         metavar="TEMPLATE",
         help="override [runners.<agent>].command template for this run",
+    )
+    run_source.add_argument(
+        "--preset", choices=sorted(runner.PRESETS),
+        help="use one built-in runner just for this invocation, without editing config",
     )
     p_run.add_argument(
         "--start",

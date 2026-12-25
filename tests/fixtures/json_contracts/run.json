@@ -9,6 +9,14 @@
           },
           "type": "object"
         },
+        "antigravity": {
+          "keys": {
+            "command": "string",
+            "note": "string",
+            "protocol": "string"
+          },
+          "type": "object"
+        },
         "claude": {
           "keys": {
             "command": "string",

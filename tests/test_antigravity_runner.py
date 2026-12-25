@@ -1,0 +1,160 @@
+"""Exercise the opt-in Antigravity bridge without a client, network, or account."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_taskboard import config, runner, serve, sheet
+from agent_taskboard.errors import AtbError
+
+
+class AntigravityRunnerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / "test space"
+        self.cfg = config.Config(repo_root=self.root, worktree_root="wts")
+        self.wt = config.resolve_worktree_root(self.cfg) / "T001"
+        self.wt.mkdir(parents=True)
+        self.sheet = sheet.Sheet(
+            id="T001", title="Review 中文", agent="antigravity", status="doing",
+            branch="worker/test", base="base",
+            body="\nKeep this private.\n/usage\n$(echo unsafe)\n",
+        )
+
+    def invoke(self, **kwargs):
+        return runner.run_agent(self.root, self.cfg, self.sheet, **kwargs)
+
+    def test_presets_stay_opt_in_and_dry_run_never_spawns(self):
+        self.sheet.agent = "codex"
+        with patch.object(runner.subprocess, "run", side_effect=AssertionError):
+            with self.assertRaises(AtbError):
+                self.invoke()
+            pv = self.invoke(preset="antigravity", dry_run=True)
+            self.assertEqual(pv["agent"], "antigravity")
+            self.assertEqual(self.sheet.agent, "codex")
+            self.assertTrue(pv["command"].startswith("agy "))
+            self.assertIn("--mode plan", pv["command"])
+            self.assertIn("--input-format stream-json", pv["command"])
+            self.assertNotIn("private", pv["command"])
+            self.assertNotIn("skip-permissions", pv["command"])
+            self.assertFalse(Path(pv["log_file"]).exists())
+            with self.assertRaises(AtbError):
+                self.invoke(preset="antigravity", cmd_override="echo bypass")
+        self.assertEqual(self.cfg.extra, {})
+        self.assertEqual(runner.PRESETS["gemini"]["command"].split()[0], "gemini")
+
+    def test_web_preview_displays_input_without_writing_or_running(self):
+        self.cfg.extra["runners"] = {"antigravity": runner.PRESETS["antigravity"]}
+        configured = serve._payload_runners(self.cfg)["configured"]
+        self.assertEqual(configured[0]["protocol"], "agy")
+        self.assertNotIn("command", configured[0])
+        for started in (False, True):
+            self.sheet.branch = "worker/test" if started else ""
+            with (
+                patch.object(serve._cli(), "_load_task", return_value=self.sheet),
+                patch.object(runner.subprocess, "run", side_effect=AssertionError),
+                serve.build_server(self.root, port=0, read_only=False) as server,
+            ):
+                status, preview = serve._action_run_task(
+                    server, self.root, self.cfg, "T001", {"dry_run": True, "lang": "zh"},
+                )
+            self.assertEqual(status, 200)
+            self.assertEqual(preview["worktree_exists"], started)
+            self.assertIn("$(echo unsafe)", preview["prompt_preview"])
+            self.assertNotIn("private", preview["command"])
+            self.assertFalse(Path(preview["prompt_file"]).exists())
+        local = self.invoke(lang="zh", dry_run=True)
+        self.assertEqual(preview["prompt_preview"], Path(local["prompt_file"]).read_text(encoding="utf-8"))
+
+    def test_linked_prompt_and_log_are_not_read_or_overwritten(self):
+        store = runner.agent_runs_dir(self.root)
+        store.mkdir(parents=True)
+        target = self.root / "other"
+        target.write_text("private", encoding="utf-8")
+        try:
+            (store / "T001-prompt.md").symlink_to(target)
+            (store / "T001-agent.log").symlink_to(target)
+        except OSError:
+            self.skipTest("symlink creation unavailable")
+        with self.assertRaises(AtbError):
+            self.invoke(preset="antigravity", dry_run=True)
+        serve._record_runner_error(self.root, self.sheet, AtbError("blocked"))
+        self.assertEqual(runner.read_last_run_log(self.root, "T001")["log_tail"], "")
+        self.assertEqual(target.read_text(encoding="utf-8"), "private")
+
+    def test_stdin_one_event_only_final_answer_in_logs(self):
+        self.cfg.extra = tomllib.loads("""
+            [runners.antigravity]
+            command = "agy --mode plan --model my-gemini"
+            protocol = "agy"
+        """)
+        stream = "\n".join([
+            '{"event":"init","init":{"cwd":"not-for-display"}}',
+            '{"event":"step_update","step_update":{"output":"not-for-display"}}',
+            '{"event":"result","result":{"status":"SUCCESS","response":"reviewed"}}',
+        ])
+        result = subprocess.CompletedProcess([], 0, stdout=stream, stderr="not-for-display")
+        with patch.object(runner.subprocess, "run", return_value=result) as run:
+            reply = self.invoke(lang="zh")
+        self.assertEqual(reply["exit_code"], 0)
+        args, kwargs = run.call_args
+        self.assertFalse(kwargs["shell"])
+        self.assertEqual(Path(kwargs["cwd"]), self.wt)
+        self.assertEqual(args[0][0], "agy")
+        self.assertIn("my-gemini", args[0])
+        self.assertNotIn("private", repr(args[0]))
+        self.assertEqual(len(kwargs["input"].splitlines()), 1)
+        obj = json.loads(kwargs["input"])
+        self.assertEqual(obj["event"], "user")
+        self.assertIn("$(echo unsafe)", obj["message"]["content"])
+        self.assertIn("中文", obj["message"]["content"])
+        self.assertEqual(Path(reply["log_file"]).read_text(encoding="utf-8"), "reviewed")
+        self.assertEqual(reply["output_tail"], "reviewed")
+        self.assertNotIn("not-for-display", str(runner.read_last_run_log(self.root, "T001")))
+
+    def test_failure_timeout_or_missing_client_does_not_publish_raw_output(self):
+        rc, text = runner._agy_result(
+            '{"event":"result","result":{"status":"SUCCESS","response":"private"}}', 7,
+        )
+        self.assertEqual(rc, 7)
+        self.assertNotIn("private", text)
+        for data in (
+            'not JSON', 'null', '{"event":"result","result":{"status":"FAIL","response":"private"}}',
+            '{"event":"result","result":{"status":"SUCCESS","response":""}}',
+        ):
+            rc, text = runner._agy_result(data, 0)
+            self.assertNotEqual(rc, 0)
+            self.assertNotIn("private", text)
+        timed_out = subprocess.TimeoutExpired(["agy"], 1, output=b"private intermediate data")
+        with patch.object(runner.subprocess, "run", side_effect=timed_out):
+            reply = self.invoke(preset="antigravity", timeout=1)
+            self.assertTrue(reply["timed_out"])
+            self.assertEqual(reply["exit_code"], 124)
+            self.assertNotIn("private", Path(reply["log_file"]).read_text(encoding="utf-8"))
+        with patch.object(runner.subprocess, "run", side_effect=FileNotFoundError):
+            with self.assertRaisesRegex(AtbError, "on PATH"):
+                self.invoke(preset="antigravity")
+
+    def test_wrong_transport_and_malformed_command_rejected(self):
+        for command in ("gemini -p", "agy --print 'bad'", "agy {prompt_file}", "agy '"):
+            runners, errors = runner.parse_runners({"x": {"command": command, "protocol": "agy"}})
+            self.assertEqual(runners, {})
+            self.assertTrue(errors)
+        _, errors = runner.parse_runners({"x": {"command": "agy", "protocol": "unknown"}})
+        self.assertTrue(errors)
+
+    def test_process_override_is_for_single_writable_loopback_only(self):
+        for settings in [
+            {"read_only": True}, {"read_only": False, "demo": True},
+            {"read_only": False, "host": "0.0.0.0"},
+            {"read_only": False, "observe": True},
+        ]:
+            with self.subTest(settings=settings), self.assertRaises(AtbError):
+                serve.run(self.root, enable_antigravity=True, **settings)

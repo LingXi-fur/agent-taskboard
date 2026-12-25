@@ -19,7 +19,7 @@
     "reviewSub": "awaiting review",
     "reviewReady": "{count} ready",
     "reworkSub": "needs update",
-    "doneSub": "{count} total",
+    "doneSub": "of {count} tasks",
     "doneMergedToday": "{count} merged today"
   },
   "stale": {
@@ -410,10 +410,25 @@
     "copied": "Standup Markdown copied to clipboard."
   },
   "live": {
+    "loadingDetail": "Loading task history and Git checks…",
+    "retryDetail": "Couldn’t load details. Try again",
+    "syncing": "Syncing",
+    "stale": "Out of date",
+    "syncingTooltip": "Checking task sheets and Git changes",
+    "staleTooltip": "Refresh failed. Showing the last successful snapshot. Retrying automatically.",
+    "lastSync": "Last sync {time}",
+    "refresh": "Click to sync now",
+    "total": "{count} tasks in this board",
+    "otherWorktrees": "{count} other worktrees",
+    "help": "Counts follow task sheets. A commit alone does not create or complete a task. Live sessions match by worktree or branch. Use atb status for full activity analysis, New task to register work, or the read-only command below to inspect linked worktrees.",
+    "pending": "Reading session activity…",
+    "unavailable": "Session activity unavailable",
+    "noBranch": "No task branch is available. Showing the task sheet and history only.",
+    "uncommitted": "Uncommitted",
     "connected": "Live",
     "reconnecting": "Reconnecting",
-    "connectedTooltip": "Live SSE stream connected",
-    "reconnectingTooltip": "Live SSE stream reconnecting…"
+    "connectedTooltip": "Live updates connected",
+    "reconnectingTooltip": "Reconnecting. Data may be out of date."
   },
   "archive": {
     "button": "Archive",
@@ -457,6 +472,9 @@
     "cliTipCopied": "Copied CLI command to clipboard."
   },
   "runner": {
+    "agyNotice": "Preview stays local. Running sends the handoff to the model provider via Antigravity and may use tools and account quota.",
+    "inspectPrompt": "Review what will be sent to Antigravity",
+    "copyPrompt": "Copy handoff",
     "preview": "Preview runner",
     "runAgent": "Run agent",
     "running": "Running…",

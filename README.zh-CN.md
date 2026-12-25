@@ -14,21 +14,21 @@
 
 ## 立即试用
 
-准备 **Python 3.11+**、**Git 2.38+** 和 [pipx](https://pipx.pypa.io/)。在任意目录运行示例。
+准备 **Python 3.11+**、**Git 2.38+** 和 [pipx](https://pipx.pypa.io/)。要试用代码审查中的功能，请在对应分支的仓库根目录安装。安装后可以在任意目录运行示例。
 
 ```bash
-pipx install git+https://github.com/LingXi-fur/agent-taskboard
+pipx install .
 atb scan --demo --lang zh --html sample.html --fail-on never
 ```
 
 打开 `sample.html`，点击 `src/cart.ts` 旁的**交接**。两边分别改动基准文件的第 9–12 行和第 11–14 行，共同涉及**第 11–12 行**。选一方负责，看看交接草稿怎么变。也可以[生成 MCP 配置](#零依赖原生-mcp-服务atb-mcp)，直接在编辑器里体验。
 
-![购物车文件重叠行和交接草稿](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/handoff-zh.png)
+![购物车文件重叠行和交接草稿](docs/assets/handoff-zh.png)
 
-然后在真实工作树里试一下。
+回到自己的仓库，先运行全仓扫描。用 `git worktree list` 确认 Git 登记了哪些工作树。只有一个工作树时，没有其他工作树可以对比。要复核单个文件，把实际的仓库相对路径传给 `--file`。
 
 ```bash
-atb scan --file src/cart.ts --lang zh      # 动手前，查看其他工作树是否改过这个文件
+atb scan --lines --lang zh
 atb scan --lines --html review.html --lang zh
 atb scan --current --watch 8 --lang zh    # 只看涉及当前工作树的组合，Ctrl-C 停止
 ```
@@ -187,12 +187,30 @@ bash examples/walkthrough.sh
   ```
 - **即插即用 GitHub Actions PR 巡检工作流（[`examples/github-actions/taskboard-lint.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/github-actions/taskboard-lint.yml)）**：复制到 `.github/workflows/taskboard-lint.yml`，当 PR 改动 `.taskboard/**` 时自动运行只读 `atb lint --json` 与 `atb doctor --json` 并在 `$GITHUB_STEP_SUMMARY` 生成 Markdown 检查报告。
 
+## 让多个窗口同步进度
+
+在已初始化的仓库里运行 `atb serve --poll 1 --open`。在另一个窗口新建任务，完成数保持不变，任务总数会增加。用 `atb note T001 "接口已对接，等待联调"` 更新已有任务的备注。将 `T001` 换成自己的任务编号。提交代码不会自动建单或标记完成。
+
+- 顶部时间记录最近一次成功同步。点击它可以立即重试。后台会先送达任务和备注，再补上 Git 检查。断线时保留上次看到的内容，重连后自动核对。
+- 会话按工作树或分支关联。需要结合对话里的操作和时间段判断归属时，使用 `atb status`。网页会提示有多少工作树没有对应任务目录。
+- 离线 HTML 报告只记录生成时的状态。要看到最新进展，请打开正在运行的本地服务。
+
+### 用 Antigravity 中的 Gemini 评审
+
+在已登录的本机 [Antigravity CLI](https://antigravity.google/docs/cli/headless/) 运行 `agy models` 确认可用模型。在单仓库启动 `atb serve --enable-antigravity --open`。这个开关仅作用于当前服务，保留已有的同名配置。它不会在启动时给模型发任务。
+
+新建任务时选择 **Antigravity (agy)**。打开任务后点击**预演命令**，展开**查看将发送给 Antigravity 的内容**，即可在本机检查交接文本。编辑任务后请重新预览。点击**运行 Agent** 时会读取最新任务单。
+
+命令行也可以对已开工任务单次使用预设。先用 `atb run T001 --preset antigravity --lang zh --dry-run` 查看命令和本地交接文件。检查任务正文、工作路径和测试命令，确认可以发送给模型提供方后，再去掉 `--dry-run`。调用可能消耗账号额度。请仅使用可信仓库，规划模式仍可能请求使用工具。
+
+预设通过 `agy` 的标准输入发送一条任务，使用 `gemini-4-neon-medium` 和规划模式。运行日志只保留最终回答或简短错误。模型不可用时，按 `atb run --list-presets` 的示例把 `[runners.antigravity]` 写入 `.taskboard/config.toml`，保留 `protocol = "agy"`，替换模型名并用 `atb run T001` 读取配置。`gemini` 预设单独调用 Gemini CLI。
+
 ## 可选无头 Agent 启动器（`atb run`）
 
 `atb` 默认保持手动复制交接文本（`atb prompt --copy`）。如果你想让 `atb` 直接在任务的独立 worktree 中无头调用本机 Agent CLI，将输出自动落盘至 `.taskboard/agent-runs/`（已写入 `.gitignore`，同时可在 Web 控制台抽屉展开查看）并在结束后自动跑范围与测试校验，只需在 `.taskboard/config.toml` 配置 `[runners.<agent>]` 或传入 `--cmd`：
 
 ```bash
-# 查看可直接粘贴的 [runners.<agent>] 预设模板（Claude Code / Codex / OpenCode / Gemini CLI / Aider）
+# 查看可直接粘贴的 [runners.<agent>] 预设模板（Claude Code / Codex / OpenCode / Gemini CLI / Antigravity / Aider）
 atb run --list-presets
 
 # 自动开工、生成交接文件并预览解析后的命令（不实际执行）
@@ -338,8 +356,8 @@ created = 2026-11-14T08:00:00Z
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` / `atb review --peer ...` | 生成单任务审查表/结构化 JSON 或多任务交叉互审单 |
 | `atb rework ID --note "..."` | 标记返工并追加意见（下次 `atb prompt` 自动置顶） |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 通过就绪门禁后本地 `--no-ff` 合并，可选清理 worktree/分支 |
-| `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test` |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡、归档管理弹窗、一键批量检查/同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、升级版 `--demo` 演示仓库、CSRF 防护写操作）与 JSON API v1 |
+| `atb run [ID] [--cmd TEMPLATE \| --preset NAME] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test` |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡、归档管理弹窗、一键批量检查/同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、升级版 `--demo` 演示仓库、CSRF 防护写操作）与 JSON API v1 |
 | `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | 输出客户端配置或启动 stdio MCP 服务。可仅开放两个扫描工具 |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | 导出离线单文件静态 HTML 看板 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | 监听（或 `--loop` 持续流式输出 / NDJSON）状态/提交/可审/测试失败/卡住/活动变化并支持中英桌面通知 |

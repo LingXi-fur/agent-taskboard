@@ -32,7 +32,7 @@
             <select id="workspace-select" class="workspace-select" aria-label="Workspace repository" hidden></select>
             <button id="demo-badge" type="button" class="mode-pill mode-pill-demo" aria-expanded="false" aria-controls="demo-guide" hidden></button>
             <span id="readonly-badge" class="mode-pill mode-pill-muted" hidden></span>
-            <span id="live-indicator" class="mode-pill live-pill" role="status" aria-live="polite" hidden><span class="live-dot" aria-hidden="true"></span><span id="live-label" class="live-label"></span></span>
+            <button id="live-indicator" type="button" class="mode-pill live-pill" hidden><span class="live-dot" aria-hidden="true"></span><span id="live-label" class="live-label"></span></button>
             <span id="observe-notice" class="observe-notice" hidden></span>
           </div>
           <p id="upstream" class="brand-meta"></p>
@@ -79,6 +79,14 @@
     <section id="summary-sec" class="summary-section" aria-labelledby="summary-heading">
       <h2 id="summary-heading" class="sr-only"></h2>
       <div id="summary" class="summary-grid" aria-live="polite"></div>
+      <div class="board-source">
+        <details id="task-source">
+          <summary id="task-source-label"></summary>
+          <p id="task-source-info"></p>
+          <code>atb scan --lines</code>
+        </details>
+        <span id="activity-state" hidden></span>
+      </div>
     </section>
 
     <section id="conflicts-sec" class="card conflicts-card" aria-labelledby="conflicts-heading" hidden>
@@ -217,6 +225,7 @@
           <div class="detail-head-meta">
             <span id="detail-id-badge" class="detail-id num"></span>
             <span id="detail-status-slot"></span>
+            <a id="detail-pr-link" class="text-action" target="_blank" rel="noopener noreferrer" hidden></a>
           </div>
           <h2 id="detail-heading" class="detail-title"></h2>
         </div>

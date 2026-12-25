@@ -464,6 +464,7 @@ def readiness_from_info(
         conflicts=list(info["conflicts"]),
         pending=list(info.get("pending") or []),
         doctor_fails=list(info.get("doctor_fails") or []),
+        missing_reason=info.get("missing_reason"),
         lang=lang,
     )
 
