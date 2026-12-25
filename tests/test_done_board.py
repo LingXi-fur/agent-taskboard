@@ -75,10 +75,20 @@ class DoneBoardTests(unittest.TestCase):
         )
 
     def _write_run(self, repo: Path, tid: str, exit_code: int) -> None:
+        from datetime import datetime, timezone
+
+        sheet = self._read_sheet(repo, tid)
+        head_sha = (
+            self._git(repo, "rev-parse", sheet.branch).stdout.strip()
+            if sheet.branch
+            else ""
+        )
         runs = repo / ".taskboard" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         record = {
-            "timestamp": "2026-11-14T00:00:00+00:00",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "head_sha": head_sha,
+            "dirty": False,
             "exit_code": exit_code,
             "duration": 0.1,
             "command": "python3 -c 'pass'",

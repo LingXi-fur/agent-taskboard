@@ -65,11 +65,15 @@ def _write_sheet(repo: Path, item: sheet_mod.Sheet) -> None:
     path.write_text(sheet_mod.dump(item), encoding="utf-8")
 
 
-def _write_run(repo: Path, task_id: str, exit_code: int, duration: float, stamp: datetime) -> None:
+def _write_run(
+    repo: Path, task_id: str, exit_code: int, duration: float, stamp: datetime,
+    head_sha: str | None = None,
+) -> None:
     runs_dir = repo / ".taskboard" / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     record = {
         "timestamp": stamp.isoformat().replace("+00:00", "Z"),
+        "head_sha": head_sha,
         "exit_code": exit_code,
         "duration": duration,
         "command": "python3 -m unittest discover -s tests",
@@ -290,10 +294,11 @@ def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
 
     t001.status = "done"
     _write_sheet(repo, t001)
-    _write_run(repo, "T001", 0, 0.35, now - timedelta(hours=2))
     _git(repo, env, "add", ".taskboard/tasks/T001.md")
     _git(repo, env, "commit", "-qm", "Merge claude/add-jwt-session-middleware (T001: Add JWT session middleware)", date_iso=t_2h)
     base_sha = _git(repo, env, "rev-parse", "HEAD")
+    # Finished tasks have no leftover topic refs. Record their merge commits.
+    _write_run(repo, "T001", 0, 0.35, now - timedelta(hours=2), head_sha=base_sha)
 
     # T007: done (clean, independent & archivable; merged before T002..T006 branch)
     t_1h50m = (now - timedelta(hours=1, minutes=50)).isoformat().replace("+00:00", "Z")
@@ -338,7 +343,6 @@ def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
     )
     t007.status = "done"
     _write_sheet(repo, t007)
-    _write_run(repo, "T007", 0, 0.28, now - timedelta(hours=1))
     _git(repo, env, "add", ".taskboard/tasks/T007.md", "src/api/health.py", "tests/test_health.py")
     _git(
         repo,
@@ -349,6 +353,7 @@ def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
         date_iso=t_1h,
     )
     base_sha = _git(repo, env, "rev-parse", "HEAD")
+    _write_run(repo, "T007", 0, 0.28, now - timedelta(hours=1), head_sha=base_sha)
 
     # T002: review & READY (mergeable, clean, tests pass, in-scope)
     t002_wt = wt_root / "T002"
@@ -385,7 +390,8 @@ def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
         },
     )
     _write_sheet(repo, t002)
-    _write_run(repo, "T002", 0, 0.42, now - timedelta(minutes=12))
+    _write_run(repo, "T002", 0, 0.42, now - timedelta(minutes=12),
+               head_sha=_git(repo, env, "rev-parse", t002_branch))
     notes.append_note(repo, "T002", "Implemented configurable RPM cap; all 18 tests green.", by="opencode")
     agent_runs = repo / ".taskboard" / "agent-runs"
     agent_runs.mkdir(parents=True, exist_ok=True)
@@ -441,7 +447,8 @@ def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
         body="\n## Context\n\nMove profile response to v2 schema without touching auth signing.\n\n## Acceptance\n\n- [ ] Profile route updated cleanly\n- [ ] `src/auth/tokens.py` untouched\n",
     )
     _write_sheet(repo, t003)
-    _write_run(repo, "T003", 0, 0.39, now - timedelta(minutes=15))
+    _write_run(repo, "T003", 0, 0.39, now - timedelta(minutes=15),
+               head_sha=_git(repo, env, "rev-parse", t003_branch))
 
     # T004: doing (active, overlaps src/api/routes.py with T003 -> real merge-tree conflict!)
     t004_wt = wt_root / "T004"

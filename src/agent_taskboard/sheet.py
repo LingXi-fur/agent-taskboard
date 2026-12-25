@@ -37,6 +37,16 @@ from .errors import SheetError
 #: The six statuses atb understands (DESIGN.md section 3).
 STATUSES = ("todo", "doing", "review", "rework", "done", "dropped")
 
+TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def validate_task_id(task_id: str) -> str:
+    """Require a single safe task name before deriving any paths from it."""
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
+        raise SheetError(f"invalid task id: {task_id!r}")
+    return task_id
+
+
 #: Fixed output order for the well-known header fields.
 HEADER_FIELDS = (
     "id",
@@ -179,7 +189,7 @@ def parse(text: str) -> Sheet:
     extra = {key: value for key, value in data.items() if key not in known}
 
     return Sheet(
-        id=data["id"],
+        id=validate_task_id(data["id"]),
         title=data["title"],
         status=status,
         agent=data.get("agent", ""),
@@ -188,7 +198,7 @@ def parse(text: str) -> Sheet:
         branch=data.get("branch", ""),
         allow=list_field("allow"),
         deny=list_field("deny"),
-        depends=list_field("depends"),
+        depends=[validate_task_id(dep) for dep in list_field("depends")],
         test=data.get("test", ""),
         created=created,
         reviewed=data.get("reviewed", ""),
@@ -333,13 +343,17 @@ def next_id(tasks_dir: str | Path, prefix: str = "T") -> str:
     for folder in scan_dirs:
         if folder.is_dir():
             for path in folder.iterdir():
-                if path.is_file() and path.suffix == ".md":
+                if path.suffix == ".md":
                     taken.add(path.stem)
     number = 1
     while True:
         candidate = f"{prefix}{number:03d}"
         if candidate not in taken:
-            return candidate
+            validate_task_id(candidate)
+            # A differently cased filename can occupy this name on Windows
+            # and case-insensitive macOS volumes.
+            if not any((folder / f"{candidate}.md").exists() for folder in scan_dirs):
+                return candidate
         number += 1
 
 

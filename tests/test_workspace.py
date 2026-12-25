@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -50,10 +51,11 @@ class WorkspaceTests(unittest.TestCase):
         (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
         (repo / "src" / "secret.py").write_text("k = 'a'\n", encoding="utf-8")
         (repo / ".taskboard" / "tasks").mkdir(parents=True)
+        test_command = f'"{Path(sys.executable).as_posix()}" -c pass'
         (repo / ".taskboard" / "config.toml").write_text(
             'target = "main"\n'
             'worktree_root = "../{repo}-tasks"\n'
-            'test = "python3 -c \'pass\'"\n',
+            f"test = {json.dumps(test_command)}\n",
             encoding="utf-8",
         )
         self._git(repo, base, "add", "-A")
@@ -106,6 +108,39 @@ class WorkspaceTests(unittest.TestCase):
             paths = {p.resolve() for _n, p in found}
             self.assertEqual(names, ["service", "service-2"])
             self.assertEqual(paths, {r1.resolve(), r2.resolve()})
+
+    def test_review_blocked_when_commit_supersedes_passing_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base, "alpha", base)
+            repos = [workspace.WorkspaceRepo(name="alpha", path=repo, available=True)]
+            task = sheet_mod.Sheet(
+                id="T001", title="Review", agent="claude", status="review",
+                base=self._git(repo, base, "rev-parse", "HEAD"),
+                branch="claude/t1", allow=["src/app.py"],
+            )
+            wt = base / "alpha-tasks" / task.id
+            self._git(repo, base, "worktree", "add", "-q", "-b", task.branch, str(wt), task.base)
+            board = repo / ".taskboard"
+            (board / "tasks" / "T001.md").write_text(sheet_mod.dump(task), encoding="utf-8")
+            (board / "runs").mkdir()
+            run = board / "runs" / "T001.jsonl"
+            record = {"exit_code": 0, "passed": True, "timestamp": "2026-11-20T11:30:00Z"}
+            run.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            (wt / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            self._git(wt, base, "commit", "-qam", "untested", date_iso="2026-11-20T12:00:00Z")
+
+            summary = workspace.collect_workspace_summary(repos)
+            self.assertEqual(summary["totals"]["ready"], 0)
+            self.assertEqual(summary["totals"]["blocked"], 1)
+            self.assertEqual(
+                [(a["task"], a["kind"], a["detail"]) for a in summary["attention"]],
+                [("T001", "blocked", "test_not_passed")],
+            )
+
+            record["timestamp"] = "2026-11-20T12:01:00Z"
+            run.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            self.assertEqual(workspace.collect_workspace_summary(repos)["totals"]["ready"], 1)
 
     def test_collect_workspace_summary_priority_and_unavailable_isolation(self):
         with tempfile.TemporaryDirectory() as tmp:

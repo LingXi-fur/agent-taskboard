@@ -244,7 +244,29 @@ class ServeActionsAndWorkspaceTests(unittest.TestCase):
             self.assertEqual(status, 200, synced)
             self.assertTrue(synced["synced"])
 
-            # 10. Done --merge --clean succeeds
+            # 10a. Done --merge right after rebase is refused (409) because test evidence is stale
+            status, stale_done = self._req(
+                port,
+                "POST",
+                f"/api/v1/tasks/{task_id}/done",
+                body={"merge": True, "clean": True},
+                token=token,
+            )
+            self.assertEqual(status, 409, stale_done)
+            blocker_codes = {b.get("code") for b in stale_done.get("blockers", [])}
+            self.assertIn("test_not_passed", blocker_codes, stale_done)
+
+            # 10b. Re-run check --test on the rebased HEAD, then done --merge --clean succeeds
+            status, rechecked = self._req(
+                port,
+                "POST",
+                f"/api/v1/tasks/{task_id}/check",
+                body={"run_tests": True},
+                token=token,
+            )
+            self.assertEqual(status, 200, rechecked)
+            self.assertTrue(rechecked["ok"], rechecked)
+
             status, done = self._req(
                 port,
                 "POST",

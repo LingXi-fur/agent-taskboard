@@ -6,6 +6,8 @@ See also [README.md](../README.md) for installation, [Multi-Agent Cookbook](reci
 
 ## Scan existing worktrees
 
+`atb scan [--target REF] [--lang en|zh] [--json] [--summary | --html FILE] [--fail-on conflict|overlap|never]`
+
 Run `atb scan` in any checkout of a trusted repository. No `atb init`, task sheets, hooks, credentials, or running agents are required. The scanner discovers the repository from the current directory and uses each checkout’s own index, ignoring inherited overrides such as `GIT_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE`. The command uses Git’s registered checkouts, including detached HEADs and the primary checkout. A second clone or a branch without a checkout is outside that list.
 
 ```bash
@@ -25,6 +27,28 @@ atb scan --json --fail-on overlap
 Only committed tips go through pairwise `git merge-tree`. It can create unreferenced Git objects, leaving files, indexes, branches and commits in place. This is a snapshot. Changes made during a scan may require another run. Ignored files, semantic interactions, and the result of merging three or more branches together are outside the check. Review filenames and branches before sharing JSON or HTML.
 
 Already using the board? `atb conflicts` focuses on active sheets. Pending overlaps are advisory in `atb review`, `atb top` and the Web Console. The live console also watches active branch tips and changed path/status sets, sharing checks across tabs with a five-second minimum interval. A second edit that leaves the same path and status may require manual refresh.
+
+## Adopt an existing worktree (`atb adopt`)
+
+`atb adopt WORKTREE --agent AGENT [--title TITLE] [--allow GLOB ...] [--deny GLOB ...] [--depends ID ...] [--dry-run] [--lang en|zh] [--json]`
+
+After `atb init`, use adoption instead of `atb new` and `atb start` for work already in progress.
+Use an absolute path or a path relative to the repository root.
+
+```bash
+atb adopt ../payments --agent codex --dry-run
+atb adopt ../payments --agent codex --title "Retry payments" --allow "src/pay/**" "tests/**" --deny "tests/fixtures/**"
+```
+
+The preview reads committed changes since the merge base with the target, plus staged, unstaged and untracked files.
+If the target is missing it uses HEAD and warns. Check the suggestions carefully. No changes yields `**`,
+and large sets may be grouped or capped at 20 patterns. Explicit `--allow` replaces the suggestions.
+Repeat `--allow`, `--deny` or `--depends` as needed. The title defaults to the last part of the branch name.
+
+Without `--dry-run`, the command creates a `doing` sheet and records the existing checkout path.
+It leaves the branch, index and files in place. Only registered linked worktrees on local branches qualify.
+The main checkout, detached HEAD, target branch and any path or branch owned by an active task are refused.
+Use `--lang zh` for Chinese output or `--json` for the [plan or receipt](api.md#atb-adopt---json).
 
 ## Roles
 
@@ -465,7 +489,7 @@ merged 'opencode/localize-greeting' into main with --no-ff
 marked T002 done; task sheet updated — commit it yourself (never pushed)
 ```
 
-`atb done` refuses if there are scope violations, uncommitted files, or no passing last test record. Pass `--clean` together with `--merge` to remove the worktree and branch immediately on merge. Pass `--push` (only valid with `--merge`) to push `target` to upstream/`origin` after merging; you can also set `push_after_done = true` in `.taskboard/config.toml` to push after `--merge` by default, and override it per command with `--no-push`. Pushes never use `--force`; if a push is rejected, the local merge is preserved and `atb` tells you how to rebase and push manually.
+By default `atb done --merge` checks scope, uncommitted changes and passing test evidence for the current task commit. Use `--clean` with `--merge` to remove the worktree and branch after merging. Merges stay local (`--no-push`). Legacy `push_after_done` is deprecated and ignored, even when true. Only explicit `--push` with `--merge` pushes the target branch to its upstream or `origin`. A rejected push leaves the local merge intact.
 
 ### 8. Clean up leftover worktrees and branches (`atb gc`)
 
@@ -626,8 +650,10 @@ Notes:
 
 | Command | Use |
 |---|---|
+| `atb scan [--target REF] [--lang en\|zh] [--json] [--summary \| --html FILE] [--fail-on conflict\|overlap\|never]` | Inspect registered worktrees without initialization. |
 | `atb init [--target B] [--test CMD] [--agent-rules [FILE]] [--hooks] [--json]` | Create `.taskboard/` with auto-detected branch/test command; optionally write `AGENTS.md`/`CLAUDE.md` rules and install worktree-aware git hooks (`--hooks`). |
 | `atb new ["title"] (--agent X \| --like ID \| --template NAME \| --list-templates) [--from-issue REF] [--issue-repo OWNER/REPO] [--allow G]... [--deny G]... [--add-allow G]... [--add-deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | Create a task sheet in `todo` (or list `[templates.<name>]` presets with `--list-templates`); `--from-issue REF` (`42`, `#42`, `owner/repo#42`, or GitHub issue URL, with optional `--issue-repo OWNER/REPO`) imports title, context link, and `- [ ]` acceptance checkboxes read-only via `gh` and records `issue`/`issue_url` for automatic `Closes #N` in `atb pr`; `--like ID` or `--template NAME` (mutually exclusive) prefill agent/allow/deny/test/body (`--add-allow`/`--add-deny` extend, `--allow`/`--deny` replace), `--dry-run` prints without writing; `--body` writes the Markdown body from a UTF-8 file or stdin, `--copy-to DIR` also copies the sheet to `DIR/ATB_TASK_<ID>.md`. Runs `atb lint` automatically unless `--no-lint` is passed. |
+| `atb adopt WORKTREE --agent AGENT [--title TITLE] [--allow GLOB ...] [--deny GLOB ...] [--depends ID ...] [--dry-run] [--lang en\|zh] [--json]` | Preview or register an existing linked worktree. |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | Edit a sheet without hand-editing TOML (repeatable add/remove options). |
 | `atb list [--status S] [--json]` / `atb show ID [--json]` | Inspect sheets. |
 | `atb start ID [--base REV] [--force] [--strict \| --no-lint] [--json]` | Open/reuse the worktree and set `doing`. |
@@ -649,8 +675,9 @@ Notes:
 | `atb rework ID --note TEXT` (or `@file`) | Send back and append rework notes. |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | Verify and finish; `--merge` refuses not-ready tasks (same blockers as `review --json`) unless `--force` or `require_ready_for_done = false`; `--reviewed FILE` accepts `doing`/`review` when the peer-review verdict marks the task mergeable (other blockers still enforced); optional cleanup and non-forced push. |
 | `atb sync (ID \| --all) [--rebase \| --merge] [--dry-run] [--json]` | Bring the target up to date inside one or `--all` active task worktrees (default `--rebase`; refuses dirty worktrees, aborts conflicts back to the original state, predicts them with `--dry-run`). |
-| `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`). |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | Zero-dependency stdio MCP server (21 tools, 5 resources) and client config snippet printer. |
+| `atb run ID [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--json]` | Preview or execute a configured runner. |
+| `atb run ID (--status \| --tail \| --cancel) [--json]` | Inspect or cancel a run. Use `atb run --list-presets [--json]` for templates. |
+| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | Start the stdio server (23 tools) or print client configuration. |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | Per-agent throughput, rework rate, cycle times and test health. |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only view of local Antigravity / Claude Code / Cline & Roo Code / Codex / Cursor / Gemini CLI / OpenCode / Windsurf sessions, mapped to tasks. |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | Preview or safely clean up leftover worktrees and branches for `done`/`dropped` tasks; `--foreign` inspects worktrees atb did not create. |
@@ -666,7 +693,7 @@ Notes:
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
 | `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
-All commands accept `--help`.
+All commands accept `--help`. Run `atb --version` to check the installed version.
 
 ## Sheet bodies, readiness, statistics, sync, sessions and serve
 
@@ -815,6 +842,8 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 
 ## Interactive local console, demo & multi-repo workspace (`atb serve`)
 
+Press `t` to cycle through Dark / Soft-Light / System Auto. Open `?theme=contrast` for high contrast.
+
 ```bash
 atb serve --open                       # start local interactive console and open in browser
 atb serve --demo --open                # try a self-contained showcase repo (auto-cleaned on exit)
@@ -918,18 +947,19 @@ atb workspace status --json
 
 ## Native MCP server (`atb mcp`)
 
-`atb mcp` runs a zero-dependency Model Context Protocol (MCP) server over stdio (**21 tools** and **5 resources**) so Claude Code, Cursor, Antigravity, Codex, OpenCode, and other MCP hosts can call `atb` natively:
+The stdio MCP server offers **23 tools**. Start with a read-only client configuration.
 
 ```bash
-atb mcp
+atb mcp --print-config claude --read-only
 atb mcp --repo /path/to/repo --read-only
-atb mcp --print-config claude          # print ready-to-paste config (claude|cursor|codex|antigravity|opencode|all)
 ```
 
 - `--repo PATH` selects the repository explicitly (defaults to the enclosing git repository).
-- `--read-only` exposes the **13 read-only tools** only (`atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list`) and disables the **8 write tools** (`atb_new` with optional `template`, `from_issue`, and `issue_repo` — `title` is optional when `from_issue` is provided, persisting `issue`/`issue_url` so `atb_pr` emits `Closes #N`; `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync`, `atb_archive_apply`).
+- **14 read-only tools** available with `--read-only` — `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list`, `atb_scan`.
+- **9 write tools** enabled by default — `atb_new`, `atb_edit`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync`, `atb_archive_apply`.
+- `atb_new` accepts `template` or `from_issue` with optional `issue_repo`. Both `atb_new` and `atb_edit` reject the `test` field. Configure tests locally.
 - `--print-config [CLIENT]` prints ready-to-paste JSON/TOML MCP config snippets for `claude`, `cursor`, `codex`, `antigravity`, `opencode`, or `all`, and exits without starting the stdio loop.
-- Also exposes **5 MCP resources** (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://standup`, `atb://tasks/<ID>`).
+- Both modes expose **4 fixed resources** (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://standup`) plus one `atb://tasks/<ID>` resource per task.
 
 ## Opt-in headless agent runner (`atb run`)
 
@@ -937,7 +967,7 @@ By default `atb` stays manual (copy handoff text via `atb prompt`). If you prefe
 
 ```bash
 atb run --list-presets                 # print ready-to-paste [runners.<agent>] presets
-atb run T001 --start --dry-run         # start worktree, write prompt file, print resolved command
+atb run T001 --start --dry-run         # read-only preview, even with --start
 atb run T001 --start --check           # run configured agent inside worktree, then run check --test
 atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang en --timeout 1800 --json
 ```
@@ -948,7 +978,10 @@ atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang en --timeout 1800 -
 - `--check` automatically runs scope verification + configured tests (`atb check --test`) after the agent exits.
 - `--lang zh|en` selects the handoff prompt language written to `{prompt_file}` (default: `en`).
 - `--timeout SECONDS` overrides the per-runner timeout (default: `1800`).
-- `--dry-run` writes `{prompt_file}` and prints the resolved command without executing anything.
+- `--dry-run` is read-only, even with `--start` or `--check`. The preview path is illustrative. No worktree, prompt file, log or test record is created.
+- From another terminal, use `atb run T001 --status` to check for an active process or `atb run T001 --tail` for a snapshot of the live or most recent log. `atb run T001 --cancel` stops the active process group.
+- Choose one control at a time. Controls cannot be combined with `--dry-run`, `--list-presets`, `--start`, `--check`, `--cmd` or `--timeout`.
+- Leave placeholders unquoted. For example, use `codex exec - < {prompt_file}`. The runner rejects directly quoted placeholders.
 - `--json` outputs structured JSON (command, exit code, duration, log file path, output tail, and optional `check` result).
 - Configured `[runners.<agent>]` entries can also be safely previewed (`dry_run: true`) and launched from the `atb serve` task detail drawer (`POST /api/v1/tasks/{id}/run`, which strictly rejects custom command overrides over HTTP, disables live execution in `--demo`, and polls `GET /api/v1/tasks/{id}/run-log` until exit).
 - Read-only diagnostics in `atb doctor`: when `[runners.<agent>]` entries are configured in `.taskboard/config.toml`, `atb doctor` validates their syntax, placeholders, and shell quoting (`WARN` with hint on invalid entries) and checks executable availability on `PATH` strictly read-only via `shutil.which` (`OK` when all binaries are present, `INFO` when missing on `PATH` so CI / `--demo` stay 0-warn/0-fail; skipped silently when no runners are configured).
@@ -963,8 +996,8 @@ atb hooks install --pre-commit-only    # scope guard only (skip pre-push)
 atb hooks install --no-push-guard      # alias for skipping pre-push
 atb hooks install --append             # chain after an existing custom git hook
 atb hooks install --force              # overwrite an existing non-atb hook file
-atb hooks status [--json]              # inspect hook installation & executable state
-atb hooks uninstall [--pre-commit-only | --no-push-guard] [--json]
+atb hooks status --json                # inspect hook installation & executable state
+atb hooks uninstall --pre-commit-only --json
 atb hooks run pre-commit               # invoke hook check directly (used by the shim)
 atb hooks run pre-push
 ```
@@ -988,14 +1021,4 @@ cp examples/github-actions/taskboard-lint.yml .github/workflows/taskboard-lint.y
 
 ## Release & distribution tooling
 
-- **Automated PyPI Trusted Publishing & GitHub Releases (`.github/workflows/release.yml`)**: Pushing a `v*.*.*` tag (or running manual `workflow_dispatch`) verifies that the tag matches `pyproject.toml` and `agent_taskboard.__version__`, runs the full test suite in both `TZ=UTC` and `TZ=Asia/Shanghai`, builds & `twine check --strict`s the sdist/wheel, smoke-tests the wheel in a clean venv, generates `SHA256SUMS.txt`, publishes to PyPI via OIDC Trusted Publishing (`pypa/gh-action-pypi-publish`), and creates a GitHub Release with notes extracted from `CHANGELOG.md`.
-- **Zero-dependency Homebrew formula generator (`scripts/gen_homebrew_formula.py`)**: Generates a clean `AgentTaskboard` Homebrew formula directly from `pyproject.toml` (no `resource` stanzas needed thanks to zero runtime dependencies):
-
-```bash
-python3 scripts/gen_homebrew_formula.py \
-  --url https://files.pythonhosted.org/packages/.../agent_taskboard-0.2.0.tar.gz \
-  --sha256 <64-hex-sha256> \
-  --output Formula/agent-taskboard.rb
-```
-
-
+Follow the [release procedure](release.md) for tag checks, PyPI Trusted Publishing and Homebrew assets. A manual run with publishing disabled only verifies and builds.

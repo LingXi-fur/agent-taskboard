@@ -11,12 +11,11 @@ This module is strictly dry-run by default: files are moved only when
 
 from __future__ import annotations
 
-import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import config, gitops, sheet as sheet_mod
+from . import config, gitops, sheet as sheet_mod, storage
 from .errors import AtbError
 from .sheet import Sheet
 
@@ -24,13 +23,14 @@ from .sheet import Sheet
 ARCHIVABLE_STATUSES: tuple[str, ...] = ("done", "dropped")
 
 #: Strict task-id validation regex (alphanumeric, hyphen, underscore; no dots/separators).
-_TASK_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+_TASK_ID_RE = sheet_mod.TASK_ID_RE
 
 REASON_LEFTOVER_WORKTREE_OR_BRANCH = (
     "has leftover worktree or branch; run atb gc --apply first"
 )
 REASON_ACTIVE_DEPENDENCY = "referenced by active dependency"
 REASON_KEPT_BY_KEEP_RECENT = "kept by --keep-recent"
+REASON_UNKNOWN_BRANCHES = "unable to verify local branches"
 
 
 def archive_dir(repo_root: Path) -> Path:
@@ -44,9 +44,7 @@ def _tasks_dir(repo_root: Path) -> Path:
 
 def _validate_task_id(task_id: str) -> str:
     """Validate a task ID against path traversal and unexpected characters."""
-    if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
-        raise AtbError(f"invalid task id: {task_id!r}")
-    return task_id
+    return sheet_mod.validate_task_id(task_id)
 
 
 def _is_zh(lang: str) -> bool:
@@ -119,12 +117,12 @@ def _sheet_reference_timestamp(repo_root: Path, sheet: Sheet) -> datetime | None
     return datetime.fromtimestamp(mtime, tz=timezone.utc)
 
 
-def _local_branches(repo_root: Path) -> set[str]:
-    """Return all local branch names in a single git call, or empty set if unavailable."""
+def _local_branches(repo_root: Path) -> set[str] | None:
+    """Distinguish a successful empty snapshot from an unavailable one."""
     try:
         return set(gitops.branch_snapshot(cwd=repo_root))
-    except (gitops.GitError, OSError):
-        return set()
+    except (gitops.GitError, OSError, ValueError):
+        return None
 
 
 def _check_safe_board_dirs(repo_root: Path, *, require_archive_dir: bool = False) -> tuple[Path, Path, Path]:
@@ -221,7 +219,7 @@ def collect_archive_candidates(
     skipped: list[dict[str, Any]] = []
     finished_targets: list[Sheet] = []
 
-    if ids:
+    if ids is not None:
         by_id = {sheet.id: sheet for sheet in sheets}
         seen: set[str] = set()
         for raw_id in ids:
@@ -266,7 +264,7 @@ def collect_archive_candidates(
 
     # Evaluate safety guardrails #2 and #3 on filtered finished sheets.
     worktree_root = config.resolve_worktree_root(cfg, repo_root=root)
-    local_branches = _local_branches(root) if filtered else set()
+    local_branches = _local_branches(root) if any(s.branch for s, _ in filtered) else set()
 
     eligible: list[tuple[Sheet, datetime | None]] = []
     for sheet, ref_dt in filtered:
@@ -282,6 +280,11 @@ def collect_archive_candidates(
 
         worktree_path = worktree_root / sheet.id
         has_worktree = worktree_path.exists()
+        if sheet.branch and local_branches is None:
+            skipped.append(
+                {"id": sheet.id, "status": sheet.status, "reason": REASON_UNKNOWN_BRANCHES}
+            )
+            continue
         has_branch = bool(sheet.branch and sheet.branch in local_branches)
         if has_worktree or has_branch:
             skipped.append(
@@ -440,7 +443,7 @@ def apply_archive(
                 continue
 
             try:
-                src.replace(dst)
+                storage.move_sheet_no_overwrite(src, dst)
             except OSError as exc:
                 errors.append({"id": task_id, "error": str(exc)})
                 continue
@@ -534,7 +537,7 @@ def restore_archived(repo_root: Path, task_id: str) -> dict[str, Any]:
         raise AtbError(f"destination escapes tasks directory: {dst}")
 
     try:
-        src.replace(dst)
+        storage.move_sheet_no_overwrite(src, dst)
     except OSError as exc:
         raise AtbError(f"failed to restore {validated_id!r}: {exc}") from exc
 

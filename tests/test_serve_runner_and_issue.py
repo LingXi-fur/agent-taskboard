@@ -14,8 +14,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from agent_taskboard import serve
+from agent_taskboard import runner, serve, workspace
 from agent_taskboard import sheet as sheet_mod
 
 
@@ -102,6 +103,7 @@ class ServeRunnerAndIssueTests(unittest.TestCase):
         read_only: bool = False,
         observe: bool = False,
         demo: bool = False,
+        ws_repos: list[workspace.WorkspaceRepo] | None = None,
     ) -> tuple[serve._ServeServer, int, threading.Thread]:
         server = serve.build_server(
             repo,
@@ -111,6 +113,7 @@ class ServeRunnerAndIssueTests(unittest.TestCase):
             read_only=read_only,
             observe=observe,
             demo=demo,
+            workspace=ws_repos,
         )
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -532,6 +535,9 @@ class ServeRunnerAndIssueTests(unittest.TestCase):
             self.assertTrue(preview_started["worktree_exists"])
             self.assertIn("write_sentinel.py", preview_started["command"])
             self.assertIn("T001", preview_started["worktree"])
+            self.assertIn("prompt_path", preview_unstarted)
+            self.assertIn("prompt_path", preview_started)
+            self.assertEqual(set(preview_unstarted.keys()), set(preview_started.keys()))
             self.assertFalse(sentinel.exists())
         finally:
             server.shutdown()
@@ -707,6 +713,212 @@ class ServeRunnerAndIssueTests(unittest.TestCase):
             self.assertEqual(done_flag.read_text(encoding="utf-8"), "T002")
         finally:
             release_flag.write_text("cleanup", encoding="utf-8")
+            server.shutdown()
+            server.server_close()
+
+    # ------------------------------------------------------------------ #
+    # 4. POST /api/v1/tasks/{id}/run/cancel & clean shutdown
+    # ------------------------------------------------------------------ #
+
+    def test_run_cancel_endpoint_guards_multi_repo_and_shutdown(self):
+        repo_a = self._make_repo("cancel-repo-a")
+        repo_b = self._make_repo("cancel-repo-b")
+        self._write_sheet(
+            repo_a,
+            sheet_mod.Sheet(id="T001", title="Cancel task A", agent="claude", status="doing"),
+        )
+        self._write_sheet(
+            repo_b,
+            sheet_mod.Sheet(id="T001", title="Cancel task B", agent="codex", status="doing"),
+        )
+
+        # Observe mode -> 404
+        obs_server, obs_port, _ = self._start_server(None, observe=True)
+        try:
+            status, payload = self._req(obs_port, "POST", "/api/v1/tasks/T001/run/cancel", body={})
+            self.assertEqual(status, 404, payload)
+            self.assertIn("observe mode", payload["error"])
+        finally:
+            obs_server.shutdown()
+            obs_server.server_close()
+
+        # Read-only mode -> 501
+        ro_server, ro_port, _ = self._start_server(repo_a, read_only=True)
+        try:
+            status, payload = self._req(ro_port, "POST", "/api/v1/tasks/T001/run/cancel", body={})
+            self.assertEqual(status, 501, payload)
+            self.assertIn("read-only", payload["error"].lower())
+        finally:
+            ro_server.shutdown()
+            ro_server.server_close()
+
+        # Interactive multi-repo workspace server
+        ws_file = self.base / "cancel-ws.toml"
+        ws_file.write_text(
+            f'[[repos]]\nname = "alpha"\npath = {json.dumps(str(repo_a))}\n\n'
+            f'[[repos]]\nname = "beta"\npath = {json.dumps(str(repo_b))}\n',
+            encoding="utf-8",
+        )
+        ws_repos = workspace.load_workspace(ws_file)
+        server, port, _ = self._start_server(None, read_only=False, ws_repos=ws_repos)
+        try:
+            token = self._csrf_token(port)
+
+            # Missing / wrong CSRF token -> 403
+            status, err = self._req(port, "POST", "/api/v1/tasks/T001/run/cancel", body={})
+            self.assertEqual(status, 403, err)
+            status, err = self._req(
+                port, "POST", "/api/v1/tasks/T001/run/cancel", body={}, token="bad-token"
+            )
+            self.assertEqual(status, 403, err)
+
+            # Traversal / bad task ID -> 400
+            status, err = self._req(
+                port, "POST", "/api/v1/tasks/../../etc/run/cancel", body={}, token=token
+            )
+            self.assertEqual(status, 400, err)
+            self.assertEqual(err["error"], "invalid task id")
+
+            # Unknown task -> 404
+            status, err = self._req(
+                port, "POST", "/api/v1/tasks/T999/run/cancel", body={}, token=token
+            )
+            self.assertEqual(status, 404, err)
+
+            # No active run (cancel_run absent or returning cancelled=False) -> 409
+            with mock.patch.object(runner, "cancel_run", None, create=True):
+                status, no_run = self._req(
+                    port, "POST", "/api/v1/tasks/T001/run/cancel?repo=alpha", body={}, token=token
+                )
+            self.assertEqual(status, 409, no_run)
+
+            with mock.patch.object(
+                runner,
+                "cancel_run",
+                return_value={"id": "T001", "cancelled": False, "reason": "not running"},
+                create=True,
+            ):
+                status, no_run2 = self._req(
+                    port, "POST", "/api/v1/tasks/T001/run/cancel?repo=alpha", body={}, token=token
+                )
+            self.assertEqual(status, 409, no_run2)
+
+            # Cooperative cancel with ?repo=beta -> 200 and routes to repo_b
+            seen: list[tuple[Path, str]] = []
+
+            def fake_cancel(r_root: Path, tid: str) -> dict:
+                seen.append((r_root, tid))
+                return {"id": tid, "cancelled": True, "pid": 12345}
+
+            with mock.patch.object(runner, "cancel_run", side_effect=fake_cancel, create=True):
+                status, ok_resp = self._req(
+                    port,
+                    "POST",
+                    "/api/v1/tasks/T001/run/cancel?repo=beta",
+                    body={},
+                    token=token,
+                )
+            self.assertEqual(status, 200, ok_resp)
+            self.assertTrue(ok_resp["cancelled"])
+            self.assertEqual(ok_resp["id"], "T001")
+            self.assertEqual(seen, [(repo_b.resolve(), "T001")])
+
+            # Clean shutdown cancels any tracked active runs via runner.cancel_run
+            shutdown_calls: list[tuple[Path, str]] = []
+
+            def fake_shutdown_cancel(r_root: Path, tid: str) -> dict:
+                shutdown_calls.append((r_root, tid))
+                return {"id": tid, "cancelled": True}
+
+            with server._runner_lock:
+                server._active_runs[server._run_key(repo_a, "T001")] = {"id": "T001"}
+            with mock.patch.object(
+                runner, "cancel_run", side_effect=fake_shutdown_cancel, create=True
+            ):
+                server.shutdown()
+                server.server_close()
+            self.assertEqual(shutdown_calls, [(repo_a.resolve(), "T001")])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_http_respects_cross_process_cli_run_and_shutdown_cancel_event(self):
+        py_exe = subprocess.list2cmdline([sys.executable]) if os.name == "nt" else f'"{sys.executable}"'
+        extra_cfg = (
+            "\n[runners.claude]\n"
+            f'command = {json.dumps(py_exe + " -c pass {prompt_file}")}\n'
+            "timeout = 30\n"
+        )
+        repo = self._make_repo("cli-coord-repo", extra_config=extra_cfg)
+        self._write_sheet(
+            repo,
+            sheet_mod.Sheet(id="T001", title="Cross-process runner", agent="claude", status="todo"),
+        )
+        server, port, _ = self._start_server(repo, read_only=False)
+        sleeper = None
+        try:
+            token = self._csrf_token(port)
+            status, started = self._req(
+                port, "POST", "/api/v1/tasks/T001/start", body={}, token=token
+            )
+            self.assertEqual(status, 200, started)
+
+            # Simulate an active CLI run (not in server._active_runs, only on disk)
+            popen_kw: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+            if os.name == "nt":
+                popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kw["start_new_session"] = True
+            sleeper = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                **popen_kw,
+            )
+            runs_dir = runner.agent_runs_dir(repo)
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            (runs_dir / "T001-agent.log").write_text("CLI_LIVE_LOG\n", encoding="utf-8")
+            (runs_dir / "T001-active.json").write_text(
+                json.dumps({
+                    "run_id": "cli-run-1",
+                    "id": "T001",
+                    "agent": "claude",
+                    "pid": sleeper.pid,
+                    "pgid": sleeper.pid,
+                    "state": "running",
+                    "log_file": str(runs_dir / "T001-agent.log"),
+                }),
+                encoding="utf-8",
+            )
+
+            # GET /run-log MUST report running=True (must NOT overwrite with False!)
+            status, run_log = self._req(port, "GET", "/api/v1/tasks/T001/run-log")
+            self.assertEqual(status, 200, run_log)
+            self.assertTrue(run_log["running"], run_log)
+            self.assertIn("CLI_LIVE_LOG", run_log["log_tail"])
+
+            # POST /run MUST return 409 because the CLI run is active!
+            status, conflict = self._req(
+                port, "POST", "/api/v1/tasks/T001/run", body={"dry_run": False}, token=token
+            )
+            self.assertEqual(status, 409, conflict)
+            self.assertIn("already active", conflict["error"])
+
+            # Verify shutdown triggers cancel_event + cancel hook even before active.json exists
+            ev = threading.Event()
+            hook_called: list[bool] = []
+            with server._runner_lock:
+                server._active_runs[server._run_key(repo, "T002")] = {
+                    "id": "T002",
+                    "cancel_event": ev,
+                    "cancel": lambda: hook_called.append(True),
+                }
+            server.shutdown()
+            server.server_close()
+            self.assertTrue(ev.is_set())
+            self.assertEqual(hook_called, [True])
+        finally:
+            if sleeper is not None:
+                sleeper.kill()
+                sleeper.wait(timeout=5)
             server.shutdown()
             server.server_close()
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 import unittest
 from pathlib import Path
@@ -58,19 +59,17 @@ class PackagingMetadataTests(unittest.TestCase):
         self.assertIn("prune examples", lines)
 
     def test_readme_links_are_absolute_for_pypi(self):
-        import re
-
-        text = (ROOT / "README.md").read_text(encoding="utf-8")
-        relative = [
-            target
-            for target in re.findall(r"\]\(([^)\s]+)\)", text)
-            if not target.startswith(("http://", "https://", "#", "mailto:"))
-        ]
-        self.assertEqual(relative, [], "README.md is rendered on PyPI; use absolute links")
+        for filename in ("README.md", "README.zh-CN.md"):
+            with self.subTest(filename=filename):
+                text = (ROOT / filename).read_text(encoding="utf-8")
+                targets = re.findall(r"\]\(\s*<?([^)>\s]+)", text)
+                targets += re.findall(r"^\s*\[[^\]]+\]:\s*<?([^>\s]+)", text, re.M)
+                targets += re.findall(r"""\b(?:href|src)\s*=\s*["']([^"']+)["']""", text, re.I)
+                self.assertTrue(targets)
+                relative = [t for t in targets if not t.startswith(("http://", "https://", "#"))]
+                self.assertEqual(relative, [], f"Use absolute links in {filename}")
 
     def test_ci_matrix_python_versions_match_pyproject_classifiers(self):
-        import re
-
         data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         prefix = "Programming Language :: Python :: "
         classifier_versions = {

@@ -298,12 +298,13 @@ def build_export(
             except (gitops.GitError, OSError):
                 all_paths = []
                 ahead = None
+        evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet)
         activity_fields = stale.stale_fields(
             sheet, cfg, repo_root,
             file_ts=file_ts,
             session_info=session_info,
             ahead=ahead,
-            test_result=checks.last_test_result(repo_root, sheet.id),
+            test_result=checks.test_status(evidence),
             all_paths=all_paths,
         )
         tasks.append({

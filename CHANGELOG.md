@@ -5,6 +5,25 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 11 / 第 11 轮
+
+#### Added / 新增
+
+- Adopt linked worktrees with `atb adopt`. Inspect or stop runs with `--status`, `--tail`, `--cancel` and `POST /api/v1/tasks/{id}/run/cancel`. / 可接管已有工作树，查看运行状态和日志，并从命令行或控制台取消运行。
+
+#### Changed / 变更
+
+- MCP now has 23 tools (14 read-only including `atb_scan`, 9 write including `atb_edit`), 4 fixed resources and one resource per task. / MCP 现有 23 个工具（14 个只读、9 个写入）、4 个固定资源和每张任务单对应的资源。
+- Tagged releases include a Homebrew formula. / 带标签的发布附带 Homebrew 配方。
+
+#### Fixed / 修复
+
+- Runner previews leave files untouched, empty archive selections move nothing, and stale tests no longer qualify a new commit for merge. / 运行预演不写文件，空选集不归档，旧测试结果不能用于新提交的合并检查。
+
+#### Security / 安全
+
+- Legacy `push_after_done` is deprecated and ignored. Only explicit `--push` pushes. HTTP and MCP reject custom `test` commands. The console enforces CSP and runners reject quoted placeholders. PyPI publication requires a matching tag. / 旧配置 `push_after_done` 已弃用并被忽略，仅显式 `--push` 才推送。HTTP 和 MCP 拒绝自定义测试命令，控制台执行内容安全策略，运行器拒绝带引号的占位符。发布到 PyPI 必须使用匹配的标签。
+
 ### Worktree scans and live overlap warnings / 工作树扫描和实时重叠提醒
 
 - `atb scan` checks existing worktrees and detached heads without initialization. Use `--target`, `--json`, `--summary`, `--lang`, `--fail-on` and `--html FILE` for automation and local review. / `atb scan` 无需初始化即可检查现有工作树与分离头，支持指定目标、JSON、纯统计摘要、双语、退出码策略与独立 HTML 报告。
@@ -36,7 +55,7 @@ All notable changes to `atb` are documented in this file.
 
 - **Multi-Agent Cookbook (`docs/recipes.md`)**: Added 6 copy-pasteable engineering workflow recipes (*GitHub Issue → Evidence-Backed PR in 60s*, *3 Parallel Agents Without Merge Chaos*, *Native MCP Across 6 Clients*, *Opt-In Headless `[runners.<agent>]`*, *Multi-Repo Microservices Command Center*, and *Daily Standups, Safe Archiving & PR CI Hygiene*), validated automatically by `tests/test_recipes_doc.py` (verifying all relative/anchor links, every CLI invocation against `build_parser()`, and every cited MCP tool against `McpServer`). / **多 Agent 实战菜谱（`docs/recipes.md`）**：新增 6 个可直接复制运行的端到端工程工作流（60 秒 GitHub Issue → 带证据 PR、3 个并行 Agent 无冲突协作、6 大客户端原生 MCP 接入、可选无头 `[runners.<agent>]` 自动化、多仓库微服务指挥中心、每日站会 + 安全归档 + PR CI 巡检），并由 `tests/test_recipes_doc.py` 自动校验所有相对/锚点链接、全部 CLI 命令解析及 MCP 工具名。
 
-- **Native MCP server expanded to 21 tools (13 read-only + 8 write) & 5 resources**: Added read-only tool `atb_archive_list` (`{before?, older_than_days?, keep_recent?}`, always enabled including under `--read-only`), write tool `atb_archive_apply` (`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`, disabled under `--read-only`), and upgraded `atb_new` to accept optional `from_issue` and `issue_repo` (making `title` optional when `from_issue` is provided), importing GitHub Issues via read-only `gh issue view` and persisting `issue` / `issue_url` so `atb_pr` emits `Closes #N`. / **原生 MCP 服务扩充至 21 个工具（13 只读 + 8 写）与 5 个资源**：新增只读工具 `atb_archive_list`（`{before?, older_than_days?, keep_recent?}`，在 `--read-only` 下同样可用）、写工具 `atb_archive_apply`（`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`，`--read-only` 下禁用），并升级 `atb_new` 支持可选 `from_issue` 与 `issue_repo`（传 `from_issue` 时可省略 `title`），通过只读 `gh issue view` 导入 GitHub Issue 并持久化 `issue` / `issue_url` 以衔接 `atb_pr` 自动生成 `Closes #N`。
+- **MCP archive tools and Issue import**: Added read-only tool `atb_archive_list` (`{before?, older_than_days?, keep_recent?}`, always enabled including under `--read-only`), write tool `atb_archive_apply` (`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`, disabled under `--read-only`), and upgraded `atb_new` to accept optional `from_issue` and `issue_repo` (making `title` optional when `from_issue` is provided), importing GitHub Issues via read-only `gh issue view` and persisting `issue` / `issue_url` so `atb_pr` emits `Closes #N`. / **MCP 归档工具和 Issue 导入**：新增只读工具 `atb_archive_list`（`{before?, older_than_days?, keep_recent?}`，在 `--read-only` 下同样可用）、写工具 `atb_archive_apply`（`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`，`--read-only` 下禁用），并升级 `atb_new` 支持可选 `from_issue` 与 `issue_repo`（传 `from_issue` 时可省略 `title`），通过只读 `gh issue view` 导入 GitHub Issue 并持久化 `issue` / `issue_url` 以衔接 `atb_pr` 自动生成 `Closes #N`。
 
 - **Web Console & HTTP API upgrades — Graceful Empty State, Safe In-Drawer Runner Controls & Sanitized GitHub Issue Tile**:
   - **Graceful zero-active / all-done empty state**: When a repository has 0 active tasks (all tasks completed, or a brand-new empty board), renders a centered Apple Liquid Glass hero card with one-click `+ New task`, `Show completed (N)`, and `Archive manager` buttons (or `+ Create first task` + copyable `atb new --from-issue` CLI tip on empty boards).
@@ -85,7 +104,7 @@ All notable changes to `atb` are documented in this file.
 
 - **Guarded Kanban Drag-and-Drop in Web Console**: Enabled workflow-guarded drag-and-drop across Kanban columns in `atb serve` (`todo → doing` start, `rework → doing` resume, `doing`/`rework → review`, `→ rework` modal with required feedback note, and `review → done` confirmation modal with live readiness/blocker check and local-only `--no-ff` merge reminder; invalid transitions are blocked with explanatory toasts). / **Web 控制台门禁看板拖拽**：在 `atb serve` 看板视图中支持受工程门禁保护的卡片拖拽流转（`todo → doing` 开工、`rework → doing` 恢复、`doing`/`rework → review`、`→ rework` 必填返工意见弹窗、`review → done` 实时就绪校验与本地合并确认弹窗；非法跳转自动拦停并弹出原因提示）。
 
-- **Release & distribution tooling**: Added `.github/workflows/release.yml` (tag/version check, dual-timezone tests, wheel smoke test, `SHA256SUMS.txt`, PyPI OIDC Trusted Publishing, and GitHub Release creation from `CHANGELOG.md` on `v*.*.*` tags or manual `workflow_dispatch`) and `scripts/gen_homebrew_formula.py` (zero-dependency Homebrew formula generator reading `pyproject.toml`). / **发布与分发自动化工具**：新增 `.github/workflows/release.yml`（打 `v*.*.*` 标签或手动触发时校验版本号一致、双时区单测、wheel 安装冒烟、生成 `SHA256SUMS.txt`、PyPI OIDC Trusted Publishing 发布与基于 `CHANGELOG.md` 创建 GitHub Release）以及零依赖 Homebrew Formula 生成脚本 `scripts/gen_homebrew_formula.py`。
+- **Release & distribution tooling**: Added `.github/workflows/release.yml` (tag/version check, dual-timezone tests, wheel smoke test, `SHA256SUMS.txt`, PyPI OIDC Trusted Publishing, and GitHub Release creation from `CHANGELOG.md` on verified version tags, with publishing opt-in for `workflow_dispatch`) and `scripts/gen_homebrew_formula.py` (zero-dependency Homebrew formula generator reading `pyproject.toml`). / **发布与分发自动化工具**：新增 `.github/workflows/release.yml`（发布时校验版本标签，手动触发默认只构建和验证、双时区单测、wheel 安装冒烟、生成 `SHA256SUMS.txt`、PyPI OIDC Trusted Publishing 发布与基于 `CHANGELOG.md` 创建 GitHub Release）以及零依赖 Homebrew Formula 生成脚本 `scripts/gen_homebrew_formula.py`。
 
 - **Web Console Iteration 2 — Inline Git Diff Viewer, Dependency DAG, Live Agent Analytics, Sheet Editing, Branch Sync, Spotlight Palette & Shortcuts**: Upgraded `atb serve` with an inline clickable unified git diff viewer in the task drawer (`GET /api/v1/tasks/{id}/diff[?file=PATH]`, showing structured `+`/`−` hunks with line numbers across committed + uncommitted changes, with binary and truncation guards), a pure-SVG Dependency Graph (DAG) card with topological columns and clickable status-colored nodes whenever tasks declare `depends`, an async non-blocking Live Agent Performance Analytics card (`GET /api/v1/stats`: Done, Active, Rework rate, Median/P90 cycle time, Test failure rate), in-drawer task sheet editing (`POST /api/v1/tasks/{id}/edit` for title/agent/allow/deny/depends/body with cycle checks), branch sync preview (`dry_run: true`) and safe sync with automatic conflict abort (`POST /api/v1/tasks/{id}/sync`), clickable upstream `depends` / downstream `blocks` chips, an expandable last agent run log (`GET /api/v1/tasks/{id}/run-log`), a `⌘K` / `Ctrl+K` Spotlight Command Palette, `?` keyboard shortcuts help, and floating toast notifications. / **Web 控制台迭代 2（内联 Git Diff、依赖 DAG、实时 Agent 效能分析、抽屉内编辑、分支同步、Spotlight 命令面板与快捷键）**：为 `atb serve` 新增任务抽屉内可点击展开的结构化 unified git diff 阅读器（`GET /api/v1/tasks/{id}/diff[?file=PATH]`，带行号与 `+`/`−` 高亮，覆盖已提交 + 未提交改动并带二进制与截断保护）、在任务声明 `depends` 时自动呈现的纯 SVG 依赖关系图（DAG，拓扑分列与按状态着色的可点击节点）、异步非阻塞 Agent 效能分析卡（`GET /api/v1/stats`：完成数、进行中、返工率、周期中位/P90 与测试失败率）、抽屉内编辑任务单（`POST /api/v1/tasks/{id}/edit`，支持标题/Agent/`allow`/`deny`/`depends`/正文及环路校验）、落后分支同步预演（`dry_run: true`）与安全同步（`POST /api/v1/tasks/{id}/sync`，遇冲突自动撤回）、可点击上下游 `depends` / `blocks` 芯片、可展开的最近一次 Agent 运行日志（`GET /api/v1/tasks/{id}/run-log`）、`⌘K` / `Ctrl+K` 命令面板、`?` 快捷键帮助及浮动 Toast 通知。
 

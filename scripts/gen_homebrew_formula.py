@@ -13,6 +13,7 @@ import re
 import sys
 import tomllib
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_PYPROJECT = Path(__file__).resolve().parents[1] / "pyproject.toml"
 DEFAULT_PYTHON_FORMULA = "python@3.13"
@@ -115,6 +116,18 @@ def render_formula(
         if not val:
             raise ValueError(f"{label} must not be empty")
 
+    # Homebrew infers the version from standard sdist filenames. Keep an
+    # explicit version for opaque downloads and mismatched overrides.
+    source = urlsplit(clean_url)
+    filename = source.path.rsplit("/", 1)[-1]
+    standard_sdist = filename in {
+        f"agent_taskboard-{final_version}.tar.gz",
+        f"agent-taskboard-{final_version}.tar.gz",
+    } and (
+        source.hostname == "files.pythonhosted.org"
+        or (source.hostname == "github.com" and "/releases/download/" in source.path)
+    )
+
     lines = [
         "class AgentTaskboard < Formula",
         "  include Language::Python::Virtualenv",
@@ -122,9 +135,9 @@ def render_formula(
         f"  desc {_ruby_quote(final_desc)}",
         f"  homepage {_ruby_quote(final_homepage)}",
         f"  url {_ruby_quote(clean_url)}",
+        *([] if standard_sdist else [f"  version {_ruby_quote(final_version)}"]),
         f"  sha256 {_ruby_quote(clean_sha)}",
         f"  license {_ruby_quote(final_license)}",
-        f"  version {_ruby_quote(final_version)}",
         "",
         '  depends_on "git"',
         f"  depends_on {_ruby_quote(final_python)}",

@@ -1,105 +1,74 @@
-# PyPI 发布清单
+# 发布 agent-taskboard
 
-本仓库只做可随时发布的本地构建与校验准备，**绝不自动打 tag、推送或上传**。打 tag 与最终上传均由维护者手动执行。
+[English](release.md) · [发布工作流](../.github/workflows/release.yml)
 
-## 发布前检查清单
+**推送版本标签就会启动发布。** 维护者选定审查通过的提交，只推送对应的标签。
+GitHub Actions 负责构建并发布到 PyPI 和 GitHub，无需再用 Twine 上传或手动创建 GitHub Release。
 
-在打 tag 或上传前，逐项确认以下全部通过：
+| 触发方式 | 结果 |
+|---|---|
+| 推送 `v*.*.*` 标签 | 校验标签、构建、发布到 PyPI，创建或更新 GitHub Release。 |
+| 手动 `workflow_dispatch`，`publish_pypi: false`（默认） | 即使选择标签也只验证和构建。可下载 `release-dist` 检查产物。 |
+| 手动 `workflow_dispatch`，`publish_pypi: true` | 与推送标签使用同一发布流程。分支或格式错误的标签无法通过校验。 |
 
-- [ ] `pyproject.toml`（`[project].version`）与 `src/agent_taskboard/__init__.py`（`__version__`）版本号完全一致（`atb --version` 输出一致）。
-- [ ] 打包元数据符合 PEP 639 规范（`license = "MIT"`、`license-files = ["LICENSE"]`、无 `License ::` 分类、`build-system.requires = ["setuptools>=77.0"]`、`README.md` 内全部为绝对链接）。
-- [ ] `CHANGELOG.md` 已将版本号与实际发布日期填入 `## [X.Y.Z] - YYYY-MM-DD`，顶部保留空的 `## [Unreleased]`，条目保持中英双语且无重复，底部比较链接已更新。
-- [ ] `TZ=UTC` 与 `TZ=Asia/Shanghai` 下全量测试均通过，`bash examples/walkthrough.sh` 退出码为 `0`，CI 在 Ubuntu、macOS、Windows 上全部变绿。
-- [ ] 干净构建成功、压缩包清单无多余文件、`python3 -m twine check --strict` 对 `.tar.gz` 和 `.whl` 均通过，且临时虚拟环境冒烟安装正常。
-- [ ] 仓库中没有未提交或被跟踪的构建产物（`dist/`、`build/`、`*.egg-info`）。
+发布时，`GITHUB_REF` 必须是 `refs/tags/vX.Y.Z`，其中版本号由三段数字组成。
+`X.Y.Z` 必须同时匹配 `pyproject.toml` 的 `[project].version` 和
+`src/agent_taskboard/__init__.py` 的 `__version__`。
 
-## 1. 更新版本号
+## 1. 准备并审查发布提交
 
-确保以下两处版本号完全一致：
-
-- `pyproject.toml`（`[project].version`）
-- `src/agent_taskboard/__init__.py`（`__version__`）
-
-本地核对（含 `tests/test_release.py` 与 `tests/test_packaging.py`）：
+- 同步两处版本号。将[更新日志](../CHANGELOG.md)中的双语条目移至
+  `## [X.Y.Z] - YYYY-MM-DD`，填入实际发布日期。上方保留空的
+  `## [Unreleased]`，更新底部版本比较链接。
+- 确认 PyPI Trusted Publishing 已绑定本仓库、`release.yml` 和 `pypi` 环境。
+  仅 PyPI 发布任务请求 `id-token: write`，仅 GitHub Release 任务请求 `contents: write`。
+- 检查两份 README 的链接，避免把本地构建产物纳入 Git。
+  执行以下检查，并确认 Linux、macOS、Windows 上的 [CI](../.github/workflows/ci.yml) 均通过。
 
 ```bash
 PYTHONPATH=src python3 -m agent_taskboard --version
-PYTHONPATH=src python3 -m unittest tests/test_release.py tests/test_packaging.py
-```
-
-## 2. 更新 `CHANGELOG.md`
-
-将 `## [Unreleased]` 下的条目整理到新的带日期版本小节 `## [X.Y.Z] - YYYY-MM-DD`（保持中英双语格式），顶部保留空的 `## [Unreleased]`，并同步更新底部的版本比较链接。
-
-## 3. 运行全量测试与演示脚本
-
-```bash
 TZ=UTC PYTHONPATH=src python3 -m unittest discover -s tests
 TZ=Asia/Shanghai PYTHONPATH=src python3 -m unittest discover -s tests
 bash examples/walkthrough.sh
 ```
 
-## 4. 构建 `sdist` 和 `wheel`
+预演时，在 **Actions → Release → Run workflow** 选择发布分支，保持发布选项关闭。
+下载并检查 wheel 和 sdist，确认没有混入 `.taskboard/`、测试、示例或本地缓存。
 
-构建到临时目录（不要把 `dist/` 或 `build/` 提交进仓库）。构建后端需要 `setuptools>=77.0`（支持 PEP 639 许可证元数据并内置 `bdist_wheel`）：
+## 2. 推送一个版本标签
 
-```bash
-rm -rf /tmp/atb-dist
-python3 -m build --outdir /tmp/atb-dist
-```
-
-若本地 pip 镜像在隔离构建时无法拉取 `setuptools>=77.0`，可指定官方源：
+在 `main` 上已验证的发布提交处，从项目元数据读取版本。
+推送前，请核实打印出的版本号。
 
 ```bash
-PIP_INDEX_URL=https://pypi.org/simple python3 -m build --outdir /tmp/atb-dist
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+echo "v$version"
+git tag -a "v$version" -m "Release v$version"
+git push origin "refs/tags/v$version"
 ```
 
-如完全离线且当前环境已有 `setuptools>=77.0`，可仅构建 wheel：
+`verify-and-build` 使用 Ubuntu 和 Python 3.13。发布时先校验标签，然后在两个时区跑测试，
+构建 sdist 和 wheel，执行 `twine check --strict`，在干净的虚拟环境中安装 wheel 并核对
+`atb --version`。两份发行包和 `SHA256SUMS.txt` 一起存入 `release-dist`。
 
-```bash
-pip wheel . --no-deps --no-build-isolation -w /tmp/atb-dist
-```
+## 3. 分别核实两项发布结果
 
-检查压缩包文件清单，确认只包含源码、`LICENSE` 和 `README.md`，不含 `.taskboard/`、`tests/`、`examples/` 或缓存垃圾：
+构建完成后，两个发布任务独立运行，需要分别检查。
 
-```bash
-tar -tzf /tmp/atb-dist/*.tar.gz
-python3 -m zipfile -l /tmp/atb-dist/*.whl
-```
+- **PyPI** 在 `pypi` 环境中通过 OIDC 可信发布。若环境要求审批，请完成审批。
+  仅上传 wheel 和 sdist。在 [PyPI](https://pypi.org/project/agent-taskboard/) 核对版本与哈希。
+- **GitHub Release** 先校验哈希，再把本次 Release 中 sdist 的下载地址和 SHA-256
+  传给 [gen_homebrew_formula.py](../scripts/gen_homebrew_formula.py)。
+  附件包括 wheel、sdist、`SHA256SUMS.txt` 和 `agent-taskboard.rb`。
+  新建发布页时从更新日志提取对应版本的说明，缺失时使用 `Release vX.Y.Z`。
+- 把四个附件下载到空目录，执行 `sha256sum --check SHA256SUMS.txt`
+  （macOS 使用 `shasum -a 256 -c SHA256SUMS.txt`）。清单覆盖两个发行包。
+  另行核对配方里的 URL 和 sdist 摘要。对于文件名已包含匹配版本的 PyPI 或 GitHub Release
+  源码包，生成器会省略冗余的 `version`。Homebrew tap 由维护者另行更新。
 
-## 5. 严格校验分发元数据（`twine check --strict`）
+## 失败重试
 
-```bash
-python3 -m twine check --strict /tmp/atb-dist/*
-```
-
-`.whl` 和 `.tar.gz` 都必须输出 `PASSED` 且无任何警告（严格校验 PEP 639 `License-Expression` / `License-File` 元数据与 README 渲染）。
-
-## 6. 在临时虚拟环境中冒烟安装验证
-
-```bash
-VENV_DIR=$(mktemp -d)
-python3 -m venv "$VENV_DIR"
-"$VENV_DIR/bin/pip" install --no-deps /tmp/atb-dist/*.whl
-"$VENV_DIR/bin/atb" --version
-"$VENV_DIR/bin/atb" --help
-rm -rf "$VENV_DIR"
-```
-
-## 7. 先打 tag，再上传（仅由维护者执行）
-
-**务必先在 GitHub 上为已验证的发布提交打 tag 并推送，然后再上传到 PyPI**，以确保 PyPI 产物与不可变的 Git tag 一一对应，且 CHANGELOG 底部的比较链接立即可用。**以下最后一步必须由维护者手动执行，Agent 绝不执行：**
-
-```bash
-# 1. 在 main 的发布提交上打带附注 tag 并推送
-git tag -a vX.Y.Z -m "Release vX.Y.Z"
-git push origin main --tags
-
-# 2. 可选：先上传到 TestPyPI 验证
-python3 -m twine upload --repository testpypi /tmp/atb-dist/*
-
-# 3. 正式上传到 PyPI
-python3 -m twine upload /tmp/atb-dist/*
-```
-
-上传完成后，使用发布说明为 `vX.Y.Z` 创建 GitHub Release，并清理 `/tmp/atb-dist`。
+优先仅重跑失败的任务，以复用同一次构建。已有 GitHub Release 保留原说明，
+通过 `gh release upload --clobber` 替换附件。PyPI 会跳过已有文件名。
+重新构建可能产生不同字节，公告前请核对哈希。若已发布的文件有误，请发布新的补丁版本，
+不要移动已发布标签或复用版本号。

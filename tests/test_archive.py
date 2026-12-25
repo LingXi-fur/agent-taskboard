@@ -8,9 +8,10 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
-from agent_taskboard import archive, config, sheet as sheet_mod
-from agent_taskboard.errors import AtbError
+from agent_taskboard import archive, config, sheet as sheet_mod, storage
+from agent_taskboard.errors import AtbError, GitError
 
 
 class ArchiveTests(unittest.TestCase):
@@ -55,6 +56,69 @@ class ArchiveTests(unittest.TestCase):
             sheet_mod.dump(s), encoding="utf-8"
         )
         return s
+
+    def test_empty_selection_never_archives_eligible_sheets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            tasks = repo / ".taskboard" / "tasks"
+            tasks.mkdir(parents=True)
+            cfg = config.load_config(repo)
+            sheets = [self._write_sheet(repo, sheet_mod.Sheet("T001", "done", "done"))]
+            plan = archive.collect_archive_candidates(repo, cfg, sheets, ids=None)
+            self.assertEqual([c["id"] for c in plan["candidates"]], ["T001"])
+            result = archive.apply_archive(repo, cfg, sheets, ids=[], apply=True)
+            self.assertEqual(result["candidates"], [])
+            self.assertEqual(result["moved"], [])
+            self.assertTrue((tasks / "T001.md").is_file())
+            self.assertFalse(archive.archive_dir(repo).exists())
+
+    def test_unknown_branches_skip_only_tasks_with_recorded_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            tasks = repo / ".taskboard" / "tasks"
+            tasks.mkdir(parents=True)
+            cfg = config.load_config(repo)
+            sheets = [
+                self._write_sheet(repo, sheet_mod.Sheet("T001", "first", "done", branch="a/b")),
+                self._write_sheet(repo, sheet_mod.Sheet("T002", "second", "dropped")),
+            ]
+            with mock.patch.object(archive.gitops, "branch_snapshot", side_effect=GitError("failed")):
+                result = archive.apply_archive(repo, cfg, sheets, apply=True)
+            self.assertEqual([c["id"] for c in result["moved"]], ["T002"])
+            self.assertEqual(result["skipped"], [
+                {"id": "T001", "status": "done", "reason": "unable to verify local branches"}
+            ])
+            self.assertTrue((tasks / "T001.md").is_file())
+
+    def test_archive_and_restore_resist_destination_races(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            tasks = repo / ".taskboard" / "tasks"
+            tasks.mkdir(parents=True)
+            cfg = config.load_config(repo)
+            sheets = [self._write_sheet(repo, sheet_mod.Sheet("T001", "done", "done"))]
+            active = tasks / "T001.md"
+            archived = archive.archive_dir(repo) / active.name
+            original = active.read_bytes()
+            move = storage.move_sheet_no_overwrite
+
+            def competing_move(src, dst):
+                dst.write_bytes(b"concurrent writer")
+                move(src, dst)
+
+            with mock.patch.object(storage, "move_sheet_no_overwrite", side_effect=competing_move):
+                result = archive.apply_archive(repo, cfg, sheets, apply=True)
+                self.assertEqual(result["moved"], [])
+                self.assertEqual(len(result["errors"]), 1)
+                self.assertEqual(active.read_bytes(), original)
+                self.assertEqual(archived.read_bytes(), b"concurrent writer")
+
+                archived.unlink()
+                move(active, archived)
+                with self.assertRaises(AtbError):
+                    archive.restore_archived(repo, "T001")
+                self.assertEqual(active.read_bytes(), b"concurrent writer")
+                self.assertEqual(archived.read_bytes(), original)
 
     def test_dry_run_apply_list_and_restore(self):
         with tempfile.TemporaryDirectory() as tmp:

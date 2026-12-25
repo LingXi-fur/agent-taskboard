@@ -180,7 +180,10 @@
     "diffScopeOk": "范围内",
     "diffScopeOutside": "超出范围",
     "diffScopeDenied": "禁止路径",
-    "copyBranchTooltip": "复制分支名：{branch}"
+    "copyBranchTooltip": "复制分支名：{branch}",
+    "nextStepLabel": "下一步建议",
+    "nextStepCopyTooltip": "复制命令：{command}",
+    "nextStepCopied": "已复制命令：{command}"
   },
   "actions": {
     "newTask": "新建任务",
@@ -226,6 +229,7 @@
     "issueRefRequired": "请输入 Issue 编号（如 #42 或 owner/repo#42）。",
     "template": "任务模板预设（可选）",
     "templateApplied": "已应用模板：{name}",
+    "templateCleared": "已取消模板：{name}",
     "title": "任务标题",
     "titlePlaceholder": "例如：为 /api/v1/login 增加限流中间件",
     "agent": "执行 Agent",
@@ -247,6 +251,7 @@
     "scopeBad": "{count} 处越界",
     "test": "测试",
     "testOk": "通过",
+    "testStale": "已过期",
     "testBad": "退出码 {code}",
     "testNone": "无记录",
     "conflict": "合入目标分支",
@@ -460,6 +465,10 @@
     "preview": "预演命令",
     "runAgent": "运行 Agent",
     "running": "运行中…",
+    "cancelRun": "取消运行",
+    "cancelling": "取消中…",
+    "cancelledOk": "已取消 {id} 的 Agent 运行。",
+    "cancelNotRunning": "{id} 当前没有运行中的 Agent 任务。",
     "readyHint": "已配置 Runner：{agent}",
     "readyHintTimeout": "已配置 Runner：{agent} · 超时 {timeout}",
     "previewTitle": "解析后的运行命令",

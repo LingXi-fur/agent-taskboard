@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -68,10 +69,11 @@ class StandupTests(unittest.TestCase):
             (repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
             (repo / "secret.env").write_text("K=1\n", encoding="utf-8")
             (repo / ".taskboard" / "tasks").mkdir(parents=True)
+            test_command = f'"{Path(sys.executable).as_posix()}" -c pass'
             (repo / ".taskboard" / "config.toml").write_text(
                 'target = "main"\n'
                 'worktree_root = "../wts"\n'
-                'test = "python3 -c \'pass\'"\n',
+                f"test = {json.dumps(test_command)}\n",
                 encoding="utf-8",
             )
             self._git(repo, "add", "-A")
@@ -90,10 +92,14 @@ class StandupTests(unittest.TestCase):
             (wt2 / "src" / "a.py").write_text("x = 2\n", encoding="utf-8")
             self._git(wt2, "add", "-A")
             self._git(wt2, "commit", "-qm", "ready work")
+            tested_head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=wt2, text=True
+            ).strip()
             runs_dir = repo / ".taskboard" / "runs"
             runs_dir.mkdir(parents=True, exist_ok=True)
             (runs_dir / "T002.jsonl").write_text(
-                json.dumps({"timestamp": "2026-11-20T11:30:00Z", "ok": True, "exit_code": 0}) + "\n",
+                json.dumps({"timestamp": "2026-11-20T11:30:00Z", "head_sha": tested_head,
+                            "passed": True, "exit_code": 0}) + "\n",
                 encoding="utf-8",
             )
 
@@ -190,6 +196,14 @@ class StandupTests(unittest.TestCase):
             self.assertEqual(claude_only["window"]["agent_filter"], "claude")
             self.assertEqual(claude_only["blocked"], [])
             self.assertEqual([s["id"] for s in claude_only["ready"]], ["T002"])
+
+            with self.subTest("new commit invalidates the passing review"):
+                (wt2 / "src" / "a.py").write_text("x = 3\n", encoding="utf-8")
+                self._git(wt2, "commit", "-qam", "untested change")
+                updated = standup.collect_standup(repo, cfg, sheets, agent="claude", now=now)
+                self.assertEqual(updated["ready"], [])
+                self.assertEqual([s["id"] for s in updated["blocked"]], ["T002"])
+                self.assertEqual(updated["blocked"][0]["blockers"], ["test_not_passed"])
 
             # Renderers (text & markdown, EN & ZH)
             md_en = standup.render_standup(payload, lang="en", fmt="markdown")

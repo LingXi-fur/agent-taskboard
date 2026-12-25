@@ -329,9 +329,9 @@ def build_pr(
     denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
     scope_ok = not (denied or outside)
 
-    last_test = checks.last_test_record(repo_root, sheet.id)
-    test_ok = last_test is not None and last_test.get("exit_code") == 0
-    test_result = "ok" if test_ok else ("fail" if last_test is not None else None)
+    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet, uncommitted=uncommitted)
+    last_test = evidence["record"]
+    test_result = checks.test_status(evidence)
     last_run: dict[str, Any] | None = None
     if last_test is not None:
         last_run = {
@@ -359,6 +359,7 @@ def build_pr(
         outside=outside,
         uncommitted=uncommitted,
         test_result=test_result,
+        test_evidence=evidence,
         target=cfg.target,
         target_conflicts=target_conflicts,
         target_merge_error=target_merge_error,
@@ -409,7 +410,8 @@ def build_pr(
             "deny": list(sheet.deny),
         },
         "test": {
-            "ok": test_ok,
+            **render.test_evidence_fields(evidence),
+            "ok": evidence["passed"],
             "result": test_result,
             "last_run": last_run,
         },
@@ -590,6 +592,8 @@ def render_pr_markdown(data: dict[str, Any], *, lang: str = "en") -> str:
             if zh
             else ("✅ Pass" if test_ok else "❌ Fail")
         )
+        if test_info.get("stale"):
+            test_status = "⚠️ 已过期" if zh else "⚠️ Stale"
         cmd = str(last_run.get("command") or "")
         exit_code = last_run.get("exit_code")
         duration = last_run.get("duration")

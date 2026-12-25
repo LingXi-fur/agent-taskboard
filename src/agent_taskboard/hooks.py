@@ -17,12 +17,15 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import gitops, scope, sheet
+from . import config, gitops, scope, sheet
 from .errors import AtbError, GitError, SheetError
 
 #: Hook names managed by ``atb hooks``.
@@ -119,15 +122,51 @@ def _render_managed_block(hook: str) -> str:
         guard,
         "  if command -v atb >/dev/null 2>&1; then",
         f"    atb hooks run {hook} || exit $?",
-        "  elif command -v python3 >/dev/null 2>&1; then",
-        f"    python3 -m agent_taskboard hooks run {hook} || exit $?",
-        "  elif command -v python >/dev/null 2>&1; then",
-        f"    python -m agent_taskboard hooks run {hook} || exit $?",
+    ]
+    # GUI clients often omit the installer environment from PATH. Keep the
+    # absolute venv path (resolving its symlinks would lose the venv).
+    installed = shutil.which("atb")
+    if installed:
+        exe = shlex.quote(Path(installed).absolute().as_posix())
+        lines.extend([
+            f"  elif [ -x {exe} ]; then",
+            f"    {exe} hooks run {hook} || exit $?",
+        ])
+    interpreters = ["python3", "python"]
+    if sys.executable:
+        interpreters.insert(0, shlex.quote(Path(sys.executable).absolute().as_posix()))
+    for python in interpreters:
+        lines.extend([
+            f'  elif command -v {python} >/dev/null 2>&1 && '
+            f'{python} -c "import agent_taskboard" 2>/dev/null; then',
+            f"    {python} -m agent_taskboard hooks run {hook} || exit $?",
+        ])
+    lines.extend([
         "  fi",
         "fi",
         MARKER_END,
-    ]
+    ])
     return "\n".join(lines) + "\n"
+
+
+def _check_append_shebang(path: Path, existing: str) -> None:
+    """Refuse to splice shell syntax into a hook written in another language."""
+    first = existing.partition("\n")[0]
+    if not first.startswith("#!"):
+        return
+    try:
+        words = shlex.split(first[2:])
+    except ValueError:
+        words = []
+    if words and Path(words[0]).name == "env":
+        words = words[1:]
+        if words and words[0] == "-S":
+            words = words[1:]
+    if not words or Path(words[0]).name not in {"sh", "bash", "dash", "ash", "ksh", "zsh"}:
+        raise AtbError(
+            f"cannot --append a POSIX shell block to {path}: "
+            f"unsupported hook shebang {first!r}"
+        )
 
 
 def _write_hook_file(path: Path, content: str) -> None:
@@ -135,7 +174,8 @@ def _write_hook_file(path: Path, content: str) -> None:
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
     with path.open("w", encoding="utf-8", newline="\n") as handle:
         handle.write(normalized)
-    path.chmod(0o755)
+    if os.name != "nt":
+        path.chmod(0o755)
 
 
 def _is_executable(path: Path) -> bool:
@@ -196,44 +236,73 @@ def _show_toplevel(cwd: Path | None) -> Path:
     return Path(raw).resolve()
 
 
-def _load_active_sheets(main_root: Path) -> list[sheet.Sheet]:
-    """Load all active task sheets from ``<main_root>/.taskboard/tasks``."""
-    tasks_dir = main_root / ".taskboard" / "tasks"
-    if not tasks_dir.is_dir():
-        return []
-    active: list[sheet.Sheet] = []
-    for path in sorted(tasks_dir.glob("*.md")):
-        if not path.is_file():
+def _matches_damaged_header(text: str, top: Path, branch: str) -> bool:
+    """Recover identity only, never scope, from intact lines in a broken header."""
+    for line in text.lstrip("\ufeff").removeprefix("+++").splitlines():
+        if line == "+++":
+            break
+        if line.partition("=")[0].strip() not in ("id", "branch"):
             continue
         try:
-            parsed = sheet.parse(path.read_text(encoding="utf-8"))
-        except (SheetError, OSError):
+            field = tomllib.loads(line)
+        except tomllib.TOMLDecodeError:
             continue
-        if parsed.status in ACTIVE_STATUSES:
-            active.append(parsed)
-    return active
+        if field.get("id") == top.name or (branch and field.get("branch") == branch):
+            return True
+    return False
 
 
 def _find_active_task(top: Path, main_root: Path) -> sheet.Sheet | None:
-    """Match linked worktree ``top`` to an active task sheet under ``main_root``."""
-    active_sheets = _load_active_sheets(main_root)
-    if not active_sheets:
-        return None
-
-    for item in active_sheets:
-        if top.name == item.id:
-            return item
-
+    """Prefer the task directory name, then the branch of a renamed worktree."""
+    tasks_dir = main_root / ".taskboard" / "tasks"
     try:
         branch = gitops.current_branch(cwd=top)
-    except GitError:
+    except (GitError, OSError):
         branch = ""
-    if branch:
-        for item in active_sheets:
-            if item.branch and item.branch == branch:
-                return item
+    try:
+        cfg = config.load_config(main_root)
+        under_root = top.is_relative_to(config.resolve_worktree_root(cfg, repo_root=main_root))
+    except (AtbError, OSError, ValueError):
+        under_root = False
 
-    return None
+    try:
+        files = sorted(tasks_dir.iterdir())
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if under_root:
+            raise SheetError(f"cannot inspect managed task sheets: {exc}") from exc
+        return None
+
+    branch_match = None
+    for path in files:
+        if path.suffix != ".md":
+            continue
+        raw = b""
+        try:
+            if path.is_symlink() or not path.is_file():
+                raise SheetError("expected a regular task sheet")
+            raw = path.read_bytes()
+            parsed = sheet.parse(raw.decode("utf-8"))
+            if parsed.id != path.stem:
+                raise SheetError(f"task id {parsed.id!r} does not match filename")
+        except (SheetError, OSError, UnicodeError) as exc:
+            # Unrelated human worktrees can share worktree_root with tasks.
+            # A broken sibling alone is not evidence that this is its checkout.
+            branch_id = branch.rsplit("/", 1)[-1]
+            if (
+                path.stem == top.name
+                or (under_root and branch_id.casefold() == path.stem.casefold())
+                or _matches_damaged_header(raw.decode("utf-8", errors="replace"), top, branch)
+            ):
+                raise SheetError(f"cannot read task sheet {path.name}: {exc}") from exc
+            continue
+        if parsed.status in ACTIVE_STATUSES:
+            if top.name == parsed.id:
+                return parsed
+            if branch and branch == parsed.branch:
+                branch_match = parsed
+    return branch_match
 
 
 def _parse_name_status_z(output: str) -> list[str]:
@@ -244,21 +313,20 @@ def _parse_name_status_z(output: str) -> list[str]:
     """
     if not output:
         return []
-    tokens = output.split("\0")
-    if tokens and tokens[-1] == "":
-        tokens.pop()
+    if not output.endswith("\0"):
+        raise GitError("truncated staged diff output")
+    tokens = output[:-1].split("\0")
     paths: list[str] = []
     seen: set[str] = set()
     i = 0
     while i < len(tokens):
         status = tokens[i]
         i += 1
-        if status[:1] in ("R", "C"):
-            candidates = tokens[i : i + 2]
-            i += 2
-        else:
-            candidates = tokens[i : i + 1]
-            i += 1
+        count = 2 if status[:1] in ("R", "C") else 1
+        candidates = tokens[i : i + count]
+        if not status or len(candidates) != count or not all(candidates):
+            raise GitError("malformed staged diff output")
+        i += count
         for raw in candidates:
             norm = raw.replace("\\", "/")
             if norm and norm not in seen:
@@ -368,6 +436,7 @@ def install_hooks(
         if force:
             plan.append((hook, hook_path, "updated", f"#!/bin/sh\n{block}"))
         elif append:
+            _check_append_shebang(hook_path, existing)
             if not existing.strip():
                 appended_text = f"#!/bin/sh\n{block}"
             else:
@@ -496,15 +565,18 @@ def run_pre_commit(cwd: Path | None = None) -> tuple[int, str]:
     if os.environ.get("ATB_SKIP_HOOKS") == "1":
         return (0, "")
 
-    ctx = _active_task_context(cwd)
+    try:
+        ctx = _active_task_context(cwd)
+    except SheetError as exc:
+        return (1, f"atb pre-commit: blocked commit: {exc}")
     if ctx is None:
         return (0, "")
     top, _main_root, task = ctx
 
     try:
         paths = _staged_files(top)
-    except GitError:
-        return (0, "")
+    except (GitError, OSError) as exc:
+        return (1, f"atb pre-commit: cannot inspect staged files for task {task.id}: {exc}")
 
     if not paths:
         return (0, "")
@@ -551,7 +623,10 @@ def run_pre_push(cwd: Path | None = None) -> tuple[int, str]:
     ):
         return (0, "")
 
-    ctx = _active_task_context(cwd)
+    try:
+        ctx = _active_task_context(cwd)
+    except SheetError as exc:
+        return (1, f"atb pre-push: blocked push: {exc}")
     if ctx is None:
         return (0, "")
     _top, _main_root, task = ctx

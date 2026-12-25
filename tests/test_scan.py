@@ -1,7 +1,10 @@
 """Real Git tests for the zero-setup scanner, including detached worktrees."""
 
+import contextlib
+import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -55,11 +58,54 @@ class ScanTests(unittest.TestCase):
         return proc
 
     def test_single_checkout_without_init_or_session_reads(self):
-        self.assertIn("atb serve --demo --open", self.cli().stdout)
+        text = self.cli().stdout
+        self.assertIn("atb serve --demo --open", text)
+        self.assertNotIn("atb adopt", text)
         self.assertIn("工作树", self.cli("--lang", "zh").stdout)
         self.assertFalse((self.repo / ".taskboard").exists())
         self.assertIn("error", json.loads(self.cli("--json", "--target", "bad-ref", expect=2).stderr))
         self.assertIn("error", json.loads(self.cli("--json", cwd=self.base, expect=2).stderr))
+
+    def test_adopt_hint_quotes_first_changed_linked_branch_in_both_languages(self):
+        self.checkout("a-clean", "feature/clean")
+        detached = self.checkout("b-detached")
+        (detached / "draft").touch()
+        worker = self.checkout("树's $draft", "claude/review")
+        (self.repo / "local").touch()
+        self.assertNotIn("atb adopt", self.cli().stdout)
+        (worker / "draft").touch()
+        for lang, label in (("en", "Next: "), ("zh", "下一步：")):
+            with self.subTest(lang=lang):
+                output = self.cli("--lang", lang, cwd=worker).stdout
+                self.assertEqual(output.count("atb adopt"), 1)
+                line = output.splitlines()[-1]
+                self.assertTrue(line.startswith(label), line)
+                self.assertEqual(shlex.split(line.removeprefix(label)), [
+                    "atb", "adopt", f"../{worker.name}", "--agent", "claude", "--dry-run",
+                ])
+
+    def test_adopt_hint_skips_linked_target_and_uses_generic_agent(self):
+        target = self.checkout("a-target", "integration")
+        worker = self.checkout("b-worker", "feature/fix")
+        (target / "draft").touch()
+        (worker / "other").touch()
+        text = self.cli("--target", "integration").stdout
+        self.assertEqual(text.splitlines()[-1], "Next: atb adopt ../b-worker --agent agent --dry-run")
+
+    def test_conflict_hint_and_scan_json_contract(self):
+        from tests.test_json_contracts import FIXTURES, _shape
+
+        worker = self.checkout("worker", "codex/fix")
+        for path in (self.repo, worker):
+            (path / self.file).write_text(path.name)
+            self.commit(path)
+        (worker / "draft").touch()
+        text = self.cli(expect=1).stdout
+        self.assertEqual(text.splitlines()[-1], "Next: atb adopt ../worker --agent codex --dry-run")
+        result = self.cli("--json", expect=1)
+        self.assertEqual(_shape(json.loads(result.stdout)), json.loads((FIXTURES / "scan.json").read_text()))
+        self.assertNotIn(str(self.base), result.stdout)
+        self.assertNotIn("atb adopt", result.stdout)
 
     def test_detached_overlap_with_main_untracked_staged_and_ignored(self):
         wt = self.checkout("树 with spaces")
@@ -119,7 +165,7 @@ class ScanTests(unittest.TestCase):
         for lang in ("zh", "en"):
             output = self.cli("--summary", "--lang", lang, "--target", revision)
             self.assertIn("1", output.stdout)
-            for private in ("private", revision[:7], str(self.base), "main"):
+            for private in ("private", revision[:7], str(self.base), self.repo.name, "main", "atb adopt"):
                 self.assertNotIn(private, output.stdout + output.stderr)
         report = self.base / "unexpected.html"
         self.cli("--summary", "--html", str(report), expect=2)
@@ -127,6 +173,22 @@ class ScanTests(unittest.TestCase):
         shutil.rmtree(worker)
         incomplete = self.cli("--json", "--summary", "--fail-on", "never", expect=2)
         self.assertEqual(json.loads(incomplete.stdout), dict(counts, pending_pairs=0, errors=1))
+
+    def test_share_flag_at_scan_handler_only_emits_anonymous_counts(self):
+        from agent_taskboard import cli
+
+        worker = self.checkout("private-directory", "codex/private-branch")
+        (worker / "private-file").touch()
+        for lang in ("en", "zh"):
+            args = cli.build_parser().parse_args(["scan", "--lang", lang])
+            # The CLI currently exposes anonymous mode as --summary.
+            args.share = True
+            output = io.StringIO()
+            with contextlib.chdir(self.repo), contextlib.redirect_stdout(output):
+                self.assertEqual(scan.run_scan(args), 0)
+            self.assertEqual(output.getvalue(), self.cli("--summary", "--lang", lang).stdout)
+            for private in (str(self.base), self.repo.name, "private", "codex", "main", "atb adopt"):
+                self.assertNotIn(private, output.getvalue())
 
     def test_summary_does_not_expose_repository_details_on_failure(self):
         from agent_taskboard import cli

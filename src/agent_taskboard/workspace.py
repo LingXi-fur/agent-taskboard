@@ -451,7 +451,11 @@ def _inspect_repo_summary(
     branches = _branch_snapshot(cfg, repo.path)
 
     for item in active_sheets:
-        test_result = checks.last_test_result(repo.path, item.id)
+        branch_entry = branches.get(item.branch) if item.branch else None
+        evidence = checks.evaluate_test_evidence(
+            repo.path, cfg, item, current_head=branch_entry["tip"] if branch_entry else None,
+        )
+        test_result = checks.test_status(evidence)
 
         if not item.branch:
             if item.status == "review":
@@ -474,7 +478,6 @@ def _inspect_repo_summary(
             continue
 
         worktree = checks.resolve_worktree(cfg, item)
-        branch_entry = branches.get(item.branch)
         if branch_entry is None or not worktree.exists():
             if item.status == "review":
                 _, blockers, _ = render.evaluate_readiness(

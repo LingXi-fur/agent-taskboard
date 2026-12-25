@@ -124,7 +124,7 @@ class SocialPreviewSvgTests(_SafeSvgMixin, unittest.TestCase):
             "Isolated branch & pre-commit scope guard",
             "merge-tree Conflict Radar",
             "Zero-touch cross-agent conflict detection",
-            "21 Native MCP Tools",
+            "23 Native MCP Tools",
             "Zero-dep stdio server & 8 agent adapters",
             "Liquid Glass Console & TUI",
             "Kanban, inline diff, DAG & atb top",

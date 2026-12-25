@@ -374,8 +374,15 @@ class PerfArchiveAndTopTests(unittest.TestCase):
                 if passed_test:
                     runs_dir = repo / ".taskboard" / "runs"
                     runs_dir.mkdir(parents=True, exist_ok=True)
+                    head_sha = self._git(wt, base, "rev-parse", "HEAD")
                     (runs_dir / f"{tid}.jsonl").write_text(
-                        json.dumps({"timestamp": now_iso, "exit_code": 0, "duration": 0.05}) + "\n",
+                        json.dumps({
+                            "timestamp": now_iso,
+                            "head_sha": head_sha,
+                            "dirty": False,
+                            "exit_code": 0,
+                            "duration": 0.05,
+                        }) + "\n",
                         encoding="utf-8",
                     )
 

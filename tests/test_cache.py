@@ -592,6 +592,65 @@ class ZstdSinglePassTests(unittest.TestCase):
         self.assertLessEqual(seen_bytes, 65536 + 256)
         self.assertLess(seen_bytes, len(data))
 
+    def test_zstd_nonzero_exit_discards_partial_output_and_skips_cache(self):
+        from agent_taskboard.adapters.codex import CodexAdapter
+
+        payload = (
+            json.dumps({
+                "type": "session_meta",
+                "timestamp": "2026-11-19T09:00:00Z",
+                "payload": {
+                    "session_id": "corrupt-1",
+                    "timestamp": "2026-11-19T09:00:00Z",
+                    "cwd": "/repo/corrupt",
+                },
+            })
+            + "\n"
+            + json.dumps({
+                "type": "turn_context",
+                "timestamp": "2026-11-19T09:05:00Z",
+                "payload": {"cwd": "/repo/corrupt", "model": "gpt-5.4"},
+            })
+            + "\n"
+        ).encode("utf-8")
+
+        class FailingZstdProc:
+            def __init__(self, blob: bytes):
+                self.stdout = io.BytesIO(blob)
+
+            def kill(self):
+                pass
+
+            def wait(self):
+                return 1
+
+        with (
+            mock.patch("agent_taskboard.adapters.base.shutil.which", return_value="/usr/bin/zstd"),
+            mock.patch(
+                "agent_taskboard.adapters.base.subprocess.Popen",
+                side_effect=lambda *a, **kw: FailingZstdProc(payload),
+            ),
+        ):
+            self.assertEqual(base_mod._tail_zstd(Path("bad.jsonl.zst"), 1024), "")
+            self.assertEqual(base_mod.scan_zstd(Path("bad.jsonl.zst")), ("", ""))
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                day_dir = root / "sessions" / "2026" / "11" / "19"
+                day_dir.mkdir(parents=True)
+                zst_file = day_dir / "rollout-2026-11-19-bad.jsonl.zst"
+                zst_file.write_bytes(b"corrupt")
+                fake_cache = mock.MagicMock()
+                fake_cache.get.return_value = None
+                sessions = list(
+                    CodexAdapter(root=root).sessions(
+                        datetime(2026, 1, 1, tzinfo=timezone.utc),
+                        cache=fake_cache,
+                    )
+                )
+            self.assertEqual(sessions, [])
+            fake_cache.put.assert_not_called()
+
 
 class WorktreeHitTests(unittest.TestCase):
     def test_longest_match_wins(self):

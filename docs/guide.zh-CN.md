@@ -6,6 +6,8 @@
 
 ## 扫描现有工作树
 
+`atb scan [--target REF] [--lang en|zh] [--json] [--summary | --html FILE] [--fail-on conflict|overlap|never]`
+
 在你信任的仓库的任一工作树中运行 `atb scan`。无需执行 `atb init`，也无需建单、安装钩子、登录或启动助手。扫描从当前目录定位仓库，忽略继承的 `GIT_DIR`、`GIT_WORK_TREE` 和 `GIT_INDEX_FILE` 等指向单个检出的变量，使用各工作树自己的索引。扫描覆盖 Git 已登记的主工作树、关联工作树和 detached HEAD。单独克隆的仓库及没有检出的其他分支不在扫描列表里。
 
 ```bash
@@ -25,6 +27,27 @@ atb scan --json --fail-on overlap
 `git merge-tree` 逐对检查已提交的版本。它可能在 Git 对象库生成未引用的对象，工作树文件、索引、分支和提交保持原样。扫描期间如果还有人改代码，请再次检查。扫描不涵盖忽略文件、语义冲突、三个及以上分支依次合并后的最终结果。分享 JSON 或 HTML 前，请检查其中的分支名和文件路径。
 
 已有任务单时，`atb conflicts` 只检查活跃任务。未提交重叠会显示在 `atb review`、`atb top` 和 Web 控制台中，作为提醒。实时控制台还会检查活跃分支的最新提交、文件路径和状态，多标签页共用结果，最短间隔 5 秒。同一路径再次编辑且状态未变时，可能需要手动刷新。
+
+## 接管已有工作树（`atb adopt`）
+
+`atb adopt WORKTREE --agent AGENT [--title TITLE] [--allow GLOB ...] [--deny GLOB ...] [--depends ID ...] [--dry-run] [--lang en|zh] [--json]`
+
+已有进行中的工作时，先执行 `atb init`，然后用接管代替 `atb new` 和 `atb start`。
+路径可写绝对路径，也可相对于仓库根目录。
+
+```bash
+atb adopt ../payments --agent codex --dry-run --lang zh
+atb adopt ../payments --agent codex --title "支付重试" --allow "src/pay/**" "tests/**" --deny "tests/fixtures/**"
+```
+
+预演会检查从目标分支共同祖先以来的提交，以及已暂存、未暂存和未跟踪的文件。
+目标分支缺失时会警告并以 HEAD 为基点。请仔细检查建议范围。没有变更时建议 `**`，
+路径太多时会合并目录，最多保留 20 条规则。显式指定 `--allow` 会替换建议范围。
+`--allow`、`--deny` 和 `--depends` 均可重复。标题默认取自分支名最后一段。
+
+去掉 `--dry-run` 后会创建一张 `doing` 任务单，记录已有工作树路径，保留原分支、索引和文件。
+只可接管已登记且位于本地分支上的关联工作树。主工作树、detached HEAD、目标分支和其他活跃任务占用的路径或分支均会被拒绝。
+用 `--lang zh` 显示中文，或用 `--json` 获取[预演计划或接管结果](api.md#atb-adopt---json)。
 
 ## 角色
 
@@ -465,7 +488,7 @@ merged 'opencode/localize-greeting' into main with --no-ff
 marked T002 done; task sheet updated — commit it yourself (never pushed)
 ```
 
-`atb done` 会校验越界、未提交改动与最近测试是否通过，缺一不可。`--clean` 与 `--merge` 一起用可在合并后立即安全清理 worktree 与分支。加 `--push`（需与 `--merge` 同用）会在合并后推送 `target` 到上游/`origin`；也可在 `.taskboard/config.toml` 设置 `push_after_done = true` 让 `--merge` 默认推送，并用 `--no-push` 单次覆盖关闭。推送绝不用 `--force`；若远端拒绝推送，本地合并会保留，并提示如何手动 rebase 后推送。
+默认情况下，`atb done --merge` 检查范围、未提交变更和当前任务提交对应的测试通过记录。配合 `--clean` 可在合并后移除工作树和分支。合并默认留在本地（`--no-push`）。旧配置 `push_after_done` 已弃用，即使为 true 也会被忽略。只有在 `--merge` 时显式加上 `--push` 才会推送目标分支到上游或 `origin`。推送被拒时保留本地合并。
 
 ### 8. 清理遗留 worktree 与分支（`atb gc`）
 
@@ -626,8 +649,10 @@ stateDiagram-v2
 
 | 命令 | 用途 |
 |---|---|
+| `atb scan [--target REF] [--lang en\|zh] [--json] [--summary \| --html FILE] [--fail-on conflict\|overlap\|never]` | 无需初始化即可检查现有工作树。 |
 | `atb init [--target B] [--test CMD] [--agent-rules [FILE]] [--hooks] [--json]` | 创建 `.taskboard/`（自动探测分支与测试命令），可选写入 `AGENTS.md`/`CLAUDE.md` 协作规则并一键安装 worktree 感知 git 钩子（`--hooks`）。 |
 | `atb new ["标题"] (--agent X \| --like ID \| --template NAME \| --list-templates) [--from-issue REF] [--issue-repo OWNER/REPO] [--allow G]... [--deny G]... [--add-allow G]... [--add-deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | 创建 `todo` 任务单（或用 `--list-templates` 列出 `[templates.<name>]` 模板）；`--from-issue REF`（`42`、`#42`、`owner/repo#42` 或 GitHub Issue URL，可选 `--issue-repo OWNER/REPO`）通过 `gh` 只读导入标题、背景链接与 `- [ ]` 验收项并写入 `issue`/`issue_url` 供 `atb pr` 自动生成 `Closes #N`；`--like ID` 与 `--template NAME`（互斥）可预填 agent/allow/deny/test/正文（`--add-allow`/`--add-deny` 追加，`--allow`/`--deny` 替换），`--dry-run` 只打印不落盘；`--body` 从 UTF-8 文件或 stdin 写入正文，`--copy-to DIR` 额外复制到 `DIR/ATB_TASK_<ID>.md`。创建后默认自动跑 `atb lint`，`--no-lint` 可关闭。 |
+| `atb adopt WORKTREE --agent AGENT [--title TITLE] [--allow GLOB ...] [--deny GLOB ...] [--depends ID ...] [--dry-run] [--lang en\|zh] [--json]` | 预演或接管已有的关联工作树。 |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | 不用手改 TOML 直接编辑任务单（增删选项可重复）。 |
 | `atb list [--status S] [--json]` / `atb show ID [--json]` | 查看任务单。 |
 | `atb start ID [--base REV] [--force] [--strict \| --no-lint] [--json]` | 创建/复用 worktree，状态改为 `doing`。 |
@@ -649,8 +674,9 @@ stateDiagram-v2
 | `atb rework ID --note TEXT`（或 `@file`） | 打回并追加返工记录。 |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 校验并收尾；`--merge` 用与 `review --json` 相同的 blocker 拒绝不 ready 的任务（`--force` 列出并忽略，或配置 `require_ready_for_done = false` 只警告）；`--reviewed FILE` 在互审结论判定可合并时允许 `doing`/`review` 收尾，其余 blocker 照常生效；可选清理与非强推。 |
 | `atb sync (ID \| --all) [--rebase \| --merge] [--dry-run] [--json]` | 在单个或 `--all` 全部活跃任务 worktree 内同步目标分支（默认 `--rebase`；脏 worktree 拒绝、冲突自动 abort 复原、`--dry-run` 用 merge-tree 预测）。 |
-| `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test`。 |
-| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 零依赖 stdio MCP 服务（21 工具、5 资源），支持一键打印各宿主配置片段。 |
+| `atb run ID [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--json]` | 预演或执行已配置的启动命令。 |
+| `atb run ID (--status \| --tail \| --cancel) [--json]` | 查看运行状态、日志或取消运行。用 `atb run --list-presets [--json]` 查看模板。 |
+| `atb mcp [--repo PATH] [--read-only] [--print-config [CLIENT]]` | 启动 stdio 服务（23 个工具）或打印客户端配置。 |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | 按 agent 汇总产出、返工率、周期与测试健康度。 |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Antigravity / Claude Code / Cline & Roo Code / Codex / Cursor / Gemini CLI / OpenCode / Windsurf 会话并对应到任务。 |
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 和分支；`--foreign` 检查非 atb 创建的 worktree。 |
@@ -666,7 +692,7 @@ stateDiagram-v2
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 | `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
-所有命令均支持 `--help`。
+所有命令均支持 `--help`。用 `atb --version` 查看已安装的版本。
 
 ## 正文、ready 门禁、统计、同步、会话与控制台
 
@@ -801,6 +827,8 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 
 ## 交互式本地控制台、演示与多仓库工作区（`atb serve`）
 
+按 `t` 在深色、柔光浅色和跟随系统三种主题之间切换。高对比度模式请使用 `?theme=contrast`。
+
 ```bash
 atb serve --open                       # 启动本地交互式控制台并自动打开浏览器
 atb serve --demo --open                # 零配置体验临时演示仓库（退出自动清理）
@@ -904,18 +932,19 @@ atb workspace status --json
 
 ## 零依赖原生 MCP 服务（`atb mcp`）
 
-`atb mcp` 提供纯 Python 标准库实现的 stdio MCP 服务（**21 个工具**、**5 个资源**），让 Claude Code、Cursor、Antigravity、Codex、OpenCode 等宿主原生调用 `atb`：
+stdio MCP 服务提供 **23 个工具**。建议先生成只读客户端配置。
 
 ```bash
-atb mcp
+atb mcp --print-config claude --read-only
 atb mcp --repo /path/to/repo --read-only
-atb mcp --print-config claude          # 输出可直接粘贴的宿主配置（claude|cursor|codex|antigravity|opencode|all）
 ```
 
 - `--repo PATH` 显式指定仓库路径（默认定位当前所在 git 仓库）。
-- `--read-only` 仅暴露 **13 个只读工具**（`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`），关闭 **8 个写工具**（支持可选 `template`、`from_issue`、`issue_repo` 的 `atb_new`——传 `from_issue` 时可省略 `title`，并自动持久化 `issue`/`issue_url` 供 `atb_pr` 生成 `Closes #N`；以及 `atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`、`atb_archive_apply`）。
+- `--read-only` 仅开放 **14 个只读工具**，包括 `atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`、`atb_scan`。
+- 默认另有 **9 个写工具**，包括 `atb_new`、`atb_edit`、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`、`atb_archive_apply`。
+- `atb_new` 支持 `template` 或 `from_issue`，可选 `issue_repo`。`atb_new` 和 `atb_edit` 均拒绝 `test` 字段，请在本地配置测试命令。
 - `--print-config [CLIENT]` 为 `claude`、`cursor`、`codex`、`antigravity`、`opencode` 或 `all` 打印开箱即用的 JSON/TOML MCP 配置片段并直接退出。
-- 同时暴露 **5 个 MCP 资源**：`atb://status`、`atb://conflicts`、`atb://stats`、`atb://standup`、`atb://tasks/<ID>`。
+- 两种模式都提供 **4 个固定资源**（`atb://status`、`atb://conflicts`、`atb://stats`、`atb://standup`），另为每张任务单提供 `atb://tasks/<ID>`。
 
 ## 可选无头 Agent 启动器（`atb run`）
 
@@ -923,7 +952,7 @@ atb mcp --print-config claude          # 输出可直接粘贴的宿主配置（
 
 ```bash
 atb run --list-presets                 # 查看可直接粘贴的 [runners.<agent>] 预设模板
-atb run T001 --start --dry-run         # 自动开工、生成交接文件并预览解析后的命令
+atb run T001 --start --dry-run         # 仅预演，传入 --start 也不写入
 atb run T001 --start --check           # 在隔离 worktree 执行 Agent 并在结束后自动跑 check --test
 atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang zh --timeout 1800 --json
 ```
@@ -934,7 +963,10 @@ atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang zh --timeout 1800 -
 - `--check` 在 Agent 进程结束后自动运行范围校验与配置好的测试命令（`atb check --test`）。
 - `--lang zh|en` 指定写入 `{prompt_file}` 的交接文本语言（默认 `en`）。
 - `--timeout SECONDS` 覆盖单次运行的超时时间（默认 `1800` 秒）。
-- `--dry-run` 只写入 `{prompt_file}` 并打印解析后的命令，不实际执行。
+- `--dry-run` 只读，即使配合 `--start` 或 `--check` 也不会创建工作树、提示词文件、日志或测试记录。预演路径仅供参考。
+- 在另一终端用 `atb run T001 --status` 查看是否正在运行，用 `atb run T001 --tail` 读取当前或最近一次日志的末尾。`atb run T001 --cancel` 停止当前进程组。
+- 三种控制选项互斥，且不能与 `--dry-run`、`--list-presets`、`--start`、`--check`、`--cmd` 或 `--timeout` 同用。
+- 占位符应裸写，例如 `codex exec - < {prompt_file}`。直接用引号包裹占位符会被拒绝。
 - `--json` 输出结构化 JSON（包含最终命令、退出码、耗时、日志路径、日志尾部及可选 `check` 结果）。
 - 已配置在 `.taskboard/config.toml` 中的 `[runners.<agent>]` 也可在 `atb serve` 任务详情抽屉中安全预演（`dry_run: true`）并启动（`POST /api/v1/tasks/{id}/run` 严格拒绝 HTTP 自定义命令覆盖、`--demo` 下禁止实跑，并轮询 `GET /api/v1/tasks/{id}/run-log` 直至结束）。
 - `atb doctor` 只读诊断：在 `.taskboard/config.toml` 中配置了 `[runners.<agent>]` 时，`atb doctor` 会自动校验命令语法、占位符与引号（异常时报 `WARN` 并附修复提示），并通过 `shutil.which` 严格只读检查可执行文件是否在 `PATH` 上（全部存在报 `OK`，缺失时报 `INFO` 以保持 CI 与 `--demo` 零告警零失败；未配置任何 runner 时静默跳过）。
@@ -949,8 +981,8 @@ atb hooks install --pre-commit-only    # 仅安装 pre-commit 范围守卫
 atb hooks install --no-push-guard      # 跳过 pre-push 钩子
 atb hooks install --append             # 追加到已有自定义钩子之后链式执行
 atb hooks install --force              # 强制覆盖已有非 atb 钩子文件
-atb hooks status [--json]              # 查看钩子安装与可执行状态
-atb hooks uninstall [--pre-commit-only | --no-push-guard] [--json]
+atb hooks status --json                # 查看钩子安装与可执行状态
+atb hooks uninstall --pre-commit-only --json
 atb hooks run pre-commit               # 直接执行钩子检查（由 shim 脚本调用）
 atb hooks run pre-push
 ```
@@ -974,14 +1006,4 @@ cp examples/github-actions/taskboard-lint.yml .github/workflows/taskboard-lint.y
 
 ## 发布与分发工具
 
-- **自动化 PyPI OIDC Trusted Publishing 与 GitHub Release（`.github/workflows/release.yml`）**：推送 `v*.*.*` 标签（或手动触发 `workflow_dispatch`）时自动校验标签与 `pyproject.toml` / `agent_taskboard.__version__` 一致性，在 `TZ=UTC` 与 `TZ=Asia/Shanghai` 下跑完全量单测，构建并运行 `twine check --strict`，在干净 venv 中安装 wheel 做冒烟校验，生成 `SHA256SUMS.txt`，通过 OIDC Trusted Publishing（`pypa/gh-action-pypi-publish`）发布至 PyPI，并从 `CHANGELOG.md` 提取变更日志自动创建 GitHub Release。
-- **零依赖 Homebrew Formula 生成脚本（`scripts/gen_homebrew_formula.py`）**：直接读取 `pyproject.toml` 生成干净的 `AgentTaskboard` Homebrew 配方（因零运行时依赖，无需任何 `resource` 块）：
-
-```bash
-python3 scripts/gen_homebrew_formula.py \
-  --url https://files.pythonhosted.org/packages/.../agent_taskboard-0.2.0.tar.gz \
-  --sha256 <64位十六进制sha256> \
-  --output Formula/agent-taskboard.rb
-```
-
-
+标签校验、PyPI 可信发布和 Homebrew 附件见[发布流程](release.zh-CN.md)。手动运行时关闭发布选项只会验证和构建。

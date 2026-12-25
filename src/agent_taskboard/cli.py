@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,7 @@ class _LazyModule:
 
 
 adapters = _LazyModule("adapters")
+adopt = _LazyModule("adopt")
 archive = _LazyModule("archive")
 budgets = _LazyModule("budgets")
 checks = _LazyModule("checks")
@@ -97,6 +99,7 @@ serve = _LazyModule("serve")
 stale = _LazyModule("stale")
 standup = _LazyModule("standup")
 stats = _LazyModule("stats")
+storage = _LazyModule("storage")
 top_tui = _LazyModule("top_tui")
 usage = _LazyModule("usage")
 watch = _LazyModule("watch")
@@ -120,8 +123,13 @@ def _map_session_to_task(*args, **kwargs):
     return _sessions.map_session_to_task(*args, **kwargs)
 
 
-def _session_task_maps(*args, **kwargs):
-    return _sessions.session_task_maps(*args, **kwargs)
+def _session_task_maps(cfg: config.Config, sheets: list[Sheet]):
+    worktrees, branches = _sessions.session_task_maps(cfg, sheets)
+    adopted = {
+        sheet.id: checks.resolve_worktree(cfg, sheet).resolve()
+        for sheet in sheets if sheet.branch and sheet.extra.get("worktree")
+    }
+    return [(adopted.get(tid, path), tid) for path, tid in worktrees], branches
 
 
 def _task_session_activity(*args, **kwargs):
@@ -230,11 +238,14 @@ def _load_task(repo_root: Path, task_id: str) -> Sheet:
     if not path.is_file():
         raise AtbError(f"task {task_id!r} not found")
     try:
-        return parse(path.read_text(encoding="utf-8"))
+        sheet = parse(path.read_text(encoding="utf-8"))
     except SheetError as exc:
         raise SheetError(f"{path.name}: {exc}") from exc
     except (UnicodeDecodeError, OSError) as exc:
         raise SheetError(f"{path.name}: cannot read task sheet") from exc
+    if sheet.id != task_id:
+        raise SheetError(f"{path.name}: task id mismatch: expected {task_id!r}, found {sheet.id!r}")
+    return sheet
 
 
 def _load_tasks(repo_root: Path, status: str | None = None) -> list[Sheet]:
@@ -257,6 +268,8 @@ def _load_tasks(repo_root: Path, status: str | None = None) -> list[Sheet]:
             if not path.resolve().is_relative_to(resolved_root):
                 continue
             sheet = parse(path.read_text(encoding="utf-8"))
+            if sheet.id != path.stem:
+                continue
         except (AtbError, UnicodeDecodeError, OSError):
             continue  # skip sheets that cannot be read or do not parse
         if status is not None and sheet.status != status:
@@ -450,7 +463,7 @@ def _unique_globs(existing: list[str], added: list[str], flag: str) -> list[str]
     return result
 
 
-def _like_body(template: Sheet, task_id: str, body_arg: str | None) -> str:
+def _like_body(template: Sheet, task_id: str, rest: str) -> str:
     """Build a new body from the template's preamble plus the requested body.
 
     Only the text before the template's first ``## `` heading is copied; the
@@ -461,10 +474,6 @@ def _like_body(template: Sheet, task_id: str, body_arg: str | None) -> str:
     preamble = re.sub(
         rf"\b{re.escape(template.id)}\b", task_id, preamble
     )
-    if body_arg is not None:
-        rest = _read_body_argument(body_arg)
-    else:
-        rest = TEMPLATE_BODY
     preamble = preamble.rstrip()
     rest = rest.lstrip("\n")
     if preamble and rest:
@@ -572,23 +581,22 @@ def cmd_new(args: argparse.Namespace) -> int:
     allow = _unique_globs(allow, args.add_allow, "--add-allow")
     deny = _unique_globs(deny, args.add_deny, "--add-deny")
 
-    # The new id is computed before the body because a like-template body
-    # embeds it; next_id only inspects existing files, so --dry-run is safe.
     copy_dir = None if args.dry_run else _copy_directory(args.copy_to)
 
     for dep in args.depends:
         if not (tasks_dir / f"{dep}.md").exists():
             raise AtbError(f"dependency {dep!r} does not exist under {tasks_dir}")
 
-    task_id = next_id(tasks_dir, cfg.id_prefix)
-    if template is not None:
-        body = _like_body(template, task_id, args.body)
-    elif args.body is not None:
-        body = normalize_body(_read_body_argument(args.body))
+    # Read stdin/files once, before taking the board lock. Only the copied
+    # preamble needs the allocated ID and must be rebuilt on a retry.
+    if args.body is not None:
+        body = _read_body_argument(args.body)
+    elif template is not None:
+        body = TEMPLATE_BODY
     elif issue_data is not None:
-        body = normalize_body(issues.render_issue_body(issue_data))
+        body = issues.render_issue_body(issue_data)
     elif named_tpl is not None and named_tpl.body.strip():
-        body = normalize_body(named_tpl.body)
+        body = named_tpl.body
     else:
         body = TEMPLATE_BODY
 
@@ -604,23 +612,27 @@ def cmd_new(args: argparse.Namespace) -> int:
         if issue_data.get("url"):
             extra_meta["issue_url"] = str(issue_data["url"])
 
-    sheet = Sheet(
-        id=task_id,
-        title=title,
-        agent=agent,
-        status="todo",
-        allow=allow,
-        deny=deny,
-        test=sheet_test,
-        depends=list(args.depends),
-        created=datetime.now(timezone.utc).replace(microsecond=0),
-        extra=extra_meta,
-        body=body,
-    )
-    path = tasks_dir / f"{task_id}.md"
-    text = _dump_checked(sheet)
+    def factory(task_id: str) -> Sheet:
+        sheet = Sheet(
+            id=task_id,
+            title=title,
+            agent=agent,
+            status="todo",
+            allow=allow,
+            deny=deny,
+            test=sheet_test,
+            depends=list(args.depends),
+            created=datetime.now(timezone.utc).replace(microsecond=0),
+            extra=extra_meta,
+            body=_like_body(template, task_id, body) if template else normalize_body(body),
+        )
+        _dump_checked(sheet)
+        return sheet
 
     if args.dry_run:
+        task_id = next_id(tasks_dir, cfg.id_prefix)
+        path = tasks_dir / f"{task_id}.md"
+        text = dump(factory(task_id))
         if args.json:
             payload = {
                 "id": task_id,
@@ -642,8 +654,8 @@ def cmd_new(args: argparse.Namespace) -> int:
             print(text, end="" if text.endswith("\n") else "\n")
         return 0
 
-    tasks_dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    sheet, path = storage.create_task_sheet(repo_root, factory, prefix=cfg.id_prefix)
+    task_id = sheet.id
     copy_path = _copy_sheet(path, copy_dir, task_id)
 
     if args.json:
@@ -677,6 +689,21 @@ def cmd_new(args: argparse.Namespace) -> int:
         )
         if findings:
             print(lint.render_findings(findings), file=sys.stderr)
+    return 0
+
+
+def cmd_adopt(args: argparse.Namespace) -> int:
+    repo_root = config.find_board_root()
+    _require_initialized(repo_root)
+    payload = adopt.adopt_worktree(
+        repo_root, config.load_config(repo_root), Path(args.worktree),
+        agent=args.agent, title=args.title, allow=args.allow, deny=args.deny,
+        depends=args.depends, dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(adopt.render_adopt(payload, lang=args.lang))
     return 0
 
 
@@ -728,7 +755,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     path = _tasks_dir(repo_root) / f"{sheet.id}.md"
     if changed:
         sheet.body = normalize_body(sheet.body)
-        path.write_text(_dump_checked(sheet), encoding="utf-8")
+        _dump_checked(sheet)
+        storage.update_task_sheet(path, sheet)
     copy_path = _copy_sheet(path, copy_dir, sheet.id)
 
     print(str(path))
@@ -794,23 +822,11 @@ def _preflight_lint(
     return result, blocked
 
 
-def cmd_start(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
-    _require_initialized(repo_root)
-    _require_commits(repo_root)
-    cfg = config.load_config(repo_root)
-    sheet = _load_task(repo_root, args.id)
+def _start_task(
+    repo_root: Path, cfg: config.Config, sheet: Sheet, *,
+    base_ref: str | None = None, force: bool = False,
+) -> Path:
     tasks_dir = _tasks_dir(repo_root)
-
-    if sheet.status not in ("todo", "rework"):
-        raise AtbError(
-            f"task {args.id} has status {sheet.status!r}; only 'todo' or 'rework' can start"
-        )
-
-    lint_result, lint_blocked = _preflight_lint(repo_root, cfg, [sheet], args)
-    if lint_blocked:
-        return 1
-
     # dependency check: all depends must be done (--force skips with a warning)
     unmet: list[str] = []
     for dep in sheet.depends:
@@ -818,14 +834,14 @@ def cmd_start(args: argparse.Namespace) -> int:
         if not dep_path.exists() or parse(dep_path.read_text(encoding="utf-8")).status != "done":
             unmet.append(dep)
     if unmet:
-        message = f"task {args.id} depends on unfinished task(s): {', '.join(unmet)}"
-        if not args.force:
+        message = f"task {sheet.id} depends on unfinished task(s): {', '.join(unmet)}"
+        if not force:
             raise CheckError(message)
         print(f"warning: {message} (continuing because of --force)", file=sys.stderr)
 
     # baseline: --base > existing base > config.target HEAD
-    if args.base:
-        base = gitops.rev_parse(args.base, cwd=repo_root)
+    if base_ref:
+        base = gitops.rev_parse(base_ref, cwd=repo_root)
     elif sheet.base:
         base = sheet.base
     else:
@@ -838,7 +854,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         slug = slugify(sheet.title, sheet.id)
         branch = _render_branch(cfg.branch_pattern, sheet.agent, slug)
 
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    worktree = checks.resolve_worktree(cfg, sheet)
 
     if sheet.status == "todo":
         if gitops.branch_exists(branch, cwd=repo_root):
@@ -855,21 +871,42 @@ def cmd_start(args: argparse.Namespace) -> int:
     sheet.branch = branch
     sheet.status = "doing"
     sheet_path = tasks_dir / f"{sheet.id}.md"
-    sheet_path.write_text(dump(sheet), encoding="utf-8")
+    storage.update_task_sheet(sheet_path, sheet)
 
+    return worktree
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    repo_root = config.find_repo_root()
+    _require_initialized(repo_root)
+    _require_commits(repo_root)
+    cfg = config.load_config(repo_root)
+    sheet = _load_task(repo_root, args.id)
+
+    if sheet.status not in ("todo", "rework"):
+        raise AtbError(
+            f"task {args.id} has status {sheet.status!r}; only 'todo' or 'rework' can start"
+        )
+
+    lint_result, lint_blocked = _preflight_lint(repo_root, cfg, [sheet], args)
+    if lint_blocked:
+        return 1
+
+    worktree = _start_task(repo_root, cfg, sheet, base_ref=args.base, force=args.force)
+    sheet_path = _tasks_dir(repo_root) / f"{sheet.id}.md"
     if args.json:
         print(json.dumps({
             "id": sheet.id,
             "status": sheet.status,
-            "base": base,
-            "branch": branch,
+            "base": sheet.base,
+            "branch": sheet.branch,
             "worktree": str(worktree),
             "lint": lint_result,
         }, ensure_ascii=False))
     else:
-        print(f"started {sheet.id}: branch={branch}")
+        print(f"started {sheet.id}: branch={sheet.branch}")
         print(f"worktree: {worktree}")
-        print(f"base: {base}")
+        print(f"base: {sheet.base}")
         print(f"status -> doing")
         print(f"task sheet updated ({sheet_path}); commit it yourself (not auto-committed)")
     return 0
@@ -903,14 +940,14 @@ def _copy_or_print(
 
 
 def cmd_prompt(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     sheet = _load_task(repo_root, args.id)
     if not sheet.branch:
         raise AtbError(f"task {args.id} has no branch; run 'atb start {args.id}' first")
 
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    worktree = checks.resolve_worktree(cfg, sheet)
     test_cmd = sheet.test or cfg.test
     sync_hint = ""
     try:
@@ -977,9 +1014,74 @@ def cmd_prompt(args: argparse.Namespace) -> int:
 # sync
 # --------------------------------------------------------------------------- #
 
+def _sync_task(
+    repo_root: Path, cfg: config.Config, sheet: Sheet, *, mode: str, dry_run: bool,
+) -> dict:
+    if not sheet.branch:
+        raise AtbError(f"task {sheet.id} has no branch; run 'atb start {sheet.id}' first")
+    worktree = checks.resolve_worktree(cfg, sheet)
+    if not worktree.is_dir():
+        raise AtbError(
+            f"worktree {worktree} does not exist; run 'atb start {sheet.id}' first"
+        )
+
+    if not dry_run:
+        gitops.require_sync_branch(worktree, sheet.branch)
+
+    try:
+        ahead, behind = gitops.rev_list_count(
+            cfg.target, sheet.branch, cwd=repo_root
+        )
+    except gitops.GitError as exc:
+        raise AtbError(
+            f"cannot compare {sheet.branch!r} with {cfg.target!r}: {exc}"
+        ) from exc
+    payload = {
+        "id": sheet.id, "branch": sheet.branch, "target": cfg.target, "mode": mode,
+        "dry_run": dry_run, "ahead": ahead, "behind": behind, "up_to_date": behind == 0,
+        "synced": False, "clean": True, "conflicts": [],
+    }
+    if behind == 0:
+        return payload
+    if dry_run:
+        try:
+            conflicts = gitops.merge_tree_conflicts(sheet.branch, cfg.target, cwd=repo_root)
+        except gitops.GitError as exc:
+            raise AtbError(f"cannot predict the sync: {exc}") from exc
+        return {**payload, "clean": not conflicts, "conflicts": conflicts}
+
+    uncommitted = gitops.uncommitted_files(worktree)
+    if uncommitted:
+        raise AtbError(
+            f"worktree 有未提交改动（{', '.join(uncommitted)}）；"
+            "先提交或 git stash，再运行 atb sync"
+        )
+
+    before = gitops.rev_parse("HEAD", cwd=worktree)
+    if mode == "rebase":
+        proc = gitops.rebase(cfg.target, cwd=worktree)
+    else:
+        proc = gitops.merge_branch(cfg.target, cwd=worktree)
+    if proc.returncode != 0:
+        conflicts = gitops.conflicted_files(cwd=worktree)
+        if mode == "rebase":
+            gitops.rebase_abort(cwd=worktree)
+        else:
+            gitops.merge_abort(cwd=worktree)
+        restored = gitops.rev_parse("HEAD", cwd=worktree) == before
+        return {
+            **payload, "clean": False, "conflicts": conflicts, "restored": restored,
+            "error": f"{mode} of {cfg.target!r} into {sheet.branch!r} conflicted; aborted",
+            "detail": proc.stderr.strip(),
+        }
+
+    after = gitops.rev_parse("HEAD", cwd=worktree)
+    return {**payload, "synced": True, "before": before[:12], "after": after[:12]}
+
+
 def cmd_sync(args: argparse.Namespace) -> int:
     """Bring the task branch up to date with the target (in its worktree)."""
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     mode = "merge" if args.merge else "rebase"
@@ -995,13 +1097,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         any_failed = False
         for sheet in active:
             try:
-                status_code, payload = serve._action_sync_task(
-                    repo_root,
-                    cfg,
-                    sheet.id,
-                    {"mode": mode, "dry_run": bool(args.dry_run)},
-                )
-                ok = status_code < 400 and bool(payload.get("clean", True))
+                payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=args.dry_run)
+                ok = payload["clean"]
                 if not ok:
                     any_failed = True
                 results.append({"ok": ok, **payload})
@@ -1038,89 +1135,43 @@ def cmd_sync(args: argparse.Namespace) -> int:
         raise AtbError("atb sync requires a task id (or pass --all)")
 
     sheet = _load_task(repo_root, args.id)
-    if not sheet.branch:
-        raise AtbError(f"task {args.id} has no branch; run 'atb start {args.id}' first")
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
-    if not worktree.exists():
-        raise AtbError(
-            f"worktree {worktree} does not exist; run 'atb start {args.id}' first"
-        )
-
-    if getattr(args, "json", False):
-        status_code, payload = serve._action_sync_task(
-            repo_root,
-            cfg,
-            sheet.id,
-            {"mode": mode, "dry_run": bool(args.dry_run)},
-        )
+    payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=args.dry_run)
+    if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        if status_code >= 400 or not payload.get("clean", True):
-            return 1
-        return 0
+        return 0 if payload["clean"] else 1
 
-    try:
-        _ahead, behind = gitops.rev_list_count(
-            cfg.target, sheet.branch, cwd=repo_root
-        )
-    except gitops.GitError as exc:
-        raise AtbError(
-            f"cannot compare {sheet.branch!r} with {cfg.target!r}: {exc}"
-        ) from exc
-    if behind == 0:
+    behind = payload["behind"]
+    if payload["up_to_date"]:
         print(f"{sheet.id}: 分支 {sheet.branch} 已与 {cfg.target} 同步，无需 sync")
         return 0
 
+    conflicts = payload["conflicts"]
     if args.dry_run:
-        try:
-            conflicts = gitops.merge_tree_conflicts(
-                sheet.branch, cfg.target, cwd=repo_root
-            )
-        except gitops.GitError as exc:
-            raise AtbError(f"cannot predict the sync: {exc}") from exc
         if conflicts:
             print(f"预测：{mode} 会与 {cfg.target} 冲突（未做任何改动），冲突文件：")
             for path in conflicts:
                 print(f"  - {path}")
             return 1
-        print(
-            f"预测：{mode} 可以干净完成（落后 {behind} 个提交），未做任何改动"
-        )
+        print(f"预测：{mode} 可以干净完成（落后 {behind} 个提交），未做任何改动")
         return 0
 
-    uncommitted = gitops.uncommitted_files(worktree)
-    if uncommitted:
-        raise AtbError(
-            f"worktree 有未提交改动（{', '.join(uncommitted)}）；"
-            "先提交或 git stash，再运行 atb sync"
-        )
-
-    before = gitops.rev_parse("HEAD", cwd=worktree)
-    if mode == "rebase":
-        proc = gitops.rebase(cfg.target, cwd=worktree)
-    else:
-        proc = gitops.merge_branch(cfg.target, cwd=worktree)
-    if proc.returncode != 0:
-        conflicts = gitops.conflicted_files(cwd=worktree)
-        if mode == "rebase":
-            gitops.rebase_abort(cwd=worktree)
+    worktree = checks.resolve_worktree(cfg, sheet)
+    if not payload["clean"]:
+        lines = [f"sync 失败：{mode} {cfg.target} 进 {sheet.branch!r} 时冲突"]
+        if payload["restored"]:
+            lines[0] += "，已恢复原状"
         else:
-            gitops.merge_abort(cwd=worktree)
-        restored = gitops.rev_parse("HEAD", cwd=worktree) == before
-        lines = [f"sync 失败：{mode} {cfg.target} 进 {sheet.branch!r} 时冲突，已恢复原状"]
-        if not restored:
             lines.append(f"warning: HEAD 现为 {gitops.rev_parse('HEAD', cwd=worktree)[:12]}")
         if conflicts:
             lines.append("冲突文件：")
             lines.extend(f"  - {path}" for path in conflicts)
-        detail = proc.stderr.strip()
-        if detail:
-            lines.append(f"git 输出：{detail}")
+        if payload["detail"]:
+            lines.append(f"git 输出：{payload['detail']}")
         raise CheckError("\n".join(lines))
 
-    after = gitops.rev_parse("HEAD", cwd=worktree)
     print(
         f"已把 {cfg.target} 的 {behind} 个提交 {mode} 进 {sheet.branch!r}"
-        f"（{before[:12]} → {after[:12]}）"
+        f"（{payload['before']} → {payload['after']}）"
     )
     if mode == "rebase":
         upstream = gitops.upstream_name(sheet.branch, cwd=worktree)
@@ -1229,6 +1280,47 @@ def _split_test_command(
 def _run_test(
     command: str, worktree: Path, timeout: int, env: dict | None = None
 ) -> dict:
+    # Capture the checkout before spawning. A test may itself commit or clean
+    # files; it must never certify the resulting HEAD retroactively.
+    head = None
+    dirty = False
+    if (worktree / ".git").exists():
+        head = gitops.rev_parse("HEAD", cwd=worktree)
+        dirty = bool(gitops.uncommitted_files(worktree))
+    result = _execute_test(command, worktree, timeout, env)
+    result.update(head_sha=head, dirty=dirty)
+    return result
+
+
+def _stop_test_group(proc: subprocess.Popen) -> None:
+    if os.name == "nt":
+        # Terminate the tree while the parent PID still identifies its children.
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        if proc.poll() is None:
+            proc.kill()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        # Keep the leader unreaped until the final group signal. A worker can
+        # ignore TERM or close its output before exiting.
+        time.sleep(0.2)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # macOS can return EPERM for a group whose only member has already
+        # exited after SIGTERM. Propagate genuine failures to stop a live test.
+        if proc.poll() is None:
+            raise
+
+
+def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) -> dict:
     try:
         argv = _split_test_command(command)
     except ValueError as exc:
@@ -1245,6 +1337,8 @@ def _run_test(
             argv,
             cwd=str(worktree),
             env=env,
+            start_new_session=os.name != "nt",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -1261,8 +1355,14 @@ def _run_test(
         out, _ = proc.communicate(timeout=timeout)
         code = proc.returncode
     except subprocess.TimeoutExpired:
-        proc.kill()
-        out, _ = proc.communicate()
+        _stop_test_group(proc)
+        try:
+            out, _ = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired as exc:
+            # An escaped process may still own a copy of the output pipe.
+            proc.kill()
+            proc.wait()
+            out = (exc.output or b"").decode("utf-8", errors="replace")
         out = (out or "") + f"\n[timeout after {timeout}s]"
         code = -1
     return {
@@ -1304,6 +1404,7 @@ def _run_test_isolated(
     before = _iter_home_files(home)
     try:
         result = _run_test(command, worktree, timeout, env=env)
+        result["isolated"] = True
     finally:
         after = _iter_home_files(home)
         shutil.rmtree(home, ignore_errors=True)
@@ -1315,13 +1416,17 @@ def _append_run(repo_root: Path, task_id: str, command: str, result: dict) -> No
     runs_dir.mkdir(parents=True, exist_ok=True)
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "head_sha": result.get("head_sha"),
+        "dirty": bool(result.get("dirty")),
+        "isolated": bool(result.get("isolated", "home_writes" in result)),
+        "home_writes": bool(result.get("home_writes")),
+        "passed": result["exit_code"] == 0 and not result.get("home_writes"),
         "exit_code": result["exit_code"],
         "duration": result["duration"],
         "command": command,
         "output": _last_4kb(result["output"]),
     }
     if "home_writes" in result:
-        record["home_writes"] = result["home_writes"]
         record["home_files"] = result.get("home_files", [])
         if result.get("home_files_more"):
             record["home_files_more"] = result["home_files_more"]
@@ -1352,11 +1457,75 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_task(
+    repo_root: Path, cfg: config.Config, sheet: Sheet, *, run_tests: bool, strict: bool = False,
+) -> dict:
+    if not sheet.base:
+        raise AtbError(f"task {sheet.id} not started (base is empty); run 'atb start {sheet.id}' first")
+    if not sheet.branch:
+        raise AtbError(f"task {sheet.id} has no branch")
+
+    worktree = checks.resolve_worktree(cfg, sheet)
+
+    committed = checks.task_committed(sheet, cfg, repo_root)
+    uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
+    all_paths = _dedup(committed + uncommitted)
+
+    classification = scope.classify(all_paths, sheet.allow, sheet.deny)
+    denied = [p for p in all_paths if classification[p] == "denied"]
+    outside = [p for p in all_paths if classification[p] == "outside"]
+
+    ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
+
+    exit_code = 1 if (denied or outside) else 0
+
+    test_result: dict | None = None
+    if run_tests:
+        if not worktree.exists():
+            raise AtbError(f"worktree {worktree} does not exist")
+        command = sheet.test or cfg.test
+        if cfg.isolate_home:
+            test_result, home_files = _run_test_isolated(
+                command, worktree, cfg.test_timeout
+            )
+            test_result["home_writes"] = bool(home_files)
+            test_result["home_files"] = home_files[:20]
+            test_result["home_files_more"] = max(0, len(home_files) - 20)
+        else:
+            test_result = _run_test(command, worktree, cfg.test_timeout)
+        _append_run(repo_root, sheet.id, command, test_result)
+        if test_result["exit_code"] != 0:
+            exit_code = 1
+        if test_result.get("home_writes"):
+            exit_code = 1
+
+    if uncommitted and strict:
+        exit_code = 1
+
+    payload: dict = {
+        "id": sheet.id,
+        "ahead": ahead,
+        "behind": behind,
+        "changed_files": len(all_paths),
+        "denied": denied,
+        "outside": outside,
+        "uncommitted": uncommitted,
+        "ok": exit_code == 0,
+    }
+    if test_result is not None:
+        payload["test"] = test_result
+        if "home_writes" in test_result:
+            payload["home_writes"] = test_result["home_writes"]
+    return payload
+
+
 def cmd_check(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
+    if args.isolate_home is not None:
+        cfg.isolate_home = bool(args.isolate_home)
 
     if getattr(args, "all", False):
         if args.id:
@@ -1369,15 +1538,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         any_failed = False
         for sheet in active:
             try:
-                _status_code, payload = serve._action_check_task(
-                    repo_root,
-                    cfg,
-                    sheet.id,
-                    {
-                        "run_tests": bool(args.test),
-                        "strict": bool(args.strict),
-                    },
-                )
+                payload = _check_task(repo_root, cfg, sheet, run_tests=args.test, strict=args.strict)
                 if not payload.get("ok"):
                     any_failed = True
                 results.append(payload)
@@ -1409,6 +1570,8 @@ def cmd_check(args: argparse.Namespace) -> int:
                     extra.append(f"uncommitted={len(item['uncommitted'])}")
                 if item.get("test") is not None:
                     extra.append(f"test=exit {item['test']['exit_code']}")
+                    if item["test"].get("home_writes"):
+                        extra.append("tests wrote to isolated HOME")
                 detail = ", ".join(extra) if extra else "clean"
                 print(
                     f"{mark} {item['id']}: +{item['ahead']}/-{item['behind']} "
@@ -1421,69 +1584,17 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     sheet = _load_task(repo_root, args.id)
 
-    if not sheet.base:
-        raise AtbError(f"task {args.id} not started (base is empty); run 'atb start {args.id}' first")
-    if not sheet.branch:
-        raise AtbError(f"task {args.id} has no branch")
-
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
-
-    committed = checks.task_committed(sheet, cfg, repo_root)
-    uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
-    all_paths = _dedup(committed + uncommitted)
-
-    classification = scope.classify(all_paths, sheet.allow, sheet.deny)
-    denied = [p for p in all_paths if classification[p] == "denied"]
-    outside = [p for p in all_paths if classification[p] == "outside"]
-
-    ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
-
-    exit_code = 1 if (denied or outside) else 0
-
-    test_result: dict | None = None
-    if args.test:
-        if not worktree.exists():
-            raise AtbError(f"worktree {worktree} does not exist")
-        command = sheet.test or cfg.test
-        isolate = cfg.isolate_home if args.isolate_home is None else args.isolate_home
-        if isolate:
-            test_result, home_files = _run_test_isolated(
-                command, worktree, cfg.test_timeout
-            )
-            test_result["home_writes"] = bool(home_files)
-            test_result["home_files"] = home_files[:20]
-            test_result["home_files_more"] = max(0, len(home_files) - 20)
-        else:
-            test_result = _run_test(command, worktree, cfg.test_timeout)
-        _append_run(repo_root, sheet.id, command, test_result)
-        if test_result["exit_code"] != 0:
-            exit_code = 1
-        if test_result.get("home_writes"):
-            exit_code = 1
-
-    if uncommitted and args.strict:
-        exit_code = 1
-
+    payload = _check_task(repo_root, cfg, sheet, run_tests=args.test, strict=args.strict)
+    uncommitted = payload["uncommitted"]
     if args.json:
-        payload: dict = {
-            "id": sheet.id,
-            "ahead": ahead,
-            "behind": behind,
-            "changed_files": len(all_paths),
-            "denied": denied,
-            "outside": outside,
-            "uncommitted": uncommitted,
-            "ok": exit_code == 0,
-        }
-        if test_result is not None:
-            payload["test"] = test_result
-            if "home_writes" in test_result:
-                payload["home_writes"] = test_result["home_writes"]
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(f"ahead: {ahead}")
-        print(f"behind: {behind}")
-        print(f"changed files: {len(all_paths)}")
+        denied = payload["denied"]
+        outside = payload["outside"]
+        test_result = payload.get("test")
+        print(f"ahead: {payload['ahead']}")
+        print(f"behind: {payload['behind']}")
+        print(f"changed files: {payload['changed_files']}")
         print("denied:")
         if denied:
             for path in denied:
@@ -1515,7 +1626,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     if uncommitted and not args.strict:
         print("warning: uncommitted changes present (use --strict to fail)", file=sys.stderr)
 
-    return exit_code
+    return 0 if payload["ok"] else 1
 
 
 # --------------------------------------------------------------------------- #
@@ -1646,6 +1757,7 @@ def _task_board_row(
     session_info: dict | None = None,
     now: float | None = None,
     changes: dict[str, tuple[list[str], list[str]]] | None = None,
+    evidence: dict | None = None,
 ) -> dict:
     row: dict = {
         "id": sheet.id,
@@ -1658,7 +1770,7 @@ def _task_board_row(
         "behind": None,
         "changed_files": None,
         "violations": None,
-        "test": checks.last_test_result(repo_root, sheet.id),
+        "test": None,
         "dirty": None,
         "idle_seconds": None,
         "file_activity_at": None,
@@ -1670,6 +1782,7 @@ def _task_board_row(
         "warnings": [],
     }
     if sheet.status not in checks.ACTIVE_STATUSES:
+        row["test"] = checks.last_test_result(repo_root, sheet.id)
         return row
     if not sheet.branch:
         return _mark_missing_row(row, sheet, reason="no branch set", lang=lang)
@@ -1694,6 +1807,12 @@ def _task_board_row(
             ahead, behind = gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo_root)
         entries = gitops.uncommitted_entries(worktree)
         uncommitted_paths = [path for _status, paths in entries for path in paths]
+        if evidence is None:
+            evidence = checks.evaluate_test_evidence(
+                repo_root, cfg, sheet, current_head=entry["tip"] if entry else None,
+                uncommitted=uncommitted_paths,
+            )
+        row["test"] = checks.test_status(evidence)
         if branches is not None and cfg.target in branches:
             # Pin the diff to the same tips as the batched ahead/behind counts.
             committed = gitops.changed_files(branches[cfg.target]["tip"], entry["tip"], cwd=repo_root)
@@ -1753,6 +1872,7 @@ def _task_board_row(
                 outside=outside,
                 uncommitted=uncommitted_paths,
                 test_result=row["test"],
+                test_evidence=evidence,
                 target=cfg.target,
                 target_conflicts=target_conflicts,
                 target_merge_error=target_merge_error,
@@ -1840,7 +1960,7 @@ def _status_cells(row: dict) -> tuple[str, ...]:
     if row.get("stale"):
         reason = row.get("stale_reason")
         idle = f"⚠ {idle} ({reason})" if reason else f"⚠ {idle}"
-    test = {"ok": "✓", "fail": "✗"}.get(row["test"], "—")
+    test = {"ok": "✓", "fail": "✗", "stale": "stale"}.get(row["test"], "—")
     ready_val = row.get("ready")
     if ready_val is True:
         ready = "✓"
@@ -1894,7 +2014,7 @@ def _format_upstream(info: dict, lang: str = "en") -> str:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     sheets = _load_tasks(repo_root)
@@ -2035,7 +2155,8 @@ def _review_info(sheet: Sheet, cfg: config.Config, repo_root: Path) -> dict:
     ]
     result = checks.compute_conflicts([sheet] + other_active, cfg, repo_root)
     conflicts, mergeable, drift = _conflicts_for(sheet.id, result)
-    board_row = _task_board_row(sheet, cfg, repo_root)
+    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet, uncommitted=uncommitted)
+    board_row = _task_board_row(sheet, cfg, repo_root, evidence=evidence)
     idle_seconds = board_row["idle_seconds"]
     idle_text = format_idle(idle_seconds) if idle_seconds is not None else "—"
     hist = history.collect_task_history(repo_root, cfg, sheet)
@@ -2052,7 +2173,8 @@ def _review_info(sheet: Sheet, cfg: config.Config, repo_root: Path) -> dict:
         "denied": denied,
         "outside": outside,
         "uncommitted": uncommitted,
-        "test": checks.last_test_result(repo_root, sheet.id),
+        "test": checks.test_status(evidence),
+        "test_evidence": evidence,
         "dirty": board_row["dirty"],
         "idle": idle_text,
         "idle_seconds": idle_seconds,
@@ -2171,7 +2293,7 @@ def _build_review_markdown(
 
 
 def cmd_review(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
@@ -2244,7 +2366,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     if changed:
         path = _tasks_dir(repo_root) / f"{sheet.id}.md"
-        path.write_text(dump(sheet), encoding="utf-8")
+        storage.update_task_sheet(path, sheet)
 
     if args.out:
         Path(args.out).write_text(output_text + "\n", encoding="utf-8")
@@ -2279,7 +2401,7 @@ def cmd_rework(args: argparse.Namespace) -> int:
     sheet.status = "rework"
     sheet.body = append_rework_note(sheet.body, note, timestamp)
     path = _tasks_dir(repo_root) / f"{sheet.id}.md"
-    path.write_text(dump(sheet), encoding="utf-8")
+    storage.update_task_sheet(path, sheet)
     print(f"rework {sheet.id}: note appended")
     return 0
 
@@ -2291,7 +2413,7 @@ def cmd_rework(args: argparse.Namespace) -> int:
 def _write_status(repo_root: Path, sheet: Sheet, status: str) -> None:
     sheet.status = status
     path = _tasks_dir(repo_root) / f"{sheet.id}.md"
-    path.write_text(dump(sheet), encoding="utf-8")
+    storage.update_task_sheet(path, sheet)
 
 
 def _done_blockers(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[str]:
@@ -2309,8 +2431,9 @@ def _done_blockers(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[st
         blockers.append("scope violations: " + ", ".join(denied + outside))
     if uncommitted:
         blockers.append("uncommitted changes: " + ", ".join(uncommitted))
-    if checks.last_test_result(repo_root, sheet.id) != "ok":
-        blockers.append("last test run did not pass (or no record)")
+    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet, uncommitted=uncommitted)
+    if not evidence["passed"]:
+        blockers.append(f"{evidence['reason']}. Run {evidence['next_step']}")
     return blockers
 
 
@@ -2383,6 +2506,12 @@ def cmd_done(args: argparse.Namespace) -> int:
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
+    if "push_after_done" in cfg.extra:
+        print(
+            "warning: push_after_done in .taskboard/config.toml is deprecated and ignored; "
+            "pass --push explicitly",
+            file=sys.stderr,
+        )
     sheet = _load_task(repo_root, args.id)
 
     reviewed_ref: str | None = None
@@ -2444,6 +2573,7 @@ def cmd_done(args: argparse.Namespace) -> int:
     # Nothing is written or merged when the task is blocked; --force overrides
     # (and lists what it ignored), and require_ready_for_done = false downgrades
     # the refusal to a warning.
+    task_head = gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=repo_root)
     merge_blockers, merge_warnings = _done_readiness(sheet, cfg, repo_root)
     for warning in merge_warnings:
         print(f"提示：{warning['message']}", file=sys.stderr)
@@ -2483,7 +2613,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         )
 
     target_head = gitops.rev_parse(cfg.target, cwd=repo_root)
-    merge_files = gitops.changed_files(target_head, sheet.branch, cwd=repo_root)
+    merge_files = gitops.changed_files(target_head, task_head, cwd=repo_root)
     dirty = gitops.uncommitted_files(repo_root)
     overlap = sorted(set(merge_files) & set(dirty))
     if overlap:
@@ -2494,18 +2624,21 @@ def cmd_done(args: argparse.Namespace) -> int:
     message = cfg.merge_message.format(
         branch=sheet.branch, id=sheet.id, title=sheet.title
     )
-    proc = gitops.merge_no_ff(sheet.branch, message, cwd=repo_root)
+    # Only previously reported blockers can have been explicitly overridden.
+    # Merge the checked object, so a racing branch update cannot slip through.
+    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet)
+    if evidence["current_head"] != task_head:
+        raise CheckError(f"task HEAD changed during readiness checks. Run atb check {sheet.id} --test")
+    if not evidence["passed"] and not any(b["code"] == "test_not_passed" for b in merge_blockers):
+        raise CheckError(f"cannot merge: {evidence['reason']}. Run {evidence['next_step']}")
+    proc = gitops.merge_no_ff(task_head, message, cwd=repo_root)
     if proc.returncode != 0:
         gitops.merge_abort(cwd=repo_root)
         raise CheckError(
             f"merge of {sheet.branch!r} into {cfg.target!r} failed (conflict?); aborted"
         )
 
-    # Push only when explicitly requested, or by config default unless --no-push.
-    # Never forces; a rejected push keeps the merge and tells the user what to do.
-    push_enabled = args.push or (
-        not args.no_push and bool(cfg.extra.get("push_after_done", False))
-    )
+    push_enabled = bool(args.push) and not bool(args.no_push)
     pushed = False
     if push_enabled:
         upstream = gitops.upstream_name(cfg.target, cwd=repo_root)
@@ -3193,7 +3326,7 @@ def _render_note_line(note: dict[str, str], lang: str) -> str:
 
 
 def cmd_note(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     # notes always belong to the MAIN worktree: an agent runs this from its
     # linked task worktree, and the sheet may not even exist in that checkout
@@ -3641,6 +3774,61 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return mcp_server.serve_stdio(repo_root, read_only=bool(args.read_only))
 
 
+def _run_control(repo_root: Path, task_id: str, args: argparse.Namespace) -> int:
+    if args.start or args.check or args.cmd is not None or args.timeout is not None:
+        raise AtbError("run controls cannot be combined with --start, --check, --cmd or --timeout")
+    if args.status:
+        payload = runner.read_run_status(repo_root, task_id)
+    elif args.tail:
+        payload = runner.read_last_run_log(repo_root, task_id)
+    else:
+        payload = runner.cancel_run(repo_root, task_id)
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    elif args.status:
+        if payload["running"]:
+            print(f"{task_id}: running (pid {payload['pid']}, {payload['elapsed']}s)")
+        else:
+            print(f"{task_id}: idle")
+    elif args.tail:
+        if payload["has_run"]:
+            sys.stdout.write(payload["log_tail"])
+        else:
+            print(f"{task_id}: no run log")
+    elif payload["cancelled"]:
+        print(f"{task_id}: cancelled (pid {payload['pid']})")
+    else:
+        print(f"{task_id}: no active run")
+    return 0
+
+
+def _execute_agent(repo_root: Path, cfg: config.Config, sheet: Sheet, **options) -> dict:
+    worktree = checks.resolve_worktree(cfg, sheet)
+    if not sheet.extra.get("worktree"):
+        return runner.execute_run(repo_root, cfg, sheet, **options)
+    if not worktree.is_dir():
+        raise AtbError(f"worktree {worktree} does not exist")
+
+    # The live runner accepts only a root and appends the task ID. Give it
+    # a private, short-lived alias for checkouts with a different basename.
+    from dataclasses import replace
+
+    if worktree.name == sheet.id and "{repo}" not in str(worktree.parent):
+        run_cfg = replace(cfg, worktree_root=str(worktree.parent))
+        return runner.execute_run(repo_root, run_cfg, sheet, **options)
+
+    with tempfile.TemporaryDirectory(prefix="atb-run-") as root:
+        try:
+            (Path(root) / sheet.id).symlink_to(worktree, target_is_directory=True)
+        except OSError as exc:
+            raise AtbError(f"cannot link adopted worktree {worktree} for runner: {exc}") from exc
+        run_cfg = replace(cfg, worktree_root=root)
+        result = runner.execute_run(repo_root, run_cfg, sheet, **options)
+        result["worktree"] = str(worktree)
+        return result
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "list_presets", False):
         if args.json:
@@ -3658,33 +3846,31 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not args.id:
         raise AtbError("task id is required (or pass --list-presets)")
 
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
-    cfg = config.load_config(repo_root)
     sheet = _load_task(repo_root, args.id)
+    if args.status or args.tail or args.cancel:
+        return _run_control(repo_root, sheet.id, args)
 
+    cfg = config.load_config(repo_root)
+    options = dict(cmd_override=args.cmd, lang=args.lang, timeout=args.timeout)
     started_now = False
-    if args.start and sheet.status in ("todo", "rework"):
-        serve._action_start_task(repo_root, cfg, sheet.id, {})
-        sheet = _load_task(repo_root, args.id)
-        started_now = True
-
-    result = runner.run_agent(
-        repo_root,
-        cfg,
-        sheet,
-        cmd_override=args.cmd,
-        lang=args.lang,
-        timeout=args.timeout,
-        dry_run=bool(args.dry_run),
-    )
+    if args.dry_run:
+        result = runner.plan_run(
+            repo_root, cfg, sheet, worktree_override=checks.resolve_worktree(cfg, sheet),
+            **options,
+        )
+    else:
+        if args.start and sheet.status in ("todo", "rework"):
+            _require_commits(repo_root)
+            _start_task(repo_root, cfg, sheet)
+            started_now = True
+        result = _execute_agent(repo_root, cfg, sheet, **options)
     result["started"] = started_now
 
     check_payload = None
     if args.check and not args.dry_run:
-        _status, check_payload = serve._action_check_task(
-            repo_root, cfg, sheet.id, {"run_tests": True}
-        )
+        check_payload = _check_task(repo_root, cfg, _load_task(repo_root, sheet.id), run_tests=True)
         result["check"] = check_payload
 
     if args.json:
@@ -3721,7 +3907,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_diff(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     sheet = _load_task(repo_root, args.id)
@@ -3755,7 +3941,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 
 def cmd_pr(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     sheet = _load_task(repo_root, args.id)
@@ -4105,6 +4291,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--json", action="store_true")
     p_new.set_defaults(func=cmd_new)
 
+    p_adopt = sub.add_parser("adopt", help="attach an existing linked worktree to a new task")
+    p_adopt.add_argument("worktree", metavar="WORKTREE", help="linked worktree directory (relative to repo root or absolute)")
+    p_adopt.add_argument("--agent", type=_nonempty_arg, required=True, help="agent name")
+    p_adopt.add_argument("--title", type=_nonempty_arg, help="task title (default: derive from branch)")
+    p_adopt.add_argument(
+        "--allow", action="extend", nargs="+", metavar="GLOB",
+        help="allowed globs (repeatable, defaults to inferred scope)",
+    )
+    p_adopt.add_argument(
+        "--deny", action="extend", nargs="+", metavar="GLOB", help="denied globs (repeatable)",
+    )
+    p_adopt.add_argument(
+        "--depends", action="extend", nargs="+", metavar="ID", help="dependency task ids (repeatable)",
+    )
+    p_adopt.add_argument("--dry-run", action="store_true", help="preview adoption without writing a task")
+    p_adopt.add_argument("--lang", choices=["en", "zh"], default="en")
+    p_adopt.add_argument("--json", action="store_true")
+    p_adopt.set_defaults(func=cmd_adopt)
+
     p_edit = sub.add_parser("edit", help="edit a task sheet without hand-editing TOML")
     p_edit.add_argument("id", help="task id, e.g. T001")
     p_edit.add_argument(
@@ -4251,7 +4456,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rework.add_argument("--note", required=True, help="rework note, or @file to read from a file")
     p_rework.set_defaults(func=cmd_rework)
 
-    p_done = sub.add_parser("done", help="verify and finish a task")
+    p_done = sub.add_parser("done", allow_abbrev=False, help="verify and finish a task")
     p_done.add_argument("id", help="task id, e.g. T001")
     p_done.add_argument("--merge", action="store_true", help="merge the branch into target with --no-ff")
     p_done.add_argument("--clean", action="store_true", help="remove worktree and branch after merging (needs --merge)")
@@ -4270,7 +4475,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     push_group = p_done.add_mutually_exclusive_group()
     push_group.add_argument("--push", action="store_true", help="push the target branch after merging (needs --merge)")
-    push_group.add_argument("--no-push", action="store_true", help="do not push even if push_after_done is enabled")
+    push_group.add_argument("--no-push", action="store_true", help="keep the merge local (default)")
     p_done.set_defaults(func=cmd_done)
 
     p_board = sub.add_parser("board", help="write a standalone static HTML board")
@@ -4541,12 +4746,16 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="override runner timeout in seconds",
     )
-    p_run.add_argument(
+    run_mode = p_run.add_mutually_exclusive_group()
+    run_mode.add_argument("--status", action="store_true", help="show the active agent run or idle state")
+    run_mode.add_argument("--tail", action="store_true", help="print the live or most recent agent log tail")
+    run_mode.add_argument("--cancel", action="store_true", help="cancel the active agent process group")
+    run_mode.add_argument(
         "--dry-run",
         action="store_true",
-        help="write prompt file and print the resolved command without executing",
+        help="preview the command without starting a worktree or writing files",
     )
-    p_run.add_argument(
+    run_mode.add_argument(
         "--list-presets",
         action="store_true",
         help="print opt-in [runners.<agent>] presets for .taskboard/config.toml and exit",

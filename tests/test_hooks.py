@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_taskboard import hooks, sheet as sheet_mod
-from agent_taskboard.errors import AtbError
+from agent_taskboard.errors import AtbError, GitError
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -30,11 +30,12 @@ class HooksTests(unittest.TestCase):
         shim = bin_dir / "atb"
         content = (
             "#!/bin/sh\n"
-            f'exec {shlex.quote(sys.executable)} -m agent_taskboard.hooks "$@"\n'
+            f'exec {shlex.quote(Path(sys.executable).as_posix())} -m agent_taskboard.hooks "$@"\n'
         )
         with shim.open("w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
-        shim.chmod(0o755)
+        if os.name != "nt":
+            shim.chmod(0o755)
         return bin_dir
 
     def _env(self, base: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -214,7 +215,8 @@ class HooksTests(unittest.TestCase):
                 f"#!/bin/sh\n{hooks.MARKER_START}\necho stale\n{hooks.MARKER_END}\n",
                 encoding="utf-8",
             )
-            pc.chmod(0o644)
+            if os.name != "nt":
+                pc.chmod(0o644)
             res3 = hooks.install_hooks(repo)
             self.assertEqual(res3["updated"], ["pre-commit"])
             self.assertEqual(res3["unchanged"], ["pre-push"])
@@ -287,7 +289,8 @@ class HooksTests(unittest.TestCase):
             custom_script = "#!/bin/sh\necho custom-push\n"
             pp = hooks_dir / "pre-push"
             pp.write_text(custom_script, encoding="utf-8")
-            pp.chmod(0o755)
+            if os.name != "nt":
+                pp.chmod(0o755)
 
             status = hooks.hooks_status(repo)
             self.assertEqual(status["installed_count"], 0)
@@ -304,6 +307,81 @@ class HooksTests(unittest.TestCase):
             self.assertFalse((hooks_dir / "pre-commit").exists())
             self.assertEqual(pp.read_text(encoding="utf-8"), custom_script)
 
+    def test_append_refuses_non_shell_shebang_before_writing_any_hook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, _ = self._setup_repo(base)
+            directory = hooks.resolve_hooks_dir(repo)
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "pre-push"
+            for interpreter in ("/usr/bin/env python3", "/usr/bin/env node", "/usr/bin/ruby"):
+                with self.subTest(interpreter=interpreter):
+                    original = f"#!{interpreter}\r\n# existing code\r\n".encode()
+                    path.write_bytes(original)
+                    with self.assertRaisesRegex(AtbError, "--append.*POSIX shell.*shebang"):
+                        hooks.install_hooks(repo, append=True)
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertFalse((directory / "pre-commit").exists())
+
+    def test_main_hook_skips_python_without_agent_taskboard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, _ = self._setup_repo(base)
+            # Simulate an installer environment that was removed after install.
+            with mock.patch.object(hooks.shutil, "which", return_value=None), \
+                    mock.patch.object(sys, "executable", str(base / "missing python")):
+                hooks.install_hooks(repo)
+            path = hooks.resolve_hooks_dir(repo) / "pre-commit"
+            text = path.read_text(encoding="utf-8")
+            for python in ("python3", "python"):
+                probe = f'{python} -c "import agent_taskboard" 2>/dev/null'
+                self.assertLess(text.index(probe), text.index(f"{python} -m agent_taskboard"))
+            if os.name != "nt":
+                stripped = base / "stripped"
+                stripped.mkdir()
+                for name in ("python3", "python"):
+                    shim = stripped / name
+                    shim.write_text(
+                        '#!/bin/sh\necho "$*" >> "$PROBES"\nexit 1\n', encoding="utf-8"
+                    )
+                    shim.chmod(0o755)
+                log = base / "probes"
+                result = subprocess.run(
+                    ["/bin/sh", str(path)], cwd=repo, capture_output=True, text=True,
+                    env=self._env(base, {"PATH": str(stripped), "PROBES": str(log)}),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(log.read_text().splitlines(), ["-c import agent_taskboard"] * 2)
+
+    def test_stripped_path_uses_quoted_installer_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, _ = self._setup_repo(base)
+            wt = self._create_task_worktree(base, repo)
+            installer = base / "agent's bin"
+            installer.mkdir()
+            atb = self._make_atb_shim(installer) / "atb"
+            with mock.patch.object(hooks.shutil, "which", return_value=str(atb)):
+                hooks.install_hooks(repo)
+            path = hooks.resolve_hooks_dir(repo) / "pre-push"
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(shlex.quote(atb.as_posix()), text)
+            self.assertIn(shlex.quote(Path(sys.executable).as_posix()), text)
+            if os.name != "nt":
+                stripped = base / "stripped"
+                stripped.mkdir()
+                (stripped / "git").symlink_to(shutil.which("git"))
+                for source in ("installer atb", "installer python"):
+                    with self.subTest(source=source):
+                        if source == "installer python":
+                            atb.unlink()
+                        result = subprocess.run(
+                            ["/bin/sh", str(path)], cwd=wt, capture_output=True, text=True,
+                            env=self._env(base, {"PATH": str(stripped)}),
+                        )
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn("T001", result.stderr)
+
     def test_append_chains_custom_hook_and_uninstall_preserves_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -313,10 +391,11 @@ class HooksTests(unittest.TestCase):
             hooks_dir.mkdir(parents=True, exist_ok=True)
 
             marker_file = base / "custom_ran.txt"
-            custom_script = f'#!/bin/sh\necho ran >> {shlex.quote(str(marker_file))}\n'
+            custom_script = f'#!/bin/sh\necho ran >> {shlex.quote(marker_file.as_posix())}\n'
             pc = hooks_dir / "pre-commit"
             pc.write_text(custom_script, encoding="utf-8")
-            pc.chmod(0o755)
+            if os.name != "nt":
+                pc.chmod(0o755)
 
             res = hooks.install_hooks(repo, append=True)
             self.assertEqual(res["installed"], ["pre-push"])
@@ -379,7 +458,8 @@ class HooksTests(unittest.TestCase):
             # Custom hook fails WITHOUT set -e or explicit exit
             pc = hooks_dir / "pre-commit"
             pc.write_text("#!/bin/sh\nfalse\n", encoding="utf-8")
-            pc.chmod(0o755)
+            if os.name != "nt":
+                pc.chmod(0o755)
             hooks.install_hooks(repo, hooks=("pre-commit",), append=True)
 
             (repo / "src" / "app.py").write_text("print('main')\n", encoding="utf-8")
@@ -400,7 +480,8 @@ class HooksTests(unittest.TestCase):
 
             pc = hooks_dir / "pre-commit"
             pc.write_text("#!/bin/sh\necho custom-only\n", encoding="utf-8")
-            pc.chmod(0o755)
+            if os.name != "nt":
+                pc.chmod(0o755)
 
             res = hooks.install_hooks(repo, force=True)
             self.assertEqual(res["updated"], ["pre-commit"])
@@ -415,6 +496,51 @@ class HooksTests(unittest.TestCase):
     # ------------------------------------------------------------------ #
     # Real git commit tests (pre-commit scope guard)
     # ------------------------------------------------------------------ #
+
+    def test_staged_inspection_failure_blocks_only_managed_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, _ = self._setup_repo(base)
+            wt = self._create_task_worktree(base, repo, folder_name="renamed")
+            with mock.patch.object(hooks, "_staged_files", side_effect=GitError("bad index")) as inspect:
+                self.assertEqual(hooks.run_pre_commit(repo), (0, ""))
+                self.assertEqual(hooks.run_pre_commit(base), (0, ""))
+                with mock.patch.dict(os.environ, {"ATB_SKIP_HOOKS": "1"}):
+                    self.assertEqual(hooks.run_pre_commit(wt), (0, ""))
+                inspect.assert_not_called()
+                code, message = hooks.run_pre_commit(wt / "src")
+                self.assertEqual(code, 1)
+                self.assertIn("staged", message)
+                self.assertIn("T001", message)
+                self.assertIn("bad index", message)
+
+    def test_matching_corrupt_sheet_blocks_both_hooks_and_preserves_bypasses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, _ = self._setup_repo(base)
+            wt = self._create_task_worktree(base, repo)
+            other = self._create_task_worktree(
+                base, repo, tid="T002", branch="codex/custom", folder_name="custom-folder"
+            )
+            tasks = repo / ".taskboard" / "tasks"
+            (tasks / "T001.md").write_bytes(b"\xffbroken")
+            (tasks / "T002.md").write_text(
+                '+++\nbranch = "codex/custom"\nstatus = "doing"\ntitle = [\n+++\n',
+                encoding="utf-8",
+            )
+            for run in (hooks.run_pre_commit, hooks.run_pre_push):
+                self.assertEqual(run(repo), (0, ""))
+                for worktree, tid in ((wt, "T001"), (other, "T002")):
+                    with self.subTest(hook=run.__name__, task=tid):
+                        code, message = run(worktree)
+                        self.assertEqual(code, 1)
+                        self.assertIn(tid, message)
+                        self.assertIn("task sheet", message)
+                        with mock.patch.dict(os.environ, {"ATB_SKIP_HOOKS": "1"}):
+                            self.assertEqual(run(worktree), (0, ""))
+            with mock.patch.dict(os.environ, {"ATB_ALLOW_TASK_PUSH": "1"}):
+                self.assertEqual(hooks.run_pre_push(wt), (0, ""))
+                self.assertEqual(hooks.run_pre_commit(wt)[0], 1)
 
     def test_pre_commit_real_git_commit_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -575,6 +701,9 @@ class HooksTests(unittest.TestCase):
             ["src/a.py", "old/x.py", "new/y.py", "copy/b.py"],
         )
         self.assertEqual(hooks._parse_name_status_z(""), [])
+        for broken in ("M\x00path", "R100\x00old\x00", "M\x00\x00"):
+            with self.subTest(broken=broken), self.assertRaises(GitError):
+                hooks._parse_name_status_z(broken)
 
     # ------------------------------------------------------------------ #
     # Real git push tests (pre-push no-push guard)

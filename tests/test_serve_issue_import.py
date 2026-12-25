@@ -591,6 +591,27 @@ class ServeIssueImportTests(unittest.TestCase):
                 )
                 self.assertEqual(status, 400, f"{bad_extra}: {err}")
 
+            # Reject caller-supplied test command even when issue metadata is valid
+            status, test_err = self._req(
+                port,
+                "POST",
+                "/api/v1/tasks",
+                body={
+                    "title": "Blocked test override",
+                    "agent": "claude",
+                    "issue": "#42",
+                    "issue_url": "https://github.com/acme/demo/issues/42",
+                    "test": "echo pwned",
+                },
+                token=token,
+            )
+            self.assertEqual(status, 400, test_err)
+            self.assertEqual(
+                test_err["error"],
+                "custom test commands are not allowed over HTTP/MCP; "
+                "configure test in .taskboard/config.toml or a named [templates.<name>]",
+            )
+
             # Confirm NO task sheet file was created for any rejected request
             self.assertEqual(list(tasks_dir.glob("*.md")), [])
         finally:

@@ -36,6 +36,7 @@ from .base import (
     home,
     parse_iso,
     pretty_model,
+    sqlite_mtime,
     summarize,
     usage_bucket,
 )
@@ -143,7 +144,8 @@ def _extract_usage(entry: dict[str, Any]) -> dict[str, int] | None:
 
 
 def _connect_ro(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=0.5)
     conn.execute("PRAGMA query_only = ON")
     return conn
 
@@ -292,10 +294,9 @@ class CursorAdapter:
             if not db_path.is_file():
                 continue
             try:
-                stat = db_path.stat()
+                mtime = sqlite_mtime(db_path)
             except OSError:
                 continue
-            mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
             if mtime < since:
                 continue
             cwd = _workspace_cwd(ws_dir)

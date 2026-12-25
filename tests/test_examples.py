@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import textwrap
 import tomllib
@@ -80,6 +81,20 @@ class ExamplesTests(unittest.TestCase):
             self.assertGreater(spec.timeout, 0, f"{agent} timeout must be positive")
             rendered = runner.render_command(spec.command, sample_ctx)
             self.assertTrue(rendered.strip(), f"{agent} rendered command is empty")
+
+    def test_runner_presets_render_with_shell_sensitive_paths(self):
+        data = tomllib.loads((EXAMPLES / "runners.toml").read_text(encoding="utf-8"))
+        context = {
+            "prompt_file": "/tmp/Sam's project/T001 prompt.md",
+            "worktree": "/tmp/Sam's project/T001",
+            "branch": "codex/t001-demo",
+            "id": "T001",
+            "title": "Sam's demo & tests",
+        }
+        for agent, preset in data["runners"].items():
+            with self.subTest(agent=agent):
+                rendered = runner.render_command(preset["command"], context, is_windows=False)
+                self.assertIn(shlex.quote(context["prompt_file"]), rendered)
 
     def test_github_actions_workflow_template(self):
         path = EXAMPLES / "github-actions" / "taskboard-lint.yml"

@@ -111,6 +111,12 @@ atb dispatch --lang en --copy
 
 Every task receives its own branch and worktree folder (`../<repo>-tasks/T001`, `T002`, `T003`), so three agents can edit, build, and run tests in parallel without stomping on each other.
 
+For an existing linked worktree on its own branch, skip creating and starting that task. Preview its scope, then drop `--dry-run` to register it as doing.
+
+```bash
+atb adopt ../api-fix --agent codex --dry-run
+```
+
 ### 3. Monitor all three agents live (terminal TUI or Web Console)
 
 Choose whichever cockpit fits your workflow (or run both side by side):
@@ -153,6 +159,7 @@ atb sync --all --dry-run
 When `T001` merges into `main` first and `T002`/`T003` fall behind, bring the remaining branches up to date cleanly (any conflicting branch is auto-aborted back to its original commit without disturbing the others):
 
 ```bash
+atb review T001 --lang en
 atb done T001 --merge --clean
 atb sync --all --rebase
 ```
@@ -168,13 +175,13 @@ atb prompt T002 --lang en --copy
 
 ## Recipe 3 — Native MCP Setup Across Claude Code, Cursor, Windsurf, Codex, OpenCode & Antigravity
 
-**Goal**: Connect your coding agents directly to `agent-taskboard` via its zero-dependency stdio **Model Context Protocol (MCP)** server (`atb mcp` — **21 tools** and **5 resources**) so agents can check status, verify scope/tests, log milestone notes, draft PRs, pull standups, and inspect archives natively without brittle shell scraping.
+**Goal** — Connect an agent to the stdio MCP server with `atb mcp`. Start with read-only conflict checks and enable writes only when needed. The full server offers **23 tools**.
 
 ### 1. Generate ready-to-paste configs for your editor or CLI
 
 ```bash
 # Print snippets for every built-in target (claude, cursor, codex, antigravity, opencode)
-atb mcp --print-config all
+atb mcp --print-config all --read-only
 
 # Or target a single client pinned to a specific repo (optionally read-only)
 atb mcp --print-config claude --repo /path/to/your-repo
@@ -233,8 +240,10 @@ atb mcp --repo /path/to/your-repo --read-only
 
 | Mode | Exposed Capabilities |
 |---|---|
-| **`--read-only`** | **13 read-only tools**: `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list` + **5 read-only resources** (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://standup`, `atb://tasks/<ID>`). |
-| **Default (read + write)** | All 13 read-only tools + **8 write tools**: `atb_new` (supports `template` and `from_issue`), `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync` (`dry_run: true` by default), `atb_archive_apply`. Local merges (`done --merge`) and `git push` are **never** exposed over MCP. |
+| **`--read-only`** | **14 read-only tools**: `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list`, `atb_scan` |
+| **Default (read + write)** | All 14 read-only tools + **9 write tools**: `atb_new` (supports `template` and `from_issue`), `atb_edit`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync` (`dry_run: true` by default), `atb_archive_apply`. Local merges (`done --merge`) and `git push` are **never** exposed over MCP. |
+
+Both modes expose **4 fixed read-only resources** (`atb://status`, `atb://conflicts`, `atb://stats`, `atb://standup`) plus `atb://tasks/<ID>` for each task sheet. Use `atb_scan` to inspect existing worktrees and `atb_edit` to revise scope. Both create and edit reject a `test` field. Configure tests locally.
 
 ### 4. Copy-pasteable agent prompts using MCP tools
 
@@ -263,7 +272,7 @@ Or browse the complete commented template in [`examples/runners.toml`](../exampl
 
 ### 2. Configure only the runners you trust in `.taskboard/config.toml`
 
-Paste only the `[runners.<agent>]` blocks you want into `.taskboard/config.toml`. All five supported placeholders (`{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`) are automatically shell-quoted by `atb`:
+Use bare placeholders (`{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`). The runner quotes their values for the shell. Leave the placeholders themselves unquoted.
 
 ```toml
 [runners.claude]
@@ -285,11 +294,11 @@ timeout = 1800
 # If T001 is already started:
 atb run T001 --dry-run
 
-# Or create/resume the worktree first, render the prompt file, and print the resolved command:
+# Even with --start, this preview creates no worktree.
 atb run T001 --start --dry-run
 ```
 
-`--dry-run` writes the full handoff prompt to `.taskboard/agent-runs/` (gitignored) and prints the exact shell-quoted command without spawning any subprocess.
+The preview is read-only. The prompt path is illustrative. No files are written, no task state changes and no agent starts.
 
 ### 4. Execute headlessly and auto-verify scope + tests
 
@@ -304,6 +313,14 @@ atb run T001 --start --check
   ```bash
   atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang en --timeout 1800 --json
   ```
+
+From a second terminal, inspect the run and the latest log lines. Use the last command only to stop the active process group.
+
+```bash
+atb run T001 --status
+atb run T001 --tail
+atb run T001 --cancel
+```
 
 ### 5. Watch logs & outcomes in the Web Console
 

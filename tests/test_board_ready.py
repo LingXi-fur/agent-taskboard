@@ -72,11 +72,22 @@ class BoardReadyTests(unittest.TestCase):
         return tid, wt
 
     def _write_test_run(self, repo: Path, tid: str, exit_code: int) -> None:
+        from datetime import datetime, timezone
+
+        sheet_path = repo / ".taskboard" / "tasks" / f"{tid}.md"
+        sheet = sheet_mod.parse(sheet_path.read_text(encoding="utf-8"))
+        head_sha = (
+            self._git(repo, "rev-parse", sheet.branch).strip()
+            if sheet.branch
+            else ""
+        )
         runs = repo / ".taskboard" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / f"{tid}.jsonl").write_text(
             json.dumps({
-                "timestamp": "2026-11-18T10:00:00+00:00",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "head_sha": head_sha,
+                "dirty": False,
                 "exit_code": exit_code,
                 "duration": 1.0,
                 "output": "ok\n",

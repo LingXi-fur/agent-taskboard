@@ -106,7 +106,7 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             base = Path(tmp)
             repo = self._make_repo(base)
 
-            # Write mode exposes 21 tools (13 read-only + 8 write)
+            # Write mode exposes 23 tools (14 read-only + 9 write)
             rw_server = mcp_server.McpServer(repo, read_only=False)
             rw_list = rw_server.handle_message(
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
@@ -114,10 +114,12 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             assert rw_list is not None
             rw_tools = rw_list["result"]["tools"]
             rw_names = {t["name"] for t in rw_tools}
-            self.assertEqual(len(rw_tools), 21)
+            self.assertEqual(len(rw_tools), 23)
             self.assertIn("atb_archive_list", rw_names)
             self.assertIn("atb_archive_apply", rw_names)
             self.assertIn("atb_new", rw_names)
+            self.assertIn("atb_scan", rw_names)
+            self.assertIn("atb_edit", rw_names)
 
             atb_new_schema = next(
                 t["inputSchema"] for t in rw_tools if t["name"] == "atb_new"
@@ -126,7 +128,7 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             self.assertIn("issue_repo", atb_new_schema["properties"])
             self.assertNotIn("title", atb_new_schema.get("required", []))
 
-            # Read-only mode exposes 13 read-only tools only
+            # Read-only mode exposes 14 read-only tools only
             ro_server = mcp_server.McpServer(repo, read_only=True)
             ro_list = ro_server.handle_message(
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
@@ -134,9 +136,22 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             assert ro_list is not None
             ro_tools = ro_list["result"]["tools"]
             ro_names = {t["name"] for t in ro_tools}
-            self.assertEqual(len(ro_tools), 13)
+            self.assertEqual(len(ro_tools), 14)
             self.assertIn("atb_archive_list", ro_names)
+            self.assertIn("atb_scan", ro_names)
             self.assertNotIn("atb_archive_apply", ro_names)
+            self.assertNotIn("atb_edit", ro_names)
+
+            # atb_scan works in --read-only mode
+            scan_data = self._parse_ok(self._call_tool(ro_server, "atb_scan"))
+            self.assertIn("worktrees", scan_data)
+
+            # atb_edit is blocked in --read-only mode
+            blocked_edit = self._call_tool(
+                ro_server, "atb_edit", {"id": "T001", "title": "Nope"}
+            )
+            self.assertTrue(blocked_edit["result"]["isError"])
+            self.assertIn("read-only", blocked_edit["result"]["content"][0]["text"].lower())
 
             # atb_archive_list works in --read-only mode
             list_data = self._parse_ok(self._call_tool(ro_server, "atb_archive_list"))
@@ -253,6 +268,24 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             ):
                 err_resp = self._call_tool(server, "atb_archive_apply", bad_args)
                 self.assertTrue(err_resp["result"]["isError"], f"expected error for {bad_args}")
+
+            # 3b. Explicit ids=[] must NOT archive everything (returns moved=[])
+            noop = self._parse_ok(
+                self._call_tool(server, "atb_archive_apply", {"ids": []})
+            )
+            self.assertEqual(
+                noop,
+                {
+                    "applied": True,
+                    "moved": [],
+                    "candidates": [],
+                    "skipped": [],
+                    "errors": [],
+                },
+            )
+            self.assertTrue((repo / ".taskboard" / "tasks" / "T001.md").is_file())
+            self.assertTrue((repo / ".taskboard" / "tasks" / "T002.md").is_file())
+            self.assertFalse((repo / ".taskboard" / "archive" / "T001.md").exists())
 
             # 4. Apply archiving on T001 (explicit ids)
             applied = self._parse_ok(
@@ -452,6 +485,88 @@ class McpIssueAndArchiveTests(unittest.TestCase):
             )
             self.assertEqual(pr_payload["closes"], "org/widget#99")
             self.assertIn("Closes org/widget#99", pr_payload["markdown"])
+
+    def test_atb_new_rejects_custom_test_override_but_preserves_template_test(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            tpl_cmd = f'"{Path(sys.executable).as_posix()}" -c "print(7)"'
+            with (repo / ".taskboard" / "config.toml").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    "\n[templates.fast]\n"
+                    'agent = "claude"\n'
+                    'allow = ["src/**"]\n'
+                    f"test = {json.dumps(tpl_cmd)}\n"
+                )
+            server = mcp_server.McpServer(repo, read_only=False)
+
+            # Reject caller-supplied "test" standalone
+            resp = self._call_tool(
+                server,
+                "atb_new",
+                {"title": "Injected", "agent": "claude", "test": "echo pwned"},
+            )
+            self.assertTrue(resp["result"]["isError"], resp)
+            self.assertIn("not allowed over HTTP/MCP", resp["result"]["content"][0]["text"])
+
+            # Reject caller-supplied "test" with from_issue BEFORE invoking gh
+            with mock.patch.object(
+                issues,
+                "run_gh",
+                side_effect=AssertionError("run_gh must not be called when test is supplied"),
+            ):
+                resp2 = self._call_tool(
+                    server,
+                    "atb_new",
+                    {"from_issue": "#42", "agent": "claude", "test": ""},
+                )
+            self.assertTrue(resp2["result"]["isError"], resp2)
+            self.assertIn("not allowed over HTTP/MCP", resp2["result"]["content"][0]["text"])
+
+            # Named template still inherits trusted test command from config.toml
+            created = self._parse_ok(
+                self._call_tool(
+                    server,
+                    "atb_new",
+                    {"title": "From template", "template": "fast"},
+                )
+            )
+            self.assertEqual(created["task"]["test"], tpl_cmd)
+
+    def test_atb_new_from_issue_sanitizes_gh_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            server = mcp_server.McpServer(repo, read_only=False)
+            cases = [
+                (
+                    (1, "", "fatal: private-marker-gh-secret /var/private/path"),
+                    "failed to fetch GitHub issue via gh CLI",
+                    "private-marker-gh-secret",
+                ),
+                (
+                    (1, "", "could not resolve host: internal-secret-host.corp"),
+                    "cannot reach GitHub (check your network)",
+                    "internal-secret-host",
+                ),
+                (
+                    (0, "not-json-private-body-marker", ""),
+                    "gh returned invalid JSON",
+                    "not-json-private-body-marker",
+                ),
+            ]
+            for gh_return, expected, forbidden in cases:
+                with self.subTest(expected=expected):
+                    with mock.patch.object(issues, "run_gh", return_value=gh_return):
+                        resp = self._call_tool(
+                            server,
+                            "atb_new",
+                            {"from_issue": "acme/demo#42", "agent": "claude"},
+                        )
+                    self.assertTrue(resp["result"]["isError"], resp)
+                    msg = resp["result"]["content"][0]["text"]
+                    self.assertEqual(msg, expected)
+                    self.assertNotIn(forbidden, msg)
 
 
 if __name__ == "__main__":

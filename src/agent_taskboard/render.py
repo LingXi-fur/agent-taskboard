@@ -15,8 +15,35 @@ from datetime import datetime
 # Review sheet (Markdown)
 # --------------------------------------------------------------------------- #
 
-_TEST_ZH = {"ok": "✓ 通过", "fail": "✗ 失败"}
-_TEST_EN = {"ok": "✓ passed", "fail": "✗ failed"}
+_TEST_ZH = {"ok": "✓ 通过", "fail": "✗ 失败", "stale": "⚠ 测试记录已过期"}
+_TEST_EN = {"ok": "✓ passed", "fail": "✗ failed", "stale": "⚠ stale"}
+
+
+def test_evidence_fields(evidence: dict | None) -> dict:
+    """Expose the decision without copying test command output into reports."""
+    return {key: value for key, value in (evidence or {}).items() if key != "record"}
+
+
+def _test_message(evidence: dict, zh: bool) -> str:
+    if evidence.get("stale"):
+        reason = evidence["reason"]
+        if zh:
+            tested, current = evidence.get("tested_head"), evidence.get("current_head")
+            if tested and current and tested != current:
+                reason = f"测试记录已过期，测试时为 {tested[:7]}，当前 HEAD 为 {current[:7]}"
+            elif (evidence.get("record") or {}).get("dirty"):
+                reason = "测试时有未提交改动，请先提交或清理改动"
+            elif current:
+                reason = f"测试记录已过期或时间无效，无法确认覆盖当前 HEAD {current[:7]}"
+            else:
+                reason = "无法确认测试记录覆盖当前 HEAD"
+        else:
+            reason = f"stale test evidence: {reason}"
+    elif evidence.get("home_writes"):
+        reason = "测试写入了隔离的 HOME" if zh else evidence["reason"]
+    else:
+        reason = "最近一次测试未通过或无记录" if zh else "last test run did not pass or has no record"
+    return f"{reason}。请运行 {evidence['next_step']}" if zh else f"{reason}. Run {evidence['next_step']}"
 
 
 def _conflict_lines(info: dict, zh: bool) -> list[str]:
@@ -188,6 +215,8 @@ def _render_review_zh(info: dict) -> str:
     lines.append("## 最近一次测试")
     lines.append("")
     lines.append(f"- {_TEST_ZH.get(info['test'], '— 无记录')}")
+    if (evidence := info.get("test_evidence")) and not evidence["passed"]:
+        lines.append(f"- {_test_message(evidence, True)}")
     lines.append("")
     lines.append("## Token 用量")
     lines.append("")
@@ -252,6 +281,8 @@ def _render_review_en(info: dict) -> str:
     lines.append("## Last test run")
     lines.append("")
     lines.append(f"- {_TEST_EN.get(info['test'], '— no record')}")
+    if (evidence := info.get("test_evidence")) and not evidence["passed"]:
+        lines.append(f"- {_test_message(evidence, False)}")
     lines.append("")
     lines.append("## Token usage")
     lines.append("")
@@ -344,6 +375,7 @@ def evaluate_readiness(
     outside: list[str] | tuple[str, ...] = (),
     uncommitted: list[str] | tuple[str, ...] = (),
     test_result: str | None = None,
+    test_evidence: dict | None = None,
     target: str = "main",
     target_conflicts: list[str] | tuple[str, ...] = (),
     target_merge_error: str | None = None,
@@ -391,14 +423,14 @@ def evaluate_readiness(
                 else f"uncommitted changes: {paths}"
             ),
         })
-    if test_result != "ok":
+    test_passed = test_evidence["passed"] if test_evidence is not None else test_result == "ok"
+    # No test can certify a missing branch. Restore it before suggesting a rerun.
+    if not test_passed and not missing_reason:
+        evidence = test_evidence or {"next_step": f"atb check {task_id} --test"}
         blockers.append({
             "code": "test_not_passed",
-            "message": (
-                "最近一次测试未通过或无记录"
-                if zh
-                else "last test run did not pass or has no record"
-            ),
+            "message": _test_message(evidence, zh),
+            "next_step": evidence["next_step"],
         })
     if target_merge_error:
         blockers.append({
@@ -458,6 +490,7 @@ def readiness_from_info(
         outside=list(info["outside"]),
         uncommitted=list(info["uncommitted"]),
         test_result=info["test"],
+        test_evidence=info.get("test_evidence"),
         target=info.get("target") or "main",
         target_conflicts=list(info.get("target_conflicts") or []),
         target_merge_error=info.get("target_merge_error"),
@@ -507,6 +540,7 @@ def build_review_json(info: dict, *, lang: str = "zh") -> dict:
             "uncommitted": uncommitted,
         },
         "test": {
+            **test_evidence_fields(info.get("test_evidence")),
             "result": info["test"],
             "last_run": last_run,
         },
@@ -818,7 +852,7 @@ def _task_row_html(
         idle_cell = f'<td>{_esc(idle_text)}<span class="stall-tag">{stall_tag}</span></td>'
     else:
         idle_cell = _cell(idle_text)
-    test_mark = {"ok": "✓", "fail": "✗"}.get(row["test"], "—")
+    test_mark = {"ok": "✓", "fail": "✗", "stale": "⚠"}.get(row["test"], "—")
     ready = row.get("ready")
     if ready is None:
         ready_cell = _cell("—")

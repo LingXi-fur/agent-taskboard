@@ -18,20 +18,27 @@ Ephemeral prompt files and captured agent logs live under
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import secrets
+import selectors
 import shlex
+import shutil
+import signal
 import subprocess
+import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import config, prompts
+from . import config, prompts, storage
 from .errors import AtbError, ConfigError
-from .sheet import Sheet
+from .sheet import Sheet, slugify, validate_task_id
 
 #: Ready-to-paste runner presets shown by ``atb run --list-presets`` (opt-in only).
 PRESETS: dict[str, dict[str, str]] = {
@@ -59,8 +66,74 @@ PRESETS: dict[str, dict[str, str]] = {
 
 ALLOWED_PLACEHOLDERS = frozenset({"prompt_file", "worktree", "branch", "id", "title"})
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_WIN_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./:\\@+-]+$")
 _MAX_LOG_BYTES = 256 * 1024
 _DEFAULT_TIMEOUT = 1800
+_COMPACT_INTERVAL_SECONDS = 0.25
+_MACOS_CODEX_FALLBACKS: tuple[Path, ...] = (
+    Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+    Path(
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+    ),
+)
+
+
+def find_runner_binary(
+    binary: str,
+    *,
+    platform: str | None = None,
+    codex_fallbacks: tuple[Path, ...] | None = None,
+    path: str | None = None,
+) -> str | None:
+    """Resolve a runner executable via PATH, with macOS ChatGPT.app codex fallback."""
+    probe = os.path.expanduser(binary) if binary.startswith("~") else binary
+    found = shutil.which(probe, path=path) if path is not None else shutil.which(probe)
+    if found:
+        return found
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin" and binary == "codex":
+        fallbacks = _MACOS_CODEX_FALLBACKS if codex_fallbacks is None else codex_fallbacks
+        for candidate in fallbacks:
+            try:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return str(candidate)
+            except OSError:
+                continue
+    return None
+
+
+def _mac_bundled_codex_dir(
+    *,
+    platform: str | None = None,
+    codex_fallbacks: tuple[Path, ...] | None = None,
+    path: str | None = None,
+) -> str | None:
+    """Return the macOS bundled codex directory when bare ``codex`` is absent from PATH."""
+    plat = sys.platform if platform is None else platform
+    if plat != "darwin":
+        return None
+    in_path = shutil.which("codex", path=path) if path is not None else shutil.which("codex")
+    if in_path:
+        return None
+    resolved = find_runner_binary(
+        "codex", platform=plat, codex_fallbacks=codex_fallbacks, path=path
+    )
+    if not resolved:
+        return None
+    return str(Path(resolved).parent)
+
+
+def _runner_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build subprocess environment aligned with :func:`find_runner_binary`."""
+    env = dict(os.environ if base_env is None else base_env)
+    extra_dir = _mac_bundled_codex_dir(path=env.get("PATH"))
+    if extra_dir:
+        current_path = env.get("PATH", "")
+        parts = [entry for entry in current_path.split(os.pathsep) if entry]
+        if extra_dir not in parts:
+            env["PATH"] = f"{extra_dir}{os.pathsep}{current_path}" if current_path else extra_dir
+    return env
 
 
 @dataclass(frozen=True)
@@ -108,13 +181,175 @@ def configured_runners(cfg: config.Config) -> tuple[dict[str, RunnerSpec], list[
     return parse_runners(cfg.extra.get("runners"))
 
 
-def _quote_arg(value: str) -> str:
-    if os.name == "nt":
-        return subprocess.list2cmdline([value])
+def _quote_windows_cmd_arg(value: str) -> str:
+    """Quote ``value`` safely for Windows ``cmd.exe`` (``shell=True``).
+
+    Prevents command injection (``&``, ``|``, ``<``, ``>``, ``^``, ``(``, ``)``,
+    CR/LF/NUL, embedded ``"``) and environment-variable expansion (``%VAR%``,
+    ``!VAR!``) while staying synchronized with Windows C runtime
+    ``CommandLineToArgvW`` argument parsing.
+    """
+    clean = (
+        value.replace("\x00", "")
+        .replace("\r\n", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+    if not clean:
+        return '""'
+    if _WIN_SAFE_ARG_RE.fullmatch(clean):
+        return clean
+
+    parts: list[str] = []
+    buf: list[str] = []
+
+    def _flush() -> None:
+        if not buf:
+            return
+        segment = "".join(buf)
+        buf.clear()
+        trailing_bs = len(segment) - len(segment.rstrip("\\"))
+        if trailing_bs:
+            segment += "\\" * trailing_bs
+        parts.append(f'"{segment}"')
+
+    for ch in clean:
+        if ch == '"':
+            _flush()
+            # Outside quotes in cmd.exe, \^" emits \" without toggling cmd
+            # quote state; CommandLineToArgvW parses \" as a literal quote.
+            parts.append(r'\^"')
+        elif ch == "%":
+            _flush()
+            # Closing quotes + ^% breaks any %VAR% span in cmd.exe Phase 1
+            # and emits a literal % in Phase 2.
+            parts.append("^%")
+        elif ch == "!":
+            _flush()
+            # Breaks !VAR! delayed expansion and emits a literal !.
+            parts.append("^!")
+        else:
+            buf.append(ch)
+    _flush()
+    return "".join(parts) if parts else '""'
+
+
+def quote_arg(value: str, *, is_windows: bool | None = None) -> str:
+    """Shell-quote one placeholder value for POSIX ``sh`` or Windows ``cmd.exe``."""
+    windows = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if windows:
+        return _quote_windows_cmd_arg(value)
     return shlex.quote(value)
 
 
-def render_command(template: str, context: dict[str, str]) -> str:
+# Backward-compatible internal alias.
+_quote_arg = quote_arg
+
+
+def _validate_placeholder_contexts(template: str, *, is_windows: bool = os.name == "nt") -> None:
+    """Reject placeholders inside quoted shell contexts (nested-quote injection)."""
+    placeholders = {
+        match.start(): (match.end(), match.group(1))
+        for match in _PLACEHOLDER_RE.finditer(template)
+    }
+    if not placeholders:
+        return
+    stack: list[str] = ["unquoted"]
+    cmd_double = False
+    cmd_single = False
+    checked_until = 0
+    idx = 0
+    total = len(template)
+    while idx < total:
+        ctx = stack[-1]
+        if idx in placeholders:
+            end, key = placeholders[idx]
+            if cmd_double or cmd_single or ctx in ("single", "double"):
+                raise ConfigError(
+                    "placeholders are shell-quoted automatically; "
+                    f"remove surrounding quotes around {{{key}}}"
+                )
+            idx = end
+            continue
+        ch = template[idx]
+        if is_windows:
+            # cmd.exe has no command substitution. Only a caret outside
+            # double quotes escapes a quote. Apostrophes are literal, so
+            # reject wrapped placeholders without masking any double quotes.
+            if not cmd_double and ch == "^" and template[idx + 1:idx + 2] in ('"', "^"):
+                idx += 2
+                continue
+            if ch == '"':
+                cmd_double = not cmd_double
+            elif not cmd_double and ch == "'":
+                cmd_single = not cmd_single
+            elif cmd_double and idx >= checked_until and template.startswith("$(", idx):
+                # Count even quoted parentheses. An unclosed span covers the
+                # remainder. Keep scanning quotes, but don't rescan nested spans.
+                end = idx + 2
+                depth = 1
+                while end < total and depth:
+                    if template[end] == "(":
+                        depth += 1
+                    elif template[end] == ")":
+                        depth -= 1
+                    end += 1
+                checked_until = end
+                if _PLACEHOLDER_RE.search(template, idx, end):
+                    raise ConfigError(
+                        "placeholders are shell-quoted automatically; "
+                        "quoted command substitution is unsupported by cmd.exe"
+                    )
+            idx += 1
+            continue
+        if ctx == "single":
+            if ch == "'":
+                stack.pop()
+            idx += 1
+            continue
+        if ctx == "double":
+            if ch == "\\" and idx + 1 < total and template[idx + 1] in ('"', "\\", "$"):
+                idx += 2
+                continue
+            if ch == '"':
+                stack.pop()
+                idx += 1
+                continue
+            if ch == "$" and idx + 1 < total and template[idx + 1] == "(":
+                stack.append("cmdsub")
+                idx += 2
+                continue
+            idx += 1
+            continue
+        # ctx is "unquoted" or "cmdsub"
+        if ch == "\\" and idx + 1 < total and template[idx + 1] in ('"', "'", "\\", "$"):
+            idx += 2
+            continue
+        if ch == "'":
+            stack.append("single")
+            idx += 1
+            continue
+        if ch == '"':
+            stack.append("double")
+            idx += 1
+            continue
+        if ch == "$" and idx + 1 < total and template[idx + 1] == "(":
+            stack.append("cmdsub")
+            idx += 2
+            continue
+        if ch == ")" and ctx == "cmdsub":
+            stack.pop()
+            idx += 1
+            continue
+        idx += 1
+
+
+def render_command(
+    template: str,
+    context: dict[str, str],
+    *,
+    is_windows: bool | None = None,
+) -> str:
     """Substitute allowed placeholders with shell-quoted values."""
     unknown = sorted({
         match.group(1)
@@ -126,10 +361,12 @@ def render_command(template: str, context: dict[str, str]) -> str:
         raise ConfigError(
             f"unknown runner placeholder(s): {', '.join(unknown)} (allowed: {allowed})"
         )
+    windows = os.name == "nt" if is_windows is None else is_windows
+    _validate_placeholder_contexts(template, is_windows=windows)
 
     def _replace(match: re.Match[str]) -> str:
         key = match.group(1)
-        return _quote_arg(context.get(key, ""))
+        return quote_arg(context.get(key, ""), is_windows=windows)
 
     return _PLACEHOLDER_RE.sub(_replace, template)
 
@@ -138,41 +375,443 @@ def agent_runs_dir(repo_root: Path) -> Path:
     return repo_root / ".taskboard" / "agent-runs"
 
 
-def write_prompt_file(
-    repo_root: Path, cfg: config.Config, sheet: Sheet, worktree: Path, *, lang: str = "en"
-) -> Path:
-    runs_dir = agent_runs_dir(repo_root)
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    prompt_path = runs_dir / f"{sheet.id}-prompt.md"
-    text = prompts.render_prompt(
-        sheet, str(worktree), sheet.branch, sheet.test or cfg.test, lang=lang
+def _active_path(repo_root: Path, task_id: str) -> Path:
+    return agent_runs_dir(repo_root) / f"{task_id}-active.json"
+
+
+def _cancel_flag_path(repo_root: Path, task_id: str, run_id: str) -> Path:
+    return agent_runs_dir(repo_root) / f"{task_id}-{run_id}.cancel"
+
+
+def _new_run_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-{secrets.token_hex(16)}"
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_utc_iso(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    _write_text_atomic(path, json.dumps(payload, ensure_ascii=False))
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _windows_process_start(pid: int) -> str | None:
+    """Return creation FILETIME ticks for a live process, or None if gone."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    handle = kernel.OpenProcess(0x100000 | 0x1000, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER: no such PID
+            return None
+        raise ctypes.WinError(error)
+    try:
+        status = kernel.WaitForSingleObject(handle, 0)
+        if status == 0:  # WAIT_OBJECT_0: already exited
+            return None
+        if status != 258:  # WAIT_TIMEOUT: still running
+            raise ctypes.WinError(ctypes.get_last_error())
+        created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, created, exited, system, user):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _process_identity(pid: int) -> dict[str, Any]:
+    """Capture comparable birth data. A missing fingerprint never authorizes a kill."""
+    try:
+        if os.name == "nt":
+            start = _windows_process_start(pid)
+            return {"proc_start": start} if start else {}
+        # Use the system ps, independent of the configured runner PATH and
+        # the caller's locale/TZ. GNU and BSD ps pad lstart differently.
+        result = subprocess.run(
+            ["/bin/ps", "-ww", "-p", str(pid), "-o", "uid=,lstart=,args="],
+            env={"LC_ALL": "C", "TZ": "UTC", "PATH": os.defpath},
+            capture_output=True, text=True, check=False, timeout=2,
+        )
+        if result.returncode:
+            return {}
+        fields = result.stdout.rstrip("\n").split(maxsplit=6)
+        if len(fields) == 7:
+            return {
+                "proc_uid": int(fields[0]),
+                "proc_start": " ".join(fields[1:6]),
+                "proc_args": fields[6],
+            }
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return {}
+
+
+def _pid_alive(pid: int) -> bool:
+    """Return True if process pid exists and is not a terminated zombie."""
+    if type(pid) is not int or not 0 < pid <= 0x7FFFFFFF:
+        return False
+    if os.name == "nt":
+        try:
+            return _windows_process_start(pid) is not None
+        except OSError:
+            # An inaccessible PID isn't evidence of a stale claim.
+            return True
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+    # On Linux, os.kill(pid, 0) still succeeds for unreaped zombies.
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            content = proc_stat.read_text(encoding="ascii", errors="ignore")
+            rparen = content.rfind(")")
+            if rparen != -1:
+                fields = content[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except OSError:
+            pass
+    return True
+
+
+def _pgid_alive(pgid: int) -> bool:
+    """Return True if any process in POSIX process group ``pgid`` still exists."""
+    if os.name == "nt" or not isinstance(pgid, int) or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # Access errors cannot confirm that the group exited.
+
+
+def _linux_group_only_zombies(pgid: int) -> bool:
+    """A container's PID 1 may leave dead, orphaned group members unreaped."""
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-e", "-o", "pgid=,stat="],
+            capture_output=True, text=True, check=False, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode:
+        return False
+    found = False
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            return False
+        if fields[0] == str(pgid):
+            if not fields[1].startswith("Z"):
+                return False
+            found = True
+    return found
+
+
+def _is_valid_runner_pid(pid: Any) -> bool:
+    """Return True if ``pid`` is a plausible subprocess PID (never init or self)."""
+    return (
+        isinstance(pid, int)
+        and not isinstance(pid, bool)
+        and 1 < pid <= 0x7FFFFFFF
+        and pid != os.getpid()
     )
-    prompt_path.write_text(text, encoding="utf-8")
-    return prompt_path
 
 
-def run_agent(
-    repo_root: Path,
+def _verify_runner_process(pid: int | None, record: dict[str, Any], task_id: str) -> str | None:
+    """Verify run ownership. A starting record permits only a cooperative marker."""
+    run_id = record.get("run_id")
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+        return "invalid runner run_id"
+    if record.get("task_id") != task_id or record.get("id", task_id) != task_id:
+        return "active runner record task id mismatch"
+    if pid is None and record.get("state") == "starting" and record.get("pid") is None:
+        return None
+    if not _is_valid_runner_pid(pid) or record.get("pid") != pid:
+        return "invalid runner pid"
+    if type(record.get("pgid")) is not int or record["pgid"] != pid:
+        return "invalid runner process group"
+    if os.name != "nt":
+        try:
+            if os.getpgid(pid) != pid or pid == os.getpgrp():
+                return "process outside its own runner group"
+        except OSError:
+            return "cannot verify runner process group"
+    start = record.get("proc_start")
+    if not isinstance(start, str) or not start.strip():
+        return "missing runner process identity"
+    identity = _process_identity(pid)
+    if identity.get("proc_start") != " ".join(start.split()):
+        return "cannot verify runner process start time"
+    if os.name != "nt":
+        uid = record.get("proc_uid")
+        if type(uid) is not int or uid != os.getuid() or uid != identity.get("proc_uid"):
+            return "runner process owner mismatch"
+        args = identity.get("proc_args")
+        if not isinstance(args, str) or f"atb-run-{run_id}" not in args.split():
+            return "runner process identity marker mismatch"
+        if sys.platform.startswith("linux"):
+            try:
+                env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            except OSError:
+                pass  # The live argv marker is mandatory even with restricted /proc.
+            else:
+                if (
+                    f"ATB_RUN_ID={run_id}".encode() not in env
+                    or f"ATB_TASK_ID={task_id}".encode() not in env
+                ):
+                    return "runner process environment mismatch"
+    return None
+
+
+def _validated_log_path(
+    repo_root: Path, task_id: str, candidate: Any = None
+) -> Path:
+    """Resolve a runner log path strictly inside ``.taskboard/agent-runs``."""
+    runs_dir = agent_runs_dir(repo_root)
+    default_log = runs_dir / f"{task_id}-agent.log"
+    try:
+        resolved_runs = runs_dir.resolve()
+    except OSError:
+        return default_log
+    if isinstance(candidate, str) and candidate.strip():
+        cand = Path(candidate.strip())
+        try:
+            if not cand.is_symlink():
+                resolved_cand = cand.resolve()
+                if (
+                    resolved_cand != resolved_runs
+                    and resolved_cand.is_relative_to(resolved_runs)
+                ):
+                    return resolved_cand
+        except OSError:
+            pass
+    return default_log
+
+
+def _read_active_json(active_path: Path, *, retries: int = 0) -> tuple[bool, Any]:
+    """Read and parse ``active_path`` safely (refuses symlinks).
+
+    Returns ``(ok, parsed_value)`` where ``ok=False`` indicates missing/unreadable/corrupt.
+    """
+    if active_path.is_symlink() or not active_path.is_file():
+        return False, None
+    attempts = max(1, retries + 1)
+    for attempt in range(attempts):
+        try:
+            raw = active_path.read_text(encoding="utf-8", errors="replace")
+            return True, json.loads(raw)
+        except json.JSONDecodeError:
+            if attempt + 1 < attempts:
+                try:
+                    age = time.time() - active_path.stat().st_mtime
+                except OSError:
+                    return False, None
+                if age < 0.5:
+                    time.sleep(0.02)
+                    continue
+            return False, None
+        except OSError:
+            return False, None
+    return False, None
+
+
+def _active_record_is_live(data: dict[str, Any]) -> bool:
+    """Return True when an active-run JSON record represents a live runner or launcher."""
+    pid = data.get("pid")
+    if _is_valid_runner_pid(pid):
+        return _pid_alive(pid)
+    if pid is None and data.get("state") == "starting":
+        launcher_pid = data.get("launcher_pid")
+        if (
+            isinstance(launcher_pid, int)
+            and not isinstance(launcher_pid, bool)
+            and launcher_pid > 1
+        ):
+            return _pid_alive(launcher_pid)
+    return False
+
+
+def _live_active_record(active_path: Path) -> dict[str, Any] | None:
+    """Inspect and reap stale records only while holding the runs directory lock."""
+    if active_path.is_symlink() or not active_path.is_file():
+        return None
+    ok, data = _read_active_json(active_path, retries=2)
+    if ok and isinstance(data, dict) and _active_record_is_live(data):
+        return data
+    try:
+        active_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None
+
+
+def _claim_active_file(
+    active_path: Path, payload: dict[str, Any], task_id: str
+) -> None:
+    """Serialize stale recovery and exclusive creation before touching logs."""
+    active_path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    with storage._directory_lock(active_path.parent):
+        if active_path.is_symlink():
+            raise AtbError(f"refusing to use symlinked runner state file: {active_path}")
+        if _live_active_record(active_path) is not None:
+            raise AtbError(f"runner already active for {task_id}")
+        try:
+            fd = os.open(active_path, flags, 0o600)
+        except FileExistsError as exc:
+            raise AtbError(f"runner already active for {task_id}") from exc
+
+        try:
+            try:
+                view = memoryview(encoded)
+                while view:
+                    written = os.write(fd, view)
+                    if written == 0:
+                        raise OSError(errno.EIO, "short write", str(active_path))
+                    view = view[written:]
+            finally:
+                os.close(fd)
+            return
+        except BaseException:
+            try:
+                active_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
+def _terminate_process_group(
+    pid: int,
+    pgid: int | None = None,
+    *,
+    proc: subprocess.Popen[bytes] | None = None,
+    grace: float = 0.5,
+) -> bool:
+    """Terminate a runner tree and confirm exit, including surviving group members."""
+    if os.name == "nt":
+        try:
+            res = subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+            taskkill_ok = res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            taskkill_ok = False
+        if proc is not None and proc.poll() is None:
+            if not taskkill_ok:
+                # Killing just the shell cannot confirm tree termination.
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                return False
+            return taskkill_ok and proc.poll() is not None
+        deadline = time.monotonic() + max(0.05, grace)
+        while time.monotonic() < deadline:
+            if not _pid_alive(pid):
+                return True
+            time.sleep(0.02)
+        return not _pid_alive(pid)
+
+    target_pgid = pgid or pid
+
+    def _alive() -> bool:
+        # poll reaps our own child. Its exit alone says nothing about the group.
+        leader = proc.poll() is None if proc is not None else _pid_alive(pid)
+        return leader or _pgid_alive(target_pgid)
+
+    for sig, delay in ((signal.SIGTERM, grace), (signal.SIGKILL, 1.0)):
+        if not _alive():
+            return True
+        try:
+            os.killpg(target_pgid, sig)
+        except ProcessLookupError:
+            return not _alive()
+        except OSError:
+            # Never fall back to signalling a potentially reused bare PID.
+            return False
+        deadline = time.monotonic() + max(0.05, delay)
+        while time.monotonic() < deadline:
+            if not _alive():
+                return True
+            time.sleep(0.02)
+    if not _alive():
+        return True
+    return (
+        sys.platform.startswith("linux")
+        and not _pid_alive(pid)
+        and _linux_group_only_zombies(target_pgid)
+    )
+
+
+def _resolve_runner_template(
     cfg: config.Config,
     sheet: Sheet,
     *,
     cmd_override: str | None = None,
-    lang: str = "en",
-    timeout: int | None = None,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Resolve and optionally execute the configured agent runner for ``sheet``."""
-    if not sheet.branch or not sheet.base:
-        raise AtbError(
-            f"task {sheet.id} is not started yet; run 'atb start {sheet.id}' first (or pass --start)"
-        )
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
-    if not worktree.is_dir():
-        raise AtbError(f"worktree {worktree} does not exist")
-
+    timeout: int | float | None = None,
+) -> tuple[str, int | float]:
     runners, _errs = configured_runners(cfg)
     spec = runners.get(sheet.agent)
-    template = cmd_override.strip() if (cmd_override and cmd_override.strip()) else (spec.command if spec else "")
+    template = (
+        cmd_override.strip()
+        if (cmd_override and cmd_override.strip())
+        else (spec.command if spec else "")
+    )
     if not template:
         preset = PRESETS.get(sheet.agent)
         hint = (
@@ -186,95 +825,640 @@ def run_agent(
             f"no runner configured for agent {sheet.agent!r} "
             f"(configure [runners.{sheet.agent}] in .taskboard/config.toml or pass --cmd){hint}"
         )
+    effective_timeout = (
+        timeout
+        if timeout is not None
+        else (spec.timeout if spec else _DEFAULT_TIMEOUT)
+    )
+    return template, effective_timeout
 
-    effective_timeout = timeout if timeout is not None else (spec.timeout if spec else _DEFAULT_TIMEOUT)
-    prompt_path = write_prompt_file(repo_root, cfg, sheet, worktree, lang=lang)
+
+def write_prompt_file(
+    repo_root: Path,
+    cfg: config.Config,
+    sheet: Sheet,
+    worktree: Path,
+    *,
+    lang: str = "en",
+    run_id: str | None = None,
+) -> Path:
+    runs_dir = agent_runs_dir(repo_root)
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{sheet.id}-{run_id}-prompt.md" if run_id else f"{sheet.id}-prompt.md"
+    prompt_path = runs_dir / filename
+    text = prompts.render_prompt(
+        sheet, str(worktree), sheet.branch, sheet.test or cfg.test, lang=lang
+    )
+    prompt_path.write_text(text, encoding="utf-8")
+    return prompt_path
+
+
+def plan_run(
+    repo_root: Path,
+    cfg: config.Config,
+    sheet: Sheet,
+    *,
+    cmd_override: str | None = None,
+    lang: str = "en",
+    timeout: int | float | None = None,
+    worktree_override: Path | None = None,
+) -> dict[str, Any]:
+    """Compute a strictly read-only run preview with zero disk writes.
+
+    Does not create ``.taskboard/agent-runs/`` and never writes or overwrites
+    any prompt file on disk.
+    """
+    _ = lang  # Kept in signature for interface compatibility.
+    worktree = (
+        Path(worktree_override)
+        if worktree_override is not None
+        else config.resolve_worktree_root(cfg, repo_root) / sheet.id
+    )
+    worktree_exists = worktree.is_dir()
+    template, effective_timeout = _resolve_runner_template(
+        cfg, sheet, cmd_override=cmd_override, timeout=timeout
+    )
+    branch_preview = sheet.branch or cfg.branch_pattern.replace(
+        "{agent}", sheet.agent
+    ).replace("{slug}", slugify(sheet.title, sheet.id))
+    runs_dir = agent_runs_dir(repo_root)
+    prompt_path = runs_dir / f"{sheet.id}-prompt.md"
+    log_path = runs_dir / f"{sheet.id}-agent.log"
     rendered = render_command(
         template,
         {
             "prompt_file": str(prompt_path),
             "worktree": str(worktree),
+            "branch": branch_preview,
+            "id": sheet.id,
+            "title": sheet.title,
+        },
+        is_windows=os.name == "nt",
+    )
+    return {
+        "id": sheet.id,
+        "agent": sheet.agent,
+        "command": rendered,
+        "worktree": str(worktree),
+        "worktree_exists": worktree_exists,
+        "prompt_path": str(prompt_path),
+        "prompt_file": str(prompt_path),
+        "log_file": str(log_path),
+        "timeout": effective_timeout,
+        "dry_run": True,
+    }
+
+
+def _append_bounded(buf: bytearray, data: bytes, cap: int) -> None:
+    if cap <= 0 or not data:
+        if cap <= 0:
+            buf.clear()
+        return
+    if len(data) >= cap:
+        buf[:] = data[-cap:]
+    else:
+        overflow = len(buf) + len(data) - cap
+        if overflow > 0:
+            del buf[:overflow]
+        buf.extend(data)
+
+
+def _remove_active_if_owned(active_path: Path, run_id: str) -> None:
+    try:
+        with storage._directory_lock(active_path.parent):
+            ok, data = _read_active_json(active_path)
+            if ok and isinstance(data, dict) and data.get("run_id") == run_id:
+                active_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def execute_run(
+    repo_root: Path,
+    cfg: config.Config,
+    sheet: Sheet,
+    *,
+    cmd_override: str | None = None,
+    lang: str = "en",
+    timeout: int | float | None = None,
+    max_log_bytes: int = _MAX_LOG_BYTES,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Execute the configured agent runner with streaming logs and process-group control."""
+    if not sheet.branch or not sheet.base:
+        raise AtbError(
+            f"task {sheet.id} is not started yet; run 'atb start {sheet.id}' first (or pass --start)"
+        )
+    worktree = config.resolve_worktree_root(cfg, repo_root) / sheet.id
+    if not worktree.is_dir():
+        raise AtbError(f"worktree {worktree} does not exist")
+
+    template, effective_timeout = _resolve_runner_template(
+        cfg, sheet, cmd_override=cmd_override, timeout=timeout
+    )
+    cap = max(1, int(max_log_bytes))
+    run_id = _new_run_id()
+    runs_dir = agent_runs_dir(repo_root)
+
+    # Validate placeholders and quoting contexts before touching disk.
+    preview_prompt = runs_dir / f"{sheet.id}-{run_id}-prompt.md"
+    rendered = render_command(
+        template,
+        {
+            "prompt_file": str(preview_prompt),
+            "worktree": str(worktree),
             "branch": sheet.branch,
             "id": sheet.id,
             "title": sheet.title,
         },
+        is_windows=os.name == "nt",
     )
 
-    log_path = agent_runs_dir(repo_root) / f"{sheet.id}-agent.log"
-    if dry_run:
-        return {
-            "id": sheet.id,
-            "agent": sheet.agent,
-            "dry_run": True,
-            "worktree": str(worktree),
-            "prompt_file": str(prompt_path),
-            "command": rendered,
-            "timeout": effective_timeout,
-            "log_file": str(log_path),
-        }
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = runs_dir / f"{sheet.id}-agent.log"
+    if log_path.is_symlink():
+        raise AtbError(f"refusing to write symlinked runner log: {log_path}")
+    active_path = _active_path(repo_root, sheet.id)
+    cancel_flag = _cancel_flag_path(repo_root, sheet.id, run_id)
 
+    started_iso = _utc_now_iso()
     started = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(
-            rendered,
-            shell=True,
-            cwd=str(worktree),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=effective_timeout,
-            check=False,
-        )
-        exit_code = proc.returncode
-        output = proc.stdout or ""
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        exit_code = 124
-        raw_out = exc.stdout or ""
-        if isinstance(raw_out, bytes):
-            raw_out = raw_out.decode("utf-8", errors="replace")
-        output = raw_out + f"\n[atb run: timed out after {effective_timeout}s]\n"
-    duration = round(time.monotonic() - started, 2)
-
-    encoded = output.encode("utf-8", errors="replace")
-    if len(encoded) > _MAX_LOG_BYTES:
-        encoded = encoded[-_MAX_LOG_BYTES:]
-    log_path.write_bytes(encoded)
-
-    record = {
-        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    initial_record = {
+        "task_id": sheet.id,
+        "run_id": run_id,
         "id": sheet.id,
         "agent": sheet.agent,
-        "command": rendered,
-        "exit_code": exit_code,
-        "duration": duration,
-        "timed_out": timed_out,
+        "pid": None,
+        "pgid": None,
+        "launcher_pid": os.getpid(),
+        "state": "starting",
+        "started_at": started_iso,
         "log_file": str(log_path),
+        "command": rendered,
     }
-    meta_path = agent_runs_dir(repo_root) / f"{sheet.id}-agent.jsonl"
-    with meta_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    # Claim exclusive run ownership BEFORE creating prompts, truncating logs, or spawning.
+    _claim_active_file(active_path, initial_record, sheet.id)
 
-    tail = output[-4096:] if len(output) > 4096 else output
-    return {
-        **record,
-        "dry_run": False,
-        "worktree": str(worktree),
-        "prompt_file": str(prompt_path),
-        "output_tail": tail,
+    proc: subprocess.Popen[bytes] | None = None
+    pgid: int | None = None
+    log_fh = None
+    reader: threading.Thread | None = None
+    tail_buf = bytearray()
+    buf_lock = threading.Lock()
+    state = {"disk_bytes": 0, "dirty": False, "last_compact": 0.0, "log_closed": False}
+    stop_reading = threading.Event()
+    drain_deadline = [0.0]
+    timed_out = False
+    cancelled = False
+    termination_error = None
+
+    def _consume_chunk(chunk: bytes) -> None:
+        with buf_lock:
+            _append_bounded(tail_buf, chunk, cap)
+            if state["log_closed"] or log_fh is None:
+                return
+            disk_bytes = state["disk_bytes"]
+            if disk_bytes + len(chunk) <= cap:
+                try:
+                    log_fh.write(chunk)
+                    log_fh.flush()
+                    state["disk_bytes"] = disk_bytes + len(chunk)
+                except OSError:
+                    pass
+            else:
+                if disk_bytes < cap:
+                    head_slice = chunk[: cap - disk_bytes]
+                    try:
+                        log_fh.write(head_slice)
+                        log_fh.flush()
+                        state["disk_bytes"] = cap
+                    except OSError:
+                        pass
+                state["dirty"] = True
+                now_mono = time.monotonic()
+                if now_mono - state["last_compact"] >= _COMPACT_INTERVAL_SECONDS:
+                    try:
+                        log_fh.seek(0)
+                        log_fh.truncate(0)
+                        log_fh.write(tail_buf)
+                        log_fh.flush()
+                        state["disk_bytes"] = len(tail_buf)
+                        state["dirty"] = False
+                        state["last_compact"] = now_mono
+                    except OSError:
+                        pass
+
+    def _stream_stdout() -> None:
+        if proc is None or proc.stdout is None:
+            return
+        stream = proc.stdout
+        if os.name != "nt":
+            sel: selectors.BaseSelector | None = None
+            fd: int | None = None
+            try:
+                raw_fd = stream.fileno()
+                if isinstance(raw_fd, int) and raw_fd >= 0:
+                    sel = selectors.DefaultSelector()
+                    sel.register(raw_fd, selectors.EVENT_READ)
+                    fd = raw_fd
+            except (AttributeError, OSError, ValueError):
+                if sel is not None:
+                    try:
+                        sel.close()
+                    except OSError:
+                        pass
+                sel = None
+                fd = None
+            if sel is not None and fd is not None:
+                try:
+                    while True:
+                        events = sel.select(timeout=0.1)
+                        if events:
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                break
+                            _consume_chunk(chunk)
+                            if stop_reading.is_set() and time.monotonic() >= drain_deadline[0]:
+                                break
+                            continue
+                        if stop_reading.is_set():
+                            break
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        sel.close()
+                    except OSError:
+                        pass
+                return
+
+        read_fn = getattr(stream, "read1", stream.read)
+        try:
+            while True:
+                chunk = read_fn(4096)
+                if not chunk:
+                    break
+                _consume_chunk(chunk)
+                if stop_reading.is_set() and time.monotonic() >= drain_deadline[0]:
+                    break
+        except (OSError, ValueError):
+            pass
+
+    try:
+        prompt_path = write_prompt_file(
+            repo_root, cfg, sheet, worktree, lang=lang, run_id=run_id
+        )
+        # Truncate/initialize the live log BEFORE spawning so pollers never read
+        # the previous run's stale log while the new run is marked Running.
+        log_fh = log_path.open("wb")
+
+        if (cancel_event is not None and cancel_event.is_set()) or cancel_flag.is_file():
+            cancelled = True
+            exit_code = 130
+        else:
+            popen_kwargs: dict[str, Any] = {
+                "shell": os.name == "nt",
+                "cwd": str(worktree),
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "env": {
+                    **_runner_subprocess_env(),
+                    "ATB_RUN_ID": run_id,
+                    "ATB_TASK_ID": sheet.id,
+                },
+            }
+            command: str | list[str] = rendered
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                popen_kwargs["start_new_session"] = True
+                # Keep sh as the group leader with a per-run $0 visible to ps.
+                # A trailing comment or continuation cannot swallow the exit.
+                command = ["/bin/sh", "-c", f"{rendered}\n\nexit $?", f"atb-run-{run_id}"]
+
+            proc = subprocess.Popen(command, **popen_kwargs)
+            # Both creation modes give the new group the leader's PID.
+            pgid = proc.pid
+            identity = _process_identity(proc.pid)
+            identity.pop("proc_args", None)  # Only fresh ps output can prove the marker.
+            active_record = {
+                **initial_record,
+                **identity,
+                "pid": proc.pid,
+                "pgid": pgid,
+                "state": "running",
+            }
+            with storage._directory_lock(runs_dir):
+                if _read_active_json(active_path) != (True, initial_record):
+                    raise AtbError(f"lost runner claim for {sheet.id}")
+                _write_json_atomic(active_path, active_record)
+
+            reader = threading.Thread(
+                target=_stream_stdout,
+                name=f"atb-run-log-{sheet.id}",
+                daemon=True,
+            )
+            reader.start()
+
+            deadline = started + float(effective_timeout)
+            while True:
+                if (cancel_event is not None and cancel_event.is_set()) or cancel_flag.is_file():
+                    cancelled = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    proc.wait(timeout=min(remaining, 0.1))
+                    cancelled = (
+                        (cancel_event is not None and cancel_event.is_set())
+                        or cancel_flag.is_file()
+                    )
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+
+            if timed_out or cancelled:
+                if not _terminate_process_group(proc.pid, pgid, proc=proc):
+                    termination_error = f"failed to terminate runner process group {pgid}"
+                    cancelled = False
+                drain_deadline[0] = time.monotonic() + 0.25
+                stop_reading.set()
+                reader.join(timeout=0.5)
+            else:
+                reader.join(timeout=0.25)
+                if reader.is_alive():
+                    drain_deadline[0] = time.monotonic() + 1.0
+                    stop_reading.set()
+                    reader.join(timeout=1.2)
+
+        if timed_out:
+            notice = f"\n[atb run: timed out after {effective_timeout}s]\n".encode("utf-8")
+            with buf_lock:
+                _append_bounded(tail_buf, notice, cap)
+                state["dirty"] = True
+            exit_code = 124
+        elif termination_error:
+            exit_code = 1
+        elif cancelled:
+            notice = b"\n[atb run: cancelled]\n"
+            with buf_lock:
+                _append_bounded(tail_buf, notice, cap)
+                state["dirty"] = True
+            raw_rc = proc.returncode if proc is not None else None
+            exit_code = int(raw_rc) if (raw_rc is not None and raw_rc != 0) else 130
+        else:
+            exit_code = int(proc.returncode if (proc is not None and proc.returncode is not None) else 0)
+
+        with buf_lock:
+            if termination_error:
+                _append_bounded(tail_buf, f"\n[atb run: {termination_error}]\n".encode(), cap)
+                state["dirty"] = True
+            final_bytes = bytes(tail_buf)
+            needs_rewrite = bool(state["dirty"])
+            if needs_rewrite and log_fh is not None and not state["log_closed"]:
+                try:
+                    log_fh.seek(0)
+                    log_fh.truncate(0)
+                    log_fh.write(final_bytes)
+                    log_fh.flush()
+                except OSError:
+                    pass
+
+        duration = round(time.monotonic() - started, 2)
+        record = {
+            "timestamp": _utc_now_iso(),
+            "run_id": run_id,
+            "id": sheet.id,
+            "agent": sheet.agent,
+            "command": rendered,
+            "exit_code": exit_code,
+            "duration": duration,
+            "timed_out": timed_out,
+            "cancelled": cancelled,
+            "log_file": str(log_path),
+        }
+        if termination_error:
+            record["error"] = termination_error
+        meta_path = runs_dir / f"{sheet.id}-agent.jsonl"
+        with meta_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        tail_text = final_bytes.decode("utf-8", errors="replace")
+        output_tail = tail_text[-4096:] if len(tail_text) > 4096 else tail_text
+        return {
+            **record,
+            "dry_run": False,
+            "worktree": str(worktree),
+            "prompt_path": str(prompt_path),
+            "prompt_file": str(prompt_path),
+            "output_tail": output_tail,
+        }
+    except BaseException as exc:
+        if proc is not None and not _terminate_process_group(proc.pid, pgid, proc=proc):
+            termination_error = f"failed to terminate runner process group {pgid}"
+            exc.add_note(termination_error)
+        raise
+    finally:
+        if reader is not None and reader.is_alive():
+            drain_deadline[0] = time.monotonic() + 0.1
+            stop_reading.set()
+            reader.join(timeout=0.3)
+        if proc is not None and proc.stdout is not None and (reader is None or not reader.is_alive()):
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        with buf_lock:
+            state["log_closed"] = True
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
+        try:
+            cancel_flag.unlink(missing_ok=True)
+        except OSError:
+            pass
+        # Keep a failed termination discoverable for status and retry.
+        if not termination_error:
+            _remove_active_if_owned(active_path, run_id)
+
+
+def run_agent(
+    repo_root: Path,
+    cfg: config.Config,
+    sheet: Sheet,
+    *,
+    cmd_override: str | None = None,
+    lang: str = "en",
+    timeout: int | float | None = None,
+    dry_run: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> dict[str, Any]:
+    """Resolve and optionally execute the configured agent runner for ``sheet``."""
+    if dry_run:
+        return plan_run(
+            repo_root,
+            cfg,
+            sheet,
+            cmd_override=cmd_override,
+            lang=lang,
+            timeout=timeout,
+        )
+    return execute_run(
+        repo_root,
+        cfg,
+        sheet,
+        cmd_override=cmd_override,
+        lang=lang,
+        timeout=timeout,
+        cancel_event=cancel_event,
+    )
+
+
+def read_run_status(repo_root: Path, task_id: str) -> dict[str, Any]:
+    """Read live cross-process runner status, automatically cleaning stale active files."""
+    runs_dir = agent_runs_dir(repo_root)
+    active_path = _active_path(repo_root, task_id)
+    default_log = str(runs_dir / f"{task_id}-agent.log")
+    idle_payload: dict[str, Any] = {
+        "id": task_id,
+        "running": False,
+        "run_id": None,
+        "agent": None,
+        "pid": None,
+        "started_at": None,
+        "elapsed": None,
+        "log_file": default_log,
     }
+    if not runs_dir.is_dir():
+        return idle_payload
+    with storage._directory_lock(runs_dir):
+        data = _live_active_record(active_path)
+    if data is None:
+        return idle_payload
+    pid = data.get("pid")
+    started_at = data.get("started_at")
+    started_dt = _parse_utc_iso(started_at)
+    elapsed = (
+        round(max(0.0, (datetime.now(timezone.utc) - started_dt).total_seconds()), 2)
+        if started_dt is not None
+        else 0.0
+    )
+    safe_log = _validated_log_path(repo_root, task_id, data.get("log_file"))
+    return {
+        "id": task_id,
+        "running": True,
+        "run_id": data.get("run_id"),
+        "agent": data.get("agent"),
+        "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+        "started_at": started_at if isinstance(started_at, str) else None,
+        "elapsed": elapsed,
+        "log_file": str(safe_log),
+    }
+
+
+def cancel_run(repo_root: Path, task_id: str) -> dict[str, Any]:
+    """Cancel only a verified run, never a PID inferred from a stale record."""
+    validate_task_id(task_id)
+    active_path = _active_path(repo_root, task_id)
+    idle = {"id": task_id, "cancelled": False, "was_running": False, "pid": None}
+    if not active_path.parent.is_dir():
+        return idle
+    with storage._directory_lock(active_path.parent):
+        data = _live_active_record(active_path)
+    if data is None:
+        return idle
+
+    pid = data.get("pid")
+    result = {**idle, "was_running": True, "pid": pid}
+    reason = _verify_runner_process(pid, data, task_id)
+    if reason:
+        if pid is not None and not _pid_alive(pid):
+            with storage._directory_lock(active_path.parent):
+                if _read_active_json(active_path) == (True, data):
+                    active_path.unlink(missing_ok=True)
+            return idle
+        return {**result, "error": f"refusing to cancel: {reason}"}
+
+    # Probe outside the lock, then compare again before publishing the request.
+    run_id = data["run_id"]
+    cancel_flag = _cancel_flag_path(repo_root, task_id, run_id)
+    with storage._directory_lock(active_path.parent):
+        if _read_active_json(active_path) != (True, data):
+            return {**result, "error": "active runner changed during cancellation"}
+        try:
+            if cancel_flag.is_symlink():
+                raise OSError("refusing symlinked cancel marker")
+            _write_text_atomic(cancel_flag, run_id)
+        except OSError as exc:
+            return {**result, "error": f"failed to write cancel marker: {exc}"}
+
+    if pid is None:
+        # A starting launcher owns the marker and checks it on both sides of
+        # Popen. Never signal its PID or follow a replacement run.
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with storage._directory_lock(active_path.parent):
+                ok, current = _read_active_json(active_path)
+            if not ok or not isinstance(current, dict) or current.get("run_id") != run_id:
+                if not cancel_flag.exists():
+                    return {**result, "cancelled": True}
+                break
+            result["pid"] = current.get("pid")
+            time.sleep(0.02)
+        return {**result, "error": "runner cancellation not confirmed"}
+
+    if not _terminate_process_group(pid, pid):
+        try:
+            cancel_flag.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {**result, "error": f"failed to terminate runner process {pid}"}
+    return {**result, "cancelled": True}
+
+
+def _read_bounded_tail(
+    path: Path, max_chars: int, *, runs_dir: Path | None = None
+) -> str:
+    if max_chars <= 0 or path.is_symlink() or not path.is_file():
+        return ""
+    if runs_dir is not None:
+        try:
+            resolved_runs = runs_dir.resolve()
+            resolved_path = path.resolve()
+            if (
+                resolved_path == resolved_runs
+                or not resolved_path.is_relative_to(resolved_runs)
+            ):
+                return ""
+        except OSError:
+            return ""
+    byte_window = max_chars * 4 + 4096
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > byte_window:
+                handle.seek(size - byte_window)
+            raw = handle.read()
+    except OSError:
+        return ""
+    text = raw.decode("utf-8", errors="replace")
+    return text[-max_chars:] if len(text) > max_chars else text
 
 
 def read_last_run_log(repo_root: Path, task_id: str, *, max_chars: int = 8192) -> dict[str, Any]:
-    """Read the last captured agent run metadata and log tail (read-only)."""
+    """Read live status, last captured agent run metadata, and streaming log tail."""
+    status = read_run_status(repo_root, task_id)
     runs_dir = agent_runs_dir(repo_root)
     meta_path = runs_dir / f"{task_id}-agent.jsonl"
-    log_path = runs_dir / f"{task_id}-agent.log"
+    log_path = _validated_log_path(repo_root, task_id, status.get("log_file"))
+
     last_record: dict[str, Any] | None = None
-    if meta_path.is_file():
+    if not meta_path.is_symlink() and meta_path.is_file():
         try:
             for line in meta_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 stripped = line.strip()
@@ -282,16 +1466,20 @@ def read_last_run_log(repo_root: Path, task_id: str, *, max_chars: int = 8192) -
                     last_record = json.loads(stripped)
         except (OSError, json.JSONDecodeError):
             last_record = None
-    tail = ""
-    if log_path.is_file():
-        try:
-            text = log_path.read_text(encoding="utf-8", errors="replace")
-            tail = text[-max_chars:] if len(text) > max_chars else text
-        except OSError:
-            tail = ""
+
+    tail = _read_bounded_tail(log_path, max_chars, runs_dir=runs_dir)
+    is_running = bool(status["running"])
+    run_id = (
+        status["run_id"]
+        if is_running
+        else (last_record.get("run_id") if isinstance(last_record, dict) else None)
+    )
     return {
         "id": task_id,
-        "has_run": last_record is not None or bool(tail),
+        "has_run": is_running or last_record is not None or bool(tail),
+        "running": is_running,
+        "run_id": run_id,
+        "elapsed": status["elapsed"],
         "last_run": last_record,
         "log_tail": tail,
     }

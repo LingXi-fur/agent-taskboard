@@ -249,9 +249,11 @@ def collect_standup(
 
         active_sheets.append(item)
         last_note = _last_note_for(root, item.id)
-        test_result = checks.last_test_result(root, item.id)
-
         branch_entry = branches.get(item.branch) if item.branch else None
+        evidence = checks.evaluate_test_evidence(
+            root, cfg, item, current_head=branch_entry["tip"] if branch_entry else None,
+        )
+        test_result = checks.test_status(evidence)
         worktree = checks.resolve_worktree(cfg, item) if item.branch else None
         has_live_wt = bool(branch_entry is not None and worktree is not None and worktree.exists())
 

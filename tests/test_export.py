@@ -9,14 +9,16 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
-from agent_taskboard import sheet as sheet_mod
+from agent_taskboard import config, export, sheet as sheet_mod, stale
 from tests.fixtures import antigravity as antigravity_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 FIXTURES = ROOT / "tests" / "fixtures" / "adapters"
 PLACEHOLDER = "REPO_WT_PLACEHOLDER"
+TEST_COMMAND = f'"{Path(sys.executable).as_posix()}" -c pass'
 
 
 def _copy_fixture(source: Path, target: Path, worktree: str) -> None:
@@ -118,7 +120,7 @@ class ExportTests(unittest.TestCase):
                status: str = "todo") -> None:
         sheet = sheet_mod.Sheet(
             id=tid, title=f"Task {tid}", agent="opencode", status=status,
-            allow=["src/**"], test="python3 -c 'pass'",
+            allow=["src/**"], test=TEST_COMMAND,
             created=created,
             body="\n## 背景\n\nx\n\n## 验收\n\n- [ ] item\n",
         )
@@ -142,7 +144,7 @@ class ExportTests(unittest.TestCase):
         stamp = (created + timedelta(hours=3)).isoformat().replace("+00:00", "Z")
         (runs / "T001.jsonl").write_text(
             json.dumps({"timestamp": stamp, "exit_code": 0, "duration": 0.1,
-                        "command": "python3 -c 'pass'", "output": ""}) + "\n",
+                        "command": TEST_COMMAND, "output": ""}) + "\n",
             encoding="utf-8",
         )
         sheet_path = repo / ".taskboard" / "tasks" / "T001.md"
@@ -173,6 +175,27 @@ class ExportTests(unittest.TestCase):
         }
 
     # ------------------------------------------------------------------ #
+
+    def test_export_passes_stale_evidence_to_activity_calculation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._setup(Path(tmp))
+            task = sheet_mod.Sheet(
+                id="T001", title="Review", agent="opencode", status="review",
+                branch="opencode/t1",
+            )
+            self._git(repo, "branch", task.branch)
+            runs = repo / ".taskboard" / "runs"
+            runs.mkdir()
+            (runs / "T001.jsonl").write_text(
+                json.dumps({"timestamp": "2000-01-01T00:00:00Z", "exit_code": 0}) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(export.sessions, "collect_sessions", return_value=([], [])), \
+                    mock.patch.object(stale, "stale_fields", wraps=stale.stale_fields) as fields:
+                payload = export.build_export(repo, config.load_config(repo), [task], use_cache=False)
+            self.assertEqual(fields.call_args.kwargs["test_result"], "stale")
+            # Export's public stale flag tracks idle work, not test freshness.
+            self.assertFalse(payload["tasks"][0]["stale"])
 
     def test_schema_fields_and_native_session_ids(self):
         with tempfile.TemporaryDirectory() as tmp:
