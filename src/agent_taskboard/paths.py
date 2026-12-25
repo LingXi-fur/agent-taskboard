@@ -8,7 +8,21 @@ mistaken for a relative POSIX path (and vice versa).
 
 from __future__ import annotations
 
+import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
+
+
+def local_record(path: Path, *, allow_missing: bool = False) -> bool:
+    """Check a .taskboard/<store>/<record> before displaying or writing it."""
+    try:
+        if path.parent.is_symlink() or path.parent.parent.is_symlink():
+            return False
+        info = path.lstat()
+    except FileNotFoundError:
+        return allow_missing
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
 def is_abs_any(path: str) -> bool:

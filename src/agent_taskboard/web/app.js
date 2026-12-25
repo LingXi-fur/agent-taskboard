@@ -52,7 +52,14 @@ const state = {
   lastFocus: null,
   lastFocusId: null,
   stream: null,
-  liveState: null, // "live" | "reconnecting" | "off" | null
+  liveState: null,
+  lastSync: null,
+  syncBatch: null,
+  syncRetry: null,
+  progress: null,
+  panels: new Map(),
+  timelineVisible: !("IntersectionObserver" in window),
+  detailRefresh: null,
   actionBusy: false,
   batchBusy: false,
   dragTask: null,
@@ -122,8 +129,8 @@ function apiUrl(base, extraParams) {
   return qs ? `${base}?${qs}` : base;
 }
 
-async function fetchJSON(url) {
-  const response = await fetch(url);
+async function fetchJSON(url, signal) {
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     let detail = "";
     try { detail = (await response.json()).error || ""; } catch (e) { /* ignore */ }
@@ -557,11 +564,13 @@ function renderAgentPresets() {
   const box = $("agent-presets");
   if (!box) return;
   box.textContent = "";
-  for (const name of AGENT_PRESETS) {
+  const agy = getConfiguredRunner("antigravity")?.protocol === "agy";
+  const names = agy ? ["antigravity", ...AGENT_PRESETS.filter(name => name !== "antigravity")] : AGENT_PRESETS;
+  for (const name of names) {
     const chip = document.createElement("button");
     chip.type = "button";
     chip.className = "preset-chip";
-    chip.textContent = name;
+    chip.textContent = agy && name === "antigravity" ? "Antigravity (agy)" : name;
     chip.addEventListener("click", () => {
       $("inp-agent").value = name;
       $("inp-agent").focus();
@@ -570,14 +579,44 @@ function renderAgentPresets() {
   }
 }
 
-async function fetchSessionsAsync() {
+// An open timeline can be much slower than a Git update. Keep at most one
+// request (plus one trailing update) per panel, scoped to the current repo.
+function refreshPanel(load) {
+  const panels = state.panels;
+  const pending = panels.get(load);
+  if (pending) {
+    pending.again = true;
+    return pending.promise;
+  }
+  const job = {};
+  panels.set(load, job);
+  job.promise = (async () => {
+    try {
+      do {
+        job.again = false;
+        await load(panels);
+      } while (job.again && panels === state.panels);
+    } finally {
+      panels.delete(load);
+    }
+  })();
+  return job.promise;
+}
+
+async function fetchSessionsAsync(panels = state.panels, signal) {
+  const task = state.detail?.id;
+  const linked = () => (state.sessions?.sessions || []).filter(item => item.task === task);
+  const before = task && JSON.stringify(linked());
   state.sessionsLoading = true;
   renderSessionsLoading();
   try {
-    state.sessions = await fetchJSON(apiUrl("/api/v1/sessions"));
+    const data = await fetchJSON(apiUrl("/api/v1/sessions"), signal);
+    if (panels !== state.panels) return;
+    state.sessions = data;
   } catch (error) {
-    /* non-fatal: sessions panel degrades softly */
+    if (panels === state.panels && state.observe) throw error;
   } finally {
+    if (panels !== state.panels) return;
     state.sessionsLoading = false;
     renderSessionsLoading();
     if (state.observe) {
@@ -589,7 +628,7 @@ async function fetchSessionsAsync() {
       }) + " · " + t("keyboardHint");
     }
     renderSessions();
-    refreshOpenDetail();
+    if (task && state.detail?.id === task && before !== JSON.stringify(linked())) refreshOpenDetail();
   }
 }
 
@@ -602,13 +641,15 @@ function renderSessionsLoading() {
   }
 }
 
-async function fetchEventsAsync() {
+async function fetchEventsAsync(panels = state.panels) {
   if (state.observe) return;
   try {
     let events = await fetchJSON(apiUrl("/api/v1/events", { day: localDate() }));
+    if (panels !== state.panels) return;
     if (!events.events.length) {
       events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }));
     }
+    if (panels !== state.panels) return;
     state.events = events.events || [];
     state.eventsRange = events.range || null;
     renderSwimlanes();
@@ -617,23 +658,27 @@ async function fetchEventsAsync() {
   }
 }
 
-async function fetchStatsAsync() {
+async function fetchStatsAsync(panels = state.panels) {
   if (state.observe) return;
   try {
-    state.stats = await fetchJSON(apiUrl("/api/v1/stats"));
+    const stats = await fetchJSON(apiUrl("/api/v1/stats"));
+    if (panels !== state.panels) return;
+    state.stats = stats;
     renderStats();
   } catch (error) {
     /* non-fatal: analytics panel degrades softly */
   }
 }
 
-async function fetchTemplatesAsync() {
+async function fetchTemplatesAsync(panels = state.panels) {
   if (state.observe) return;
   try {
     const payload = await fetchJSON(apiUrl("/api/v1/templates"));
+    if (panels !== state.panels) return;
     state.templates = (payload && Array.isArray(payload.templates)) ? payload.templates : [];
     renderTemplatePresets();
   } catch (error) {
+    if (panels !== state.panels) return;
     state.templates = [];
     renderTemplatePresets();
   }
@@ -641,13 +686,14 @@ async function fetchTemplatesAsync() {
 
 async function fetchRunnersAsync() {
   if (state.observe) return;
+  const panels = state.panels;
   const repoKey = state.activeRepo || "__default__";
   if (state.runners && state.runnersRepo === repoKey) return;
   if (state.runnersLoading === repoKey) return;
   state.runnersLoading = repoKey;
   try {
     const payload = await fetchJSON(apiUrl("/api/v1/runners"));
-    if ((state.activeRepo || "__default__") !== repoKey || state.observe) return;
+    if (panels !== state.panels || (state.activeRepo || "__default__") !== repoKey || state.observe) return;
     state.runners = payload && typeof payload === "object"
       ? {
           configured: Array.isArray(payload.configured) ? payload.configured : [],
@@ -655,13 +701,14 @@ async function fetchRunnersAsync() {
         }
       : { configured: [], presets: [] };
     state.runnersRepo = repoKey;
+    renderAgentPresets();
     if (state.detail && !$("detail-sec").hidden) {
       renderAgentRunSection(state.detail);
     }
   } catch (error) {
     /* non-fatal: runner controls degrade softly */
   } finally {
-    if (state.runnersLoading === repoKey) state.runnersLoading = false;
+    if (panels === state.panels && state.runnersLoading === repoKey) state.runnersLoading = false;
   }
 }
 
@@ -693,103 +740,188 @@ function renderTemplatePresets() {
   }
 }
 
-async function fetchAll() {
-  const [ws, overview] = await Promise.all([
-    fetchJSON(apiUrl("/api/v1/workspace")).catch(() => null),
-    fetchJSON(apiUrl("/api/v1/overview")),
-  ]);
-  state.workspace = ws;
-  if (ws) {
-    state.readOnly = Boolean(ws.read_only);
-    state.demo = Boolean(ws.demo);
-    if (ws.enabled && ws.active && !state.activeRepo) {
-      state.activeRepo = ws.active;
-    }
-  } else {
-    state.readOnly = !state.actionToken;
-  }
-  state.overview = overview;
-  state.observe = overview.mode === "observe";
+function showProgress() {
+  if (!state.overview || state.observe || !state.progress) return;
+  const previous = new Map(state.tasks.map(row => [row.id, row]));
+  state.tasks = state.progress.map(row => {
+    const old = previous.get(row.id);
+    // A note can keep the existing Git badges. A status/branch transition
+    // must wait for a fresh readiness calculation.
+    return old && old.status === row.status && old.branch === row.branch
+      ? { ...old, ...row } : row;
+  });
+  state.overview.summary = null;
+  $("summary-sec").hidden = false;
+  $("task-list-sec").hidden = false;
+  setLiveState("syncing");
+  renderModeBadges();
+  renderSummary();
+  renderQuickFilters();
+  renderTaskList();
+}
 
-  if (state.observe) {
-    state.tasks = [];
-    state.conflicts = { conflicts: [], mergeable: [], drift: [] };
-    state.events = [];
-    state.eventsRange = null;
-    state.runners = null;
-    state.runnersRepo = null;
-    state.runnersLoading = false;
-    stopRunLogPolling();
-    renderAll();
-    fetchSessionsAsync();
+async function readBoard(batch, signal) {
+  const [ws, overview] = await Promise.all([
+    fetchJSON(apiUrl("/api/v1/workspace"), signal),
+    fetchJSON(apiUrl("/api/v1/overview"), signal),
+  ]);
+  if (state.syncBatch !== batch) return;
+  const observe = overview.mode === "observe";
+  state.workspace = ws;
+  state.readOnly = Boolean(ws.read_only);
+  state.demo = Boolean(ws.demo);
+  if (ws.enabled && ws.active && !state.activeRepo) state.activeRepo = ws.active;
+  state.observe = observe;
+  if (!state.overview) {
+    state.overview = overview;
+    showProgress();
+  }
+  const progress = state.progress;
+  const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: "deferred" }), signal);
+  if (state.syncBatch !== batch) return;
+  // A sheet or note received while Git was checking the old snapshot wins.
+  // Keep it visible until a complete read catches up.
+  if (progress !== state.progress) {
+    batch.again = true;
     return;
   }
+  state.tasks = tasks?.tasks || [];
+  state.conflicts = tasks?.conflicts || { conflicts: [], mergeable: [], drift: [] };
+  state.overview = observe ? overview : {
+    ...overview, summary: tasks.summary, upstream: tasks.upstream || overview.upstream,
+    activityState: tasks.activity_state, otherWorktrees: tasks.other_worktrees,
+  };
+  if (observe) {
+    stopRunLogPolling();
+    renderAll();
+    await fetchSessionsAsync(state.panels, signal);
+  } else {
+    state.lastSync = new Date();
+    renderAll();
+    refreshOpenDetail();
+    if (state.timelineVisible) refreshPanel(fetchEventsAsync);
+    refreshPanel(fetchStatsAsync);
+    refreshPanel(fetchTemplatesAsync);
+    fetchRunnersAsync();
+    refreshPanel(fetchSessionsAsync);
+  }
+}
 
-  // Fast path: render overview + tasks + conflicts immediately (<0.5s), then
-  // hydrate swimlane events and local agent sessions in the background.
-  const tasksPayload = await fetchJSON(apiUrl("/api/v1/tasks"));
-  state.tasks = tasksPayload.tasks || [];
-  state.conflicts = tasksPayload.conflicts || { conflicts: [], mergeable: [], drift: [] };
+const liveEnabled = new URLSearchParams(location.search).get("live") !== "0";
 
-  renderAll();
-  refreshOpenDetail();
-  fetchEventsAsync();
-  fetchStatsAsync();
-  fetchTemplatesAsync();
-  fetchRunnersAsync();
-  fetchSessionsAsync();
+function fetchAll() {
+  // Never let an older response win, even during reconnection or a burst of
+  // saves. A change received in flight is picked up by the trailing read.
+  if (state.syncBatch) {
+    state.syncBatch.again = true;
+    return state.syncBatch.promise;
+  }
+  clearTimeout(state.syncRetry);
+  const batch = { controller: new AbortController() };
+  state.syncBatch = batch;
+  batch.promise = (async () => {
+    try {
+      do {
+        batch.again = false;
+        if (liveEnabled) setLiveState("syncing");
+        const timeout = setTimeout(() => batch.controller.abort(), 30000);
+        try {
+          await readBoard(batch, batch.controller.signal);
+        } finally {
+          clearTimeout(timeout);
+        }
+        if (state.syncBatch !== batch) return;
+        if (state.observe) state.lastSync = new Date();
+        if (liveEnabled) setLiveState(state.stream?.readyState === EventSource.OPEN ? "live" : "reconnecting");
+      } while (batch.again);
+    } catch (error) {
+      if (state.syncBatch !== batch) return;
+      if (liveEnabled) {
+        setLiveState("stale");
+        state.syncRetry = setTimeout(() => fetchAll().catch(showError), 5000);
+      }
+      throw error;
+    } finally {
+      if (state.syncBatch === batch) state.syncBatch = null;
+    }
+  })();
+  return batch.promise;
+}
+
+function syncTime() {
+  return state.lastSync?.toLocaleTimeString(state.lang === "zh" ? "zh-CN" : "en-GB", {
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  }) || "";
 }
 
 function setLiveState(mode) {
-  state.liveState = mode || null;
+  state.liveState = mode;
   const pill = $("live-indicator");
-  const label = $("live-label");
-  if (!pill || !label) return;
-  if (!mode || mode === "off") {
-    pill.hidden = true;
-    pill.classList.remove("is-live", "is-reconnecting");
-    return;
-  }
-  pill.hidden = false;
-  const isLive = mode === "live";
-  pill.classList.toggle("is-live", isLive);
-  pill.classList.toggle("is-reconnecting", !isLive);
-  const text = isLive ? t("live.connected") : t("live.reconnecting");
-  const tip = isLive ? t("live.connectedTooltip") : t("live.reconnectingTooltip");
-  label.textContent = text;
-  pill.title = tip;
-  pill.setAttribute("aria-label", tip);
+  pill.hidden = !mode || mode === "off";
+  if (pill.hidden) return;
+  pill.classList.toggle("is-live", mode === "live");
+  pill.classList.toggle("is-reconnecting", mode === "reconnecting" || mode === "stale");
+  pill.dataset.state = mode;
+  const key = mode === "live" ? "connected" : mode;
+  const label = t(`live.${key}`);
+  const stamp = syncTime();
+  const description = [t(`live.${key}Tooltip`)];
+  if (stamp) description.push(t("live.lastSync", { time: stamp }));
+  description.push(t("live.refresh"));
+  $("live-label").textContent = stamp ? `${label} · ${stamp}` : label;
+  pill.title = description.join(" · ");
+  pill.setAttribute("aria-label", pill.title);
 }
 
 function startStream() {
-  if (state.stream) {
-    try { state.stream.close(); } catch (e) { /* ignore */ }
-    state.stream = null;
-  }
+  if (state.stream) state.stream.close();
   setLiveState("reconnecting");
-  const source = new EventSource(apiUrl("/api/v1/stream"));
-  source.onopen = () => {
-    if (state.stream === source) setLiveState("live");
-  };
+  const source = new EventSource(apiUrl("/api/v1/stream", { progress: "1" }));
+  state.stream = source;
+  source.addEventListener("progress", (event) => {
+    if (state.stream !== source) return;
+    const data = JSON.parse(event.data);
+    if (!Array.isArray(data.tasks)) return;
+    state.progress = data.tasks;
+    showProgress();
+  });
   source.addEventListener("refresh", () => {
-    if (state.stream === source) setLiveState("live");
+    if (state.stream !== source) return;
     fetchAll().catch(showError);
   });
   source.onerror = () => {
-    if (state.stream === source) setLiveState("reconnecting");
+    if (state.stream !== source) return;
+    setLiveState("reconnecting");
+    // EventSource reconnects after a transient disconnect. Some HTTP errors
+    // permanently close it, so provide a fresh connection in that case.
+    if (source.readyState === EventSource.CLOSED) {
+      setTimeout(() => {
+        if (state.stream === source) startStream();
+      }, 5000);
+    }
   };
-  state.stream = source;
 }
 
 function switchRepo(repoName, options) {
   const openTaskId = options && options.openTaskId ? String(options.openTaskId) : null;
   const triggerEl = (options && options.triggerEl) || null;
+  state.syncBatch?.controller.abort();
+  state.syncBatch = null;
+  state.panels = new Map();
+  state.sessionsLoading = false;
+  state.sessions = state.stats = state.eventsRange = null;
+  state.events = [];
+  state.templates = [];
+  state.lastSync = null;
+  state.progress = state.overview = null;
+  state.tasks = [];
   state.activeRepo = repoName || null;
   state.statusFilter = null;
   state.agentFilter = null;
   state.quickFilter = null;
   state.searchQuery = "";
   state.focusedTaskId = null;
+  state.conflicts = { conflicts: [], mergeable: [], drift: [] };
   state.runners = null;
   state.runnersRepo = null;
   state.runnersLoading = false;
@@ -807,6 +939,16 @@ function switchRepo(repoName, options) {
   closePrModal({ skipFocus: true });
   closeDndModal();
   closeDetail();
+  // The URL now refers to another repository. Clear the previous cards and
+  // controls before any request can stall, even when both have a T001.
+  renderAgentPresets();
+  $("upstream").textContent = "";
+  $("summary").replaceChildren();
+  $("task-source-label").textContent = "";
+  renderAll();
+  $("summary-sec").hidden = true;
+  $("task-list-sec").hidden = true;
+  $("status-line").textContent = t("live.syncing");
   const reqToken = Symbol("switch-repo");
   state.repoSwitchToken = reqToken;
   const promise = fetchAll().then(() => {
@@ -814,8 +956,7 @@ function switchRepo(repoName, options) {
       openDetail(openTaskId, triggerEl);
     }
   }).catch(showError);
-  const live = new URLSearchParams(location.search).get("live") !== "0";
-  if (live) startStream();
+  if (liveEnabled) startStream();
   return promise;
 }
 
@@ -1053,7 +1194,7 @@ function renderAll() {
   renderBudgets((state.overview && state.overview.budgets) || []);
   $("status-line").textContent = fmt(t("statusLine"), {
     tasks: state.tasks.length,
-    time: new Date().toLocaleTimeString(),
+    time: syncTime(),
   }) + " · " + t("keyboardHint");
 }
 
@@ -1073,6 +1214,14 @@ function renderSummary() {
       if (row.status in counts) counts[row.status] += 1;
     }
   }
+
+  const origin = [t("live.total", { count: state.tasks.length })];
+  if (overview.otherWorktrees > 0) origin.push(t("live.otherWorktrees", { count: overview.otherWorktrees }));
+  $("task-source-label").textContent = origin.join(" · ");
+  $("task-source-info").textContent = t("live.help");
+  const activity = $("activity-state");
+  activity.hidden = !["pending", "unavailable"].includes(overview.activityState);
+  activity.textContent = activity.hidden ? "" : t(`live.${overview.activityState}`);
 
   const staleCount = state.tasks.filter((row) => row.stale).length;
   const readyCount = state.tasks.filter((row) => row.status === "review" && row.ready === true).length;
@@ -1098,7 +1247,7 @@ function renderSummary() {
       count: counts.done,
       sub: mergedToday > 0
         ? fmt(t("overview.doneMergedToday"), { count: mergedToday })
-        : fmt(t("overview.doneSub"), { count: counts.done }),
+        : fmt(t("overview.doneSub"), { count: state.tasks.length }),
       subClass: "",
     },
   ];
@@ -1361,6 +1510,26 @@ function matchesFilters(row) {
   return true;
 }
 
+function appendLatestNote(element, row) {
+  if (row.runner_active || Number.isInteger(row.runner_exit)) {
+    const run = document.createElement("span");
+    run.className = "meta-pill";
+    run.textContent = row.runner_active ? t("runner.running")
+      : t("detailSections.agentRunExit", { code: row.runner_exit });
+    element.append(run);
+  }
+  if (!row.latest_note?.text) return;
+  const line = document.createElement("span");
+  line.className = "latest-note";
+  const stamp = new Date(row.latest_note.timestamp);
+  const when = Number.isFinite(stamp.getTime()) ? stamp.toLocaleTimeString(
+    state.lang === "zh" ? "zh-CN" : "en-GB", { hour: "2-digit", minute: "2-digit", hour12: false }
+  ) : "";
+  line.textContent = when ? `${when} · ${row.latest_note.text}` : row.latest_note.text;
+  line.title = [localDateTime(row.latest_note.timestamp), row.latest_note.text].join(" · ");
+  element.append(line);
+}
+
 function taskCard(row) {
   const btn = document.createElement("button");
   btn.type = "button";
@@ -1430,6 +1599,7 @@ function taskCard(row) {
   if (depPill) meta.append(depPill);
 
   body.append(top, meta);
+  appendLatestNote(body, row);
 
   const chevron = document.createElement("span");
   chevron.className = "task-chevron";
@@ -1654,6 +1824,7 @@ function renderKanbanBoard(box, rows) {
         if (depPill) meta.append(depPill);
 
         card.append(top, title, meta);
+        appendLatestNote(card, row);
         card.addEventListener("dragstart", (event) => {
           if (!canDragKanban()) {
             event.preventDefault();
@@ -2018,6 +2189,46 @@ function updateSelectionHighlight(id) {
   });
 }
 
+function renderDetailHeader(row) {
+  $("detail-id-badge").textContent = row.id;
+  $("detail-status-slot").replaceChildren();
+  if (row.status) $("detail-status-slot").append(statusBadge(row.status));
+  $("detail-heading").textContent = row.title || row.id;
+  const link = $("detail-pr-link");
+  const url = safeGitHubUrl(row.pr_url);
+  const pr = url.match(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/([1-9]\d*)\/?$/);
+  link.hidden = !pr;
+  if (pr) {
+    link.href = url;
+    link.textContent = `PR #${pr[1]} ↗`;
+  } else {
+    link.removeAttribute("href");
+    link.textContent = "";
+  }
+}
+
+function pendingDetail(id) {
+  // Show the selected sheet immediately. Wait for the review before exposing
+  // any action or verdict. A late response cannot reopen a dismissed drawer.
+  const row = state.tasks.find(item => item.id === id) || { id };
+  state.detail = null;
+  state.detailRefresh = null;
+  $("detail-sec").hidden = false;
+  syncBodyScrollLock();
+  renderDetailHeader(row);
+  $("detail-actions").replaceChildren();
+  $("copy-handoff").hidden = true;
+  $("copy-pr").hidden = true;
+  setActionStatus("", false);
+  const msg = document.createElement("p");
+  msg.className = "muted";
+  msg.setAttribute("role", "status");
+  msg.textContent = t("live.loadingDetail");
+  $("detail").replaceChildren(msg);
+  appendLatestNote($("detail"), row);
+  $("detail-close").focus();
+}
+
 function openDetail(id, triggerEl) {
   closeStandupModal();
   closeArchiveModal();
@@ -2039,10 +2250,11 @@ function openDetail(id, triggerEl) {
   state.lastFocusId = id;
   updateSelectionHighlight(id);
   $("rework-box").hidden = true;
+  if (state.detail?.id !== id) pendingDetail(id);
   renderDetail(id, { preserveFocus: false });
 }
 
-function safeGitHubIssueUrl(rawUrl) {
+function safeGitHubUrl(rawUrl) {
   if (typeof rawUrl !== "string") return "";
   const trimmed = rawUrl.trim();
   if (!trimmed.startsWith("https://github.com/")) return "";
@@ -2225,6 +2437,7 @@ async function fetchRunLogForDetail(taskId, options) {
 
 async function previewTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
+  const panels = state.panels;
   const taskId = detail.id;
   state.runBusy = "preview";
   renderAgentRunSection(detail);
@@ -2233,18 +2446,21 @@ async function previewTaskRunner(detail) {
       apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
       { dry_run: true, lang: state.lang || "en" },
     );
-    if (!state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    if (panels !== state.panels || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
     state.runPreview = {
       taskId,
       command: String((res && res.command) || ""),
+      prompt: String(res?.prompt_preview || ""),
       worktree: String((res && res.worktree) || ""),
       agent: String((res && res.agent) || detail.agent || ""),
     };
   } catch (error) {
+    if (panels !== state.panels) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     setActionStatus(msg, true);
     showToast(msg, "error");
   } finally {
+    if (panels !== state.panels) return;
     if (state.runBusy === "preview") state.runBusy = null;
     if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
       renderAgentRunSection(state.detail);
@@ -2254,6 +2470,7 @@ async function previewTaskRunner(detail) {
 
 async function startTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
+  const panels = state.panels;
   const taskId = detail.id;
   const shouldStart = detail.status === "todo" || detail.status === "rework";
   state.runBusy = "run";
@@ -2263,7 +2480,7 @@ async function startTaskRunner(detail) {
       apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
       { dry_run: false, start: shouldStart, lang: state.lang || "en" },
     );
-    if (!state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    if (panels !== state.panels || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
     const agentName = (res && res.agent) || detail.agent || "";
     const msg = fmt(t("runner.startedOk"), { id: taskId, agent: agentName });
     setActionStatus(msg, false);
@@ -2291,6 +2508,7 @@ async function startTaskRunner(detail) {
       fetchAll().catch(() => {});
     }
   } catch (error) {
+    if (panels !== state.panels) return;
     if (error && error.status === 409) {
       const msg = error.message || fmt(t("runner.alreadyRunning"), { id: taskId });
       setActionStatus(msg, false);
@@ -2302,6 +2520,7 @@ async function startTaskRunner(detail) {
       showToast(msg, "error");
     }
   } finally {
+    if (panels !== state.panels) return;
     if (state.runBusy === "run") state.runBusy = null;
     if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
       renderAgentRunSection(state.detail);
@@ -2398,17 +2617,22 @@ function renderAgentRunSection(detail) {
     const worktreeLine = preview.worktree
       ? `<div class="run-preview-meta num">${escapeHTML(fmt(t("runner.previewWorktree"), { path: preview.worktree }))}</div>`
       : "";
+    const prompt = preview.prompt
+      ? `<details class="run-prompt"${$("detail-agent-run").querySelector(".run-prompt[open]") ? " open" : ""}>` +
+        `<summary>${escapeHTML(t("runner.inspectPrompt"))}</summary>` +
+        `<pre class="run-preview-cmd">${escapeHTML(preview.prompt)}</pre></details>`
+      : "";
     previewHtml =
       `<div class="run-preview-box">` +
         `<div class="run-preview-head">` +
           `<span class="run-preview-title">${escapeHTML(t("runner.previewTitle"))}</span>` +
           `<span class="run-preview-actions">` +
-            `<button id="runner-preview-copy" class="text-action run-preview-btn" type="button">${escapeHTML(t("runner.copyCommand"))}</button>` +
+            `<button id="runner-preview-copy" class="text-action run-preview-btn" type="button">${escapeHTML(t(preview.prompt ? "runner.copyPrompt" : "runner.copyCommand"))}</button>` +
             `<button id="runner-preview-close" class="icon-btn run-preview-close" type="button" aria-label="${escapeHTML(t("close"))}">${svgIcon("close", 12)}</button>` +
           `</span>` +
         `</div>` +
         `<pre class="run-preview-cmd num">${escapeHTML(preview.command)}</pre>` +
-        worktreeLine +
+        worktreeLine + prompt +
       `</div>`;
   }
 
@@ -2427,6 +2651,8 @@ function renderAgentRunSection(detail) {
         `<span class="run-log-meta">${metaParts.join("")}</span>` +
         `<span class="run-log-controls">${controlParts.join("")}</span>` +
       `</div>` +
+      (canUseRunner && runnerSpec.protocol === "agy"
+        ? `<p class="run-preview-meta">${escapeHTML(t("runner.agyNotice"))}</p>` : "") +
       previewHtml +
       runLogPre +
     `</div>`;
@@ -2443,8 +2669,8 @@ function renderAgentRunSection(detail) {
   if (copyCmdBtn && preview) {
     copyCmdBtn.addEventListener("click", async () => {
       try {
-        await copyTextToClipboard(preview.command);
-        showToast(t("runner.copiedCommand"), "ok");
+        await copyTextToClipboard(preview.prompt || preview.command);
+        showToast(t(preview.prompt ? "copied" : "runner.copiedCommand"), "ok");
       } catch (error) {
         showToast(fmt(t("copyFailed"), { error: error.message || error }), "error");
       }
@@ -2486,25 +2712,35 @@ function setActionStatus(message, isError) {
   el.classList.toggle("error", Boolean(isError));
 }
 
-async function runTaskAction(labelFn, requestFn) {
+async function runTaskAction(labelFn, requestFn, applyResult) {
   if (state.actionBusy) return;
   const taskId = state.detail?.id;
+  const panels = state.panels;
+  const stillOpen = () => panels === state.panels && state.detail?.id === taskId && state.selected === taskId;
   state.actionBusy = true;
   syncKanbanDraggable();
   setActionStatus(t("actions.working"), false);
   renderDetailActions(state.detail);
   try {
     const result = await requestFn();
-    await fetchAll();
-    if (taskId && state.detail?.id === taskId && state.selected === taskId && !state.editOpen) {
+    // A confirmed write stays successful even when the next Git read fails.
+    if (panels !== state.panels) return;
+    const msg = labelFn(result);
+    if (stillOpen()) setActionStatus(msg, false);
+    showToast(msg, "ok");
+    if (applyResult) {
+      if (stillOpen()) applyResult(result);
+      fetchAll().catch(showError);
+      return;
+    }
+    await fetchAll().catch(showError);
+    if (taskId && stillOpen() && !state.editOpen) {
       await renderDetail(taskId, { preserveFocus: true });
     }
-    const msg = labelFn(result);
-    setActionStatus(msg, false);
-    showToast(msg, "ok");
   } catch (error) {
+    if (panels !== state.panels) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
-    setActionStatus(msg, true);
+    if (stillOpen()) setActionStatus(msg, true);
     showToast(msg, "error");
   } finally {
     state.actionBusy = false;
@@ -2793,6 +3029,7 @@ function renderDiffPayloadHTML(payload) {
 
 async function loadFileDiff(taskId, filePath, viewerEl) {
   const key = `${taskId}:${filePath}`;
+  const cache = state.diffCache;
   if (state.diffCache[key]) {
     applyDiffScopeDecoration(viewerEl, state.diffCache[key]);
     viewerEl.innerHTML = renderDiffPayloadHTML(state.diffCache[key]);
@@ -2803,12 +3040,22 @@ async function loadFileDiff(taskId, filePath, viewerEl) {
     const payload = await fetchJSON(
       apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`, { file: filePath })
     );
-    state.diffCache[key] = payload;
+    if (state.diffCache !== cache) return;
+    cache[key] = payload;
     applyDiffScopeDecoration(viewerEl, payload);
     viewerEl.innerHTML = renderDiffPayloadHTML(payload);
   } catch (error) {
     viewerEl.innerHTML = `<div class="diff-viewer-note error">${escapeHTML(error.message || String(error))}</div>`;
   }
+}
+
+function renderNoteHistory(detail) {
+  const taskNotes = Array.isArray(detail.notes) ? detail.notes : [];
+  return taskNotes.length
+    ? `<ul class="history">` + taskNotes.map((n) =>
+        `<li><span class="history-time num">${escapeHTML(localDateTime(n.timestamp))}</span><span><strong>${escapeHTML(n.by || "—")}</strong>: ${escapeHTML(n.text || "")}</span></li>`
+      ).join("") + `</ul>`
+    : `<p class="muted">${escapeHTML(t("detailSections.notesEmpty"))}</p>`;
 }
 
 function hasDetailDraft() {
@@ -2821,7 +3068,18 @@ function refreshOpenDetail() {
   // when the user starts typing between requesting and receiving a refresh.
   if (state.observe || !state.detail || $("detail-sec").hidden || state.actionBusy) return;
   if (state.selected !== state.detail.id || hasDetailDraft()) return;
-  return renderDetail(state.detail.id, { preserveFocus: true, background: true });
+  if (state.detailRefresh) {
+    state.detailRefresh.again = true;
+    return state.detailRefresh.promise;
+  }
+  const job = {};
+  state.detailRefresh = job;
+  job.promise = renderDetail(state.detail.id, { preserveFocus: true, background: true }).finally(() => {
+    if (state.detailRefresh !== job) return;
+    state.detailRefresh = null;
+    if (job.again) refreshOpenDetail();
+  });
+  return job.promise;
 }
 
 async function renderDetail(id, options) {
@@ -2829,11 +3087,21 @@ async function renderDetail(id, options) {
   const request = ++state.detailRequest;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
-    const data = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`));
+    const data = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: "deferred" }));
     if (request !== state.detailRequest || (options?.background && (state.actionBusy || hasDetailDraft()))) return;
+    state.diffCache = {};
     state.detail = data;
   } catch (error) {
-    if (request === state.detailRequest) showError(error);
+    if (request === state.detailRequest) {
+      showError(error);
+      if (!state.detail && !$("detail-sec").hidden) {
+        const retry = document.createElement("button");
+        retry.className = "ctrl-btn";
+        retry.textContent = t("live.retryDetail");
+        retry.addEventListener("click", () => openDetail(id, state.lastFocus));
+        $("detail").replaceChildren(retry);
+      }
+    }
     return;
   }
 
@@ -2843,13 +3111,10 @@ async function renderDetail(id, options) {
   overlay.hidden = false;
   document.body.style.overflow = "hidden";
 
-  $("detail-id-badge").textContent = detail.id;
-  const statusSlot = $("detail-status-slot");
-  statusSlot.textContent = "";
-  statusSlot.append(statusBadge(detail.status));
-  $("detail-heading").textContent = detail.title;
+  renderDetailHeader(detail);
+  $("copy-handoff").hidden = false;
   const copyPrBtn = $("copy-pr");
-  if (copyPrBtn) copyPrBtn.hidden = !detail.branch;
+  if (copyPrBtn) copyPrBtn.hidden = !detail.branch || detail.history_only;
   if (!preserveFocus) setActionStatus("", false);
   renderDetailActions(detail);
 
@@ -2931,7 +3196,7 @@ async function renderDetail(id, options) {
   const hasIssue = Boolean(rawIssue || rawIssueUrl);
   let issueTileHtml = "";
   if (hasIssue) {
-    const safeIssueUrl = safeGitHubIssueUrl(rawIssueUrl);
+    const safeIssueUrl = safeGitHubUrl(rawIssueUrl);
     const issueLabel = formatIssueLabel(rawIssue, rawIssueUrl);
     if (safeIssueUrl) {
       const issueTip = fmt(t("detailSections.issueLinkTooltip"), { issue: issueLabel });
@@ -2970,6 +3235,9 @@ async function renderDetail(id, options) {
   // Evidence chips
   const chips = [];
   const scope = detail.scope || { denied: [], outside: [], uncommitted: [] };
+  if (detail.history_only) {
+    sections.push(`<p class="muted">${escapeHTML(t("live.noBranch"))}</p>`);
+  }
   const scopeCount = scope.denied.length + scope.outside.length;
   chips.push([
     "scope", scopeCount ? "bad" : "ok",
@@ -3024,6 +3292,10 @@ async function renderDetail(id, options) {
     }
     chips.push(["usage", "", parts.join(" · ")]);
   }
+  if (detail.history_only) {
+    const historical = chips.filter(([name]) => name === "test" || name === "usage");
+    chips.splice(0, chips.length, ...historical);
+  }
   const warnings = detail.warnings || [];
   if (warnings.length) {
     chips.push(["warnings", "warn", warnings.map((item) => item.message).join("; ")]);
@@ -3040,7 +3312,12 @@ async function renderDetail(id, options) {
   );
 
   // Changed files (diffstat.files) with interactive inline git diff viewer
-  const diffFiles = (detail.diffstat && Array.isArray(detail.diffstat.files)) ? detail.diffstat.files : [];
+  const diffFiles = [...(detail.diffstat?.files || [])];
+  const committedPaths = new Set(diffFiles.map((file) => file.path));
+  const dirtyPaths = new Set(uncommitted);
+  for (const path of dirtyPaths) {
+    if (!committedPaths.has(path)) diffFiles.push({ path });
+  }
   if (diffFiles.length) {
     const deniedSet = new Set(Array.isArray(scope.denied) ? scope.denied : []);
     const outsideSet = new Set(Array.isArray(scope.outside) ? scope.outside : []);
@@ -3056,6 +3333,7 @@ async function renderDetail(id, options) {
         `</div>` +
         `<ul class="diff-file-list">` +
           diffFiles.map((f, idx) => {
+            const dirty = dirtyPaths.has(f.path) ? `<span>${escapeHTML(t("live.uncommitted"))}</span>` : "";
             const ins = f.insertions != null ? `<span class="diff-ins num">+${f.insertions}</span>` : "";
             const del = f.deletions != null ? `<span class="diff-del num">−${f.deletions}</span>` : "";
             const isOpen = state.diffOpenFiles.has(f.path);
@@ -3072,7 +3350,7 @@ async function renderDetail(id, options) {
                     `<span class="diff-chevron" aria-hidden="true">${svgIcon("chevron", 13)}</span>` +
                     `<span class="diff-file-path" title="${escapeHTML(f.path)}">${escapeHTML(f.path)}</span>` +
                   `</span>` +
-                  `<span class="diff-file-stats">${ins}${del}</span>` +
+                  `<span class="diff-file-stats">${dirty}${ins}${del}</span>` +
                 `</button>` +
                 `<div class="diff-viewer" ${isOpen ? "" : "hidden"}></div>` +
               `</li>`
@@ -3173,12 +3451,6 @@ async function renderDetail(id, options) {
   );
 
   // Progress notes + inline note composer
-  const taskNotes = Array.isArray(detail.notes) ? detail.notes : [];
-  const notesListHtml = taskNotes.length
-    ? `<ul class="history">` + taskNotes.map((n) =>
-        `<li><span class="history-time num">${escapeHTML(localDateTime(n.timestamp))}</span><span><strong>${escapeHTML(n.by || "—")}</strong>: ${escapeHTML(n.text || "")}</span></li>`
-      ).join("") + `</ul>`
-    : `<p class="muted">${escapeHTML(t("detailSections.notesEmpty"))}</p>`;
   const noteFormHtml = (!state.readOnly && state.actionToken)
     ? `<form id="detail-note-form" class="note-composer">` +
         `<input id="detail-note-input" class="form-input" type="text" placeholder="${escapeHTML(t("detailSections.notePlaceholder"))}">` +
@@ -3188,7 +3460,7 @@ async function renderDetail(id, options) {
   sections.push(
     `<div class="detail-section">` +
       `<h3 class="detail-section-title">${escapeHTML(t("detailSections.notes"))}</h3>` +
-      notesListHtml +
+      `<div id="detail-note-history">${renderNoteHistory(detail)}</div>` +
       noteFormHtml +
     `</div>`
   );
@@ -3411,10 +3683,13 @@ async function renderDetail(id, options) {
       const draft = input.value;
       runTaskAction(
         () => t("actions.noteOk"),
-        async () => {
-          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text });
+        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text }),
+        ({ note }) => {
+          // Use the stored entry immediately. Keep any new draft typed in flight.
+          if (!input.isConnected) return;
           if (input.value === draft) input.value = "";
-          return result;
+          detail.notes = [...(detail.notes || []), note];
+          $("detail-note-history").innerHTML = renderNoteHistory(detail);
         },
       );
     });
@@ -3779,6 +4054,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
+  state.detailRefresh = null;
   state.detailRequest++;
   closePrModal({ skipFocus: true });
   stopRunLogPolling();
@@ -6154,9 +6430,37 @@ async function main() {
     );
   });
   document.addEventListener("keydown", onKeyDown);
+  if (liveEnabled) {
+    $("live-indicator").addEventListener("click", () => {
+      if (state.stream?.readyState !== EventSource.OPEN) startStream();
+      fetchAll().catch(showError);
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) fetchAll().catch(showError);
+    });
+    window.addEventListener("online", startStream);
+    // Reconcile quiet tabs too: a session can advance without a sheet or
+    // worktree change. A visible task board needs just one read per minute.
+    setInterval(() => {
+      if (!document.hidden && !state.observe && !state.syncBatch && state.lastSync &&
+          Date.now() - state.lastSync.getTime() >= 60000) fetchAll().catch(showError);
+    }, 60000);
+    window.addEventListener("offline", () => {
+      state.stream?.close();
+      state.stream = null;
+      setLiveState("reconnecting");
+    });
+    startStream();
+  }
+  if ("IntersectionObserver" in window) {
+    // A timeline can require walking the history of every finished task.
+    // Keep it independent of the first screen and repeated worktree saves.
+    new IntersectionObserver(([entry]) => {
+      state.timelineVisible = entry.isIntersecting;
+      if (state.timelineVisible && state.overview && !state.observe) refreshPanel(fetchEventsAsync);
+    }, { rootMargin: "240px" }).observe($("swimlanes-sec"));
+  }
   await fetchAll();
-  const live = new URLSearchParams(location.search).get("live") !== "0";
-  if (live) startStream();
 }
 
 main().catch(showError);

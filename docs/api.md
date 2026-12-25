@@ -91,9 +91,29 @@ one row per task, the same shape `atb status --json` uses: `id`, `status`,
 `issue_url` is strictly sanitized to `https://github.com/<owner>/<repo>/issues/<n>`
 only — any invalid or unsafe URL is sanitized to `null`.
 
+The console uses `?activity=deferred` to avoid waiting for session history.
+It returns `activity_state` (`pending`, `ready` or `unavailable`),
+`activity_source` (`worktree_or_branch`) and `other_worktrees` (a count,
+or null if unavailable). It matches 30 days of session metadata by checkout
+or branch. The default request and `atb status` also use tool events and task
+time windows. Stale warnings wait for the first successful scan.
+Active rows can include `runner_active` or the last `runner_exit`. A writable
+console without `--redact` can also include `latest_note` with a timestamp
+and up to 160 characters. No runner output is included in the list.
+
 ## `GET /api/v1/tasks/{id}`
 
-The `atb review --json` payload, plus the full event list:
+The optional `?activity=deferred` query returns `usage_state` and fills
+token totals in the background. A missing or retired branch returns
+`history_only: true`, empty diff files and `ready: false`. The sheet,
+notes and recorded test history remain available.
+
+An optional `pr_url` on a sheet is exposed in the task, list and progress
+snapshot only for a canonical HTTPS GitHub pull request URL. The link
+records a local association. The server does not contact GitHub or infer a
+merge from it.
+
+The response extends `atb review --json` with the event list.
 
 `{id, title, agent, status, branch, base, body, allow, deny, depends, blocks,
 has_runner, last_agent_run, issue, issue_url, scope{denied, outside,
@@ -157,10 +177,20 @@ event: refresh
 data: {"type": "refresh", "checksum": "…"}
 ```
 
-whenever anything changes (also once immediately on connect). Clients refetch
-the endpoints they care about. Active branch tips and dirty path/status sets
-are sampled at most once per five seconds across tabs for each repo. Consecutive
-edits with the same paths and statuses may require manual refresh. Browser EventSource reconnects by itself.
+A refresh is sent on connection, on relevant Git or board changes, and
+when background summaries become available. Active branch tips, checkout
+registrations and dirty-file metadata are sampled across tabs. At most
+256 dirty paths per checkout are inspected per sample. Larger sets get a
+periodic refresh after 15 seconds. The poll interval and Git runtime affect
+delivery latency.
+
+`GET /api/v1/stream?progress=1` also sends a `progress` event before Git
+checks on connection and whenever task sheets or eligible notes change.
+Its `tasks` array includes IDs, titles, status, agent, branch, dependencies
+and optional note previews under the same restrictions as the task list.
+It never asserts merge readiness. Reconcile with the next `refresh`.
+The console discards results that predate a newer sheet snapshot, checks
+again on return to the tab and retries failed reads.
 
 ## `GET /api/v1/conflicts`
 
@@ -213,9 +243,11 @@ runner presets (returns `404` in observe mode; works in `--read-only` mode;
 accepts `?repo=<name>` in workspace mode):
 `{"configured": [{agent, timeout, has_command}], "presets": [...]}`.
 
-- Raw `command` strings and any embedded environment variables or secrets are
-  **never** returned — only the agent name, numeric `timeout`, boolean
-  `has_command`, and sorted built-in preset names (`presets`).
+- Entries using Antigravity's stream protocol include `protocol: "agy"`.
+  Raw commands and environment variables are omitted. The optional
+  `atb serve --enable-antigravity` switch registers the built-in `antigravity`
+  runner for this process only, preserving an existing entry. It requires
+  one writable loopback repository and is unavailable in demo mode.
 
 ## `GET /api/v1/standup?since=24h&lang=en&agent=NAME`
 
@@ -359,14 +391,16 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
   / `--clean` locally (never pushes; returns `409` with `blockers` when not
   ready).
 - `POST /api/v1/tasks/{id}/run` — preview or launch a **strictly
-  pre-configured** `[runners.<agent>]` entry from `.taskboard/config.toml`
+  pre-configured** runner from `.taskboard/config.toml` or the local server switch
   (CSRF-protected, loopback-only, returns `404` in observe mode, `501` under
   `--read-only`, supports `?repo=<name>`). **Security guard**: any request body
-  containing `cmd`, `command`, or `cmd_override` is explicitly rejected with
+  containing `cmd`, `command`, `cmd_override`, `preset` or `protocol` is rejected with
   `400`. Optional JSON body: `{dry_run?: bool, start?: bool, lang?: "en"|"zh"}`:
   - `dry_run` defaults to `true`: previews the shell-quoted command, prompt
     path, log path, timeout, and worktree (`worktree_exists: bool`) without
-    executing any process or mutating git state (`200`).
+    launching a runner or mutating Git state (`200`). For `protocol = "agy"`
+    the response includes a local `prompt_preview` and the server leaves
+    the prompt file untouched. The launch request re-reads the task.
   - `dry_run: false`: starts the configured runner asynchronously in the task's
     worktree (`200 {"id", "agent", "dry_run": false, "started": true,
     "running": true, "worktree_started": bool}`). Passing `start: true`

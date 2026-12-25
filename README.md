@@ -14,21 +14,21 @@ Run `atb scan --lines` in a trusted Git repo. It compares registered worktrees, 
 
 ## Try it
 
-With **Python 3.11+**, **Git 2.38+** and [pipx](https://pipx.pypa.io/), open a terminal and run the sample from any directory.
+With **Python 3.11+**, **Git 2.38+** and [pipx](https://pipx.pypa.io/), install from the root of the checkout you want to try. For a pull request, check out its branch first. The sample then works from any directory.
 
 ```bash
-pipx install git+https://github.com/LingXi-fur/agent-taskboard
+pipx install .
 atb scan --demo --html sample.html --fail-on never
 ```
 
 Open `sample.html` and click **Handoff** beside `src/cart.ts`. The checkouts edit base lines 9–12 and 11–14. Only lines **11–12** overlap. Pick a lead and see the draft change. To try this inside an editor, [print an MCP config](#native-mcp-server-atb-mcp).
 
-![Handoff draft for two overlapping edits to the cart](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/handoff.png)
+![Handoff draft for two overlapping edits to the cart](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/85f4b517b4b7281429251034413fe68be8c1ef3d/docs/assets/handoff.png)
 
-Then run these from a real checkout.
+In your project, start with a repository scan. Check `git worktree list` for registered checkouts. A single checkout has no peer to compare. To focus on a file, pass a real repository-relative path to `--file`.
 
 ```bash
-atb scan --file src/cart.ts       # see edits in other worktrees before you start
+atb scan --lines
 atb scan --lines --html review.html
 atb scan --current --watch 8      # only pairs involving this checkout, Ctrl-C to stop
 ```
@@ -188,12 +188,30 @@ bash examples/walkthrough.sh
   ```
 - **Drop-in GitHub Actions PR lint workflow ([`examples/github-actions/taskboard-lint.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/github-actions/taskboard-lint.yml))**: Copy into `.github/workflows/taskboard-lint.yml` to run strictly read-only `atb lint --json` and `atb doctor --json` on pull requests touching `.taskboard/**` and publish a Markdown report to `$GITHUB_STEP_SUMMARY`.
 
+## Watch progress across windows
+
+In an initialized repository, run `atb serve --poll 1 --open`. Create a task in a second window. The total grows and the completed count stays the same. Use `atb note T001 "API ready for integration"` with a real task ID to update its progress. A commit alone never creates or completes a task.
+
+- The header shows the last successful sync. Click it to retry. Task sheets and notes can arrive before Git checks. Reconnecting keeps the last snapshot on screen and triggers a fresh read.
+- Live sessions match by worktree or branch. Use `atb status` for full attribution using tool events and task windows. The board also counts checkouts without a matching task directory.
+- Offline HTML reports show a single snapshot. Open the running console for live progress.
+
+### Review with Gemini in Antigravity
+
+Sign in to the local [Antigravity CLI](https://antigravity.google/docs/cli/headless/) and check `agy models`. Start `atb serve --enable-antigravity --open` for one repository. The switch applies only to this server and respects existing configuration. Starting the server sends no tasks.
+
+Choose **Antigravity (agy)** when creating a task. Open the task and click **Preview runner**. Expand **Review what will be sent to Antigravity** to inspect the handoff locally. After editing a task, preview it again. **Run agent** uses the latest sheet.
+
+For a started task, preview the command and local handoff file with `atb run T001 --preset antigravity --dry-run`. Check the task body, worktree path and test command before removing `--dry-run`. Running the command sends the handoff to the model provider and can consume your quota. Use a trusted repository. Plan mode can still request tools.
+
+This preset sends one task on standard input to `agy` with `gemini-4-neon-medium` in plan mode. The output log retains only the final answer or a short error. To choose another available model, copy the `[runners.antigravity]` example from `atb run --list-presets` into `.taskboard/config.toml`, keep `protocol = "agy"`, change the model and run `atb run T001` to use that configuration. The separate `gemini` preset runs Gemini CLI.
+
 ## Opt-In Headless Agent Runner (`atb run`)
 
 `atb` stays manual by default (`atb prompt --copy`). When you want `atb` to invoke an agent CLI headlessly inside the task's isolated worktree — capturing logs under `.taskboard/agent-runs/` (gitignored, also viewable in the Web Console drawer) and optionally running scope & test checks right after exit — configure `[runners.<agent>]` in `.taskboard/config.toml` or pass `--cmd`:
 
 ```bash
-# Print ready-to-paste [runners.<agent>] presets (Claude Code, Codex, OpenCode, Gemini CLI, Aider)
+# Print ready-to-paste [runners.<agent>] presets (Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, Aider)
 atb run --list-presets
 
 # Start worktree if needed, write the handoff prompt file, and preview the resolved command
@@ -339,8 +357,8 @@ created = 2026-11-14T08:00:00Z
 | `atb review ID [--out FILE] [--lang zh\|en] [--json]` / `atb review --peer ...` | Generate single-task review sheet/JSON (`ready`/`blockers`) or bundled cross-review sheet |
 | `atb rework ID --note "..."` | Set status to `rework` and append feedback hoisted on next `atb prompt` |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | Verify readiness gate, merge locally with `--no-ff`, optionally clean worktree/branch |
-| `atb run [ID] [--cmd TEMPLATE] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`) |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact]` | Local Liquid Glass Web Console (Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, inline git diff, DAG, Daily Standup modal `s`, analytics, upgraded `--demo` showcase, CSRF-protected actions) & JSON API v1 |
+| `atb run [ID] [--cmd TEMPLATE \| --preset NAME] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`) |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity]` | Local Liquid Glass Web Console (Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, inline git diff, DAG, Daily Standup modal `s`, analytics, upgraded `--demo` showcase, CSRF-protected actions) & JSON API v1 |
 | `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | Print client settings or start a stdio server. Optionally expose only the two worktree tools |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | Export standalone offline static HTML board |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | Wait for (or continuously stream with `--loop` / NDJSON) status/commit/ready/test_fail/stall/activity changes with localized desktop notifications |

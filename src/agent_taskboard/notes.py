@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import gitops
 from .errors import AtbError
+from .paths import local_record
 
 #: Maximum length of a single note, in characters (no truncation).
 NOTE_LIMIT = 4000
@@ -65,6 +66,8 @@ def append_note(
         "text": cleaned,
     }
     path = notes_path(repo_root, task_id)
+    if not local_record(path, allow_missing=True):
+        raise AtbError("notes must be stored in a regular local file")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -73,8 +76,12 @@ def append_note(
 
 def load_notes(repo_root: Path, task_id: str) -> list[dict[str, str]]:
     """Return every readable note for ``task_id``, oldest first."""
-    path = notes_path(repo_root, task_id)
-    if not path.exists():
+    return read_notes_file(notes_path(repo_root, task_id))
+
+
+def read_notes_file(path: Path) -> list[dict[str, str]]:
+    """Read notes when the main worktree has already been resolved for a batch."""
+    if not local_record(path):
         return []
     notes: list[dict[str, str]] = []
     try:

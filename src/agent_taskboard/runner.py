@@ -31,6 +31,7 @@ from typing import Any
 
 from . import config, prompts
 from .errors import AtbError, ConfigError
+from .paths import local_record
 from .sheet import Sheet
 
 #: Ready-to-paste runner presets shown by ``atb run --list-presets`` (opt-in only).
@@ -51,6 +52,11 @@ PRESETS: dict[str, dict[str, str]] = {
         "command": 'gemini -p "$(cat {prompt_file})"',
         "note": "Gemini CLI prompt mode",
     },
+    "antigravity": {
+        "command": "agy --no-server --mode plan --model gemini-4-neon-medium",
+        "protocol": "agy",
+        "note": "Antigravity CLI, Gemini planning mode. Pick an available model with agy models.",
+    },
     "aider": {
         "command": "aider --message-file {prompt_file} --yes",
         "note": "Aider non-interactive run using the generated prompt file",
@@ -70,6 +76,7 @@ class RunnerSpec:
     agent: str
     command: str
     timeout: int = _DEFAULT_TIMEOUT
+    protocol: str = "shell"
 
 
 def parse_runners(raw: Any) -> tuple[dict[str, RunnerSpec], list[str]]:
@@ -99,7 +106,19 @@ def parse_runners(raw: Any) -> tuple[dict[str, RunnerSpec], list[str]]:
         if not isinstance(timeout, int) or isinstance(timeout, bool) or timeout <= 0:
             errors.append(f"runners.{agent}.timeout must be a positive integer")
             continue
-        runners[str(agent)] = RunnerSpec(agent=str(agent), command=cmd.strip(), timeout=timeout)
+        protocol = table.get("protocol", "shell")
+        if protocol not in ("shell", "agy"):
+            errors.append(f"runners.{agent}.protocol must be shell or agy")
+            continue
+        if protocol == "agy":
+            try:
+                _agy_argv(cmd)
+            except ConfigError as exc:
+                errors.append(f"runners.{agent}: {exc}")
+                continue
+        runners[str(agent)] = RunnerSpec(
+            agent=str(agent), command=cmd.strip(), timeout=timeout, protocol=protocol,
+        )
     return runners, errors
 
 
@@ -138,12 +157,58 @@ def agent_runs_dir(repo_root: Path) -> Path:
     return repo_root / ".taskboard" / "agent-runs"
 
 
+def _agy_argv(command: str) -> list[str]:
+    """The local Antigravity client accepts a single user event over stdin."""
+    try:
+        args = shlex.split(command)
+    except ValueError as exc:
+        raise ConfigError("invalid Antigravity argument quoting") from exc
+    if not args or Path(args[0]).name.lower() not in ("agy", "agy.exe"):
+        raise ConfigError("the agy protocol requires an agy executable")
+    if _PLACEHOLDER_RE.search(command) or any(
+        arg.split("=", 1)[0] in ("-p", "--prompt", "--print", "--input-format", "--output-format")
+        for arg in args
+    ):
+        raise ConfigError("the agy protocol handles prompt input and stream formats automatically")
+    return [*args, "--input-format", "stream-json", "--output-format", "stream-json"]
+
+
+def preview_command(spec: RunnerSpec, context: dict[str, str]) -> str:
+    """Render the same executable and arguments for an unstarted task."""
+    if spec.protocol == "agy":
+        return shlex.join(_agy_argv(spec.command))
+    return render_command(spec.command, context)
+
+
+def _agy_result(stdout: str, code: int) -> tuple[int, str]:
+    """Only retain the final answer. Step events can include sensitive tool data."""
+    if code != 0:
+        return code, "Antigravity exited with an error. Check agy login and agy models."
+    for line in reversed(stdout.splitlines()):
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(item, dict) or item.get("event") != "result":
+            continue
+        result = item.get("result")
+        if not isinstance(result, dict):
+            break
+        response = result.get("response")
+        if result.get("status") == "SUCCESS" and isinstance(response, str) and response.strip():
+            return code, response
+        break
+    return 1, "Antigravity returned no successful answer. Check agy login and agy models."
+
+
 def write_prompt_file(
     repo_root: Path, cfg: config.Config, sheet: Sheet, worktree: Path, *, lang: str = "en"
 ) -> Path:
     runs_dir = agent_runs_dir(repo_root)
-    runs_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = runs_dir / f"{sheet.id}-prompt.md"
+    if not local_record(prompt_path, allow_missing=True):
+        raise AtbError("runner prompts must use a regular local file")
+    runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     text = prompts.render_prompt(
         sheet, str(worktree), sheet.branch, sheet.test or cfg.test, lang=lang
     )
@@ -157,6 +222,7 @@ def run_agent(
     sheet: Sheet,
     *,
     cmd_override: str | None = None,
+    preset: str | None = None,
     lang: str = "en",
     timeout: int | None = None,
     dry_run: bool = False,
@@ -172,14 +238,16 @@ def run_agent(
 
     runners, _errs = configured_runners(cfg)
     spec = runners.get(sheet.agent)
+    if preset:
+        if cmd_override or preset not in PRESETS:
+            raise AtbError("choose one existing preset or an explicit command")
+        spec = parse_runners({preset: PRESETS[preset]})[0][preset]
     template = cmd_override.strip() if (cmd_override and cmd_override.strip()) else (spec.command if spec else "")
     if not template:
-        preset = PRESETS.get(sheet.agent)
+        example = PRESETS.get(sheet.agent)
         hint = (
-            f"\n  example in .taskboard/config.toml:\n"
-            f"  [runners.{sheet.agent}]\n"
-            f"  command = {json.dumps(preset['command'])}"
-            if preset
+            f"\n  see 'atb run --list-presets' for the [runners.{sheet.agent}] example"
+            if example
             else "\n  run 'atb run --list-presets' to see example [runners.<agent>] configs"
         )
         raise AtbError(
@@ -189,6 +257,7 @@ def run_agent(
 
     effective_timeout = timeout if timeout is not None else (spec.timeout if spec else _DEFAULT_TIMEOUT)
     prompt_path = write_prompt_file(repo_root, cfg, sheet, worktree, lang=lang)
+    agy = _agy_argv(template) if spec and spec.protocol == "agy" and not cmd_override else None
     rendered = render_command(
         template,
         {
@@ -200,11 +269,16 @@ def run_agent(
         },
     )
 
+    if agy:
+        rendered = shlex.join(agy)
     log_path = agent_runs_dir(repo_root) / f"{sheet.id}-agent.log"
+    meta_path = agent_runs_dir(repo_root) / f"{sheet.id}-agent.jsonl"
+    if not all(local_record(p, allow_missing=True) for p in (log_path, meta_path)):
+        raise AtbError("runner logs must use regular local files")
     if dry_run:
         return {
             "id": sheet.id,
-            "agent": sheet.agent,
+            "agent": preset or sheet.agent,
             "dry_run": True,
             "worktree": str(worktree),
             "prompt_file": str(prompt_path),
@@ -213,15 +287,20 @@ def run_agent(
             "log_file": str(log_path),
         }
 
+    stdin = None
+    if agy:
+        content = prompt_path.read_text(encoding="utf-8")
+        stdin = json.dumps({"event": "user", "message": {"content": content}}) + "\n"
     started = time.monotonic()
     timed_out = False
     try:
         proc = subprocess.run(
-            rendered,
-            shell=True,
+            agy or rendered,
+            shell=not agy,
+            input=stdin,
             cwd=str(worktree),
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE if agy else subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -230,10 +309,16 @@ def run_agent(
         )
         exit_code = proc.returncode
         output = proc.stdout or ""
+        if agy:
+            exit_code, output = _agy_result(output, exit_code)
+    except FileNotFoundError as exc:
+        if not agy:
+            raise
+        raise AtbError("Antigravity CLI not found. Check that agy is on PATH.") from exc
     except subprocess.TimeoutExpired as exc:
         timed_out = True
         exit_code = 124
-        raw_out = exc.stdout or ""
+        raw_out = "" if agy else (exc.stdout or "")
         if isinstance(raw_out, bytes):
             raw_out = raw_out.decode("utf-8", errors="replace")
         output = raw_out + f"\n[atb run: timed out after {effective_timeout}s]\n"
@@ -242,19 +327,20 @@ def run_agent(
     encoded = output.encode("utf-8", errors="replace")
     if len(encoded) > _MAX_LOG_BYTES:
         encoded = encoded[-_MAX_LOG_BYTES:]
+    if not all(local_record(p, allow_missing=True) for p in (log_path, meta_path)):
+        raise AtbError("runner logs must use regular local files")
     log_path.write_bytes(encoded)
 
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "id": sheet.id,
-        "agent": sheet.agent,
+        "agent": preset or sheet.agent,
         "command": rendered,
         "exit_code": exit_code,
         "duration": duration,
         "timed_out": timed_out,
         "log_file": str(log_path),
     }
-    meta_path = agent_runs_dir(repo_root) / f"{sheet.id}-agent.jsonl"
     with meta_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
@@ -268,13 +354,11 @@ def run_agent(
     }
 
 
-def read_last_run_log(repo_root: Path, task_id: str, *, max_chars: int = 8192) -> dict[str, Any]:
-    """Read the last captured agent run metadata and log tail (read-only)."""
-    runs_dir = agent_runs_dir(repo_root)
-    meta_path = runs_dir / f"{task_id}-agent.jsonl"
-    log_path = runs_dir / f"{task_id}-agent.log"
+def last_run_record(repo_root: Path, task_id: str) -> dict[str, Any] | None:
+    """Read the most recent exit record without touching the output log."""
+    meta_path = agent_runs_dir(repo_root) / f"{task_id}-agent.jsonl"
     last_record: dict[str, Any] | None = None
-    if meta_path.is_file():
+    if local_record(meta_path):
         try:
             for line in meta_path.read_text(encoding="utf-8", errors="replace").splitlines():
                 stripped = line.strip()
@@ -282,8 +366,15 @@ def read_last_run_log(repo_root: Path, task_id: str, *, max_chars: int = 8192) -
                     last_record = json.loads(stripped)
         except (OSError, json.JSONDecodeError):
             last_record = None
+    return last_record if isinstance(last_record, dict) else None
+
+
+def read_last_run_log(repo_root: Path, task_id: str, *, max_chars: int = 8192) -> dict[str, Any]:
+    """Read the last captured agent run metadata and log tail (read-only)."""
+    log_path = agent_runs_dir(repo_root) / f"{task_id}-agent.log"
+    last_record = last_run_record(repo_root, task_id)
     tail = ""
-    if log_path.is_file():
+    if local_record(log_path):
         try:
             text = log_path.read_text(encoding="utf-8", errors="replace")
             tail = text[-max_chars:] if len(text) > max_chars else text

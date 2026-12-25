@@ -15,7 +15,7 @@ from playwright.sync_api import expect, sync_playwright
 
 # isort: split
 # Import from this checkout after build_scan_demo adds its source directory.
-from agent_taskboard import demo, scan_report, serve
+from agent_taskboard import demo, scan_report, serve, sheet, workspace
 
 
 def handoff_check(page, zh: bool) -> None:
@@ -200,6 +200,15 @@ def run_console(browser, port: int, root: Path) -> None:
     file.write_text("# draft\n", encoding="utf-8")
     pending = page.locator("#conflicts-list .conflict-item").filter(has_text="Uncommitted overlap")
     pending.get_by_text("T005").click()
+    # Save a tracked file twice with the same Git status and the same byte
+    # count, while the drawer and inline diff stay open.
+    tracked = root / "showcase-app-tasks/T005/src/cache/store.py"
+    item = page.locator('[data-diff-path="src/cache/store.py"]')
+    item.locator("button").click()
+    tracked.write_text("# edit A\n", encoding="utf-8")
+    expect(item.locator(".diff-viewer")).to_contain_text("edit A", timeout=20000)
+    tracked.write_text("# edit B\n", encoding="utf-8")
+    expect(item.locator(".diff-viewer")).to_contain_text("edit B", timeout=20000)
     note = page.locator("#detail-note-input")
     note.fill("preserve this draft")
     file.unlink()
@@ -232,10 +241,31 @@ def run_console(browser, port: int, root: Path) -> None:
     assert page.evaluate("state.detailRequest") == before
     page.unroute(detail_url)
     expect(note).to_have_value("preserve this draft")
+    # The acknowledgement is the stored entry, independent of the next
+    # board refresh. Hold that refresh and enter the next note mid-save.
+    page.evaluate("""() => {
+      const original = window.fetch;
+      const wait = new Promise(resolve => { window.releaseBoard = resolve; });
+      const saving = new Promise(resolve => { window.releaseNote = resolve; });
+      window.fetch = async (...args) => {
+        const url = String(args[0]);
+        if (url.includes('/tasks?')) await wait;
+        const result = await original(...args);
+        if (url.includes('/T005/note')) { window.stored = true; await saving; }
+        return result;
+      };
+    }""")
     note.press("Enter")
+    page.wait_for_function("window.stored")
+    note.fill("next draft")
+    page.evaluate("window.releaseNote()")
     expect(page.locator("#copy-result")).to_have_text("Note saved.", timeout=20000)
+    expect(note).to_have_value("next draft")
+    expect(page.locator("#detail-note-history")).to_contain_text("preserve this draft")
+    page.evaluate("window.releaseBoard()")
+    note.press("Enter")
+    expect(page.locator("#detail-note-history")).to_contain_text("next draft")
     expect(note).to_have_value("")
-    expect(page.locator("#detail")).to_contain_text("preserve this draft")
     page.locator("#detail-close").click()
     page.set_viewport_size({"width": 390, "height": 844})
     page.locator("#lang-toggle").click()
@@ -244,6 +274,159 @@ def run_console(browser, port: int, root: Path) -> None:
     assert page.locator("#summary").bounding_box()["height"] < 110
     assert not errors, errors
     page.close()
+
+
+def two_window_check(browser) -> None:
+    """Reproduce a board that looks stuck at 75 completed tasks."""
+    with tempfile.TemporaryDirectory() as tmp, demo.isolated_git_environment():
+        root = Path(tmp).resolve()
+        repos = []
+        for name, count in (("alpha", 75), ("beta", 1)):
+            repo = root / name
+            (repo / ".taskboard/tasks").mkdir(parents=True)
+            cfg = 'target = "main"\n'
+            if name == "alpha":
+                cfg += '[runners.antigravity]\ncommand = "agy --mode plan"\nprotocol = "agy"\n'
+            (repo / ".taskboard/config.toml").write_text(cfg, encoding="utf-8")
+            for i in range(1, count + 1):
+                task = sheet.Sheet(id=f"T{i:03}", title=f"{name} ticket {i}", status="done", agent="team")
+                if name == "beta":
+                    task.extra["pr_url"] = "https://github.com/example/project/pull/17"
+                (repo / ".taskboard/tasks" / f"{task.id}.md").write_text(sheet.dump(task), encoding="utf-8")
+            demo._git(repo, os.environ.copy(), "init", "-q", "-b", "main")
+            demo._git(repo, os.environ.copy(), "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                      "commit", "-qm", "Start", "--allow-empty")
+            repos.append(workspace.WorkspaceRepo(name=name, path=repo, available=True))
+        # No local session stores. A controllable delay tests the old-repo response.
+        isolated = {k: str(root / "empty") for k in serve._ADAPTER_ENV_KEYS if k.endswith(("_DIR", "_HOME"))}
+        with patch.dict(os.environ, isolated):
+            server = serve.build_server(None, workspace=repos, poll=0.25, port=0, read_only=False)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                cross_window(browser, server.server_port)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(5)
+
+
+def cross_window(browser, port: int) -> None:
+    url = f"http://127.0.0.1:{port}/?lang=zh&view=board&repo=alpha"
+    reader, writer = browser.new_page(), browser.new_page()
+    reader.set_default_timeout(20000)
+    errors, visits = [], []
+    reader.on("pageerror", lambda exc: errors.append(str(exc)))
+    reader.on("framenavigated", lambda frame: visits.append(frame.url) if frame == reader.main_frame else None)
+    reader.add_init_script("""const realFetch = window.fetch;
+        let release;
+        const slow = new Promise(resolve => { release = resolve; });
+        window.releaseOld = release;
+        window.fetch = async (...args) => {
+          if (window.holdTasks && String(args[0]).includes('/tasks?')) {
+            window.holdTasks = false;
+            const snapshot = await realFetch(...args);
+            await new Promise(resolve => { window.releaseTasks = resolve; });
+            return snapshot;
+          }
+          if (String(args[0]).includes('/sessions?repo=alpha')) {
+            window.oldPending = true;
+            await slow;
+            return new Response(JSON.stringify({sessions: [], old: true}));
+          }
+          return realFetch(...args);
+        };""")
+    try:
+        reader.goto(url, wait_until="domcontentloaded")
+        live = reader.locator("#live-indicator")
+        done = reader.locator('#summary [data-status="done"]')
+        expect(done.locator(".stat-num")).to_have_text("75", timeout=20000)
+        expect(done).to_contain_text("共 75 项任务")
+        expect(live).to_have_attribute("data-state", "live", timeout=20000)
+        reader.wait_for_function("window.oldPending && !state.syncBatch")
+        writer.goto(url + "&live=0", wait_until="domcontentloaded")
+        writer.locator("#new-task-btn").click()
+        writer.locator("#inp-title").fill("New work from a second window")
+        writer.locator("#agent-presets").get_by_text("Antigravity (agy)", exact=True).click()
+        expect(writer.locator("#inp-agent")).to_have_value("antigravity")
+        writer.locator("#inp-body").fill("Inspect <tag> & data")
+        # Keep the previous 75-task Git response in flight during the edit.
+        reader.evaluate("window.holdTasks = true")
+        live.click()
+        reader.wait_for_function("typeof window.releaseTasks === 'function'")
+        writer.locator("#create-submit").click()
+        expect(reader.locator('#task-rows [data-id="T076"]')).to_be_visible(timeout=20000)
+        expect(done.locator(".stat-num")).to_have_text("75")
+        expect(done).to_contain_text("共 76 项任务")
+        expect(reader.locator('#summary [data-status="todo"] .stat-num')).to_have_text("1")
+        expect(live).to_have_attribute("data-state", "syncing")
+        reader.evaluate("window.releaseTasks()")
+        reader.wait_for_function("!state.syncBatch")
+        expect(done).to_contain_text("共 76 项任务")
+        # A single 503 can be followed immediately by a successful SSE-
+        # triggered reconciliation. Hold the outage until we have actually
+        # observed the stale state while the event stream remains connected.
+        tasks_url = re.compile(r"/api/v1/tasks\?[^#]*$")
+        failed_reads = []
+
+        def unavailable(route):
+            failed_reads.append(route.request.method)
+            route.fulfill(status=503, json={"error": "offline"})
+
+        reader.route(tasks_url, unavailable)
+        try:
+            live.click()
+            expect(live).to_have_attribute("data-state", "stale", timeout=10000)
+            expect(done).to_contain_text("共 76 项任务")
+            assert failed_reads and set(failed_reads) == {"GET"}
+            assert reader.evaluate("state.stream?.readyState === EventSource.OPEN")
+        finally:
+            reader.unroute(tasks_url, unavailable)
+        # No click, reload or synthetic reconnect. The console must retry.
+        expect(live).to_have_attribute("data-state", "live", timeout=20000)
+        expect(done).to_contain_text("共 76 项任务")
+        reader.evaluate('window.dispatchEvent(new Event("offline"))')
+        expect(live).to_have_attribute("data-state", "reconnecting")
+        reader.evaluate('window.dispatchEvent(new Event("online"))')
+        expect(live).to_have_attribute("data-state", "live", timeout=20000)
+        reader.locator('#task-rows [data-id="T076"]').first.click()
+        reader.locator("#runner-preview-btn").click()
+        expect(reader.locator(".run-preview-cmd").first).to_contain_text("agy --mode plan")
+        reader.locator(".run-prompt summary").click()
+        expect(reader.locator(".run-prompt pre")).to_contain_text("Inspect <tag> & data")
+        expect(reader.locator(".run-prompt tag")).to_have_count(0)
+        reader.locator("#detail-close").click()
+        reader.locator("#workspace-select").select_option("beta")
+        reader.wait_for_function('state.activeRepo === "beta" && state.tasks.length === 1')
+        reader.evaluate("""() => {
+          const original = window.fetch;
+          const wait = new Promise(resolve => { window.releaseDetail = resolve; });
+          window.fetch = async (...args) => {
+            if (String(args[0]).includes('/tasks/T001?')) await wait;
+            return original(...args);
+          };
+          openDetail("T001");
+        }""")
+        expect(reader.locator("#detail-heading")).to_have_text("beta ticket 1", timeout=20000)
+        link = reader.locator("#detail-pr-link")
+        expect(link).to_have_attribute("href", "https://github.com/example/project/pull/17")
+        expect(reader.locator("#copy-handoff")).to_be_hidden()
+        expect(reader.locator("#detail-actions button")).to_have_count(0)
+        reader.locator("#detail-close").click()
+        reader.evaluate("window.releaseDetail()")
+        expect(reader.locator("#detail-sec")).to_be_hidden()
+        reader.evaluate('openDetail("T001")')
+        draft = reader.locator("#detail-note-input")
+        draft.fill("keep this draft")
+        reader.evaluate("window.releaseOld()")
+        reader.wait_for_function("state.sessions !== null && !state.sessionsLoading && !state.syncBatch")
+        expect(draft).to_have_value("keep this draft")
+        expect(reader.locator("#detail-heading")).to_have_text("beta ticket 1")
+        assert reader.evaluate('state.activeRepo === "beta" && !state.sessions.old')
+        assert len(visits) == 1 and not errors, (visits, errors)
+    finally:
+        reader.close()
+        writer.close()
 
 
 if __name__ == "__main__":
@@ -258,6 +441,7 @@ if __name__ == "__main__":
                 preview_check(browser, preview)
                 restricted_report_check(browser, restricted)
                 console_check(browser)
+                two_window_check(browser)
                 print(f"{engine}: standalone preview and live console passed", flush=True)
             finally:
                 browser.close()

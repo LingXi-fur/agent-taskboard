@@ -36,13 +36,17 @@ import urllib.parse
 import webbrowser
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
 from . import archive, budgets, checks, config, diffview, gitops, history, issues, lint, notes, pr, prompts, runner, scope, standup, stats
+from . import render, usage
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
+from .live import LiveSummaries, linked_activity
+from .paths import local_record
 from .sheet import (
     STATUSES,
     TEMPLATE_BODY,
@@ -65,7 +69,7 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/locales/zh.json": ("locales/zh.json", "application/json; charset=utf-8"),
 }
 
-_WEB_DIR = Path(__file__).resolve().parent / "web"
+_WEB_DIR = files("agent_taskboard").joinpath("web")
 
 _DEFAULT_HOST = "127.0.0.1"
 _SERVER_VERSION = "atb-serve"
@@ -121,6 +125,19 @@ def _sanitize_github_issue_url(value: Any) -> str | None:
     return None
 
 
+def _pull_request_url(sheet: Sheet | None) -> str | None:
+    """A link from the local sheet, without a GitHub request or status claim."""
+    raw = sheet.extra.get("pr_url") if sheet and isinstance(sheet.extra, dict) else None
+    if not isinstance(raw, str):
+        return None
+    match = re.fullmatch(
+        r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/[1-9][0-9]*/?", raw,
+    )
+    if match and not any(part in (".", "..") for part in match.groups()):
+        return raw
+    return None
+
+
 def _extract_issue_meta(sheet: Sheet | None) -> tuple[str | None, str | None]:
     """Extract and sanitize optional GitHub issue metadata from ``sheet.extra``."""
     if sheet is None or not isinstance(sheet.extra, dict):
@@ -148,7 +165,43 @@ def _cli():
 
 
 def _sheets(repo_root: Path) -> list[Sheet]:
-    return _cli()._load_tasks(repo_root)
+    return _cli()._load_tasks(repo_root, match_id=True)
+
+
+def _note_preview(note_dir: Path | None, task_id: str) -> dict | None:
+    if note_dir is None or not _cli()._TASK_ID_RE.fullmatch(task_id):
+        return None
+    recent = notes.read_notes_file(note_dir / f"{task_id}.jsonl")
+    if not recent:
+        return None
+    return {"text": recent[-1]["text"][:160], "timestamp": recent[-1]["timestamp"]}
+
+
+def _progress_stamp(repo_root: Path, note_dir: Path | None) -> list:
+    """Local file metadata only. Progress delivery must not wait for Git."""
+    stamps = []
+    for folder, pattern in ((repo_root / ".taskboard/tasks", "*.md"), (note_dir, "*.jsonl")):
+        if folder is None or folder.parent.is_symlink() or folder.is_symlink():
+            continue
+        for path in sorted(folder.glob(pattern)):
+            try:
+                st = path.lstat()
+            except OSError:
+                continue
+            stamps.append((path.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+    return stamps
+
+
+def _progress_rows(repo_root: Path, note_dir: Path | None) -> list[dict]:
+    """A sheet-only snapshot, intentionally without readiness or conflict claims."""
+    return [
+        {
+            "id": s.id, "title": s.title, "agent": s.agent, "branch": s.branch,
+            "status": s.status, "depends": s.depends, "pr_url": _pull_request_url(s),
+            "latest_note": _note_preview(note_dir, s.id) if s.status in checks.ACTIVE_STATUSES else None,
+        }
+        for s in _sheets(repo_root)
+    ]
 
 
 def _payload_overview(repo_root: Path, cfg: config.Config, rows: list[dict]) -> dict:
@@ -215,10 +268,16 @@ def _merged_today(repo_root: Path, cfg: config.Config) -> int:
     return sum(1 for line in proc.stdout.splitlines() if pattern.match(line))
 
 
-def _payload_tasks(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict:
+def _payload_tasks(
+    repo_root: Path, cfg: config.Config, sheets: list[Sheet], *,
+    activity: dict | None = None, activity_state: str = "ready", note_previews: bool = False,
+) -> dict:
     cli = _cli()
     # Show collisions before the first task enters review, too.
-    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang="en", live=True)
+    rows, conflicts = cli._build_board_rows(
+        sheets, cfg, repo_root, lang="en", live=True, session_activity=activity,
+    )
+    note_dir = notes.storage_root(repo_root) / ".taskboard/notes" if note_previews else None
     by_id = {sheet.id: sheet for sheet in sheets}
     for row in rows:
         sheet = by_id.get(row["id"])
@@ -226,6 +285,15 @@ def _payload_tasks(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> 
         issue, issue_url = _extract_issue_meta(sheet)
         row["issue"] = issue
         row["issue_url"] = issue_url
+        if pr_url := _pull_request_url(sheet):
+            row["pr_url"] = pr_url
+        if activity_state != "ready" and row.get("stale"):
+            # Do not declare an agent idle while evidence is still arriving.
+            row.update(stale=False, stale_reason=None)
+        if note_dir and row["status"] in checks.ACTIVE_STATUSES:
+            preview = _note_preview(note_dir, row["id"])
+            if preview:
+                row["latest_note"] = preview
     summary = {status: 0 for status in STATUSES}
     for row in rows:
         if row["status"] in summary:
@@ -259,14 +327,26 @@ def _payload_workspace(
     return workspace_mod.collect_workspace_summary(repos, active_name=active_name)
 
 
-def _payload_task(repo_root: Path, cfg: config.Config, task_id: str) -> dict:
+def _payload_task(
+    repo_root: Path, cfg: config.Config, task_id: str, *, usage_data: dict | None = None,
+) -> dict:
     cli = _cli()
     sheet = cli._load_task(repo_root, task_id)
     all_sheets = cli._load_tasks(repo_root)
-    payload = json.loads(cli._build_review_json(sheet, cfg, repo_root, lang="en"))
-    payload["events"] = history.collect_task_history(
-        repo_root, cfg, sheet
-    )["events"]
+    if sheet.base and sheet.branch and gitops.branch_exists(sheet.branch, cwd=repo_root):
+        payload = cli._review_payload(
+            sheet, cfg, repo_root, lang="en", usage_data=usage_data, with_events=True,
+        )
+    else:
+        # An empty right side in "target..." would silently compare the main
+        # checkout's HEAD. Never attribute those changes to an unrelated sheet.
+        record = cli._review_record(sheet, cfg, repo_root, all_sheets, usage_data)
+        info = dict(
+            record, denied=[], outside=[], uncommitted=[], conflicts=[], mergeable=[],
+            drift=[], missing_reason="task branch unavailable",
+        )
+        payload = render.build_review_json(info, lang="en")
+        payload.update(history_only=True, events=record["events"])
     payload["body"] = sheet.body or ""
     payload["allow"] = list(sheet.allow or [])
     payload["deny"] = list(sheet.deny or [])
@@ -281,6 +361,8 @@ def _payload_task(repo_root: Path, cfg: config.Config, task_id: str) -> dict:
     issue, issue_url = _extract_issue_meta(sheet)
     payload["issue"] = issue
     payload["issue_url"] = issue_url
+    if pr_url := _pull_request_url(sheet):
+        payload["pr_url"] = pr_url
     return payload
 
 
@@ -338,6 +420,7 @@ def _payload_runners(cfg: config.Config) -> dict[str, Any]:
             "agent": name,
             "timeout": spec.timeout,
             "has_command": bool(spec.command),
+            **({"protocol": "agy"} if spec.protocol == "agy" else {}),
         }
         for name, spec in sorted(runners_map.items())
     ]
@@ -1259,8 +1342,11 @@ def _record_runner_error(repo_root: Path, sheet: Sheet, exc: Exception) -> None:
     """Persist an unexpected runner exception to agent-runs so run-log reflects it."""
     try:
         runs_dir = runner.agent_runs_dir(repo_root)
-        runs_dir.mkdir(parents=True, exist_ok=True)
         log_path = runs_dir / f"{sheet.id}-agent.log"
+        meta_path = runs_dir / f"{sheet.id}-agent.jsonl"
+        if not all(local_record(p, allow_missing=True) for p in (log_path, meta_path)):
+            return
+        runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         msg = str(exc)
         if os.sep in msg or (os.altsep and os.altsep in msg):
             msg = f"{type(exc).__name__}: runner execution failed"
@@ -1275,7 +1361,6 @@ def _record_runner_error(repo_root: Path, sheet: Sheet, exc: Exception) -> None:
             "timed_out": False,
             "log_file": str(log_path),
         }
-        meta_path = runs_dir / f"{sheet.id}-agent.jsonl"
         with meta_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
@@ -1294,7 +1379,7 @@ def _action_run_task(
         return 400, {"error": "invalid task id"}
 
     # Critical security boundary: never allow command overrides over HTTP.
-    if "cmd" in data or "command" in data or "cmd_override" in data:
+    if any(key in data for key in ("cmd", "command", "cmd_override", "preset", "protocol")):
         return 400, {
             "error": (
                 "custom command overrides are not allowed over HTTP; "
@@ -1345,7 +1430,8 @@ def _action_run_task(
     worktree = config.resolve_worktree_root(cfg) / sheet.id
 
     if dry_run:
-        if sheet.branch and sheet.base and worktree.is_dir():
+        started = bool(sheet.branch and sheet.base and worktree.is_dir())
+        if started and spec.protocol != "agy":
             try:
                 preview = runner.run_agent(
                     repo_root, cfg, sheet, lang=lang, dry_run=True
@@ -1363,8 +1449,8 @@ def _action_run_task(
         prompt_path = runs_dir / f"{sheet.id}-prompt.md"
         log_path = runs_dir / f"{sheet.id}-agent.log"
         try:
-            rendered = runner.render_command(
-                spec.command,
+            rendered = runner.preview_command(
+                spec,
                 {
                     "prompt_file": str(prompt_path),
                     "worktree": str(worktree),
@@ -1375,17 +1461,23 @@ def _action_run_task(
             )
         except ConfigError as exc:
             return 400, {"error": str(exc)}
-        return 200, {
+        preview = {
             "id": sheet.id,
             "agent": sheet.agent,
             "dry_run": True,
             "worktree": str(worktree),
-            "worktree_exists": False,
+            "worktree_exists": started,
             "prompt_file": str(prompt_path),
             "command": rendered,
             "timeout": spec.timeout,
             "log_file": str(log_path),
         }
+        if spec.protocol == "agy":
+            # A local preview never invokes agy or writes a new prompt file.
+            preview["prompt_preview"] = prompts.render_prompt(
+                sheet, str(worktree), branch_preview, sheet.test or cfg.test, lang=lang,
+            )
+        return 200, preview
 
     if server.is_run_active(repo_root, task_id):
         return 409, {"error": f"runner already active for {task_id}"}
@@ -1409,8 +1501,8 @@ def _action_run_task(
 
     # Validate runner template placeholders synchronously before spawning thread.
     try:
-        runner.render_command(
-            spec.command,
+        runner.preview_command(
+            spec,
             {
                 "prompt_file": str(
                     runner.agent_runs_dir(repo_root) / f"{sheet.id}-prompt.md"
@@ -1591,21 +1683,60 @@ def _state_checksum(repo_root: Path | None) -> str:
 # HTTP plumbing
 # --------------------------------------------------------------------------- #
 
+def _dirty_stamps(worktree: Path, entries: list, limit: int = 256) -> list:
+    """Notice another save of an already modified file without reading its contents."""
+    stamps: list = []
+    root = worktree.resolve()
+    for _, paths in entries:
+        for name in paths:
+            if len(stamps) >= limit:
+                # Bound metadata I/O even for a generated tree. Refresh the tail
+                # periodically so edits beyond the limit cannot stay invisible.
+                stamps.append(int(time.monotonic() // 15))
+                return stamps
+            path = root / name
+            try:
+                if not path.parent.resolve().is_relative_to(root):
+                    stamps.append(None)
+                    continue
+                info = path.lstat()
+                stamps.append((info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino))
+            except (OSError, RuntimeError):
+                stamps.append(None)
+    return stamps
+
+
+def _other_worktree_count(repo_root: Path, cfg: config.Config, sheets: list[Sheet]) -> int | None:
+    """Count linked checkouts without a task directory. Never inspect their files."""
+    try:
+        root = config.resolve_worktree_root(cfg).resolve()
+        known = {root / s.id for s in sheets}
+        known.add(repo_root.resolve())
+        return sum(
+            1 for wt in gitops.worktree_list(cwd=repo_root)
+            if wt.get("path") and not wt.get("bare") and not wt.get("prunable")
+            and Path(wt["path"]).resolve() not in known
+        )
+    except (AtbError, OSError, RuntimeError):
+        return None
+
+
 def _worktree_checksum(repo_root: Path, cfg: config.Config) -> str:
-    """Fingerprint active tips and local path/status changes for SSE, not file contents."""
+    """Fingerprint registered checkouts, the target and live task edits."""
     parts = []
     try:
         active = [s for s in _sheets(repo_root) if s.status in checks.ACTIVE_STATUSES]
-        if active:
-            branches = gitops.branch_snapshot(cwd=repo_root)
-            parts.append(branches.get(cfg.target, {}).get("tip"))
-            for sheet in active:
-                wt = checks.resolve_worktree(cfg, sheet)
-                try:
-                    entries = gitops.uncommitted_entries(wt) if wt.exists() else None
-                except (AtbError, OSError):
-                    entries = None
-                parts.append((sheet.id, branches.get(sheet.branch, {}).get("tip"), entries))
+        branches = gitops.branch_snapshot(cwd=repo_root)
+        parts.append(branches.get(cfg.target, {}).get("tip"))
+        for sheet in active:
+            wt = checks.resolve_worktree(cfg, sheet)
+            try:
+                entries = gitops.uncommitted_entries(wt) if wt.exists() else None
+                stamps = _dirty_stamps(wt, entries) if entries else []
+            except (AtbError, OSError, RuntimeError):
+                entries, stamps = None, []
+            parts.append((sheet.id, branches.get(sheet.branch, {}).get("tip"), entries, stamps))
+        parts.append(gitops.worktree_list(cwd=repo_root))
     except (AtbError, OSError):
         parts.append("unavailable")
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
@@ -1694,6 +1825,7 @@ class _ServeServer(ThreadingHTTPServer):
         self.redact = bool(redact)
         self.read_only = bool(read_only) or self.observe
         self.demo = bool(demo)
+        self.enable_antigravity = False
         self.csrf_token = "" if self.read_only else secrets.token_hex(32)
         self.poll = poll
         self.allowed_hosts = allowed_hosts
@@ -1714,6 +1846,8 @@ class _ServeServer(ThreadingHTTPServer):
         self._events_cache: dict[tuple, dict] = {}
         self._worktree_lock = threading.Lock()
         self._worktree_cache: dict[Path, tuple[float, str]] = {}
+        self.summaries = LiveSummaries()
+        self.stream_probes = LiveSummaries(ttl=min(1.0, max(0.05, self.poll / 2)))
         self._stats_cache_lock = threading.Lock()
         self._stats_cache: dict[tuple, dict] = {}
         if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
@@ -1729,6 +1863,11 @@ class _ServeServer(ThreadingHTTPServer):
         with self._runner_lock:
             return key in self._active_runs
 
+    def running_tasks(self, repo_root: Path) -> list[str]:
+        root = str(repo_root.resolve())
+        with self._runner_lock:
+            return sorted(task for repo, task in self._active_runs if repo == root)
+
     def stream_checksum(self, repo_root: Path | None) -> str:
         state = _state_checksum(repo_root)
         if repo_root is None:
@@ -1742,9 +1881,37 @@ class _ServeServer(ThreadingHTTPServer):
                     tip = _worktree_checksum(repo_root, config.load_config(repo_root))
                 except (AtbError, OSError):
                     tip = "unavailable"
-                cached = (time.monotonic() + 5, tip)
+                cached = (time.monotonic() + min(5.0, max(0.5, self.poll)), tip)
                 self._worktree_cache[repo_root] = cached
-        return hashlib.sha256((state + cached[1]).encode()).hexdigest()
+        revision = self.summaries.revision(repo_root)
+        running = self.running_tasks(repo_root)
+        return hashlib.sha256(f"{state}:{cached[1]}:{revision}:{running}".encode()).hexdigest()
+
+    def deferred_summary(
+        self, repo_root: Path, cfg: config.Config, sheets: list[Sheet], kind: str,
+    ) -> tuple[str, dict]:
+        if kind == "activity" and not any(s.status in checks.ACTIVE_STATUSES for s in sheets):
+            return "ready", {}
+        mapping = (
+            cfg.target, config.resolve_worktree_root(cfg), _adapter_env_fingerprint(),
+            tuple((s.id, s.branch, s.created, s.status) for s in sheets),
+        )
+
+        def collect() -> dict:
+            if kind == "usage":
+                return usage.task_usage(repo_root, cfg, sheets)
+            return linked_activity(cfg, sheets)
+
+        return self.summaries.get(repo_root, kind, mapping, collect)
+
+    def progress_revision(self, repo_root: Path) -> str:
+        # A slow Git subprocess must not block the *next* note or sheet
+        # either. Probe once across tabs; the stream independently watches the
+        # small set of progress files, even when the previous probe is busy.
+        self.stream_probes.get(
+            repo_root, "git", (), lambda: {"checksum": self.stream_checksum(repo_root)},
+        )
+        return str(self.stream_probes.revision(repo_root))
 
     def cached_stats(
         self,
@@ -2058,6 +2225,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
     ) -> tuple[Path, config.Config, list[Sheet], str | None]:
         repo_root, active_name = self._resolve_repo(query)
         cfg = config.load_config(repo_root)
+        if self.server.enable_antigravity:
+            # This flag never edits the checkout or replaces an existing runner.
+            runners = cfg.extra.setdefault("runners", {})
+            if isinstance(runners, dict):
+                runners.setdefault("antigravity", runner.PRESETS["antigravity"].copy())
         return repo_root, cfg, _sheets(repo_root), active_name
 
     def _read_json_body(self) -> dict[str, Any]:
@@ -2134,7 +2306,26 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(overview)
             elif path == "/api/v1/tasks":
                 repo_root, cfg, sheets, _ = self._context(query)
-                self._send_json(_payload_tasks(repo_root, cfg, sheets))
+                if query.get("activity") == ["deferred"]:
+                    status, activity = self.server.deferred_summary(repo_root, cfg, sheets, "activity")
+                    payload = _payload_tasks(
+                        repo_root, cfg, sheets, activity=activity, activity_state=status,
+                        note_previews=not self.server.redact and not self.server.read_only,
+                    )
+                    payload["activity_state"] = status
+                    payload["activity_source"] = "worktree_or_branch"
+                    payload["other_worktrees"] = _other_worktree_count(repo_root, cfg, sheets)
+                    running = self.server.running_tasks(repo_root)
+                    for row in payload["tasks"]:
+                        if row["id"] in running:
+                            row.update(runner_active=True, stale=False, stale_reason=None)
+                        elif row["status"] in checks.ACTIVE_STATUSES:
+                            last = runner.last_run_record(repo_root, row["id"])
+                            if last and isinstance(last.get("exit_code"), int):
+                                row["runner_exit"] = last["exit_code"]
+                    self._send_json(payload)
+                else:
+                    self._send_json(_payload_tasks(repo_root, cfg, sheets))
             elif path == "/api/v1/conflicts":
                 repo_root, cfg, sheets, _ = self._context(query)
                 self._send_json(_payload_conflicts(repo_root, cfg, sheets))
@@ -2205,7 +2396,13 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     return
                 repo_root, cfg, sheets, _ = self._context(query)
                 if sub is None:
-                    self._send_json(_payload_task(repo_root, cfg, task_id))
+                    if query.get("activity") == ["deferred"]:
+                        status, totals = self.server.deferred_summary(repo_root, cfg, sheets, "usage")
+                        detail = _payload_task(repo_root, cfg, task_id, usage_data=totals.get(task_id, {}))
+                        detail["usage_state"] = status
+                        self._send_json(detail)
+                    else:
+                        self._send_json(_payload_task(repo_root, cfg, task_id))
                 elif sub == "prompt":
                     lang = (query.get("lang") or ["en"])[0]
                     self._send_json(_task_prompt(repo_root, cfg, task_id, lang=lang))
@@ -2424,8 +2621,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def _serve_static(self, path: str) -> None:
         filename, content_type = STATIC_FILES[path]
         try:
-            body = (_WEB_DIR / filename).read_bytes()
-        except OSError:
+            body = _WEB_DIR.joinpath(*filename.split("/")).read_bytes()
+        except (KeyError, OSError):
             self._send_json({"error": "internal server error"}, status=500)
             return
         if path == "/" and not self.server.read_only and self.server.csrf_token:
@@ -2467,11 +2664,29 @@ class _RequestHandler(BaseHTTPRequestHandler):
             poll = max(0.05, float(self.server.poll))
             stop_event = self.server._stop_event
             last = None
+            progress = repo_root is not None and query.get("progress") == ["1"]
+            note_dir = None
+            if progress and not self.server.redact and not self.server.read_only:
+                note_dir = notes.storage_root(repo_root) / ".taskboard/notes"
+            previous_stamp = None
             last_write = time.monotonic()
             while not stop_event.is_set():
                 if self._client_disconnected():
                     break
-                checksum = self.server.stream_checksum(repo_root)
+                if progress:
+                    stamp = _progress_stamp(repo_root, note_dir)
+                    if stamp != previous_stamp:
+                        previous_stamp = stamp
+                        snapshot = json.dumps({"tasks": _progress_rows(repo_root, note_dir)})
+                        self.wfile.write(f"event: progress\ndata: {snapshot}\n\n".encode())
+                        self.wfile.flush()
+                        # Reconcile with Git even if only shared notes in a
+                        # different checkout changed.
+                        last = None
+                checksum = (
+                    self.server.progress_revision(repo_root) if progress
+                    else self.server.stream_checksum(repo_root)
+                )
                 now = time.monotonic()
                 if checksum != last:
                     last = checksum
@@ -2572,6 +2787,7 @@ def run(
     open_browser: bool = False,
     demo: bool = False,
     workspace: list[workspace_mod.WorkspaceRepo] | None = None,
+    enable_antigravity: bool = False,
 ) -> int:
     """Serve the console until interrupted; returns the exit code."""
     if os.environ.get("ATB_TEST_FAULTHANDLER") == "1":
@@ -2588,6 +2804,8 @@ def run(
         print(warning, file=sys.stderr)
 
     effective_read_only = bool(read_only) or observe or not _is_loopback_host(normalized_host)
+    if enable_antigravity and (effective_read_only or demo or workspace):
+        raise AtbError("--enable-antigravity requires one writable loopback repository")
     build_kwargs: dict[str, Any] = {
         "host": normalized_host,
         "port": port,
@@ -2604,6 +2822,8 @@ def run(
 
     try:
         server = build_server(repo_root, **build_kwargs)
+        if enable_antigravity:
+            server.enable_antigravity = True
     except OSError as exc:
         display_host = _format_host_token(normalized_host)
         raise AtbError(

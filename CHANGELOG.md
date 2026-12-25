@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Live progress and Antigravity / 实时进度与 Antigravity
+
+- The console shows total and completed counts, sync health, unlinked worktrees and latest notes. Consecutive saves refresh an open diff. / 分开展示总数和完成数，显示同步状态、未关联工作树与进度备注，同一文件反复保存也能更新差异。
+- Live activity matches worktrees or branches in the background. Task history remains available after branch cleanup. / 看板在后台按工作树或分支关联会话。清理分支后仍可查阅历史任务。
+- Use `atb run --preset antigravity` for a single handoff or `atb serve --enable-antigravity` for one local board. / 可在命令行单次交接，也可为单个本地看板启用 Antigravity 中的 Gemini。
+
 ### Line review and MCP handoffs / 行级复核与 MCP 交接
 
 - `atb scan --lines` compares edits against their common ancestor. Use `--file` before editing, `--current` to focus on your checkout and `--watch` for changes. / `atb scan --lines` 标出共同基准上的改动范围，支持改动前查文件、筛选当前工作树和持续监听。
