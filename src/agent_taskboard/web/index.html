@@ -83,9 +83,17 @@
         <details id="task-source">
           <summary id="task-source-label"></summary>
           <p id="task-source-info"></p>
+          <p id="resource-help"></p>
           <code>atb scan --lines</code>
         </details>
-        <span id="activity-state" hidden></span>
+        <span class="resource-options">
+          <span id="activity-state" hidden></span>
+          <button id="resource-toggle" type="button" role="switch" aria-checked="false"
+                  aria-describedby="resource-help" hidden>
+            <span id="resource-label"></span>
+            <span class="resource-track" aria-hidden="true"></span>
+          </button>
+        </span>
       </div>
     </section>
 

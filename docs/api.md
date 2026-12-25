@@ -91,7 +91,16 @@ one row per task, the same shape `atb status --json` uses: `id`, `status`,
 `issue_url` is strictly sanitized to `https://github.com/<owner>/<repo>/issues/<n>`
 only — any invalid or unsafe URL is sanitized to `null`.
 
-The console uses `?activity=deferred` to avoid waiting for session history.
+Resource saver uses `?activity=paused` on the overview, task list and task
+detail reads. The overview omits automatic budget calculations and returns an
+empty `budgets` array. The list returns `activity_state: "paused"` and
+`activity_source: "none"`. Session-derived idle warnings are suppressed.
+Details return `usage_state: "paused"` and an empty `usage` object.
+These reads still check worktrees, conflict evidence and test results.
+The CLI switch `atb serve --low-resource` sets the tab's initial preference.
+It does not disable explicit requests to the normal endpoints.
+
+The standard console uses `?activity=deferred` to avoid waiting for session history.
 It returns `activity_state` (`pending`, `ready` or `unavailable`),
 `activity_source` (`worktree_or_branch`) and `other_worktrees` (a count,
 or null if unavailable). It matches 30 days of session metadata by checkout
@@ -190,7 +199,13 @@ Its `tasks` array includes IDs, titles, status, agent, branch, dependencies
 and optional note previews under the same restrictions as the task list.
 It never asserts merge readiness. Reconcile with the next `refresh`.
 The console discards results that predate a newer sheet snapshot, checks
-again on return to the tab and retries failed reads.
+again on return to the tab and retries failed reads. Hidden live tabs close
+the event stream and suspend their periodic readers. Tabs for the same board
+share the sampled sheet and note snapshot. A new or resumed connection
+checks file metadata before its first event, even within an existing tab's
+poll interval. Repeated identical Git probes
+can wait up to four seconds before the next polling tick schedules a new
+probe. Task and note notifications remain independent of those probes.
 
 ## `GET /api/v1/conflicts`
 

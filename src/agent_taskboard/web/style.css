@@ -6210,8 +6210,8 @@ kbd,
   #task-list-sec .task-quick-actions { order: 2; width: 100%; }
   #task-list-sec .filter-bar { order: 3; }
   .task-toolbar { margin-bottom: 8px; }
-  .quick-filters { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; }
-  .pill-filter { flex-shrink: 0; }
+  .quick-filters { padding-bottom: 4px; }
+  .pill-filter { min-height: 36px; }
 }
 
 .live-pill {
@@ -6235,6 +6235,73 @@ kbd,
 .board-source summary:hover { color: var(--text-primary); }
 .board-source p { margin: 8px 0 4px; max-width: 70ch; }
 .board-source code { color: var(--text-primary); }
+.resource-options, #resource-toggle { display: inline-flex; align-items: center; gap: 8px; }
+.resource-options { flex-wrap: wrap; gap: 4px 12px; margin-inline-start: auto; }
+#resource-toggle {
+  min-height: 30px;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 550;
+  cursor: pointer;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+#resource-toggle[hidden] { display: none; }
+.resource-track {
+  display: flex;
+  width: 30px;
+  height: 18px;
+  background: var(--text-tertiary);
+  padding: 3px;
+  border-radius: 12px;
+}
+.resource-track::before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  background: var(--text-on-accent);
+  border-radius: 50%;
+}
+#resource-toggle[aria-checked="true"] .resource-track {
+  background: var(--accent);
+  justify-content: flex-end;
+}
+.agent-pills { display: contents; }
+.agent-picker {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  border-color: var(--accent);
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
+}
+@media (min-width: 761px) {
+  .agent-picker:not(:last-child) { display: none; }
+}
+@media (max-width: 760px) {
+  .quick-filters .agent-pills { display: none; }
+  .quick-filters .agent-picker {
+    flex: 1 1 124px;
+    height: 36px;
+    font-size: 16px;
+  }
+}
+body.low-resource .liquid-stage { display: none; }
+body.low-resource .liquid-orb,
+body.low-resource .live-pill .live-dot,
+body.low-resource .runner-live-dot { animation: none; will-change: auto; }
+body.low-resource .card, body.low-resource .topbar, body.low-resource .task-item {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+body.low-resource .topbar { background-color: var(--bg-page); }
+@media (max-width: 520px) {
+  .resource-options { width: 100%; justify-content: space-between; }
+  #resource-toggle { min-height: 36px; }
+}
 .latest-note {
   display: -webkit-box;
   -webkit-box-orient: vertical;

@@ -2022,7 +2022,7 @@ def _acceptance_text(body: str) -> str:
 
 def _task_doctor_fails(repo_root: Path, task_id: str) -> list[str]:
     """Return doctor FAIL messages specifically mentioning ``task_id``."""
-    doc_payload, _ = doctor.run_doctor(repo_root, failures_only=True)
+    doc_payload, _ = doctor.run_doctor(repo_root, failures_only=True, task_id=task_id)
     pattern = re.compile(rf"\b{re.escape(task_id)}\b")
     fails: list[str] = []
     for item in doc_payload["checks"]:
@@ -2066,36 +2066,50 @@ def _review_record(
 
 def _review_info(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, usage_data: dict | None = None,
+    all_sheets: list[Sheet] | None = None, text_diff: bool = True,
 ) -> dict:
     """Gather everything the review template needs into one plain dict."""
     committed = checks.task_committed(sheet, cfg, repo_root)
-    uncommitted = checks.task_uncommitted(sheet, cfg)
+    worktree = checks.resolve_worktree(cfg, sheet)
+    present = worktree.exists()
+    entries = gitops.uncommitted_entries(worktree) if present else []
+    uncommitted = list(dict.fromkeys(path for _, paths in entries for path in paths))
     all_paths = list(dict.fromkeys(committed + uncommitted))
     denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
-    all_sheets = _load_tasks(repo_root)
+    if all_sheets is None:
+        all_sheets = _load_tasks(repo_root)
     other_active = [
         s for s in all_sheets
         if s.status in checks.ACTIVE_STATUSES and s.id != sheet.id
     ]
     result = checks.compute_conflicts(
         [sheet] + other_active, cfg, repo_root, changes={sheet.id: (committed, uncommitted)},
+        focus=sheet.id,
     )
     conflicts, mergeable, drift = _conflicts_for(sheet.id, result)
-    board_row = _task_board_row(sheet, cfg, repo_root)
-    idle_seconds = board_row["idle_seconds"]
+    # Only two values from the board row matter here. Reuse this checkout's
+    # status and skip a second diff, ahead/behind and target merge simulation.
+    dirty = idle_seconds = None
+    if present and sheet.status in checks.ACTIVE_STATUSES and sheet.branch:
+        try:
+            activity = _last_activity(worktree, sheet.branch, repo_root, uncommitted)
+            idle_seconds = max(0, int(time.time() - activity))
+            dirty = len(entries)
+        except (gitops.GitError, OSError):
+            pass
     idle_text = format_idle(idle_seconds) if idle_seconds is not None else "—"
     return {
         **_review_record(sheet, cfg, repo_root, all_sheets, usage_data),
         "denied": denied,
         "outside": outside,
         "uncommitted": uncommitted,
-        "dirty": board_row["dirty"],
+        "dirty": dirty,
         "idle": idle_text,
         "idle_seconds": idle_seconds,
         "doctor_fails": _task_doctor_fails(repo_root, sheet.id),
         "diffstat": gitops.diff_stat(
             checks.task_base_rev(sheet, cfg, repo_root), sheet.branch, cwd=repo_root
-        ),
+        ) if text_diff else "",
         "conflicts": conflicts,
         "mergeable": mergeable,
         "pending": _pending_for(sheet.id, result),
@@ -2165,9 +2179,12 @@ def _structured_diffstat(base: str, branch: str, repo_root: Path) -> dict:
 
 def _review_info_with_target(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, usage_data: dict | None = None,
+    all_sheets: list[Sheet] | None = None, text_diff: bool = True,
 ) -> dict:
     """``_review_info`` plus the target-conflict inputs readiness needs."""
-    info = _review_info(sheet, cfg, repo_root, usage_data=usage_data)
+    info = _review_info(
+        sheet, cfg, repo_root, usage_data=usage_data, all_sheets=all_sheets, text_diff=text_diff,
+    )
     info["target"] = cfg.target
     try:
         info["target_conflicts"] = gitops.merge_tree_conflicts(
@@ -2183,8 +2200,11 @@ def _review_info_with_target(
 def _review_payload(
     sheet: Sheet, cfg: config.Config, repo_root: Path, lang: str,
     *, usage_data: dict | None = None, with_events: bool = False,
+    all_sheets: list[Sheet] | None = None,
 ) -> dict:
-    info = _review_info_with_target(sheet, cfg, repo_root, usage_data=usage_data)
+    info = _review_info_with_target(
+        sheet, cfg, repo_root, usage_data=usage_data, all_sheets=all_sheets, text_diff=False,
+    )
     info["structured_diffstat"] = _structured_diffstat(
         checks.task_base_rev(sheet, cfg, repo_root), sheet.branch, repo_root
     )
@@ -3626,6 +3646,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         # Keep repository overrides out of the running demo as well as setup.
         with demo.isolated_git_environment() if use_demo else nullcontext():
             options = {}
+            if args.low_resource:
+                if observe:
+                    raise AtbError("--low-resource requires a task board, not observe mode")
+                options["low_resource"] = True
             if args.enable_antigravity:
                 if use_demo or observe or ws_repos or args.read_only:
                     raise AtbError("--enable-antigravity requires one writable local repository")
@@ -4498,6 +4522,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--read-only", action="store_true",
         help="disable interactive write endpoints (GET-only console)",
+    )
+    p_serve.add_argument(
+        "--low-resource", action="store_true",
+        help="start task boards with automatic local session and analytics scans paused",
     )
     p_serve.add_argument(
         "--enable-antigravity", action="store_true",

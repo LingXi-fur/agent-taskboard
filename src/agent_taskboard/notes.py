@@ -11,6 +11,7 @@ last three.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -81,30 +82,39 @@ def load_notes(repo_root: Path, task_id: str) -> list[dict[str, str]]:
 
 def read_notes_file(path: Path) -> list[dict[str, str]]:
     """Read notes when the main worktree has already been resolved for a batch."""
+    return sorted(_iter_notes(path), key=lambda note: note["timestamp"])
+
+
+def latest_note(path: Path) -> dict[str, str] | None:
+    """Match the last entry of the stable sort without keeping the history."""
+    latest = None
+    for note in _iter_notes(path):
+        if latest is None or note["timestamp"] >= latest["timestamp"]:
+            latest = note
+    return latest
+
+
+def _iter_notes(path: Path) -> Iterator[dict[str, str]]:
     if not local_record(path):
-        return []
-    notes: list[dict[str, str]] = []
+        return
     try:
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line.strip())
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                text = record.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    continue
+                yield {
+                    "timestamp": str(record.get("timestamp") or ""),
+                    "by": str(record.get("by") or ""),
+                    "text": text,
+                }
     except OSError:
-        return []
-    for raw in raw_lines:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(record, dict):
-            continue
-        text = record.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        notes.append({
-            "timestamp": str(record.get("timestamp") or ""),
-            "by": str(record.get("by") or ""),
-            "text": text,
-        })
-    notes.sort(key=lambda note: note["timestamp"])
-    return notes
+        return

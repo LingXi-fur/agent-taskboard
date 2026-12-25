@@ -172,6 +172,8 @@ def console_check(browser) -> None:
             thread.start()
             try:
                 run_console(browser, server.server_port, env.root)
+                server.low_resource = True
+                resource_check(browser, server.server_port, env.repo_root)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -274,6 +276,118 @@ def run_console(browser, port: int, root: Path) -> None:
     assert page.locator("#summary").bounding_box()["height"] < 110
     assert not errors, errors
     page.close()
+
+
+def resource_check(browser, port: int, repo: Path) -> None:
+    """Exercise saver, draft retention, and a simulated page visibility change."""
+    requests, errors = [], []
+    page = browser.new_page(viewport={"width": 1320, "height": 840}, locale="zh-CN")
+    page.set_default_timeout(20000)
+    page.on("request", lambda req: requests.append(req.url.split("/api/v1/")[-1])
+            if "/api/v1/" in req.url else None)
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    path = repo / ".taskboard/tasks/T005.md"
+    original = path.read_text(encoding="utf-8")
+    try:
+        page.goto(f"http://127.0.0.1:{port}/?lang=zh&view=board", wait_until="domcontentloaded")
+        toggle = page.locator("#resource-toggle")
+        live = page.locator("#live-indicator")
+        card = page.locator('#task-rows [data-id="T005"]').first
+        expect(toggle).to_have_attribute("aria-checked", "true")
+        expect(live).to_have_attribute("data-state", "live")
+        expect(page.locator(".liquid-stage")).to_be_hidden()
+        page.wait_for_function('!state.syncBatch && state.overview.activityState === "paused"')
+        for width, height in ((1320, 840), (390, 844), (320, 740)):
+            page.set_viewport_size({"width": width, "height": height})
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert toggle.bounding_box()["x"] >= 0
+            picker = page.locator("#agent-picker")
+            if width < 760:
+                expect(picker).to_be_visible()
+                assert page.locator("#quick-filters").evaluate("el => el.scrollWidth <= el.clientWidth")
+            else:
+                expect(picker).to_be_hidden()
+                expect(page.locator(".agent-pills button").first).to_be_visible()
+            if output := os.environ.get("ATB_SMOKE_ARTIFACTS"):
+                directory = Path(output)
+                directory.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=directory / f"saver-{browser.browser_type.name}-{width}.png")
+        picker.select_option("antigravity")
+        expect(picker).to_have_value("antigravity")
+        expect(page.locator('#task-rows [data-id="T008"]')).to_be_visible()
+        expect(page.locator('#task-rows [data-id="T002"]')).to_have_count(0)
+        page.set_viewport_size({"width": 1320, "height": 840})
+        active = page.locator(".agent-pills button[aria-pressed=true]")
+        expect(active).to_have_text("antigravity")
+        active.click()
+        expect(picker).to_have_value("")
+        card.click()
+        draft = page.locator("#detail-note-input")
+        draft.wait_for(state="visible")
+        page.wait_for_function("!state.detailRefresh && !state.syncBatch")
+        # Hold only the automatic drawer refresh. Backgrounding should abort
+        # this GET without changing the editor or the agent.
+        page.evaluate("""() => {
+          document.activeElement?.blur();
+          const original = window.fetch;
+          window.fetch = (url, options) => {
+            if (!String(url).includes('/tasks/T005?')) return original(url, options);
+            window.fetch = original;
+            window.drawerSignal = options.signal;
+            return new Promise((resolve, reject) => {
+              options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true});
+            });
+          };
+          refreshOpenDetail();
+        }""")
+        assert page.evaluate("!!window.drawerSignal && !window.drawerSignal.aborted")
+        draft.fill("unsent while hidden")
+        assert page.evaluate('state.detail.usage_state === "paused"')
+        assert not [url for url in requests if url.startswith(("events", "stats", "sessions"))], requests
+        # Headless engines can keep several windows visible at once. Dispatch
+        # the same visibility events and verify the actual EventSource closes.
+        page.evaluate("""() => {
+          window.oldStream = state.stream;
+          window.changeVisibility = value => {
+            Object.defineProperty(document, "hidden", {configurable: true, value});
+            document.dispatchEvent(new Event("visibilitychange"));
+          };
+          window.changeVisibility(true);
+        }""")
+        assert page.evaluate("""state.suspended && state.stream === null && !state.syncBatch &&
+          !state.runPollTimer && !state.panels.size && !state.detailRefresh && window.drawerSignal.aborted &&
+          window.oldStream.readyState === EventSource.CLOSED""")
+        updated = sheet.parse(original)
+        updated.title = "Changed while the reader was away"
+        path.write_text(sheet.dump(updated), encoding="utf-8")
+        before = len(requests)
+        page.evaluate("""() => {
+          window.dispatchEvent(new Event('online'));
+          window.oldStream.dispatchEvent(new Event('refresh'));
+          return fetchAll();
+        }""")
+        assert not [u for u in requests[before:] if u.startswith(("stream", "tasks?", "overview"))]
+        page.evaluate("window.changeVisibility(false)")
+        page.wait_for_function('state.tasks.some(t => t.title === "Changed while the reader was away")')
+        expect(live).to_have_attribute("data-state", "live")
+        expect(draft).to_have_value("unsent while hidden")
+        assert page.evaluate("state.stream !== window.oldStream && !state.suspended")
+        page.locator("#detail-close").click()
+        expect(card).to_contain_text(updated.title)
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-checked", "false")
+        page.wait_for_function('state.sessions !== null && !state.sessionsLoading && !state.syncBatch')
+        assert any(url.startswith("sessions") for url in requests)
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-checked", "true")
+        page.wait_for_function('state.sessions === null && state.overview.activityState === "paused"')
+        page.reload(wait_until="domcontentloaded")
+        expect(toggle).to_have_attribute("aria-checked", "true")
+        expect(live).to_have_attribute("data-state", "live")
+        assert not errors, errors
+    finally:
+        page.close()
+        path.write_text(original, encoding="utf-8")
 
 
 def two_window_check(browser) -> None:

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import TypeVar
 
 from . import config, sessions
 from .sheet import Sheet
@@ -51,8 +55,10 @@ class LiveSummaries:
     is immediately hidden and only the latest requested mapping is built.
     """
 
-    def __init__(self, ttl: float = 90.0):
+    def __init__(self, ttl: float = 90.0, *, max_ttl: float | None = None):
         self.ttl = ttl
+        self.max_ttl = max(ttl, max_ttl or ttl)
+        self._delays: dict[tuple, float] = {}
         self._lock = threading.Lock()
         self._values: dict[tuple, tuple[tuple, float, str, dict]] = {}
         self._work: dict[tuple, tuple[tuple, Callable[[], dict]]] = {}
@@ -70,6 +76,7 @@ class LiveSummaries:
             cached = self._values.get(slot)
             if cached and cached[0] != mapping:
                 del self._values[slot]
+                self._delays.pop(slot, None)
                 cached = None
             if not cached or cached[1] <= time.monotonic():
                 running = slot in self._work
@@ -96,8 +103,129 @@ class LiveSummaries:
                     continue
                 del self._work[slot]
                 old = self._values.get(slot)
-                self._values[slot] = (mapping, time.monotonic() + self.ttl, status, values)
-                if not old or (status, values) != old[2:]:
+                changed = not old or (status, values) != old[2:]
+                delay = self.ttl if changed else min(
+                    self.max_ttl, self._delays.get(slot, self.ttl) * 2,
+                )
+                self._delays[slot] = delay
+                self._values[slot] = (mapping, time.monotonic() + delay, status, values)
+                if changed:
                     root = slot[0]
                     self._revisions[root] = self._revisions.get(root, 0) + 1
                 return
+
+
+T = TypeVar("T")
+
+
+class ConcurrentReads:
+    """Share only overlapping reads. A completed result never outlives its callers."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pending: dict[tuple, Future] = {}
+
+    def run(self, key: tuple, read: Callable[[], T]) -> T:
+        with self._lock:
+            job = self._pending.get(key)
+            leader = job is None
+            if leader:
+                job = self._pending[key] = Future()
+        if not leader:
+            return job.result()
+        try:
+            result = read()
+        except BaseException as exc:
+            job.set_exception(exc)
+            raise
+        else:
+            job.set_result(result)
+            return result
+        finally:
+            with self._lock:
+                del self._pending[key]
+
+
+def file_stamp(folder: Path, suffix: str) -> tuple:
+    """One directory walk. Include replacements and same-length saves."""
+    if folder.parent.is_symlink() or folder.is_symlink():
+        return ()
+    items = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.name.lower().endswith(suffix):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                items.append((entry.name, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
+    except OSError:
+        return ()
+    return tuple(sorted(items))
+
+
+class BoardFiles:
+    """Read-side caches owned by one server and one configured checkout.
+
+    Ordinary GETs stat the sheets on every request. The short sampling window
+    applies only to simultaneous SSE subscribers. No Git or adapter calls while
+    holding the sampling lock, and no timer or watcher when there are no tabs.
+    """
+
+    def __init__(self, root: Path, poll: float):
+        self.root = root
+        self.window = min(0.75, max(0.01, poll * 0.75))
+        self._sheets_lock = threading.Lock()
+        self._sheet_stamp: tuple | None = None
+        self._sheets: list[Sheet] = []
+        self._sample_lock = threading.Lock()
+        self._until = 0.0
+        self._sample: tuple | None = None
+        self._wire = b""
+
+    def sheets(self, read: Callable[[Path], list[Sheet]]) -> list[Sheet]:
+        with self._sheets_lock:
+            stamp = file_stamp(self.root / ".taskboard/tasks", ".md")
+            if self._sheet_stamp != stamp or not stamp:
+                self._sheets = read(self.root)
+                self._sheet_stamp = stamp
+            # Callers may edit a parsed sheet or its nested lists.
+            return deepcopy(self._sheets)
+
+    def _stamp(self, notes_dir: Path | None) -> tuple:
+        board = self.root / ".taskboard"
+        return (
+            notes_dir,
+            file_stamp(board / "tasks", ".md"),
+            file_stamp(notes_dir, ".jsonl") if notes_dir is not None else (),
+            file_stamp(board / "runs", ".jsonl"),
+        )
+
+    def read_key(self, notes_dir: Path | None) -> tuple:
+        """Fresh on every GET. Never join a pre-save request after a file edit."""
+        board = self.root / ".taskboard"
+        return (
+            self._stamp(notes_dir),
+            file_stamp(board / "agent-runs", ".jsonl"),
+            file_stamp(board, ".toml"),
+        )
+
+    def sample(
+        self, notes_dir: Path | None, encode: Callable[[], bytes], *, fresh: bool = False,
+    ) -> tuple[tuple, bytes]:
+        # A newly opened or resumed page may follow a save inside another
+        # subscriber's polling window. Recheck metadata before its first event.
+        with self._sample_lock:
+            now = time.monotonic()
+            if fresh or self._sample is None or self._sample[0] != notes_dir or now >= self._until:
+                stamp = self._stamp(notes_dir)
+                if self._sample != stamp:
+                    # Test receipts change readiness, but the sheet-only SSE
+                    # payload contains no test results. Reuse those bytes.
+                    if self._sample is None or self._sample[:3] != stamp[:3]:
+                        self._wire = encode()
+                    self._sample = stamp
+                self._until = now + self.window
+            return self._sample, self._wire

@@ -98,6 +98,69 @@ class LiveBoardTests(unittest.TestCase):
         cls.cfg = config.load_config(cls.repo)
         cls.wt = config.resolve_worktree_root(cls.cfg) / "T005"
 
+    def test_paused_board_skips_adapters_and_respects_redaction(self):
+        server = serve.build_server(self.repo, port=0, read_only=False)
+        server.low_resource = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def get(path):
+            with opener.open(f"http://127.0.0.1:{server.server_port}/{path}", timeout=15) as resp:
+                return resp.read()
+
+        try:
+            with (
+                patch.object(serve.budgets, "compute") as budget,
+                patch.object(server, "deferred_summary") as deferred,
+                patch.object(usage, "task_usage") as usage_scan,
+                patch.object(cli, "_session_activity_by_task") as activity,
+                patch.object(sessions, "collect_sessions") as scan,
+            ):
+                self.assertIn(b'name="atb-low-resource"', get(""))
+                self.assertEqual(json.loads(get("api/v1/overview?activity=paused"))["budgets"], [])
+                notes.append_note(self.repo, "T005", "local note", "test")
+                for private in (False, True):
+                    server.redact = private
+                    data = json.loads(get("api/v1/tasks?activity=paused"))
+                    self.assertEqual(data["activity_source"], "none")
+                    self.assertEqual(data["activity_state"], "paused")
+                    self.assertFalse(any(r["stale"] for r in data["tasks"]))
+                    row = next(r for r in data["tasks"] if r["id"] == "T005")
+                    self.assertEqual("latest_note" in row, not private)
+                server.redact = False
+                detail = json.loads(get("api/v1/tasks/T005?activity=paused"))
+                self.assertEqual((detail["usage_state"], detail["usage"]), ("paused", {}))
+                for adapter in (budget, deferred, usage_scan, activity, scan):
+                    adapter.assert_not_called()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+    def test_first_event_checks_for_saves_since_another_tabs_sample(self):
+        server = serve.build_server(self.repo, port=0, read_only=False)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            notes_dir = notes.storage_root(self.repo) / ".taskboard/notes"
+            files = server.files[self.repo]
+            files.sample(notes_dir, lambda: b"event: progress\ndata: {}\n\n")
+            files._until = float("inf")  # hold this window open on slow runners
+            notes.append_note(self.repo, "T005", "saved just before reconnect", "test")
+            url = f"http://127.0.0.1:{server.server_port}/api/v1/stream?progress=1"
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with patch.object(server, "stream_checksum", return_value="unchanged"):
+                with opener.open(url, timeout=8) as response:
+                    self.assertEqual(response.readline(), b"event: progress\n")
+                    data = json.loads(response.readline().decode().removeprefix("data: "))
+                    row = next(r for r in data["tasks"] if r["id"] == "T005")
+                    self.assertEqual(row["latest_note"]["text"], "saved just before reconnect")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
     def test_sheet_push_precedes_git_and_hides_private_notes(self):
         notes.append_note(self.repo, "T005", "Review complete", "test")
         for read_only, redact in ((False, False), (False, True), (True, False)):

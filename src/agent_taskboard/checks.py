@@ -8,11 +8,11 @@ easy to reason about.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 from . import config, gitops, scope
+from .records import last_json_object
 from .sheet import Sheet
 
 ACTIVE_STATUSES = ("doing", "review", "rework")
@@ -74,20 +74,7 @@ def classify_violations(
 def last_test_record(repo_root: Path, task_id: str) -> dict | None:
     """Return the last ``check --test`` record, or ``None`` when absent."""
     path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
-    if not path.exists():
-        return None
-    last_line: str | None = None
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if line.strip():
-                last_line = line.strip()
-    if last_line is None:
-        return None
-    try:
-        record = json.loads(last_line)
-    except json.JSONDecodeError:
-        return None
-    return record if isinstance(record, dict) else None
+    return last_json_object(path)
 
 
 def last_test_result(repo_root: Path, task_id: str) -> str | None:
@@ -113,6 +100,7 @@ def record_overlap(
 def compute_conflicts(
     active_sheets: list[Sheet], cfg: config.Config, repo_root: Path,
     *, changes: dict[str, tuple[list[str], list[str]]] | None = None,
+    focus: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute conflict and overlap categories across active tasks.
 
@@ -133,6 +121,9 @@ def compute_conflicts(
         "errors": [],
     }
 
+    # A single-task review needs that task against every peer, never a
+    # merge between two peers. The whole-board path still checks every pair.
+    have_target: bool | None = None
     files_by_id: dict[str, set[str]] = {}
     dirty_by_id: dict[str, set[str]] = {}
     sheets_by_id: dict[str, Sheet] = {}
@@ -146,7 +137,11 @@ def compute_conflicts(
             if changes is not None and sheet.id in changes:
                 committed, dirty = changes[sheet.id]
             else:
-                committed = task_committed(sheet, cfg, repo_root)
+                if have_target is None:
+                    have_target = bool(cfg.target and gitops.branch_exists(cfg.target, cwd=repo_root))
+                committed = gitops.changed_files(
+                    cfg.target if have_target else sheet.base, sheet.branch, cwd=repo_root,
+                )
                 dirty = task_uncommitted(sheet, cfg)
             dirty_by_id[sheet.id] = set(dirty)
             files_by_id[sheet.id] = set(committed) | dirty_by_id[sheet.id]
@@ -156,36 +151,40 @@ def compute_conflicts(
         sheets_by_id[sheet.id] = sheet
 
     ids = sorted(files_by_id)
-    for i in range(len(ids)):
-        for j in range(i + 1, len(ids)):
-            a, b = ids[i], ids[j]
-            common = files_by_id[a] & files_by_id[b]
-            if not common:
-                continue
-            try:
-                conflicts = gitops.merge_tree_conflicts(
-                    sheets_by_id[a].branch, sheets_by_id[b].branch, cwd=repo_root
-                )
-            except gitops.GitError as exc:
-                result["errors"].append({"tasks": [a, b], "message": str(exc)})
-                continue
-            record_overlap(result, a, b, common, dirty_by_id[a] | dirty_by_id[b], conflicts)
+    if focus is None:
+        pairs = ((a, b) for i, a in enumerate(ids) for b in ids[i + 1:])
+    else:
+        pairs = ((min(focus, b), max(focus, b)) for b in ids if b != focus and focus in files_by_id)
+    for a, b in pairs:
+        common = files_by_id[a] & files_by_id[b]
+        if not common:
+            continue
+        try:
+            conflicts = gitops.merge_tree_conflicts(
+                sheets_by_id[a].branch, sheets_by_id[b].branch, cwd=repo_root
+            )
+        except gitops.GitError as exc:
+            result["errors"].append({"tasks": [a, b], "message": str(exc)})
+            continue
+        record_overlap(result, a, b, common, dirty_by_id[a] | dirty_by_id[b], conflicts)
 
     try:
         target_head = gitops.rev_parse(cfg.target, cwd=repo_root)
     except gitops.GitError:
         target_head = None
     if target_head is not None:
+        by_base: dict[str, set[str]] = {}
         for sheet in active_sheets:
-            if sheet.id not in files_by_id or not sheet.base:
+            if focus is not None and sheet.id != focus:
+                continue
+            if not files_by_id.get(sheet.id) or not sheet.base or sheet.base == target_head:
                 continue
             try:
-                target_changed = gitops.changed_files(
-                    sheet.base, target_head, cwd=repo_root
-                )
+                if sheet.base not in by_base:
+                    by_base[sheet.base] = set(gitops.changed_files(sheet.base, target_head, cwd=repo_root))
             except gitops.GitError:
                 continue
-            drift = sorted(set(files_by_id[sheet.id]) & set(target_changed))
+            drift = sorted(files_by_id[sheet.id] & by_base[sheet.base])
             if drift:
                 result["drift"].append({"task": sheet.id, "files": drift})
 

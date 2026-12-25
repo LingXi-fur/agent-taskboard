@@ -708,18 +708,25 @@ def _check_adapters() -> list[dict[str, Any]]:
     return items
 
 
-def run_doctor(repo_root: Path, *, failures_only: bool = False) -> tuple[dict[str, Any], int]:
+def run_doctor(
+    repo_root: Path, *, failures_only: bool = False, task_id: str | None = None,
+) -> tuple[dict[str, Any], int]:
     """Run health checks. Review callers may skip expensive advisory-only probes."""
     git_item = _check_git_version()
     cfg_item, cfg = _check_config(repo_root)
     sheets_item, valid_sheets = _check_sheets(repo_root)
-    active_item = _check_active_tasks(valid_sheets, cfg, repo_root)
-    upstream_item = _check_upstream(cfg, repo_root)
+    # The review drawer reports only failures for its selected task. Sheet
+    # and dependency validation above still covers the entire repository.
+    active = valid_sheets
+    if failures_only and task_id is not None:
+        active = [s for s in valid_sheets if s.id == task_id]
+    active_item = _check_active_tasks(active, cfg, repo_root)
+    upstream_item = None if failures_only else _check_upstream(cfg, repo_root)
     # Neither GC suggestions nor optional session adapters can produce a FAIL.
     # Probing them costs a git process per finished task and a session scan.
     leftover_item = None if failures_only else _check_gc_leftovers(valid_sheets, cfg, repo_root)
     orphan_item = _check_orphan_worktrees(valid_sheets, cfg, repo_root)
-    gitignore_item = _check_gitignore(repo_root)
+    gitignore_item = None if failures_only else _check_gitignore(repo_root)
     agent_runs_item = _check_agent_runs_gitignore(repo_root, cfg)
     archive_item = _check_archive(repo_root)
     budget_item = _check_budgets(cfg)
@@ -733,10 +740,10 @@ def run_doctor(repo_root: Path, *, failures_only: bool = False) -> tuple[dict[st
         cfg_item,
         sheets_item,
         active_item,
-        upstream_item,
+        *([upstream_item] if upstream_item is not None else []),
         *([leftover_item] if leftover_item is not None else []),
         orphan_item,
-        gitignore_item,
+        *([gitignore_item] if gitignore_item is not None else []),
     ]
     if agent_runs_item is not None:
         items.append(agent_runs_item)

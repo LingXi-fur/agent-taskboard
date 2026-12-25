@@ -96,6 +96,8 @@ atb pr T001 --lang zh --copy
 
 ## 交互式本地 Web 控制台（`atb serve`）
 
+在笔记本上可用 `atb serve --low-resource --open`。任务、备注和 Git 冲突仍会同步。打开任务总数旁的「低占用模式」开关可切换当前标签页的设置。
+
 在任意初始化过的仓库中运行（或在任意目录用 `--observe` 观察本机 Agent 会话）：
 
 ```bash
@@ -357,7 +359,7 @@ created = 2026-11-14T08:00:00Z
 | `atb rework ID --note "..."` | 标记返工并追加意见（下次 `atb prompt` 自动置顶） |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | 通过就绪门禁后本地 `--no-ff` 合并，可选清理 worktree/分支 |
 | `atb run [ID] [--cmd TEMPLATE \| --preset NAME] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test` |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡、归档管理弹窗、一键批量检查/同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、升级版 `--demo` 演示仓库、CSRF 防护写操作）与 JSON API v1 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | 本地液态玻璃交互 Web 控制台（SSE 实时状态胶囊、门禁看板拖拽+列表、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡、归档管理弹窗、一键批量检查/同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、内联 Diff、依赖 DAG、每日站会摘要 `s`、效能分析、升级版 `--demo` 演示仓库、CSRF 防护写操作）与 JSON API v1 |
 | `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | 输出客户端配置或启动 stdio MCP 服务。可仅开放两个扫描工具 |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | 导出离线单文件静态 HTML 看板 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | 监听（或 `--loop` 持续流式输出 / NDJSON）状态/提交/可审/测试失败/卡住/活动变化并支持中英桌面通知 |

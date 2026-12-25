@@ -56,6 +56,11 @@ const state = {
   lastSync: null,
   syncBatch: null,
   syncRetry: null,
+  reconnectTimer: null,
+  reconcileTimer: null,
+  suspended: false,
+  lowResource: Boolean(document.querySelector('meta[name="atb-low-resource"]')),
+  panelTimes: new Map(),
   progress: null,
   panels: new Map(),
   timelineVisible: !("IntersectionObserver" in window),
@@ -581,20 +586,23 @@ function renderAgentPresets() {
 
 // An open timeline can be much slower than a Git update. Keep at most one
 // request (plus one trailing update) per panel, scoped to the current repo.
-function refreshPanel(load) {
+function refreshPanel(load, minInterval = 0) {
+  if (state.suspended || (state.lowResource && load !== fetchTemplatesAsync)) return;
+  if (minInterval && Date.now() - (state.panelTimes.get(load) || 0) < minInterval) return;
   const panels = state.panels;
   const pending = panels.get(load);
   if (pending) {
     pending.again = true;
     return pending.promise;
   }
-  const job = {};
+  const job = { controller: new AbortController() };
   panels.set(load, job);
   job.promise = (async () => {
     try {
       do {
         job.again = false;
-        await load(panels);
+        state.panelTimes.set(load, Date.now());
+        await load(panels, job.controller.signal);
       } while (job.again && panels === state.panels);
     } finally {
       panels.delete(load);
@@ -604,6 +612,7 @@ function refreshPanel(load) {
 }
 
 async function fetchSessionsAsync(panels = state.panels, signal) {
+  if (state.suspended || (state.lowResource && !state.observe)) return;
   const task = state.detail?.id;
   const linked = () => (state.sessions?.sessions || []).filter(item => item.task === task);
   const before = task && JSON.stringify(linked());
@@ -641,13 +650,13 @@ function renderSessionsLoading() {
   }
 }
 
-async function fetchEventsAsync(panels = state.panels) {
+async function fetchEventsAsync(panels = state.panels, signal) {
   if (state.observe) return;
   try {
-    let events = await fetchJSON(apiUrl("/api/v1/events", { day: localDate() }));
+    let events = await fetchJSON(apiUrl("/api/v1/events", { day: localDate() }), signal);
     if (panels !== state.panels) return;
     if (!events.events.length) {
-      events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }));
+      events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }), signal);
     }
     if (panels !== state.panels) return;
     state.events = events.events || [];
@@ -658,10 +667,10 @@ async function fetchEventsAsync(panels = state.panels) {
   }
 }
 
-async function fetchStatsAsync(panels = state.panels) {
+async function fetchStatsAsync(panels = state.panels, signal) {
   if (state.observe) return;
   try {
-    const stats = await fetchJSON(apiUrl("/api/v1/stats"));
+    const stats = await fetchJSON(apiUrl("/api/v1/stats"), signal);
     if (panels !== state.panels) return;
     state.stats = stats;
     renderStats();
@@ -670,10 +679,10 @@ async function fetchStatsAsync(panels = state.panels) {
   }
 }
 
-async function fetchTemplatesAsync(panels = state.panels) {
+async function fetchTemplatesAsync(panels = state.panels, signal) {
   if (state.observe) return;
   try {
-    const payload = await fetchJSON(apiUrl("/api/v1/templates"));
+    const payload = await fetchJSON(apiUrl("/api/v1/templates"), signal);
     if (panels !== state.panels) return;
     state.templates = (payload && Array.isArray(payload.templates)) ? payload.templates : [];
     renderTemplatePresets();
@@ -740,6 +749,55 @@ function renderTemplatePresets() {
   }
 }
 
+function cancelDetailRefresh() {
+  state.detailRefresh?.controller.abort();
+  state.detailRefresh = null;
+}
+
+function resetReads() {
+  cancelDetailRefresh();
+  clearTimeout(state.syncRetry);
+  clearTimeout(state.reconcileTimer);
+  state.syncBatch?.controller.abort();
+  state.syncBatch = null;
+  for (const job of state.panels.values()) job.controller.abort();
+  state.panels = new Map();
+  state.panelTimes.clear();
+  state.runnersLoading = false;
+  state.sessionsLoading = false;
+}
+
+function activityMode() {
+  return state.lowResource ? "paused" : "deferred";
+}
+
+function renderResourceToggle() {
+  const button = $("resource-toggle");
+  button.hidden = state.observe;
+  button.setAttribute("aria-checked", String(state.lowResource));
+  button.title = $("resource-help").textContent = t("live.saverHelp");
+  $("resource-label").textContent = t("live.saver");
+  document.body.classList.toggle("low-resource", state.lowResource && !state.observe);
+  $("swimlanes-sec").hidden = state.lowResource && !state.observe;
+}
+
+function toggleResourceMode() {
+  if (state.observe) return;
+  state.lowResource = !state.lowResource;
+  try { sessionStorage.setItem("atb-low-resource", String(state.lowResource)); } catch { /* per page */ }
+  resetReads();
+  state.events = [];
+  state.sessions = state.stats = state.eventsRange = null;
+  state.quickFilter = state.quickFilter === "stale" ? null : state.quickFilter;
+  if (state.overview) {
+    state.overview.budgets = [];
+    state.overview.activityState = null;
+  }
+  renderAll();
+  showToast(t(state.lowResource ? "live.saverOn" : "live.saverOff"), "ok");
+  fetchAll().catch(showError);
+}
+
 function showProgress() {
   if (!state.overview || state.observe || !state.progress) return;
   const previous = new Map(state.tasks.map(row => [row.id, row]));
@@ -763,7 +821,7 @@ function showProgress() {
 async function readBoard(batch, signal) {
   const [ws, overview] = await Promise.all([
     fetchJSON(apiUrl("/api/v1/workspace"), signal),
-    fetchJSON(apiUrl("/api/v1/overview"), signal),
+    fetchJSON(apiUrl("/api/v1/overview", state.lowResource ? { activity: "paused" } : {}), signal),
   ]);
   if (state.syncBatch !== batch) return;
   const observe = overview.mode === "observe";
@@ -777,7 +835,7 @@ async function readBoard(batch, signal) {
     showProgress();
   }
   const progress = state.progress;
-  const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: "deferred" }), signal);
+  const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: activityMode() }), signal);
   if (state.syncBatch !== batch) return;
   // A sheet or note received while Git was checking the old snapshot wins.
   // Keep it visible until a complete read catches up.
@@ -800,16 +858,18 @@ async function readBoard(batch, signal) {
     renderAll();
     refreshOpenDetail();
     if (state.timelineVisible) refreshPanel(fetchEventsAsync);
-    refreshPanel(fetchStatsAsync);
-    refreshPanel(fetchTemplatesAsync);
+    // A file save need not reread every session, template or history panel.
+    refreshPanel(fetchStatsAsync, 15000);
+    refreshPanel(fetchTemplatesAsync, 60000);
     fetchRunnersAsync();
-    refreshPanel(fetchSessionsAsync);
+    refreshPanel(fetchSessionsAsync, 60000);
   }
 }
 
 const liveEnabled = new URLSearchParams(location.search).get("live") !== "0";
 
 function fetchAll() {
+  if (state.suspended) return Promise.resolve();
   // Never let an older response win, even during reconnection or a burst of
   // saves. A change received in flight is picked up by the trailing read.
   if (state.syncBatch) {
@@ -817,6 +877,7 @@ function fetchAll() {
     return state.syncBatch.promise;
   }
   clearTimeout(state.syncRetry);
+  clearTimeout(state.reconcileTimer);
   const batch = { controller: new AbortController() };
   state.syncBatch = batch;
   batch.promise = (async () => {
@@ -842,7 +903,12 @@ function fetchAll() {
       }
       throw error;
     } finally {
-      if (state.syncBatch === batch) state.syncBatch = null;
+      if (state.syncBatch === batch) {
+        state.syncBatch = null;
+        if (liveEnabled && !state.suspended && !state.observe && state.liveState !== "stale") {
+          state.reconcileTimer = setTimeout(() => fetchAll().catch(showError), 60000);
+        }
+      }
     }
   })();
   return batch.promise;
@@ -873,11 +939,32 @@ function setLiveState(mode) {
   pill.setAttribute("aria-label", pill.title);
 }
 
+function suspendLive() {
+  state.suspended = true;
+  state.stream?.close();
+  state.stream = null;
+  clearTimeout(state.reconnectTimer);
+  resetReads();
+  stopRunLogPolling();
+  setLiveState("reconnecting");
+}
+
+function resumeLive() {
+  if (document.hidden || !state.suspended) return;
+  state.suspended = false;
+  if (state.detail && state.runLogData?.running) startRunLogPolling(state.detail.id);
+  startStream();
+  fetchAll().catch(showError);
+}
+
 function startStream() {
+  if (state.suspended) return;
+  clearTimeout(state.reconnectTimer);
   if (state.stream) state.stream.close();
   setLiveState("reconnecting");
   const source = new EventSource(apiUrl("/api/v1/stream", { progress: "1" }));
   state.stream = source;
+  let firstRefresh = true;
   source.addEventListener("progress", (event) => {
     if (state.stream !== source) return;
     const data = JSON.parse(event.data);
@@ -887,6 +974,10 @@ function startStream() {
   });
   source.addEventListener("refresh", () => {
     if (state.stream !== source) return;
+    const initial = firstRefresh;
+    firstRefresh = false;
+    // The initial progress event already invalidates a read in flight.
+    if (initial && state.syncBatch && !state.lastSync) return;
     fetchAll().catch(showError);
   });
   source.onerror = () => {
@@ -895,7 +986,7 @@ function startStream() {
     // EventSource reconnects after a transient disconnect. Some HTTP errors
     // permanently close it, so provide a fresh connection in that case.
     if (source.readyState === EventSource.CLOSED) {
-      setTimeout(() => {
+      state.reconnectTimer = setTimeout(() => {
         if (state.stream === source) startStream();
       }, 5000);
     }
@@ -905,10 +996,7 @@ function startStream() {
 function switchRepo(repoName, options) {
   const openTaskId = options && options.openTaskId ? String(options.openTaskId) : null;
   const triggerEl = (options && options.triggerEl) || null;
-  state.syncBatch?.controller.abort();
-  state.syncBatch = null;
-  state.panels = new Map();
-  state.sessionsLoading = false;
+  resetReads();
   state.sessions = state.stats = state.eventsRange = null;
   state.events = [];
   state.templates = [];
@@ -1162,6 +1250,7 @@ function renderAll() {
   $("stats-sec").hidden = true;
 
   renderModeBadges();
+  renderResourceToggle();
   renderWorkspaceStrip();
 
   if (observe) {
@@ -1220,8 +1309,9 @@ function renderSummary() {
   $("task-source-label").textContent = origin.join(" · ");
   $("task-source-info").textContent = t("live.help");
   const activity = $("activity-state");
-  activity.hidden = !["pending", "unavailable"].includes(overview.activityState);
-  activity.textContent = activity.hidden ? "" : t(`live.${overview.activityState}`);
+  activity.hidden = !state.lowResource && !["pending", "unavailable"].includes(overview.activityState);
+  activity.textContent = state.lowResource ? t("live.saverOn")
+    : activity.hidden ? "" : t(`live.${overview.activityState}`);
 
   const staleCount = state.tasks.filter((row) => row.stale).length;
   const readyCount = state.tasks.filter((row) => row.status === "review" && row.ready === true).length;
@@ -1417,11 +1507,20 @@ function renderStaleBanner() {
   }
 }
 
+let quickFilterKey;
 function renderQuickFilters() {
   const box = $("quick-filters");
   if (!box) return;
-  box.textContent = "";
   const agents = [...new Set(state.tasks.map((r) => r.agent).filter(Boolean))].sort();
+  // Keep the active filter removable if its last task just moved away.
+  if (state.agentFilter && !agents.includes(state.agentFilter)) agents.push(state.agentFilter);
+  const stale = state.quickFilter === "stale" || state.tasks.some((r) => r.stale);
+  const ready = state.quickFilter === "ready" || state.tasks.some((r) => r.ready === true);
+  const key = JSON.stringify([state.lang, agents, state.quickFilter, state.agentFilter, stale, ready]);
+  if (quickFilterKey === key) return;
+  quickFilterKey = key;
+  const restorePicker = document.activeElement?.id === "agent-picker";
+  box.textContent = "";
 
   const makePill = (label, pressed, onClick) => {
     const btn = document.createElement("button");
@@ -1433,33 +1532,45 @@ function renderQuickFilters() {
     return btn;
   };
 
-  if (state.tasks.some((r) => r.stale)) {
+  if (stale) {
     box.append(makePill(t("toolbar.onlyStale"), state.quickFilter === "stale", () => {
       state.quickFilter = state.quickFilter === "stale" ? null : "stale";
       renderQuickFilters();
       renderTaskList();
     }));
   }
-  if (state.tasks.some((r) => r.ready === true)) {
+  if (ready) {
     box.append(makePill(t("toolbar.onlyReady"), state.quickFilter === "ready", () => {
       state.quickFilter = state.quickFilter === "ready" ? null : "ready";
       renderQuickFilters();
       renderTaskList();
     }));
   }
-  if (agents.length > 1) {
-    box.append(makePill(t("toolbar.allAgents"), state.agentFilter == null, () => {
-      state.agentFilter = null;
+  if (agents.length > 1 || state.agentFilter) {
+    const select = document.createElement("select");
+    select.id = "agent-picker";
+    select.className = "pill-filter agent-picker";
+    select.setAttribute("aria-label", t("toolbar.filterAgent"));
+    select.append(new Option(t("toolbar.allAgents"), ""));
+    for (const agent of agents) select.append(new Option(agent, agent));
+    select.value = state.agentFilter || "";
+    const choose = (agent) => {
+      state.agentFilter = agent || null;
       renderQuickFilters();
       renderTaskList();
-    }));
+    };
+    select.addEventListener("change", () => choose(select.value));
+    box.append(select);
+    if (restorePicker) select.focus({ preventScroll: true });
+    if (agents.length > 8) return;
+    const pills = document.createElement("div");
+    pills.className = "agent-pills";
+    pills.append(makePill(t("toolbar.allAgents"), !state.agentFilter, () => choose(null)));
     for (const agent of agents) {
-      box.append(makePill(agent, state.agentFilter === agent, () => {
-        state.agentFilter = state.agentFilter === agent ? null : agent;
-        renderQuickFilters();
-        renderTaskList();
-      }));
+      pills.append(makePill(agent, state.agentFilter === agent,
+        () => choose(state.agentFilter === agent ? null : agent)));
     }
+    box.append(pills);
   }
 }
 
@@ -2212,7 +2323,7 @@ function pendingDetail(id) {
   // any action or verdict. A late response cannot reopen a dismissed drawer.
   const row = state.tasks.find(item => item.id === id) || { id };
   state.detail = null;
-  state.detailRefresh = null;
+  cancelDetailRefresh();
   $("detail-sec").hidden = false;
   syncBodyScrollLock();
   renderDetailHeader(row);
@@ -2309,7 +2420,7 @@ function stopRunLogPolling() {
 }
 
 function startRunLogPolling(taskId) {
-  if (!taskId || state.observe) return;
+  if (!taskId || state.observe || state.suspended) return;
   if (state.runPollTaskId === taskId && state.runPollTimer) return;
   stopRunLogPolling();
   const token = Symbol("run-poll");
@@ -3066,15 +3177,17 @@ function hasDetailDraft() {
 function refreshOpenDetail() {
   // Tasks and sessions finish independently. Never replace an editor, including
   // when the user starts typing between requesting and receiving a refresh.
-  if (state.observe || !state.detail || $("detail-sec").hidden || state.actionBusy) return;
+  if (state.suspended || state.observe || !state.detail || $("detail-sec").hidden || state.actionBusy) return;
   if (state.selected !== state.detail.id || hasDetailDraft()) return;
   if (state.detailRefresh) {
     state.detailRefresh.again = true;
     return state.detailRefresh.promise;
   }
-  const job = {};
+  const job = { controller: new AbortController() };
   state.detailRefresh = job;
-  job.promise = renderDetail(state.detail.id, { preserveFocus: true, background: true }).finally(() => {
+  job.promise = renderDetail(state.detail.id, {
+    preserveFocus: true, background: true, signal: job.controller.signal,
+  }).finally(() => {
     if (state.detailRefresh !== job) return;
     state.detailRefresh = null;
     if (job.again) refreshOpenDetail();
@@ -3087,12 +3200,15 @@ async function renderDetail(id, options) {
   const request = ++state.detailRequest;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
-    const data = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: "deferred" }));
-    if (request !== state.detailRequest || (options?.background && (state.actionBusy || hasDetailDraft()))) return;
+    const data = await fetchJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: activityMode() }), options?.signal,
+    );
+    if (request !== state.detailRequest || options?.signal?.aborted) return;
+    if (options?.background && (state.actionBusy || hasDetailDraft())) return;
     state.diffCache = {};
     state.detail = data;
   } catch (error) {
-    if (request === state.detailRequest) {
+    if (request === state.detailRequest && !options?.signal?.aborted) {
       showError(error);
       if (!state.detail && !$("detail-sec").hidden) {
         const retry = document.createElement("button");
@@ -3497,7 +3613,7 @@ async function renderDetail(id, options) {
       );
     }).join("");
   } else {
-    sessionsInner += `<p class="muted">${escapeHTML(t("detailSections.sessionsEmpty"))}</p>`;
+    sessionsInner += `<p class="muted">${escapeHTML(t(state.lowResource ? "live.saverDetail" : "detailSections.sessionsEmpty"))}</p>`;
   }
   sections.push(
     `<div class="detail-section">` +
@@ -4054,7 +4170,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
-  state.detailRefresh = null;
+  cancelDetailRefresh();
   state.detailRequest++;
   closePrModal({ skipFocus: true });
   stopRunLogPolling();
@@ -6254,6 +6370,7 @@ function initLiquidGlint() {
   };
 
   document.addEventListener("pointermove", (event) => {
+    if (state.lowResource || state.suspended) { clearGlint(); return; }
     if (event.pointerType === "touch") return;
     const target = event.target;
     const card = target && target.closest ? target.closest(".stat-card, .kanban-card, .standup-kpi, .workspace-repo-btn, .empty-hero-card") : null;
@@ -6295,6 +6412,12 @@ async function main() {
   applyTheme();
   initLiquidGlint();
   await loadTexts();
+  try {
+    const saved = sessionStorage.getItem("atb-low-resource");
+    if (saved === "true" || saved === "false") state.lowResource = saved === "true";
+  } catch { /* use the server default */ }
+  renderResourceToggle();
+  $("resource-toggle").addEventListener("click", toggleResourceMode);
   $("demo-badge").addEventListener("click", () => toggleDemoGuide($("demo-guide").hidden));
   $("demo-close").addEventListener("click", () => toggleDemoGuide(false));
   $("demo-conflict").addEventListener("click", () => openDetail("T003", $("demo-conflict")));
@@ -6435,22 +6558,22 @@ async function main() {
       if (state.stream?.readyState !== EventSource.OPEN) startStream();
       fetchAll().catch(showError);
     });
+    // Background tabs release the connection and all periodic readers. Keep
+    // editor state in this document. Never abort a write or the agent itself.
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) fetchAll().catch(showError);
+      if (document.hidden) suspendLive();
+      else resumeLive();
     });
+    window.addEventListener("pagehide", suspendLive);
+    window.addEventListener("pageshow", resumeLive);
     window.addEventListener("online", startStream);
-    // Reconcile quiet tabs too: a session can advance without a sheet or
-    // worktree change. A visible task board needs just one read per minute.
-    setInterval(() => {
-      if (!document.hidden && !state.observe && !state.syncBatch && state.lastSync &&
-          Date.now() - state.lastSync.getTime() >= 60000) fetchAll().catch(showError);
-    }, 60000);
     window.addEventListener("offline", () => {
       state.stream?.close();
       state.stream = null;
       setLiveState("reconnecting");
     });
-    startStream();
+    if (document.hidden) suspendLive();
+    else startStream();
   }
   if ("IntersectionObserver" in window) {
     // A timeline can require walking the history of every finished task.

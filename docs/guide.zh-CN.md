@@ -702,7 +702,7 @@ stateDiagram-v2
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | 追加一条简短任务备注；省略 TEXT 则列出备注；备注出现在 `atb log` 时间线，`atb review` 显示最近三条。 |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | 带 schema 版本的只读 JSON 导出：任务、原生 agent 会话 ID 与 token 用量（见 `docs/export.zh-CN.md`）。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、升级版 `--demo` 演示仓库、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、升级版 `--demo` 演示仓库、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 | `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
@@ -840,6 +840,14 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 ```
 
 ## 交互式本地控制台、演示与多仓库工作区（`atb serve`）
+
+在笔记本上可用 `atb serve --low-resource --open`。任务、备注和 Git 冲突仍会同步。打开任务总数旁的「低占用模式」开关可切换当前标签页的设置。
+
+低占用模式暂停会话分析、空闲提醒、用量与预算、统计和时间线的自动读取，关闭持续背景动画。关掉开关后恢复分析。设置保存在当前标签页中，不更改仓库配置。主动执行站会等命令仍可能读取相关数据。仅观察会话的 `--observe` 模式不支持此开关。
+
+无论使用哪种模式，隐藏实时页面都会关闭事件连接并暂停定时刷新。回到前台时会重新读取看板并保留未发送的备注。任务单和备注仍按 `--poll` 间隔检查。Git 没有变化时会降低探测频率，单独修改工作树可能稍晚出现。点击实时状态即可立即读取。
+
+在 GitHub 的 **Actions → CI → Run workflow** 选择功能分支即可测量。如需同机对照，在 `compare_commit` 填入兼容旧版的 40 位祖先提交 SHA。`board-cost` 使用 80 个模拟任务、3 个空闲标签页和多语言日志，每项接口耗时取 5 次读取的中位数。`tested-console` 保留本次测试的 `atb.pyz` 和测量 JSON 三天。CPU 用时和读取日志时的内存分配峰值仅代表该云端测试环境。完整套件另行运行。
 
 ```bash
 atb serve --open                       # 启动本地交互式控制台并自动打开浏览器
