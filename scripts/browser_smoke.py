@@ -363,13 +363,28 @@ def cross_window(browser, port: int) -> None:
         reader.evaluate("window.releaseTasks()")
         reader.wait_for_function("!state.syncBatch")
         expect(done).to_contain_text("共 76 项任务")
-        # A failed HTTP refresh must not turn the stream indicator green.
-        reader.wait_for_function("!state.syncBatch")
-        reader.route("**/api/v1/tasks?*", lambda route: route.fulfill(status=503, json={"error": "offline"}), times=1)
-        live.click()
-        expect(live).to_have_attribute("data-state", "stale", timeout=10000)
-        expect(done).to_contain_text("共 76 项任务")
+        # A single 503 can be followed immediately by a successful SSE-
+        # triggered reconciliation. Hold the outage until we have actually
+        # observed the stale state while the event stream remains connected.
+        tasks_url = re.compile(r"/api/v1/tasks\?[^#]*$")
+        failed_reads = []
+
+        def unavailable(route):
+            failed_reads.append(route.request.method)
+            route.fulfill(status=503, json={"error": "offline"})
+
+        reader.route(tasks_url, unavailable)
+        try:
+            live.click()
+            expect(live).to_have_attribute("data-state", "stale", timeout=10000)
+            expect(done).to_contain_text("共 76 项任务")
+            assert failed_reads and set(failed_reads) == {"GET"}
+            assert reader.evaluate("state.stream?.readyState === EventSource.OPEN")
+        finally:
+            reader.unroute(tasks_url, unavailable)
+        # No click, reload or synthetic reconnect. The console must retry.
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
+        expect(done).to_contain_text("共 76 项任务")
         reader.evaluate('window.dispatchEvent(new Event("offline"))')
         expect(live).to_have_attribute("data-state", "reconnecting")
         reader.evaluate('window.dispatchEvent(new Event("online"))')
