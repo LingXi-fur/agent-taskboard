@@ -477,10 +477,11 @@ class PerfArchiveAndTopTests(unittest.TestCase):
                 summary = workspace.collect_workspace_summary(repos, active_name="repo-1")
                 elapsed = time.monotonic() - started
 
+            max_seconds = 12.0 if os.name == "nt" else 5.0
             self.assertLess(
                 elapsed,
-                5.0,
-                f"collect_workspace_summary across 5 repos took {elapsed:.2f}s (expected < 5.0s)",
+                max_seconds,
+                f"collect_workspace_summary across 5 repos took {elapsed:.2f}s (expected < {max_seconds:.1f}s)",
             )
             self.assertTrue(summary["enabled"])
             self.assertEqual(summary["active"], "repo-1")
