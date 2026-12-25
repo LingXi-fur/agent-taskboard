@@ -702,7 +702,7 @@ Notes:
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | Append a short per-task note, or list notes when TEXT is omitted; shown in `atb log` and (last three) `atb review`. |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | Schema-versioned read-only JSON export of tasks, agent session IDs and token usage (see `docs/export.md`). |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity]` | Serve the local interactive console (Liquid Glass topbar with Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview batch controls, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, Daily Standup modal via `s` / `⌘K`, inline diff, DAG, upgraded `--demo` showcase, responsive layout) and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only; `--redact` hides session message summaries. |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | Serve the local interactive console (Liquid Glass topbar with Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview batch controls, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, Daily Standup modal via `s` / `⌘K`, inline diff, DAG, upgraded `--demo` showcase, responsive layout) and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only; `--redact` hides session message summaries. |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
 | `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
@@ -854,6 +854,12 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 ```
 
 ## Interactive local console, demo & multi-repo workspace (`atb serve`)
+
+On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. **Resource saver** beside the task count switches this tab between modes.
+
+Resource saver pauses automatic session attribution, idle alerts, usage and budget reads, statistics, timeline reads and ambient animations. Switch it off to restore them. The preference stays in this tab and leaves the repository configuration alone. Explicit actions such as a standup can still read their inputs. Sessions-only `--observe` requires session reads and does not support this option.
+
+In either mode, hiding a live page closes its stream and suspends scheduled reads. Returning to it reconnects and reconciles the board without discarding draft notes. Sheets and notes retain the `--poll` cadence. Git-only edits can take a few more seconds after an idle period as unchanged probes back off. Click the live indicator to refresh immediately.
 
 ```bash
 atb serve --open                       # start local interactive console and open in browser

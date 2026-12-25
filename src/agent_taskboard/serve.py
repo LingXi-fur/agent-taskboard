@@ -45,7 +45,7 @@ from . import render, usage
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
-from .live import LiveSummaries, linked_activity
+from .live import BoardFiles, ConcurrentReads, LiveSummaries, linked_activity
 from .paths import local_record
 from .sheet import (
     STATUSES,
@@ -177,22 +177,7 @@ def _note_preview(note_dir: Path | None, task_id: str) -> dict | None:
     return {"text": recent[-1]["text"][:160], "timestamp": recent[-1]["timestamp"]}
 
 
-def _progress_stamp(repo_root: Path, note_dir: Path | None) -> list:
-    """Local file metadata only. Progress delivery must not wait for Git."""
-    stamps = []
-    for folder, pattern in ((repo_root / ".taskboard/tasks", "*.md"), (note_dir, "*.jsonl")):
-        if folder is None or folder.parent.is_symlink() or folder.is_symlink():
-            continue
-        for path in sorted(folder.glob(pattern)):
-            try:
-                st = path.lstat()
-            except OSError:
-                continue
-            stamps.append((path.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
-    return stamps
-
-
-def _progress_rows(repo_root: Path, note_dir: Path | None) -> list[dict]:
+def _progress_rows(sheets: list[Sheet], note_dir: Path | None) -> list[dict]:
     """A sheet-only snapshot, intentionally without readiness or conflict claims."""
     return [
         {
@@ -200,11 +185,13 @@ def _progress_rows(repo_root: Path, note_dir: Path | None) -> list[dict]:
             "status": s.status, "depends": s.depends, "pr_url": _pull_request_url(s),
             "latest_note": _note_preview(note_dir, s.id) if s.status in checks.ACTIVE_STATUSES else None,
         }
-        for s in _sheets(repo_root)
+        for s in sheets
     ]
 
 
-def _payload_overview(repo_root: Path, cfg: config.Config, rows: list[dict]) -> dict:
+def _payload_overview(
+    repo_root: Path, cfg: config.Config, rows: list[dict], *, paused: bool = False,
+) -> dict:
     summary = {status: 0 for status in STATUSES}
     for row in rows:
         if row["status"] in summary:
@@ -220,7 +207,7 @@ def _payload_overview(repo_root: Path, cfg: config.Config, rows: list[dict]) -> 
         ),
         "awaiting_review": summary["review"],
         "merged_today": _merged_today(repo_root, cfg),
-        "budgets": budgets.compute(cfg),
+        "budgets": [] if paused else budgets.compute(cfg),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -329,13 +316,15 @@ def _payload_workspace(
 
 def _payload_task(
     repo_root: Path, cfg: config.Config, task_id: str, *, usage_data: dict | None = None,
+    all_sheets: list[Sheet] | None = None,
 ) -> dict:
     cli = _cli()
     sheet = cli._load_task(repo_root, task_id)
-    all_sheets = cli._load_tasks(repo_root)
+    if all_sheets is None:
+        all_sheets = cli._load_tasks(repo_root)
     if sheet.base and sheet.branch and gitops.branch_exists(sheet.branch, cwd=repo_root):
         payload = cli._review_payload(
-            sheet, cfg, repo_root, lang="en", usage_data=usage_data, with_events=True,
+            sheet, cfg, repo_root, lang="en", usage_data=usage_data, with_events=True, all_sheets=all_sheets,
         )
     else:
         # An empty right side in "target..." would silently compare the main
@@ -1826,6 +1815,7 @@ class _ServeServer(ThreadingHTTPServer):
         self.read_only = bool(read_only) or self.observe
         self.demo = bool(demo)
         self.enable_antigravity = False
+        self.low_resource = False
         self.csrf_token = "" if self.read_only else secrets.token_hex(32)
         self.poll = poll
         self.allowed_hosts = allowed_hosts
@@ -1846,8 +1836,17 @@ class _ServeServer(ThreadingHTTPServer):
         self._events_cache: dict[tuple, dict] = {}
         self._worktree_lock = threading.Lock()
         self._worktree_cache: dict[Path, tuple[float, str]] = {}
+        roots = {entry.path for entry in self.workspace if entry.available}
+        if repo_root is not None:
+            roots.add(repo_root)
+        self.files = {root: BoardFiles(root, self.poll) for root in roots}
+        self.reads = ConcurrentReads()
         self.summaries = LiveSummaries()
-        self.stream_probes = LiveSummaries(ttl=min(1.0, max(0.05, self.poll / 2)))
+        # Keep the sheet clock fast. Only repeated, identical Git checks back
+        # off. At --poll 1, an idle repository needs about one probe per 5 s.
+        self.stream_probes = LiveSummaries(
+            ttl=min(1.0, max(0.05, self.poll / 2)), max_ttl=4.0,
+        )
         self._stats_cache_lock = threading.Lock()
         self._stats_cache: dict[tuple, dict] = {}
         if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
@@ -1911,7 +1910,13 @@ class _ServeServer(ThreadingHTTPServer):
         self.stream_probes.get(
             repo_root, "git", (), lambda: {"checksum": self.stream_checksum(repo_root)},
         )
-        return str(self.stream_probes.revision(repo_root))
+        # Worker state and fresh summaries must not wait for a quiet Git probe.
+        version = (
+            self.stream_probes.revision(repo_root),
+            self.summaries.revision(repo_root),
+            tuple(self.running_tasks(repo_root)),
+        )
+        return hashlib.sha256(repr(version).encode()).hexdigest()
 
     def cached_stats(
         self,
@@ -1936,14 +1941,9 @@ class _ServeServer(ThreadingHTTPServer):
             hit = self._stats_cache.get(key)
             if hit is not None:
                 return hit
-        payload = _payload_stats(
-            repo_root,
-            cfg,
-            sheets,
-            since_raw=since_raw,
-            agent=agent,
-            include_tokens=include_tokens,
-        )
+        payload = self.reads.run(("stats", key), lambda: _payload_stats(
+            repo_root, cfg, sheets, since_raw=since_raw, agent=agent, include_tokens=include_tokens,
+        ))
         with self._stats_cache_lock:
             if len(self._stats_cache) > 16:
                 self._stats_cache.clear()
@@ -1966,12 +1966,16 @@ class _ServeServer(ThreadingHTTPServer):
             hit = self._events_cache.get(key)
             if hit is not None:
                 return hit
-        payload = _payload_events(
-            repo_root, cfg, sheets, day=day, days=days, task_id=task_id
-        )
+        payload = self.reads.run(("events", key), lambda: _payload_events(
+            repo_root, cfg, sheets, day=day, days=days, task_id=task_id,
+        ))
         with self._events_cache_lock:
-            if len(self._events_cache) > 16:
-                self._events_cache.clear()
+            # Do not retain a full copy of each old timeline after every save.
+            for old in list(self._events_cache):
+                if old[0] == key[0] and old[1] != checksum:
+                    del self._events_cache[old]
+            if len(self._events_cache) >= 8:
+                self._events_cache.pop(next(iter(self._events_cache)))
             self._events_cache[key] = payload
         return payload
 
@@ -1994,6 +1998,8 @@ class _ServeServer(ThreadingHTTPServer):
             since_spec or "",
             adapter or "",
             bool(self.redact),
+            tuple((s.id, s.branch) for s in sheets),
+            config.resolve_worktree_root(cfg) if cfg else None,
             _adapter_env_fingerprint(),
         )
         now = time.monotonic()
@@ -2001,9 +2007,9 @@ class _ServeServer(ThreadingHTTPServer):
             hit = self._sessions_cache.get(key)
             if hit is not None and (now - hit[0]) < self.sessions_ttl:
                 return hit[1]
-        payload = _payload_sessions(
-            repo_root, cfg, sheets, since_spec, adapter, redact=self.redact
-        )
+        payload = self.reads.run(("sessions", key), lambda: _payload_sessions(
+            repo_root, cfg, sheets, since_spec, adapter, redact=self.redact,
+        ))
         with self._sessions_cache_lock:
             self._sessions_cache[key] = (time.monotonic(), payload)
             if len(self._sessions_cache) > 16:
@@ -2230,7 +2236,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
             runners = cfg.extra.setdefault("runners", {})
             if isinstance(runners, dict):
                 runners.setdefault("antigravity", runner.PRESETS["antigravity"].copy())
-        return repo_root, cfg, _sheets(repo_root), active_name
+        sheets = (self.server.files[repo_root].sheets(_sheets)
+                  if self.command == "GET" else _sheets(repo_root))
+        return repo_root, cfg, sheets, active_name
 
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
@@ -2302,18 +2310,24 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 repo_root, cfg, sheets, _ = self._context(query)
                 # Overview only needs status counts. Avoid a second full review,
                 # session scan and pairwise merge simulation on every refresh.
-                overview = _payload_overview(repo_root, cfg, [{"status": s.status} for s in sheets])
+                overview = _payload_overview(
+                    repo_root, cfg, [{"status": s.status} for s in sheets],
+                    paused=query.get("activity") == ["paused"],
+                )
                 self._send_json(overview)
             elif path == "/api/v1/tasks":
                 repo_root, cfg, sheets, _ = self._context(query)
-                if query.get("activity") == ["deferred"]:
-                    status, activity = self.server.deferred_summary(repo_root, cfg, sheets, "activity")
+                if query.get("activity") in (["deferred"], ["paused"]):
+                    if query.get("activity") == ["paused"]:
+                        status, activity = "paused", {}
+                    else:
+                        status, activity = self.server.deferred_summary(repo_root, cfg, sheets, "activity")
                     payload = _payload_tasks(
                         repo_root, cfg, sheets, activity=activity, activity_state=status,
                         note_previews=not self.server.redact and not self.server.read_only,
                     )
                     payload["activity_state"] = status
-                    payload["activity_source"] = "worktree_or_branch"
+                    payload["activity_source"] = "none" if status == "paused" else "worktree_or_branch"
                     payload["other_worktrees"] = _other_worktree_count(repo_root, cfg, sheets)
                     running = self.server.running_tasks(repo_root)
                     for row in payload["tasks"]:
@@ -2396,13 +2410,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     return
                 repo_root, cfg, sheets, _ = self._context(query)
                 if sub is None:
-                    if query.get("activity") == ["deferred"]:
-                        status, totals = self.server.deferred_summary(repo_root, cfg, sheets, "usage")
-                        detail = _payload_task(repo_root, cfg, task_id, usage_data=totals.get(task_id, {}))
+                    if query.get("activity") in (["deferred"], ["paused"]):
+                        if query.get("activity") == ["paused"]:
+                            status, totals = "paused", {}
+                        else:
+                            status, totals = self.server.deferred_summary(repo_root, cfg, sheets, "usage")
+                        detail = _payload_task(
+                            repo_root, cfg, task_id, usage_data=totals.get(task_id, {}), all_sheets=sheets,
+                        )
                         detail["usage_state"] = status
                         self._send_json(detail)
                     else:
-                        self._send_json(_payload_task(repo_root, cfg, task_id))
+                        self._send_json(_payload_task(repo_root, cfg, task_id, all_sheets=sheets))
                 elif sub == "prompt":
                     lang = (query.get("lang") or ["en"])[0]
                     self._send_json(_task_prompt(repo_root, cfg, task_id, lang=lang))
@@ -2625,6 +2644,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
         except (KeyError, OSError):
             self._send_json({"error": "internal server error"}, status=500)
             return
+        if path == "/" and self.server.low_resource and not self.server.observe:
+            body = body.replace(b"</head>", b'  <meta name="atb-low-resource" content="1">\n</head>', 1)
         if path == "/" and not self.server.read_only and self.server.csrf_token:
             meta = f'  <meta name="atb-token" content="{self.server.csrf_token}">\n</head>'
             body = body.decode("utf-8").replace("</head>", meta, 1).encode("utf-8")
@@ -2669,19 +2690,26 @@ class _RequestHandler(BaseHTTPRequestHandler):
             if progress and not self.server.redact and not self.server.read_only:
                 note_dir = notes.storage_root(repo_root) / ".taskboard/notes"
             previous_stamp = None
+            if progress:
+                files = self.server.files[repo_root]
+
+                def encode_progress() -> bytes:
+                    rows = _progress_rows(files.sheets(_sheets), note_dir)
+                    data = json.dumps({"tasks": rows}, ensure_ascii=False, separators=(",", ":"))
+                    return f"event: progress\ndata: {data}\n\n".encode()
+
             last_write = time.monotonic()
             while not stop_event.is_set():
                 if self._client_disconnected():
                     break
                 if progress:
-                    stamp = _progress_stamp(repo_root, note_dir)
+                    stamp, wire = files.sample(note_dir, encode_progress)
                     if stamp != previous_stamp:
+                        if previous_stamp is None or stamp[:3] != previous_stamp[:3]:
+                            self.wfile.write(wire)
+                            self.wfile.flush()
+                        # A test receipt can change readiness without a sheet edit.
                         previous_stamp = stamp
-                        snapshot = json.dumps({"tasks": _progress_rows(repo_root, note_dir)})
-                        self.wfile.write(f"event: progress\ndata: {snapshot}\n\n".encode())
-                        self.wfile.flush()
-                        # Reconcile with Git even if only shared notes in a
-                        # different checkout changed.
                         last = None
                 checksum = (
                     self.server.progress_revision(repo_root) if progress
@@ -2788,6 +2816,7 @@ def run(
     demo: bool = False,
     workspace: list[workspace_mod.WorkspaceRepo] | None = None,
     enable_antigravity: bool = False,
+    low_resource: bool = False,
 ) -> int:
     """Serve the console until interrupted; returns the exit code."""
     if os.environ.get("ATB_TEST_FAULTHANDLER") == "1":
@@ -2822,6 +2851,8 @@ def run(
 
     try:
         server = build_server(repo_root, **build_kwargs)
+        if low_resource:
+            server.low_resource = True
         if enable_antigravity:
             server.enable_antigravity = True
     except OSError as exc:

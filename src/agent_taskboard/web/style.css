@@ -6235,6 +6235,52 @@ kbd,
 .board-source summary:hover { color: var(--text-primary); }
 .board-source p { margin: 8px 0 4px; max-width: 70ch; }
 .board-source code { color: var(--text-primary); }
+.resource-options, #resource-toggle { display: inline-flex; align-items: center; gap: 8px; }
+.resource-options { flex-wrap: wrap; gap: 4px 12px; margin-inline-start: auto; }
+#resource-toggle {
+  min-height: 30px;
+  color: var(--text-primary);
+  font: inherit;
+  font-weight: 550;
+  cursor: pointer;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+}
+#resource-toggle[hidden] { display: none; }
+.resource-track {
+  display: flex;
+  width: 30px;
+  height: 18px;
+  background: var(--text-tertiary);
+  padding: 3px;
+  border-radius: 12px;
+}
+.resource-track::before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  background: var(--text-on-accent);
+  border-radius: 50%;
+}
+#resource-toggle[aria-checked="true"] .resource-track {
+  background: var(--accent);
+  justify-content: flex-end;
+}
+body.low-resource .liquid-stage { display: none; }
+body.low-resource .liquid-orb,
+body.low-resource .live-pill .live-dot,
+body.low-resource .runner-live-dot { animation: none; will-change: auto; }
+body.low-resource .card, body.low-resource .topbar, body.low-resource .task-item {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+body.low-resource .topbar { background-color: var(--bg-page); }
+@media (max-width: 520px) {
+  .resource-options { width: 100%; justify-content: space-between; }
+  #resource-toggle { min-height: 36px; }
+}
 .latest-note {
   display: -webkit-box;
   -webkit-box-orient: vertical;

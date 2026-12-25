@@ -96,6 +96,8 @@ atb pr T001 --copy
 
 ## Live Local Console (`atb serve`)
 
+On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. **Resource saver** beside the task count switches this tab between modes.
+
 Start the interactive console in any initialized repository (or in `--observe` mode anywhere to monitor local agent sessions without `.taskboard/`):
 
 ```bash
@@ -358,7 +360,7 @@ created = 2026-11-14T08:00:00Z
 | `atb rework ID --note "..."` | Set status to `rework` and append feedback hoisted on next `atb prompt` |
 | `atb done ID [--merge] [--clean] [--reviewed FILE \| --force] [--push \| --no-push]` | Verify readiness gate, merge locally with `--no-ff`, optionally clean worktree/branch |
 | `atb run [ID] [--cmd TEMPLATE \| --preset NAME] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--list-presets] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`) |
-| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity]` | Local Liquid Glass Web Console (Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, inline git diff, DAG, Daily Standup modal `s`, analytics, upgraded `--demo` showcase, CSRF-protected actions) & JSON API v1 |
+| `atb serve [--port 8766] [--host 127.0.0.1] [--poll S] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | Local Liquid Glass Web Console (Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, inline git diff, DAG, Daily Standup modal `s`, analytics, upgraded `--demo` showcase, CSRF-protected actions) & JSON API v1 |
 | `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | Print client settings or start a stdio server. Optionally expose only the two worktree tools |
 | `atb board --html out.html [--stall MIN] [--lang zh\|en]` | Export standalone offline static HTML board |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | Wait for (or continuously stream with `--loop` / NDJSON) status/commit/ready/test_fail/stall/activity changes with localized desktop notifications |

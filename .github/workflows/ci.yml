@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      compare_commit:
+        description: "Optional full ancestor SHA for the synthetic board benchmark"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -130,9 +135,49 @@ jobs:
           .pkg-venv/bin/python scripts/mcp_smoke.py --installed
 
       - name: Smoke-test offline reports and the live console
+        env:
+          ATB_SMOKE_ARTIFACTS: ${{ runner.temp }}/atb-screen-check
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
         timeout-minutes: 6
         run: |
           python -m pip install playwright==1.66.1
           python -m playwright install --with-deps chromium firefox
           python scripts/browser_smoke.py chromium firefox
+
+      - name: Save synthetic board screenshots
+        if: always() && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-board
+          path: ${{ runner.temp }}/atb-screen-check/saver-*.png
+          retention-days: 3
+          if-no-files-found: warn
+
+  board-cost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.compare_commit && '0' || '1' }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Measure an isolated 80-task board
+        shell: bash
+        env:
+          BASE_COMMIT: ${{ inputs.compare_commit }}
+        run: |
+          set -euo pipefail
+          compare=()
+          if [[ -n "$BASE_COMMIT" ]]; then
+            [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$BASE_COMMIT" HEAD || exit 1
+            base="$(mktemp -d)"
+            git archive "$BASE_COMMIT" src | tar -x -C "$base"
+            echo "Baseline $BASE_COMMIT"
+            PYTHONPATH="$base/src" python scripts/bench_board.py --baseline --out "$base/report.json"
+            compare=(--compare "$base/report.json")
+          fi
+          echo "Candidate $GITHUB_SHA"
+          PYTHONPATH=src python scripts/bench_board.py "${compare[@]}" --out "$RUNNER_TEMP/board-cost.json"

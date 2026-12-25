@@ -410,6 +410,11 @@
     "copied": "Standup Markdown copied to clipboard."
   },
   "live": {
+    "saver": "Resource saver",
+    "saverHelp": "Pause automatic session, usage, budget, stats and timeline reads, idle alerts and background animations. Tasks, notes and Git conflict checks stay live. This setting applies to this tab.",
+    "saverOn": "Sessions and stats paused",
+    "saverDetail": "Session analysis is paused. Turn off Resource saver next to the task count to resume.",
+    "saverOff": "Session and stats analysis resumed",
     "loadingDetail": "Loading task history and Git checks…",
     "retryDetail": "Couldn’t load details. Try again",
     "syncing": "Syncing",
