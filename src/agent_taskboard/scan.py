@@ -178,6 +178,7 @@ def _adopt_hint(data: dict, paths: dict[str, str], zh: bool) -> str | None:
             path = os.path.relpath(path, paths[rows[0]["id"]])
         except ValueError:  # Different Windows drives.
             pass
+        path = Path(path).as_posix()
         if not path.isprintable():
             continue
         if path.startswith("-"):

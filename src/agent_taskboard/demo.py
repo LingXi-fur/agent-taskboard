@@ -245,6 +245,16 @@ def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
 
     tb_dir = repo / ".taskboard"
     (tb_dir / "tasks").mkdir(parents=True)
+    claude_runner_cmd = (
+        "claude -p - < {prompt_file}"
+        if os.name == "nt"
+        else 'claude -p "$(cat {prompt_file})"'
+    )
+    opencode_runner_cmd = (
+        "opencode run - < {prompt_file}"
+        if os.name == "nt"
+        else 'opencode run "$(cat {prompt_file})"'
+    )
     (tb_dir / "config.toml").write_text(
         config.render_config_toml(target="main", test="python3 -m unittest discover -s tests")
         + "\n[budgets.claude-code]\ntokens_per_day = 1500000\ntokens_per_week = 6000000\n"
@@ -253,8 +263,8 @@ def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
         + 'body = "## Context\\n\\nReproduce and fix the issue.\\n\\n## Acceptance\\n\\n- [ ] Regression test added and passing\\n"\n'
         + "\n[templates.feature]\nagent = \"opencode\"\nallow = [\"src/api/**\", \"tests/**\"]\ndeny = [\"src/auth/**\"]\n"
         + 'body = "## Context\\n\\nImplement the requested capability.\\n\\n## Acceptance\\n\\n- [ ] Unit tests cover happy & edge cases\\n"\n'
-        + '\n[runners.claude]\ncommand = \'claude -p "$(cat {prompt_file})"\'\ntimeout = 600\n'
-        + '\n[runners.opencode]\ncommand = \'opencode run "$(cat {prompt_file})"\'\ntimeout = 600\n',
+        + f"\n[runners.claude]\ncommand = '{claude_runner_cmd}'\ntimeout = 600\n"
+        + f"\n[runners.opencode]\ncommand = '{opencode_runner_cmd}'\ntimeout = 600\n",
         encoding="utf-8",
     )
     _git(repo, env, "add", "-A")

@@ -79,7 +79,7 @@ class ExamplesTests(unittest.TestCase):
         }
         for agent, spec in specs.items():
             self.assertGreater(spec.timeout, 0, f"{agent} timeout must be positive")
-            rendered = runner.render_command(spec.command, sample_ctx)
+            rendered = runner.render_command(spec.command, sample_ctx, is_windows=False)
             self.assertTrue(rendered.strip(), f"{agent} rendered command is empty")
 
     def test_runner_presets_render_with_shell_sensitive_paths(self):

@@ -351,8 +351,8 @@ class McpServerTests(unittest.TestCase):
             self.assertEqual(len(responses), 5, responses)
             # 1. Header-framed JSON null -> -32600 Invalid Request (NOT EOF!)
             self.assertEqual(responses[0]["error"]["code"], -32600)
-            # 2. Deeply nested JSON -> -32700 Parse error (NO RecursionError!)
-            self.assertEqual(responses[1]["error"]["code"], -32700)
+            # 2. Deeply nested JSON -> -32700 (Python 3.11 RecursionError) or -32600 (Python 3.12+ iterative parser -> non-object list)
+            self.assertIn(responses[1]["error"]["code"], (-32700, -32600))
             # 3. Escaped lone surrogate in id -> valid response (NO UnicodeEncodeError!)
             self.assertEqual(responses[2]["id"], "\ud800")
             self.assertEqual(responses[2]["result"], {})
@@ -362,7 +362,7 @@ class McpServerTests(unittest.TestCase):
             # 5. Server stays alive and processes final ping cleanly
             self.assertEqual(responses[4], {"jsonrpc": "2.0", "id": 3, "result": {}})
 
-            # Also verify line-framed deeply nested JSON returns -32700 cleanly
+            # Also verify line-framed deeply nested JSON returns -32700 or -32600 cleanly
             in_line = io.BytesIO(deep_json + b"\n" + ping_req + b"\n")
             out_line = io.BytesIO()
             self.assertEqual(
@@ -375,8 +375,22 @@ class McpServerTests(unittest.TestCase):
                 if line.strip()
             ]
             self.assertEqual(len(line_resps), 2, line_resps)
-            self.assertEqual(line_resps[0]["error"]["code"], -32700)
+            self.assertIn(line_resps[0]["error"]["code"], (-32700, -32600))
             self.assertEqual(line_resps[1], {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+            # Guarantee RecursionError inside json.loads always produces -32700 on all Python versions
+            with mock.patch.object(
+                mcp_server.json, "loads", side_effect=RecursionError("max depth")
+            ):
+                in_rec = io.BytesIO(frame_raw(b"{}"))
+                out_rec = io.BytesIO()
+                self.assertEqual(
+                    mcp_server.serve_stdio(repo, read_only=True, stdin=in_rec, stdout=out_rec),
+                    0,
+                )
+            out_rec.seek(0)
+            rec_msg, _ = mcp_server._read_framed_message(out_rec)
+            self.assertEqual(rec_msg["error"]["code"], -32700)
 
     def test_notifications_without_id_keyerror_and_action_400_propagation(self):
         with tempfile.TemporaryDirectory() as tmp:
