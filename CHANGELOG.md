@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Resource saver / 低占用模式
+
+- `atb serve --low-resource` pauses automatic session and analytics reads while keeping tasks, notes and conflicts live. The switch beside the task count applies to one tab. / 在任务总数旁切换低占用模式，可暂停会话和统计的自动读取，保留任务、备注和冲突更新。
+- Hidden tabs release their event stream. Visible tabs share concurrent reads and back off unchanged Git checks. A reconnect checks for new saves immediately. / 页面隐藏时释放实时连接，前台标签共享并发读取，空闲时减少 Git 调用，重连后立即检查最新保存。
+- Task details check only related pairs and read a bounded log tail. / 任务详情只比对相关任务，并按需读取日志末尾。
+
 ### Live progress and Antigravity / 实时进度与 Antigravity
 
 - The console shows total and completed counts, sync health, unlinked worktrees and latest notes. Consecutive saves refresh an open diff. / 分开展示总数和完成数，显示同步状态、未关联工作树与进度备注，同一文件反复保存也能更新差异。

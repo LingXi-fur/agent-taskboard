@@ -201,7 +201,9 @@ It never asserts merge readiness. Reconcile with the next `refresh`.
 The console discards results that predate a newer sheet snapshot, checks
 again on return to the tab and retries failed reads. Hidden live tabs close
 the event stream and suspend their periodic readers. Tabs for the same board
-share the sampled sheet and note snapshot. Repeated identical Git probes
+share the sampled sheet and note snapshot. A new or resumed connection
+checks file metadata before its first event, even within an existing tab's
+poll interval. Repeated identical Git probes
 can wait up to four seconds before the next polling tick schedules a new
 probe. Task and note notifications remain independent of those probes.
 

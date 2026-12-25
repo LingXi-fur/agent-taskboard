@@ -323,6 +323,24 @@ def resource_check(browser, port: int, repo: Path) -> None:
         expect(picker).to_have_value("")
         card.click()
         draft = page.locator("#detail-note-input")
+        draft.wait_for(state="visible")
+        page.wait_for_function("!state.detailRefresh && !state.syncBatch")
+        # Hold only the automatic drawer refresh. Backgrounding should abort
+        # this GET without changing the editor or the agent.
+        page.evaluate("""() => {
+          document.activeElement?.blur();
+          const original = window.fetch;
+          window.fetch = (url, options) => {
+            if (!String(url).includes('/tasks/T005?')) return original(url, options);
+            window.fetch = original;
+            window.drawerSignal = options.signal;
+            return new Promise((resolve, reject) => {
+              options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true});
+            });
+          };
+          refreshOpenDetail();
+        }""")
+        assert page.evaluate("!!window.drawerSignal && !window.drawerSignal.aborted")
         draft.fill("unsent while hidden")
         assert page.evaluate('state.detail.usage_state === "paused"')
         assert not [url for url in requests if url.startswith(("events", "stats", "sessions"))], requests
@@ -337,7 +355,8 @@ def resource_check(browser, port: int, repo: Path) -> None:
           window.changeVisibility(true);
         }""")
         assert page.evaluate("""state.suspended && state.stream === null && !state.syncBatch &&
-          !state.runPollTimer && !state.panels.size && window.oldStream.readyState === EventSource.CLOSED""")
+          !state.runPollTimer && !state.panels.size && !state.detailRefresh && window.drawerSignal.aborted &&
+          window.oldStream.readyState === EventSource.CLOSED""")
         updated = sheet.parse(original)
         updated.title = "Changed while the reader was away"
         path.write_text(sheet.dump(updated), encoding="utf-8")

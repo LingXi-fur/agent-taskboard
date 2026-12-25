@@ -749,7 +749,13 @@ function renderTemplatePresets() {
   }
 }
 
+function cancelDetailRefresh() {
+  state.detailRefresh?.controller.abort();
+  state.detailRefresh = null;
+}
+
 function resetReads() {
+  cancelDetailRefresh();
   clearTimeout(state.syncRetry);
   clearTimeout(state.reconcileTimer);
   state.syncBatch?.controller.abort();
@@ -2317,7 +2323,7 @@ function pendingDetail(id) {
   // any action or verdict. A late response cannot reopen a dismissed drawer.
   const row = state.tasks.find(item => item.id === id) || { id };
   state.detail = null;
-  state.detailRefresh = null;
+  cancelDetailRefresh();
   $("detail-sec").hidden = false;
   syncBodyScrollLock();
   renderDetailHeader(row);
@@ -3177,9 +3183,11 @@ function refreshOpenDetail() {
     state.detailRefresh.again = true;
     return state.detailRefresh.promise;
   }
-  const job = {};
+  const job = { controller: new AbortController() };
   state.detailRefresh = job;
-  job.promise = renderDetail(state.detail.id, { preserveFocus: true, background: true }).finally(() => {
+  job.promise = renderDetail(state.detail.id, {
+    preserveFocus: true, background: true, signal: job.controller.signal,
+  }).finally(() => {
     if (state.detailRefresh !== job) return;
     state.detailRefresh = null;
     if (job.again) refreshOpenDetail();
@@ -3192,12 +3200,15 @@ async function renderDetail(id, options) {
   const request = ++state.detailRequest;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
-    const data = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: activityMode() }));
-    if (request !== state.detailRequest || (options?.background && (state.actionBusy || hasDetailDraft()))) return;
+    const data = await fetchJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: activityMode() }), options?.signal,
+    );
+    if (request !== state.detailRequest || options?.signal?.aborted) return;
+    if (options?.background && (state.actionBusy || hasDetailDraft())) return;
     state.diffCache = {};
     state.detail = data;
   } catch (error) {
-    if (request === state.detailRequest) {
+    if (request === state.detailRequest && !options?.signal?.aborted) {
       showError(error);
       if (!state.detail && !$("detail-sec").hidden) {
         const retry = document.createElement("button");
@@ -4159,7 +4170,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
-  state.detailRefresh = null;
+  cancelDetailRefresh();
   state.detailRequest++;
   closePrModal({ skipFocus: true });
   stopRunLogPolling();

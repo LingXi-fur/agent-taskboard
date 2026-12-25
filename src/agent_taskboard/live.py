@@ -154,7 +154,7 @@ def file_stamp(folder: Path, suffix: str) -> tuple:
     try:
         with os.scandir(folder) as entries:
             for entry in entries:
-                if not entry.name.endswith(suffix):
+                if not entry.name.lower().endswith(suffix):
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
@@ -213,11 +213,13 @@ class BoardFiles:
         )
 
     def sample(
-        self, notes_dir: Path | None, encode: Callable[[], bytes],
+        self, notes_dir: Path | None, encode: Callable[[], bytes], *, fresh: bool = False,
     ) -> tuple[tuple, bytes]:
+        # A newly opened or resumed page may follow a save inside another
+        # subscriber's polling window. Recheck metadata before its first event.
         with self._sample_lock:
             now = time.monotonic()
-            if self._sample is None or self._sample[0] != notes_dir or now >= self._until:
+            if fresh or self._sample is None or self._sample[0] != notes_dir or now >= self._until:
                 stamp = self._stamp(notes_dir)
                 if self._sample != stamp:
                     # Test receipts change readiness, but the sheet-only SSE

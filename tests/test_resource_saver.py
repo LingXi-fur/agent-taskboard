@@ -164,6 +164,25 @@ class SharedReadTests(unittest.TestCase):
             task.write_text(sheet.dump(sheet.Sheet(id="T002", title="Wrong id", status="todo")), encoding="utf-8")
             self.assertEqual(files.sheets(read), [])
 
+    def test_new_subscriber_resamples_after_a_save_inside_the_shared_window(self):
+        with tempfile.TemporaryDirectory() as path, patch.object(live, "time") as clock:
+            root = Path(path)
+            notes_dir = root / ".taskboard/notes"
+            notes_dir.mkdir(parents=True)
+            note = notes_dir / "T001.jsonl"
+            files = live.BoardFiles(root, poll=1)
+            encode = Mock(side_effect=note.read_bytes)
+            clock.monotonic.return_value = 5
+            note.write_bytes(b"first")
+            self.assertEqual(files.sample(notes_dir, encode)[1], b"first")
+            # No clock tick. A new reader still sees the newer edit and
+            # updates the bytes shared by existing readers.
+            note.write_bytes(b"just saved")
+            self.assertEqual(files.sample(notes_dir, encode, fresh=True)[1], b"just saved")
+            self.assertEqual(files.sample(notes_dir, encode)[1], b"just saved")
+            self.assertEqual(files.sample(notes_dir, encode, fresh=True)[1], b"just saved")
+            self.assertEqual(encode.call_count, 2)
+
     def test_one_sample_across_tabs_and_no_reuse_after_privacy_change(self):
         with tempfile.TemporaryDirectory() as path, patch.object(live, "time") as clock:
             root = Path(path)

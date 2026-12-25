@@ -2727,7 +2727,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 if self._client_disconnected():
                     break
                 if progress:
-                    stamp, wire = files.sample(note_dir, encode_progress)
+                    stamp, wire = files.sample(
+                        note_dir, encode_progress, fresh=previous_stamp is None,
+                    )
                     if stamp != previous_stamp:
                         if previous_stamp is None or stamp[:3] != previous_stamp[:3]:
                             self.wfile.write(wire)
