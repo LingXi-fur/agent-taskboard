@@ -32,6 +32,7 @@ from typing import Any
 from . import config, prompts
 from .errors import AtbError, ConfigError
 from .paths import local_record
+from .records import last_json_object, log_tail
 from .sheet import Sheet
 
 #: Ready-to-paste runner presets shown by ``atb run --list-presets`` (opt-in only).
@@ -357,29 +358,14 @@ def run_agent(
 def last_run_record(repo_root: Path, task_id: str) -> dict[str, Any] | None:
     """Read the most recent exit record without touching the output log."""
     meta_path = agent_runs_dir(repo_root) / f"{task_id}-agent.jsonl"
-    last_record: dict[str, Any] | None = None
-    if local_record(meta_path):
-        try:
-            for line in meta_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                stripped = line.strip()
-                if stripped:
-                    last_record = json.loads(stripped)
-        except (OSError, json.JSONDecodeError):
-            last_record = None
-    return last_record if isinstance(last_record, dict) else None
+    return last_json_object(meta_path)
 
 
 def read_last_run_log(repo_root: Path, task_id: str, *, max_chars: int = 8192) -> dict[str, Any]:
     """Read the last captured agent run metadata and log tail (read-only)."""
     log_path = agent_runs_dir(repo_root) / f"{task_id}-agent.log"
     last_record = last_run_record(repo_root, task_id)
-    tail = ""
-    if local_record(log_path):
-        try:
-            text = log_path.read_text(encoding="utf-8", errors="replace")
-            tail = text[-max_chars:] if len(text) > max_chars else text
-        except OSError:
-            tail = ""
+    tail = log_tail(log_path, max_chars)
     return {
         "id": task_id,
         "has_run": last_record is not None or bool(tail),

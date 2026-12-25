@@ -170,14 +170,35 @@ jobs:
           BASE_COMMIT: ${{ inputs.compare_commit }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/console"
+          package_console() {
+            git archive --format=zip --output="$2" "$1:src" agent_taskboard
+            python - "$2" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "a") as app:
+              app.writestr(zipfile.ZipInfo("__main__.py"),
+                           b"from agent_taskboard.cli import main\nraise SystemExit(main())\n")
+          PY
+            python -I -B "$2" --version
+          }
           compare=()
           if [[ -n "$BASE_COMMIT" ]]; then
             [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$BASE_COMMIT" HEAD || exit 1
-            base="$(mktemp -d)"
-            git archive "$BASE_COMMIT" src | tar -x -C "$base"
             echo "Baseline $BASE_COMMIT"
-            PYTHONPATH="$base/src" python scripts/bench_board.py --baseline --out "$base/report.json"
-            compare=(--compare "$base/report.json")
+            base="$RUNNER_TEMP/baseline.pyz"
+            package_console "$BASE_COMMIT" "$base"
+            PYTHONPATH="$base" python scripts/bench_board.py --baseline --out "$RUNNER_TEMP/console/baseline.json"
+            compare=(--compare "$RUNNER_TEMP/console/baseline.json")
           fi
           echo "Candidate $GITHUB_SHA"
-          PYTHONPATH=src python scripts/bench_board.py "${compare[@]}" --out "$RUNNER_TEMP/board-cost.json"
+          app="$RUNNER_TEMP/console/atb.pyz"
+          package_console "$GITHUB_SHA" "$app"
+          sha256sum "$app"
+          PYTHONPATH="$app" python scripts/bench_board.py "${compare[@]}" --out "$RUNNER_TEMP/console/board-cost.json"
+      - name: Retain the tested console and synthetic measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-console
+          path: ${{ runner.temp }}/console/
+          retention-days: 3
+          if-no-files-found: error

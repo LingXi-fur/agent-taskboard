@@ -301,11 +301,26 @@ def resource_check(browser, port: int, repo: Path) -> None:
             page.set_viewport_size({"width": width, "height": height})
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
             assert toggle.bounding_box()["x"] >= 0
+            picker = page.locator("#agent-picker")
+            if width < 760:
+                expect(picker).to_be_visible()
+                assert page.locator("#quick-filters").evaluate("el => el.scrollWidth <= el.clientWidth")
+            else:
+                expect(picker).to_be_hidden()
+                expect(page.locator(".agent-pills button").first).to_be_visible()
             if output := os.environ.get("ATB_SMOKE_ARTIFACTS"):
                 directory = Path(output)
                 directory.mkdir(parents=True, exist_ok=True)
                 page.screenshot(path=directory / f"saver-{browser.browser_type.name}-{width}.png")
+        picker.select_option("antigravity")
+        expect(picker).to_have_value("antigravity")
+        expect(page.locator('#task-rows [data-id="T008"]')).to_be_visible()
+        expect(page.locator('#task-rows [data-id="T002"]')).to_have_count(0)
         page.set_viewport_size({"width": 1320, "height": 840})
+        active = page.locator(".agent-pills button[aria-pressed=true]")
+        expect(active).to_have_text("antigravity")
+        active.click()
+        expect(picker).to_have_value("")
         card.click()
         draft = page.locator("#detail-note-input")
         draft.fill("unsent while hidden")

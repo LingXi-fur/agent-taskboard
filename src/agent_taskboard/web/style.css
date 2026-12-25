@@ -6210,8 +6210,8 @@ kbd,
   #task-list-sec .task-quick-actions { order: 2; width: 100%; }
   #task-list-sec .filter-bar { order: 3; }
   .task-toolbar { margin-bottom: 8px; }
-  .quick-filters { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; }
-  .pill-filter { flex-shrink: 0; }
+  .quick-filters { padding-bottom: 4px; }
+  .pill-filter { min-height: 36px; }
 }
 
 .live-pill {
@@ -6267,6 +6267,27 @@ kbd,
 #resource-toggle[aria-checked="true"] .resource-track {
   background: var(--accent);
   justify-content: flex-end;
+}
+.agent-pills { display: contents; }
+.agent-picker {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+  border-color: var(--accent);
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
+}
+@media (min-width: 761px) {
+  .agent-picker:not(:last-child) { display: none; }
+}
+@media (max-width: 760px) {
+  .quick-filters .agent-pills { display: none; }
+  .quick-filters .agent-picker {
+    flex: 1 1 124px;
+    height: 36px;
+    font-size: 16px;
+  }
 }
 body.low-resource .liquid-stage { display: none; }
 body.low-resource .liquid-orb,

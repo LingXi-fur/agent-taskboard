@@ -194,19 +194,31 @@ class BoardFiles:
             # Callers may edit a parsed sheet or its nested lists.
             return deepcopy(self._sheets)
 
+    def _stamp(self, notes_dir: Path | None) -> tuple:
+        board = self.root / ".taskboard"
+        return (
+            notes_dir,
+            file_stamp(board / "tasks", ".md"),
+            file_stamp(notes_dir, ".jsonl") if notes_dir is not None else (),
+            file_stamp(board / "runs", ".jsonl"),
+        )
+
+    def read_key(self, notes_dir: Path | None) -> tuple:
+        """Fresh on every GET. Never join a pre-save request after a file edit."""
+        board = self.root / ".taskboard"
+        return (
+            self._stamp(notes_dir),
+            file_stamp(board / "agent-runs", ".jsonl"),
+            file_stamp(board, ".toml"),
+        )
+
     def sample(
         self, notes_dir: Path | None, encode: Callable[[], bytes],
     ) -> tuple[tuple, bytes]:
         with self._sample_lock:
             now = time.monotonic()
             if self._sample is None or self._sample[0] != notes_dir or now >= self._until:
-                board = self.root / ".taskboard"
-                stamp = (
-                    notes_dir,
-                    file_stamp(board / "tasks", ".md"),
-                    file_stamp(notes_dir, ".jsonl") if notes_dir is not None else (),
-                    file_stamp(board / "runs", ".jsonl"),
-                )
+                stamp = self._stamp(notes_dir)
                 if self._sample != stamp:
                     # Test receipts change readiness, but the sheet-only SSE
                     # payload contains no test results. Reuse those bytes.

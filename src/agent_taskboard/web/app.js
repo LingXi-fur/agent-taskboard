@@ -1501,11 +1501,20 @@ function renderStaleBanner() {
   }
 }
 
+let quickFilterKey;
 function renderQuickFilters() {
   const box = $("quick-filters");
   if (!box) return;
-  box.textContent = "";
   const agents = [...new Set(state.tasks.map((r) => r.agent).filter(Boolean))].sort();
+  // Keep the active filter removable if its last task just moved away.
+  if (state.agentFilter && !agents.includes(state.agentFilter)) agents.push(state.agentFilter);
+  const stale = state.quickFilter === "stale" || state.tasks.some((r) => r.stale);
+  const ready = state.quickFilter === "ready" || state.tasks.some((r) => r.ready === true);
+  const key = JSON.stringify([state.lang, agents, state.quickFilter, state.agentFilter, stale, ready]);
+  if (quickFilterKey === key) return;
+  quickFilterKey = key;
+  const restorePicker = document.activeElement?.id === "agent-picker";
+  box.textContent = "";
 
   const makePill = (label, pressed, onClick) => {
     const btn = document.createElement("button");
@@ -1517,33 +1526,45 @@ function renderQuickFilters() {
     return btn;
   };
 
-  if (state.tasks.some((r) => r.stale)) {
+  if (stale) {
     box.append(makePill(t("toolbar.onlyStale"), state.quickFilter === "stale", () => {
       state.quickFilter = state.quickFilter === "stale" ? null : "stale";
       renderQuickFilters();
       renderTaskList();
     }));
   }
-  if (state.tasks.some((r) => r.ready === true)) {
+  if (ready) {
     box.append(makePill(t("toolbar.onlyReady"), state.quickFilter === "ready", () => {
       state.quickFilter = state.quickFilter === "ready" ? null : "ready";
       renderQuickFilters();
       renderTaskList();
     }));
   }
-  if (agents.length > 1) {
-    box.append(makePill(t("toolbar.allAgents"), state.agentFilter == null, () => {
-      state.agentFilter = null;
+  if (agents.length > 1 || state.agentFilter) {
+    const select = document.createElement("select");
+    select.id = "agent-picker";
+    select.className = "pill-filter agent-picker";
+    select.setAttribute("aria-label", t("toolbar.filterAgent"));
+    select.append(new Option(t("toolbar.allAgents"), ""));
+    for (const agent of agents) select.append(new Option(agent, agent));
+    select.value = state.agentFilter || "";
+    const choose = (agent) => {
+      state.agentFilter = agent || null;
       renderQuickFilters();
       renderTaskList();
-    }));
+    };
+    select.addEventListener("change", () => choose(select.value));
+    box.append(select);
+    if (restorePicker) select.focus({ preventScroll: true });
+    if (agents.length > 8) return;
+    const pills = document.createElement("div");
+    pills.className = "agent-pills";
+    pills.append(makePill(t("toolbar.allAgents"), !state.agentFilter, () => choose(null)));
     for (const agent of agents) {
-      box.append(makePill(agent, state.agentFilter === agent, () => {
-        state.agentFilter = state.agentFilter === agent ? null : agent;
-        renderQuickFilters();
-        renderTaskList();
-      }));
+      pills.append(makePill(agent, state.agentFilter === agent,
+        () => choose(state.agentFilter === agent ? null : agent)));
     }
+    box.append(pills);
   }
 }
 

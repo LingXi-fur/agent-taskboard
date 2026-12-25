@@ -171,10 +171,10 @@ def _sheets(repo_root: Path) -> list[Sheet]:
 def _note_preview(note_dir: Path | None, task_id: str) -> dict | None:
     if note_dir is None or not _cli()._TASK_ID_RE.fullmatch(task_id):
         return None
-    recent = notes.read_notes_file(note_dir / f"{task_id}.jsonl")
+    recent = notes.latest_note(note_dir / f"{task_id}.jsonl")
     if not recent:
         return None
-    return {"text": recent[-1]["text"][:160], "timestamp": recent[-1]["timestamp"]}
+    return {"text": recent["text"][:160], "timestamp": recent["timestamp"]}
 
 
 def _progress_rows(sheets: list[Sheet], note_dir: Path | None) -> list[dict]:
@@ -257,14 +257,13 @@ def _merged_today(repo_root: Path, cfg: config.Config) -> int:
 
 def _payload_tasks(
     repo_root: Path, cfg: config.Config, sheets: list[Sheet], *,
-    activity: dict | None = None, activity_state: str = "ready", note_previews: bool = False,
+    activity: dict | None = None, activity_state: str = "ready", note_dir: Path | None = None,
 ) -> dict:
     cli = _cli()
     # Show collisions before the first task enters review, too.
     rows, conflicts = cli._build_board_rows(
         sheets, cfg, repo_root, lang="en", live=True, session_activity=activity,
     )
-    note_dir = notes.storage_root(repo_root) / ".taskboard/notes" if note_previews else None
     by_id = {sheet.id: sheet for sheet in sheets}
     for row in rows:
         sheet = by_id.get(row["id"])
@@ -1710,11 +1709,15 @@ def _other_worktree_count(repo_root: Path, cfg: config.Config, sheets: list[Shee
         return None
 
 
-def _worktree_checksum(repo_root: Path, cfg: config.Config) -> str:
+def _worktree_checksum(
+    repo_root: Path, cfg: config.Config, sheets: list[Sheet] | None = None,
+) -> str:
     """Fingerprint registered checkouts, the target and live task edits."""
     parts = []
     try:
-        active = [s for s in _sheets(repo_root) if s.status in checks.ACTIVE_STATUSES]
+        if sheets is None:
+            sheets = _sheets(repo_root)
+        active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
         branches = gitops.branch_snapshot(cwd=repo_root)
         parts.append(branches.get(cfg.target, {}).get("tip"))
         for sheet in active:
@@ -1834,11 +1837,11 @@ class _ServeServer(ThreadingHTTPServer):
         self._sessions_cache: dict[tuple, tuple[float, dict]] = {}
         self._events_cache_lock = threading.Lock()
         self._events_cache: dict[tuple, dict] = {}
-        self._worktree_lock = threading.Lock()
         self._worktree_cache: dict[Path, tuple[float, str]] = {}
         roots = {entry.path for entry in self.workspace if entry.available}
         if repo_root is not None:
             roots.add(repo_root)
+        self._worktree_locks = {root: threading.Lock() for root in roots}
         self.files = {root: BoardFiles(root, self.poll) for root in roots}
         self.reads = ConcurrentReads()
         self.summaries = LiveSummaries()
@@ -1873,11 +1876,14 @@ class _ServeServer(ThreadingHTTPServer):
             return state
         # Share the more expensive Git checks across tabs. Keep fast sheet
         # updates independent of this throttle and out of stats cache keys.
-        with self._worktree_lock:
+        with self._worktree_locks[repo_root]:
             cached = self._worktree_cache.get(repo_root)
             if cached is None or time.monotonic() >= cached[0]:
                 try:
-                    tip = _worktree_checksum(repo_root, config.load_config(repo_root))
+                    tip = _worktree_checksum(
+                        repo_root, config.load_config(repo_root),
+                        self.files[repo_root].sheets(_sheets),
+                    )
                 except (AtbError, OSError):
                     tip = "unavailable"
                 cached = (time.monotonic() + min(5.0, max(0.5, self.poll)), tip)
@@ -2240,6 +2246,43 @@ class _RequestHandler(BaseHTTPRequestHandler):
                   if self.command == "GET" else _sheets(repo_root))
         return repo_root, cfg, sheets, active_name
 
+    def _live_tasks(self, query: dict[str, list[str]]) -> dict:
+        """Share overlapping console reads. Keep full API and write paths independent."""
+        repo_root, _ = self._resolve_repo(query)
+        server = self.server
+        paused = query["activity"] == ["paused"]
+        note_dir = None
+        if not server.redact and not server.read_only:
+            note_dir = notes.storage_root(repo_root) / ".taskboard/notes"
+        running = tuple(server.running_tasks(repo_root))
+        key = (
+            "tasks", repo_root, paused, server.files[repo_root].read_key(note_dir),
+            running, server.stream_probes.revision(repo_root), server.summaries.revision(repo_root),
+        )
+
+        def collect() -> dict:
+            _, cfg, sheets, _ = self._context(query)
+            if paused:
+                status, activity = "paused", {}
+            else:
+                status, activity = server.deferred_summary(repo_root, cfg, sheets, "activity")
+            payload = _payload_tasks(
+                repo_root, cfg, sheets, activity=activity, activity_state=status, note_dir=note_dir,
+            )
+            payload["activity_state"] = status
+            payload["activity_source"] = "none" if paused else "worktree_or_branch"
+            payload["other_worktrees"] = _other_worktree_count(repo_root, cfg, sheets)
+            for row in payload["tasks"]:
+                if row["id"] in running:
+                    row.update(runner_active=True, stale=False, stale_reason=None)
+                elif row["status"] in checks.ACTIVE_STATUSES:
+                    last = runner.last_run_record(repo_root, row["id"])
+                    if last and isinstance(last.get("exit_code"), int):
+                        row["runner_exit"] = last["exit_code"]
+            return payload
+
+        return server.reads.run(key, collect)
+
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
@@ -2316,29 +2359,10 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(overview)
             elif path == "/api/v1/tasks":
-                repo_root, cfg, sheets, _ = self._context(query)
                 if query.get("activity") in (["deferred"], ["paused"]):
-                    if query.get("activity") == ["paused"]:
-                        status, activity = "paused", {}
-                    else:
-                        status, activity = self.server.deferred_summary(repo_root, cfg, sheets, "activity")
-                    payload = _payload_tasks(
-                        repo_root, cfg, sheets, activity=activity, activity_state=status,
-                        note_previews=not self.server.redact and not self.server.read_only,
-                    )
-                    payload["activity_state"] = status
-                    payload["activity_source"] = "none" if status == "paused" else "worktree_or_branch"
-                    payload["other_worktrees"] = _other_worktree_count(repo_root, cfg, sheets)
-                    running = self.server.running_tasks(repo_root)
-                    for row in payload["tasks"]:
-                        if row["id"] in running:
-                            row.update(runner_active=True, stale=False, stale_reason=None)
-                        elif row["status"] in checks.ACTIVE_STATUSES:
-                            last = runner.last_run_record(repo_root, row["id"])
-                            if last and isinstance(last.get("exit_code"), int):
-                                row["runner_exit"] = last["exit_code"]
-                    self._send_json(payload)
+                    self._send_json(self._live_tasks(query))
                 else:
+                    repo_root, cfg, sheets, _ = self._context(query)
                     self._send_json(_payload_tasks(repo_root, cfg, sheets))
             elif path == "/api/v1/conflicts":
                 repo_root, cfg, sheets, _ = self._context(query)

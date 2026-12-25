@@ -847,6 +847,8 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 
 无论使用哪种模式，隐藏实时页面都会关闭事件连接并暂停定时刷新。回到前台时会重新读取看板并保留未发送的备注。任务单和备注仍按 `--poll` 间隔检查。Git 没有变化时会降低探测频率，单独修改工作树可能稍晚出现。点击实时状态即可立即读取。
 
+在 GitHub 的 **Actions → CI → Run workflow** 选择功能分支即可测量。如需同机对照，在 `compare_commit` 填入兼容旧版的 40 位祖先提交 SHA。`board-cost` 使用 80 个模拟任务、3 个空闲标签页和多语言日志，每项接口耗时取 5 次读取的中位数。`tested-console` 保留本次测试的 `atb.pyz` 和测量 JSON 三天。CPU 用时和读取日志时的内存分配峰值仅代表该云端测试环境。完整套件另行运行。
+
 ```bash
 atb serve --open                       # 启动本地交互式控制台并自动打开浏览器
 atb serve --demo --open                # 零配置体验临时演示仓库（退出自动清理）

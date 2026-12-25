@@ -76,6 +76,7 @@
   },
   "toolbar": {
     "searchPlaceholder": "按编号、标题、Agent 或分支搜索… (/)",
+    "filterAgent": "按 Agent 筛选",
     "allAgents": "全部 Agent",
     "onlyStale": "仅卡住",
     "onlyReady": "仅可合并"

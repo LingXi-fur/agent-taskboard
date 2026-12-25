@@ -76,6 +76,7 @@
   },
   "toolbar": {
     "searchPlaceholder": "Search tasks by ID, title, agent, branch… (/)",
+    "filterAgent": "Filter by agent",
     "allAgents": "All agents",
     "onlyStale": "Stale",
     "onlyReady": "Ready"

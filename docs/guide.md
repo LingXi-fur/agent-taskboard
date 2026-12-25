@@ -861,6 +861,8 @@ Resource saver pauses automatic session attribution, idle alerts, usage and budg
 
 In either mode, hiding a live page closes its stream and suspends scheduled reads. Returning to it reconnects and reconciles the board without discarding draft notes. Sheets and notes retain the `--poll` cadence. Git-only edits can take a few more seconds after an idle period as unchanged probes back off. Click the live indicator to refresh immediately.
 
+To measure on GitHub, run **Actions → CI → Run workflow** on the feature branch. For a paired comparison enter a compatible ancestor’s 40-character SHA in `compare_commit`. The `board-cost` job uses 80 synthetic tasks, a three-tab idle window, five HTTP reads per median and a multilingual log. Its `tested-console` artifact contains `atb.pyz` and measurement JSON for three days. CPU and peak log-reader allocations describe that runner and fixture. The full suite runs separately.
+
 ```bash
 atb serve --open                       # start local interactive console and open in browser
 atb serve --demo --open                # try a self-contained showcase repo (auto-cleaned on exit)

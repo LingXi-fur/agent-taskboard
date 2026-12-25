@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import tempfile
 import threading
@@ -10,7 +12,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_taskboard import checks, cli, config, live, serve, sheet
+from agent_taskboard import checks, cli, config, live, notes, records, runner, serve, sheet
 
 
 class SharedReadTests(unittest.TestCase):
@@ -43,6 +45,61 @@ class SharedReadTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     f.result(5)
         self.assertEqual(group.run(("alpha", "sessions"), lambda: "fresh"), "fresh")
+
+    def test_overlapping_console_reads_share_git_but_not_pre_save_or_private_data(self):
+        entered, joined, release = (threading.Event() for _ in range(3))
+
+        class Joined(Future):
+            def result(self, timeout=None):
+                joined.set()
+                return super().result(timeout=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note_dir = root / ".taskboard/notes"
+            note_dir.mkdir(parents=True)
+            file = note_dir / "T001.jsonl"
+            file.write_text('{"text":"first"}\n', encoding="utf-8")
+            server = Mock(files={root: live.BoardFiles(root, 1)}, reads=live.ConcurrentReads(),
+                          redact=False, read_only=False)
+            server.running_tasks.return_value = []
+            server.stream_probes.revision.return_value = 0
+            server.summaries.revision.return_value = 0
+            handler = Mock(server=server)
+            handler._resolve_repo.return_value = (root, "alpha")
+            handler._context.return_value = root, config.Config(), [], "alpha"
+
+            def collect(*args, note_dir, **kwargs):
+                note = serve._note_preview(note_dir, "T001")
+                if not entered.is_set():
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                return {"tasks": [], "note": note}
+
+            def read():
+                return serve._RequestHandler._live_tasks(handler, {"activity": ["paused"]})
+
+            with (
+                patch.object(live, "Future", Joined),
+                patch.object(notes, "storage_root", return_value=root),
+                patch.object(serve, "_payload_tasks", side_effect=collect) as git,
+                patch.object(serve, "_other_worktree_count", return_value=0),
+                ThreadPoolExecutor(max_workers=2) as pool,
+            ):
+                try:
+                    leader = pool.submit(read)
+                    self.assertTrue(entered.wait(5))
+                    follower = pool.submit(read)
+                    self.assertTrue(joined.wait(5))
+                    file.write_text('{"text":"after save"}\n', encoding="utf-8")
+                    self.assertEqual(read()["note"]["text"], "after save")
+                    server.redact = True
+                    self.assertIsNone(read()["note"])
+                finally:
+                    release.set()
+                self.assertEqual(leader.result(5)["note"]["text"], "first")
+                self.assertEqual(follower.result(5), leader.result(5))
+                self.assertEqual(git.call_count, 3)
 
     def test_identical_probes_back_off_and_change_restores_fast_polling(self):
         root = Path("repo")
@@ -162,6 +219,75 @@ class SharedReadTests(unittest.TestCase):
         args = parser.parse_args(["serve", "--observe", "--low-resource"])
         with self.assertRaisesRegex(serve.AtbError, "requires a task board"):
             cli.cmd_serve(args)
+
+
+class BoundedRecordTests(unittest.TestCase):
+    def test_only_suffix_is_read_and_utf8_characters_and_newlines_survive(self):
+        class CountedBytes(io.BytesIO):
+            count = 0
+
+            def read(self, n=-1):
+                if n < 0:
+                    raise AssertionError("unbounded read")
+                self.count += n
+                return super().read(n)
+
+        content = ("中😀\r\né\rfinal\n" * 4096).encode("utf-8")
+        with patch.object(records, "local_record", return_value=True):
+            for limit in (1, 5, 63, 8192):
+                log = CountedBytes(content)
+                with patch.object(Path, "open", return_value=log):
+                    tail = records.log_tail(Path("test"), limit)
+                expected = content.decode().replace("\r\n", "\n").replace("\r", "\n")
+                self.assertEqual(tail, expected[-limit:])
+                self.assertLessEqual(log.count, 4 * (limit + 1))
+            stream = CountedBytes(b'{"unused":1}\n' * 4096 + b'{"exit_code":0}\n')
+            with patch.object(Path, "open", return_value=stream):
+                self.assertEqual(checks.last_test_result(Path("."), "T001"), "ok")
+            self.assertEqual(stream.count, 8192)
+
+    def test_receipt_boundary_blank_lines_and_malformed_last_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / ".taskboard/runs/T001.jsonl"
+            path.parent.mkdir(parents=True)
+            first = b'{"exit_code":0}\n'
+            for size in (1, 8175, 8192, 17429):
+                obj = {"exit_code": 1, "message": "😀" * size}
+                final = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                path.write_bytes(first + final + b"\r\n" + b" \r\n" * 3000)
+                self.assertEqual(checks.last_test_record(root, "T001"), obj)
+                self.assertEqual(checks.last_test_result(root, "T001"), "fail")
+            for bad in (b"\xff", b"[1]", b"null", b'{"exit_code":'):
+                path.write_bytes(first + bad)
+                self.assertIsNone(checks.last_test_result(root, "T001"))
+            path.write_bytes(b"\n \t\r\n")
+            self.assertIsNone(checks.last_test_record(root, "T001"))
+
+    def test_agent_log_and_metadata_keep_only_requested_suffix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs = runner.agent_runs_dir(root)
+            runs.mkdir(parents=True)
+            (runs / "T001-agent.jsonl").write_bytes(b'{"exit_code":1}\n{"exit_code":0}\n')
+            (runs / "T001-agent.log").write_bytes(b"abc\xff\r\n" + "验证✅".encode())
+            data = runner.read_last_run_log(root, "T001", max_chars=5)
+            self.assertEqual(data["log_tail"], "�\n验证✅")
+            self.assertEqual(data["last_run"]["exit_code"], 0)
+            self.assertEqual(runner.read_last_run_log(root, "T001", max_chars=0)["log_tail"], "")
+
+    def test_preview_matches_history_despite_late_notes_and_timestamp_ties(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / ".taskboard/notes"
+            folder.mkdir(parents=True)
+            path = folder / "T001.jsonl"
+            path.write_text(
+                '{"text":"old","timestamp":"2"}\n'
+                'not JSON\n{"text":"new","timestamp":"2"}\n'
+                '{"text":"older","timestamp":"1"}\n', encoding="utf-8",
+            )
+            self.assertEqual(notes.latest_note(path), notes.read_notes_file(path)[-1])
+            self.assertEqual(serve._note_preview(folder, "T001")["text"], "new")
 
 
 if __name__ == "__main__":

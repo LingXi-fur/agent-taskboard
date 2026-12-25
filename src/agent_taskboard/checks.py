@@ -8,11 +8,11 @@ easy to reason about.
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any
 
 from . import config, gitops, scope
+from .records import last_json_object
 from .sheet import Sheet
 
 ACTIVE_STATUSES = ("doing", "review", "rework")
@@ -74,20 +74,7 @@ def classify_violations(
 def last_test_record(repo_root: Path, task_id: str) -> dict | None:
     """Return the last ``check --test`` record, or ``None`` when absent."""
     path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
-    if not path.exists():
-        return None
-    last_line: str | None = None
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if line.strip():
-                last_line = line.strip()
-    if last_line is None:
-        return None
-    try:
-        record = json.loads(last_line)
-    except json.JSONDecodeError:
-        return None
-    return record if isinstance(record, dict) else None
+    return last_json_object(path)
 
 
 def last_test_result(repo_root: Path, task_id: str) -> str | None:

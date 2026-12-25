@@ -15,12 +15,14 @@ import statistics
 import sys
 import threading
 import time
+import tracemalloc
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_taskboard import cli, demo, serve, sessions, sheet
+from agent_taskboard import cli, demo, runner, serve, sessions, sheet
 
 
 def measure(baseline: bool) -> dict:
@@ -70,6 +72,19 @@ def measure(baseline: bool) -> dict:
             finally:
                 conn.close()
 
+        # Exercise packaged resources, including the default set by the server,
+        # before measuring Git commands or allocations.
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
+        try:
+            for path, needle in (("/", b"</head>"), ("/app.js", b"EventSource")):
+                conn.request("GET", path)
+                with conn.getresponse() as response:
+                    body = response.read()
+                    assert response.status == 200 and needle in body
+                    if path == "/" and not baseline:
+                        assert b'name="atb-low-resource"' in body
+        finally:
+            conn.close()
         sys.addaudithook(track)
         mode = "deferred" if baseline else "paused"
         request("overview" + ("" if baseline else "?activity=paused"))
@@ -81,7 +96,7 @@ def measure(baseline: bool) -> dict:
         if not baseline:
             assert board["activity_state"] == detail["usage_state"] == "paused"
             assert counts["scans"] == 0
-        # Both versions must produce the full public API result for this URL.
+        # Use each console mode for the list, and the identical full API for detail.
         # Count processes to measure repeated work without a timing threshold.
         paths = {"board": "tasks?activity=" + mode, "detail": "tasks/T002"}
         for kind, path in paths.items():
@@ -99,6 +114,39 @@ def measure(baseline: bool) -> dict:
             report[kind] = {"git_median": statistics.median(starts),
                             "ms_median": round(statistics.median(runs), 2),
                             "ms_samples": [round(x, 2) for x in runs]}
+
+        # Compare one simultaneous refresh wave, independent of SSE traffic.
+        barrier = threading.Barrier(3, timeout=10)
+
+        def refresh():
+            barrier.wait()
+            return len(request(paths["board"])["tasks"])
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            prior = counts["git"]
+            futures = [pool.submit(refresh) for _ in range(3)]
+            assert [job.result() for job in futures] == [80, 80, 80]
+            report["concurrent_board_git"] = counts["git"] - prior
+
+        # Build a multilingual log on disk. Measure allocations for the tail
+        # reader only. This is neither process RSS nor a browser measurement.
+        log = runner.agent_runs_dir(env.repo_root) / "T080-agent.log"
+        log.parent.mkdir(exist_ok=True)
+        chunk = "done • 完成 ✅\n" * 1024
+        with log.open("wb") as handle:
+            for _ in range(256):
+                handle.write(chunk.encode("utf-8"))
+        tracemalloc.start()
+        try:
+            tail = runner.read_last_run_log(env.repo_root, "T080")["log_tail"]
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert tail == chunk[-8192:]
+        report["log"] = {"bytes": log.stat().st_size, "tail_chars": len(tail),
+                         "peak_python_bytes": peak}
+        if not baseline:
+            assert peak < 1024 * 1024, "log tail allocations should be independent of file size"
 
         # Exercise real, staggered SSE clients. Read a complete event and
         # leave each socket open during a common fixed idle window.
@@ -145,7 +193,10 @@ def main():
                 ("Git calls, 3 idle tabs over 15 s", ["idle", "git_calls"]),
                 ("Server and child CPU seconds, idle", ["idle", "cpu_seconds"]),
                 ("Git calls per board read", ["board", "git_median"]),
+                ("Git calls, 3 simultaneous board reads", ["concurrent_board_git"]),
                 ("Board read median, ms", ["board", "ms_median"]),
+                ("Log size, bytes", ["log", "bytes"]),
+                ("Peak Python allocations for 8,192 log characters, bytes", ["log", "peak_python_bytes"]),
                 ("Git calls per full task detail", ["detail", "git_median"]),
                 ("Full task detail median, ms", ["detail", "ms_median"]),
             ):
@@ -157,7 +208,13 @@ def main():
                     return obj
                 print(f"| {label} | {value(old)} | {value(report)} |", file=f)
             print("\nFive HTTP reads per median. Timings describe this runner. "
-                  "The console uses resource saver for the candidate, and the full detail endpoint is unchanged.", file=f)
+                  "The candidate uses resource saver for the board. Full detail uses the same URL in both. "
+                  "Log memory is peak allocation during one isolated read, not total RSS.", file=f)
+    # Count work, without failing on wall time or CPU speed. A 15-second
+    # idle window has room for at most eight full probes of this fixture.
+    assert 0 < report["idle"]["git_calls"] <= 8 * 8
+    if old:
+        assert report["detail"]["git_median"] <= old["detail"]["git_median"]
 
 
 if __name__ == "__main__":
