@@ -14,6 +14,7 @@ import json
 import os
 import statistics
 import sys
+import tempfile
 import threading
 import time
 import tracemalloc
@@ -23,7 +24,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_taskboard import cli, config, demo, notes, runner, serve, sessions, sheet
+from agent_taskboard import cli, config, demo, gitops, notes, runner, serve, sessions, sheet
 
 
 def read_note_event(response, marker: str) -> dict:
@@ -47,6 +48,54 @@ def read_note_event(response, marker: str) -> dict:
                 "event_bytes": len(header + data + end),
             }
     raise AssertionError("no note in stream")
+
+
+def measure_checkout_scale(counts: Counter) -> dict:
+    """Isolate the status step. One registered tree below and above the scan cap."""
+    with tempfile.TemporaryDirectory(prefix="atb-checkout-cost-") as tmp:
+        root = Path(tmp).resolve()
+        repo, tree = root / "repo", root / "checkout"
+        repo.mkdir()
+        env = gitops.git_env()
+        env.update(GIT_AUTHOR_NAME="Demo", GIT_AUTHOR_EMAIL="demo@example.invalid",
+                   GIT_COMMITTER_NAME="Demo", GIT_COMMITTER_EMAIL="demo@example.invalid")
+        demo._git(repo, env, "init", "-q", "-b", "main")
+        demo._git(repo, env, "commit", "-qm", "Synthetic base", "--allow-empty")
+        gitops.worktree_add(tree, "feature", "main", cwd=repo)
+        sample = {}
+        prior = 0
+        for size in (320, 900):
+            for i in range(prior, size):
+                target = tree / f"group-{i // 40}" / f"file-{i}.txt"
+                if i % 40 == 0:
+                    target.parent.mkdir()
+                target.write_bytes(b"sample\n")
+            prior = size
+            demo._git(tree, env, "add", "--all")
+            demo._git(tree, env, "commit", "-qm", "Synthetic files")
+            if hasattr(serve, "QuietCheckouts"):
+                cache = serve.QuietCheckouts(repo)
+                cache.begin(gitops.worktree_list(cwd=repo), [tree])
+                read = cache.entries
+            else:
+                read = gitops.uncommitted_entries
+            assert not read(tree)
+            before = counts.copy()
+            times = []
+            for _ in range(7):
+                start = time.perf_counter()
+                assert not read(tree)
+                times.append(round((time.perf_counter() - start) * 1000, 3))
+            sample[str(size)] = {
+                "git": counts["git"] - before["git"],
+                "scandir": counts["scandir"] - before["scandir"],
+                "ms_median": statistics.median(times), "ms_samples": times,
+            }
+            # A first save of an existing clean file must invalidate reuse.
+            target.write_bytes(b"modified\n")
+            assert read(tree) == gitops.uncommitted_entries(tree) and read(tree)
+            target.write_bytes(b"sample\n")
+        return sample
 
 
 def measure_transfer(server, baseline: bool) -> dict:
@@ -105,6 +154,8 @@ def measure(baseline: bool) -> dict:
     def track(event, args):
         if event == "subprocess.Popen" and args[0] == "git":
             counts["git"] += 1
+        elif event == "os.scandir":
+            counts["scandir"] += 1
 
     def scan(*args, **kwargs):
         counts["scans"] += 1
@@ -153,6 +204,7 @@ def measure(baseline: bool) -> dict:
 
         report = measure_transfer(server, baseline)
         sys.addaudithook(track)
+        report["checkout"] = measure_checkout_scale(counts)
         mode = "paused" if saver else "deferred"
         request("overview" + ("?activity=paused" if saver else ""))
         board = request("tasks?activity=" + mode)
@@ -310,6 +362,10 @@ def main():
                 ("HTTP median to reread recent notes, ms", ["history", "ms_median"]),
                 ("Git calls per uncached worktree check", ["worktree_probe_git"]),
                 ("Git calls per repeat worktree check", ["repeat_probe_git"]),
+                ("Git status calls over 7 clean checks, 320 files", ["checkout", "320", "git"]),
+                ("Median status check, 320 files, ms", ["checkout", "320", "ms_median"]),
+                ("Python directory scans over 7 checks, 900 files", ["checkout", "900", "scandir"]),
+                ("Median status check, 900 files, ms", ["checkout", "900", "ms_median"]),
                 ("Git calls, 3 idle tabs over 15 s", ["idle", "git_calls"]),
                 ("Server and child CPU seconds, idle", ["idle", "cpu_seconds"]),
                 ("Git calls per board read", ["board", "git_median"]),
@@ -335,6 +391,9 @@ def main():
     # Count work, without failing on wall time or CPU speed. A 15-second
     # idle window has room for at most eight full probes of this fixture.
     assert 0 < report["idle"]["git_calls"] <= 8 * 8
+    assert report["checkout"]["320"]["git"] == 0
+    assert report["checkout"]["900"]["git"] == 7
+    assert report["checkout"]["900"]["scandir"] == 0
     assert report["history"]["git_median"] == 0
     assert report["reload_zh_bytes"] == report["asset_bytes"]["/"]
     assert report["first_zh_bytes"] < report["console_zh_bytes"] // 2
