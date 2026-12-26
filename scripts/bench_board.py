@@ -1,7 +1,7 @@
 """Measure the live console on a synthetic repo in a dedicated CI process.
 
 Run with PYTHONPATH set to the checkout's src directory. Set --baseline to
-exercise an earlier server without the resource-saver query. No real board,
+exercise an earlier server, using resource saver when available. No real board,
 home session stores, task bodies or captured HTTP responses go into the report.
 """
 
@@ -22,7 +22,30 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_taskboard import cli, demo, runner, serve, sessions, sheet
+from agent_taskboard import cli, demo, notes, runner, serve, sessions, sheet
+
+
+def read_note_event(response, marker: str) -> dict:
+    """Count a complete UTF-8 SSE frame, excluding separate refresh/heartbeat frames."""
+    for _ in range(16):
+        header = response.readline()
+        if not header:
+            raise AssertionError("stream closed before note arrived")
+        if header.startswith(b":"):
+            assert response.readline() == b"\n"
+            continue
+        data, end = response.readline(), response.readline()
+        assert end == b"\n"
+        if header not in (b"event: progress\n", b"event: notes\n"):
+            continue
+        payload = json.loads(data.removeprefix(b"data: "))
+        rows = payload.get("tasks", payload.get("updates"))
+        if any(r["id"] == "T005" and (r.get("latest_note") or {}).get("text") == marker for r in rows):
+            return {
+                "event": header.decode().split()[1], "rows": len(rows),
+                "event_bytes": len(header + data + end),
+            }
+    raise AssertionError("no note in stream")
 
 
 def measure(baseline: bool) -> dict:
@@ -54,7 +77,9 @@ def measure(baseline: bool) -> dict:
             (tasks / f"{item.id}.md").write_text(sheet.dump(item), encoding="utf-8")
         poll = 0.5
         server = serve.build_server(env.repo_root, port=0, poll=poll, read_only=False, demo=True)
-        server.low_resource = not baseline
+        saver = hasattr(server, "low_resource")
+        assert saver or baseline
+        server.low_resource = saver
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         stack.callback(thread.join, 5)
@@ -81,19 +106,20 @@ def measure(baseline: bool) -> dict:
                 with conn.getresponse() as response:
                     body = response.read()
                     assert response.status == 200 and needle in body
-                    if path == "/" and not baseline:
+                    if path == "/" and saver:
                         assert b'name="atb-low-resource"' in body
         finally:
             conn.close()
         sys.addaudithook(track)
-        mode = "deferred" if baseline else "paused"
-        request("overview" + ("" if baseline else "?activity=paused"))
+        mode = "paused" if saver else "deferred"
+        request("overview" + ("?activity=paused" if saver else ""))
         board = request("tasks?activity=" + mode)
         detail = request("tasks/T002?activity=" + mode)
         assert len(board["tasks"]) == 80 and detail["issue"] == "#42"
         assert board["conflicts"]["conflicts"]
         report = {"tasks": len(board["tasks"]), "automatic_session_scans": counts["scans"]}
-        if not baseline:
+        report["activity"] = mode
+        if saver:
             assert board["activity_state"] == detail["usage_state"] == "paused"
             assert counts["scans"] == 0
         # Use each console mode for the list, and the identical full API for detail.
@@ -150,15 +176,17 @@ def measure(baseline: bool) -> dict:
 
         # Exercise real, staggered SSE clients. Read a complete event and
         # leave each socket open during a common fixed idle window.
+        streams = []
         for _ in range(3):
             conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
             stack.callback(conn.close)
-            conn.request("GET", "/api/v1/stream?progress=1")
+            conn.request("GET", "/api/v1/stream?progress=1&delta=notes")
             response = conn.getresponse()
             stack.callback(response.close)
             assert response.status == 200 and response.readline().strip() == b"event: progress"
             data = json.loads(response.readline().removeprefix(b"data: "))
             assert len(data["tasks"]) == 80 and not response.readline().strip()
+            streams.append(response)
             time.sleep(0.10)
         time.sleep(1.5)
         before = counts["git"]
@@ -169,6 +197,14 @@ def measure(baseline: bool) -> dict:
             "tabs": 3, "poll_seconds": poll, "elapsed_seconds": round(duration, 3),
             "git_calls": counts["git"] - before, "cpu_seconds": round(cpu() - start_cpu, 3),
         }
+        marker = "One new note · 交接已更新"
+        notes.append_note(env.repo_root, "T005", marker, "demo")
+        frames = [read_note_event(stream, marker) for stream in streams]
+        assert all(frame == frames[0] for frame in frames)
+        report["note"] = {**frames[0], "tabs": len(frames)}
+        if not baseline:
+            assert frames[0]["event"] == "notes" and frames[0]["rows"] == 1
+            assert frames[0]["event_bytes"] < 1024
         return report
 
 
@@ -189,6 +225,9 @@ def main():
             print("### Board cost on 80 synthetic tasks\n", file=f)
             print("| Metric | Baseline | Candidate |\n|---|---:|---:|", file=f)
             for label, path in (
+                ("Board activity mode", ["activity"]),
+                ("Rows per note update per tab", ["note", "rows"]),
+                ("SSE bytes for one note update per tab", ["note", "event_bytes"]),
                 ("Automatic session scans for list and drawer", ["automatic_session_scans"]),
                 ("Git calls, 3 idle tabs over 15 s", ["idle", "git_calls"]),
                 ("Server and child CPU seconds, idle", ["idle", "cpu_seconds"]),
@@ -208,7 +247,8 @@ def main():
                     return obj
                 print(f"| {label} | {value(old)} | {value(report)} |", file=f)
             print("\nFive HTTP reads per median. Timings describe this runner. "
-                  "The candidate uses resource saver for the board. Full detail uses the same URL in both. "
+                  "Three tabs received identical note frames. Bytes exclude refresh and heartbeat events. "
+                  "Full detail uses the same URL in both. "
                   "Log memory is peak allocation during one isolated read, not total RSS.", file=f)
     # Count work, without failing on wall time or CPU speed. A 15-second
     # idle window has room for at most eight full probes of this fixture.

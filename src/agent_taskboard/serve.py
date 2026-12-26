@@ -45,7 +45,7 @@ from . import render, usage
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
-from .live import BoardFiles, ConcurrentReads, LiveSummaries, linked_activity
+from .live import BoardFiles, ConcurrentReads, LiveSummaries, linked_activity, notes_only
 from .paths import local_record
 from .sheet import (
     STATUSES,
@@ -186,6 +186,18 @@ def _progress_rows(sheets: list[Sheet], note_dir: Path | None) -> list[dict]:
             "latest_note": _note_preview(note_dir, s.id) if s.status in checks.ACTIVE_STATUSES else None,
         }
         for s in sheets
+    ]
+
+
+def _note_updates(sheets: list[Sheet], note_dir: Path, filenames: list[str]) -> list[dict]:
+    """Send previews only for known sheets. A removed file clears the old preview."""
+    changed = set(filenames)
+    return [
+        {
+            "id": s.id,
+            "latest_note": _note_preview(note_dir, s.id) if s.status in checks.ACTIVE_STATUSES else None,
+        }
+        for s in sheets if f"{s.id}.jsonl" in changed
     ]
 
 
@@ -1646,24 +1658,36 @@ def _action_preview_issue(
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
 
-def _state_checksum(repo_root: Path | None) -> str:
-    """A cheap fingerprint of .taskboard/ plus the target's HEAD."""
+def _state_checksum(repo_root: Path | None, *, progress: bool = False) -> str:
+    """Fingerprint board metadata. A progress stream samples its hot stores separately."""
     if repo_root is None:
         return f"observe:{time.time_ns()}"
     parts: list[str] = []
-    try:
-        parts.append(gitops.rev_parse("HEAD", cwd=repo_root))
-    except gitops.GitError:
-        parts.append("(no commits)")
-    board = repo_root / ".taskboard"
-    for path in sorted(board.rglob("*")):
-        if path.is_symlink() or not path.is_file():
-            continue
+    if not progress:
         try:
-            stat = path.stat()
-        except OSError:
-            continue
-        parts.append(f"{path.relative_to(board)}:{stat.st_mtime_ns}:{stat.st_size}")
+            parts.append(gitops.rev_parse("HEAD", cwd=repo_root))
+        except gitops.GitError:
+            parts.append("(no commits)")
+    board = repo_root / ".taskboard"
+    # The worktree listing already includes HEAD for progress probes. Don't
+    # revisit every sheet, note and test receipt or emit a second refresh for
+    # a change that the fast path has already delivered.
+    if board.is_symlink():
+        return "unavailable"
+    for folder, dirs, filenames in os.walk(board):
+        current = Path(folder)
+        if progress and current == board:
+            dirs[:] = [d for d in dirs if d not in {"tasks", "notes", "runs"}]
+        dirs.sort()
+        for name in sorted(filenames):
+            path = current / name
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                stat = path.stat()
+            except OSError:
+                continue
+            parts.append(f"{path.relative_to(board)}:{stat.st_mtime_ns}:{stat.st_size}:{stat.st_ctime_ns}")
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -1870,8 +1894,8 @@ class _ServeServer(ThreadingHTTPServer):
         with self._runner_lock:
             return sorted(task for repo, task in self._active_runs if repo == root)
 
-    def stream_checksum(self, repo_root: Path | None) -> str:
-        state = _state_checksum(repo_root)
+    def stream_checksum(self, repo_root: Path | None, *, progress: bool = False) -> str:
+        state = _state_checksum(repo_root, progress=progress)
         if repo_root is None:
             return state
         # Share the more expensive Git checks across tabs. Keep fast sheet
@@ -1888,6 +1912,9 @@ class _ServeServer(ThreadingHTTPServer):
                     tip = "unavailable"
                 cached = (time.monotonic() + min(5.0, max(0.5, self.poll)), tip)
                 self._worktree_cache[repo_root] = cached
+        if progress:
+            # progress_revision includes worker state, even before the next Git poll.
+            return f"{state}:{cached[1]}"
         revision = self.summaries.revision(repo_root)
         running = self.running_tasks(repo_root)
         return hashlib.sha256(f"{state}:{cached[1]}:{revision}:{running}".encode()).hexdigest()
@@ -1914,7 +1941,7 @@ class _ServeServer(ThreadingHTTPServer):
         # either. Probe once across tabs; the stream independently watches the
         # small set of progress files, even when the previous probe is busy.
         self.stream_probes.get(
-            repo_root, "git", (), lambda: {"checksum": self.stream_checksum(repo_root)},
+            repo_root, "git", (), lambda: {"checksum": self.stream_checksum(repo_root, progress=True)},
         )
         # Worker state and fresh summaries must not wait for a quiet Git probe.
         version = (
@@ -2424,6 +2451,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     ("/diff", "diff"),
                     ("/run-log", "run-log"),
                     ("/pr", "pr"),
+                    ("/notes", "notes"),
                 ):
                     if rest.endswith(suffix):
                         task_id = rest[: -len(suffix)]
@@ -2431,6 +2459,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
                         break
                 if not _cli()._TASK_ID_RE.fullmatch(task_id):
                     self._send_json({"error": "invalid task id"}, status=400)
+                    return
+                if sub == "notes":
+                    # The open drawer can reconcile a note patch without Git
+                    # diffs, a session scan or a review of every other task.
+                    if self.server.read_only or self.server.redact:
+                        self._send_json({"error": "notes unavailable"}, status=403)
+                        return
+                    repo_root, _ = self._resolve_repo(query)
+                    if _cli()._load_task(repo_root, task_id).id != task_id:
+                        raise AtbError("task not found")
+                    recent = notes.recent_notes(notes.notes_path(repo_root, task_id))
+                    self._send_json({"id": task_id, "notes": recent})
                     return
                 repo_root, cfg, sheets, _ = self._context(query)
                 if sub is None:
@@ -2713,14 +2753,25 @@ class _RequestHandler(BaseHTTPRequestHandler):
             note_dir = None
             if progress and not self.server.redact and not self.server.read_only:
                 note_dir = notes.storage_root(repo_root) / ".taskboard/notes"
+            compact = note_dir is not None and query.get("delta") == ["notes"]
             previous_stamp = None
             if progress:
                 files = self.server.files[repo_root]
 
                 def encode_progress() -> bytes:
                     rows = _progress_rows(files.sheets(_sheets), note_dir)
-                    data = json.dumps({"tasks": rows}, ensure_ascii=False, separators=(",", ":"))
+                    data = json.dumps(
+                        {"tasks": rows, "note_updates": note_dir is not None},
+                        ensure_ascii=False, separators=(",", ":"),
+                    )
                     return f"event: progress\ndata: {data}\n\n".encode()
+
+                def encode_notes(filenames: list[str]) -> bytes:
+                    updates = _note_updates(files.sheets(_sheets), note_dir, filenames)
+                    if not updates:
+                        return b""
+                    data = json.dumps({"updates": updates}, ensure_ascii=False, separators=(",", ":"))
+                    return f"event: notes\ndata: {data}\n\n".encode()
 
             last_write = time.monotonic()
             while not stop_event.is_set():
@@ -2729,14 +2780,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 if progress:
                     stamp, wire = files.sample(
                         note_dir, encode_progress, fresh=previous_stamp is None,
+                        previous=previous_stamp, encode_notes=encode_notes if compact else None,
                     )
                     if stamp != previous_stamp:
-                        if previous_stamp is None or stamp[:3] != previous_stamp[:3]:
+                        if wire and (previous_stamp is None or stamp[:3] != previous_stamp[:3]):
                             self.wfile.write(wire)
                             self.wfile.flush()
-                        # A test receipt can change readiness without a sheet edit.
+                            last_write = time.monotonic()
+                        # A note-only patch must not trigger a full review. A
+                        # simultaneous Git change still gets its own refresh.
+                        if not compact or not notes_only(previous_stamp, stamp):
+                            last = None
                         previous_stamp = stamp
-                        last = None
                 checksum = (
                     self.server.progress_revision(repo_root) if progress
                     else self.server.stream_checksum(repo_root)

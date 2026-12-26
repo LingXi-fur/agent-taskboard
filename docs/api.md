@@ -207,6 +207,29 @@ poll interval. Repeated identical Git probes
 can wait up to four seconds before the next polling tick schedules a new
 probe. Task and note notifications remain independent of those probes.
 
+### Incremental note previews
+
+The console requests `GET /api/v1/stream?progress=1&delta=notes`.
+On writable, unredacted boards, the first `progress` snapshot advertises
+`"note_updates":true`. A note-only change then sends a `notes` event
+with one entry per affected task. Merge by ID and retain Git results.
+
+```text
+event: notes
+data: {"updates":[{"id":"T005","latest_note":{"timestamp":"2026-01-01T12:00:00+00:00","text":"Review ready"}}]}
+```
+
+A preview contains at most 160 text characters. A null preview clears it.
+A note alone does not require a full board read. Task sheet edits, test
+receipts and Git changes still cause a refresh. Every connection starts
+with a full snapshot, so reconnecting needs no event cursor. Omitting
+`delta=notes` keeps the original progress and refresh events.
+
+Use `GET /api/v1/tasks/<ID>/notes` for an open drawer. The response
+`{"id":"T005","notes":[...]}` includes up to three entries, oldest
+first, with `timestamp`, `by` and full `text`. Read-only and redacted
+boards return HTTP 403 and omit note content from the stream.
+
 ## `GET /api/v1/conflicts`
 
 Cross-task conflicts and baseline drift across active tasks (same payload as

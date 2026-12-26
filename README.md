@@ -98,6 +98,8 @@ atb pr T001 --copy
 
 On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. **Resource saver** beside the task count switches this tab between modes.
 
+When the completed count stays still, choose **Latest note** beside the count to open the most recently annotated active task. On writable, unredacted boards, a note updates its card without reloading the whole list. You can keep typing in the drawer.
+
 Start the interactive console in any initialized repository (or in `--observe` mode anywhere to monitor local agent sessions without `.taskboard/`):
 
 ```bash

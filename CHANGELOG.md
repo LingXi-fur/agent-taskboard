@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Live notes / 实时备注
+
+- **Latest note** opens the most recently annotated active task. The console patches note previews and the open history without replacing a draft. / 「最新备注」直达最近有备注的活跃任务，局部更新卡片和详情历史，保留草稿。
+- The optional `delta=notes` stream sends only changed previews between full snapshots. Read-only and redacted boards omit previews and reject history requests. / 增量推送只传变更的备注预览。只读和脱敏看板关闭预览和备注历史接口。
+
 ### Resource saver / 低占用模式
 
 - `atb serve --low-resource` pauses automatic session and analytics reads while keeping tasks, notes and conflicts live. The switch beside the task count applies to one tab. / 在任务总数旁切换低占用模式，可暂停会话和统计的自动读取，保留任务、备注和冲突更新。

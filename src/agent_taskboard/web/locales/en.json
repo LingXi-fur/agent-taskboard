@@ -417,6 +417,8 @@
     "saverDetail": "Session analysis is paused. Turn off Resource saver next to the task count to resume.",
     "saverOff": "Session and stats analysis resumed",
     "loadingDetail": "Loading task history and Git checks…",
+    "latestNote": "Latest note · {id} · {time}",
+    "retryNotes": "Notes may be out of date. Retry",
     "retryDetail": "Couldn’t load details. Try again",
     "syncing": "Syncing",
     "stale": "Out of date",

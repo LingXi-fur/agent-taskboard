@@ -62,6 +62,10 @@ const state = {
   lowResource: Boolean(document.querySelector('meta[name="atb-low-resource"]')),
   panelTimes: new Map(),
   progress: null,
+  noteUpdates: false,
+  noteRead: null,
+  noteRevision: 0,
+  repoVersion: 0,
   panels: new Map(),
   timelineVisible: !("IntersectionObserver" in window),
   detailRefresh: null,
@@ -754,7 +758,13 @@ function cancelDetailRefresh() {
   state.detailRefresh = null;
 }
 
+function cancelNoteRead() {
+  state.noteRead?.controller.abort();
+  state.noteRead = null;
+}
+
 function resetReads() {
+  cancelNoteRead();
   cancelDetailRefresh();
   clearTimeout(state.syncRetry);
   clearTimeout(state.reconcileTimer);
@@ -835,6 +845,8 @@ async function readBoard(batch, signal) {
     showProgress();
   }
   const progress = state.progress;
+  // A note can arrive while this older full snapshot is still in transit.
+  batch.notes = new Map();
   const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: activityMode() }), signal);
   if (state.syncBatch !== batch) return;
   // A sheet or note received while Git was checking the old snapshot wins.
@@ -844,6 +856,9 @@ async function readBoard(batch, signal) {
     return;
   }
   state.tasks = tasks?.tasks || [];
+  for (const row of state.tasks) {
+    if (batch.notes.has(row.id)) row.latest_note = batch.notes.get(row.id);
+  }
   state.conflicts = tasks?.conflicts || { conflicts: [], mergeable: [], drift: [] };
   state.overview = observe ? overview : {
     ...overview, summary: tasks.summary, upstream: tasks.upstream || overview.upstream,
@@ -962,15 +977,24 @@ function startStream() {
   clearTimeout(state.reconnectTimer);
   if (state.stream) state.stream.close();
   setLiveState("reconnecting");
-  const source = new EventSource(apiUrl("/api/v1/stream", { progress: "1" }));
+  state.noteUpdates = false;
+  const source = new EventSource(apiUrl("/api/v1/stream", { progress: "1", delta: "notes" }));
   state.stream = source;
   let firstRefresh = true;
   source.addEventListener("progress", (event) => {
     if (state.stream !== source) return;
     const data = JSON.parse(event.data);
     if (!Array.isArray(data.tasks)) return;
+    state.noteUpdates = data.note_updates === true;
     state.progress = data.tasks;
     showProgress();
+    // The normal detail refresh deliberately leaves an editor alone.
+    if (state.detail && hasDetailDraft()) refreshNoteHistory(state.detail.id);
+  });
+  source.addEventListener("notes", (event) => {
+    if (state.stream !== source || !state.noteUpdates) return;
+    const data = JSON.parse(event.data);
+    if (Array.isArray(data.updates)) applyNoteUpdates(data.updates);
   });
   source.addEventListener("refresh", () => {
     if (state.stream !== source) return;
@@ -994,6 +1018,9 @@ function startStream() {
 }
 
 function switchRepo(repoName, options) {
+  state.repoVersion++;
+  state.noteUpdates = false;
+  state.actionBusy = false;
   const openTaskId = options && options.openTaskId ? String(options.openTaskId) : null;
   const triggerEl = (options && options.triggerEl) || null;
   resetReads();
@@ -1003,6 +1030,7 @@ function switchRepo(repoName, options) {
   state.lastSync = null;
   state.progress = state.overview = null;
   state.tasks = [];
+  renderLatestUpdate();
   state.activeRepo = repoName || null;
   state.statusFilter = null;
   state.agentFilter = null;
@@ -1287,7 +1315,37 @@ function renderAll() {
   }) + " · " + t("keyboardHint");
 }
 
+function renderLatestUpdate() {
+  const button = $("latest-update");
+  let latest = null;
+  let newest = -Infinity;
+  if (!state.observe && !state.readOnly) {
+    for (const row of state.tasks) {
+      const preview = row.latest_note;
+      if (!preview?.text) continue;
+      const stamp = Date.parse(preview.timestamp);
+      if (stamp > newest) {
+        latest = row;
+        newest = stamp;
+      }
+    }
+  }
+  button.hidden = !latest;
+  if (!latest) {
+    delete button.dataset.taskId;
+    button.textContent = button.title = "";
+    return;
+  }
+  const iso = latest.latest_note.timestamp;
+  const today = new Date(newest).toDateString() === new Date().toDateString();
+  const time = today ? localTime(iso) : localDateTime(iso);
+  button.dataset.taskId = latest.id;
+  button.textContent = t("live.latestNote", { id: latest.id, time });
+  button.title = latest.title || latest.id;
+}
+
 function renderSummary() {
+  renderLatestUpdate();
   const overview = state.overview;
   if (!overview) return;
   const box = $("summary");
@@ -1629,16 +1687,48 @@ function appendLatestNote(element, row) {
       : t("detailSections.agentRunExit", { code: row.runner_exit });
     element.append(run);
   }
-  if (!row.latest_note?.text) return;
+  appendNotePreview(element, row.latest_note);
+}
+
+function appendNotePreview(element, preview) {
+  if (!preview?.text) return;
   const line = document.createElement("span");
   line.className = "latest-note";
-  const stamp = new Date(row.latest_note.timestamp);
+  const stamp = new Date(preview.timestamp);
   const when = Number.isFinite(stamp.getTime()) ? stamp.toLocaleTimeString(
     state.lang === "zh" ? "zh-CN" : "en-GB", { hour: "2-digit", minute: "2-digit", hour12: false }
   ) : "";
-  line.textContent = when ? `${when} · ${row.latest_note.text}` : row.latest_note.text;
-  line.title = [localDateTime(row.latest_note.timestamp), row.latest_note.text].join(" · ");
+  line.textContent = when ? `${when} · ${preview.text}` : preview.text;
+  line.title = [localDateTime(preview.timestamp), preview.text].join(" · ");
   element.append(line);
+}
+
+function applyNoteUpdates(updates) {
+  const changed = new Map(updates.map(({ id, latest_note }) => [id, latest_note]));
+  for (const row of state.progress || []) {
+    if (changed.has(row.id)) row.latest_note = changed.get(row.id);
+  }
+  for (const row of state.tasks) {
+    if (changed.has(row.id)) row.latest_note = changed.get(row.id);
+  }
+  renderLatestUpdate();
+  for (const [id, preview] of changed) state.syncBatch?.notes?.set(id, preview);
+  for (const card of $("task-rows").querySelectorAll("[data-id]")) {
+    if (!changed.has(card.dataset.id)) continue;
+    const preview = changed.get(card.dataset.id);
+    const host = card.querySelector(".task-item-body") || card;
+    host.querySelector(".latest-note")?.remove();
+    appendNotePreview(host, preview);
+  }
+  if (changed.has(state.selected)) {
+    state.noteRevision++;
+    refreshNoteHistory(state.selected);
+  }
+  if (state.timelineVisible) refreshPanel(fetchEventsAsync);
+  if (!state.syncBatch && state.liveState === "live") {
+    state.lastSync = new Date();
+    setLiveState("live");
+  }
 }
 
 function taskCard(row) {
@@ -2323,6 +2413,7 @@ function pendingDetail(id) {
   // any action or verdict. A late response cannot reopen a dismissed drawer.
   const row = state.tasks.find(item => item.id === id) || { id };
   state.detail = null;
+  cancelNoteRead();
   cancelDetailRefresh();
   $("detail-sec").hidden = false;
   syncBodyScrollLock();
@@ -2548,7 +2639,7 @@ async function fetchRunLogForDetail(taskId, options) {
 
 async function previewTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
-  const panels = state.panels;
+  const version = state.repoVersion;
   const taskId = detail.id;
   state.runBusy = "preview";
   renderAgentRunSection(detail);
@@ -2557,7 +2648,7 @@ async function previewTaskRunner(detail) {
       apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
       { dry_run: true, lang: state.lang || "en" },
     );
-    if (panels !== state.panels || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    if (version !== state.repoVersion || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
     state.runPreview = {
       taskId,
       command: String((res && res.command) || ""),
@@ -2566,12 +2657,12 @@ async function previewTaskRunner(detail) {
       agent: String((res && res.agent) || detail.agent || ""),
     };
   } catch (error) {
-    if (panels !== state.panels) return;
+    if (version !== state.repoVersion) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     setActionStatus(msg, true);
     showToast(msg, "error");
   } finally {
-    if (panels !== state.panels) return;
+    if (version !== state.repoVersion) return;
     if (state.runBusy === "preview") state.runBusy = null;
     if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
       renderAgentRunSection(state.detail);
@@ -2581,7 +2672,7 @@ async function previewTaskRunner(detail) {
 
 async function startTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
-  const panels = state.panels;
+  const version = state.repoVersion;
   const taskId = detail.id;
   const shouldStart = detail.status === "todo" || detail.status === "rework";
   state.runBusy = "run";
@@ -2591,7 +2682,7 @@ async function startTaskRunner(detail) {
       apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
       { dry_run: false, start: shouldStart, lang: state.lang || "en" },
     );
-    if (panels !== state.panels || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    if (version !== state.repoVersion || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
     const agentName = (res && res.agent) || detail.agent || "";
     const msg = fmt(t("runner.startedOk"), { id: taskId, agent: agentName });
     setActionStatus(msg, false);
@@ -2619,7 +2710,7 @@ async function startTaskRunner(detail) {
       fetchAll().catch(() => {});
     }
   } catch (error) {
-    if (panels !== state.panels) return;
+    if (version !== state.repoVersion) return;
     if (error && error.status === 409) {
       const msg = error.message || fmt(t("runner.alreadyRunning"), { id: taskId });
       setActionStatus(msg, false);
@@ -2631,7 +2722,7 @@ async function startTaskRunner(detail) {
       showToast(msg, "error");
     }
   } finally {
-    if (panels !== state.panels) return;
+    if (version !== state.repoVersion) return;
     if (state.runBusy === "run") state.runBusy = null;
     if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
       renderAgentRunSection(state.detail);
@@ -2826,8 +2917,8 @@ function setActionStatus(message, isError) {
 async function runTaskAction(labelFn, requestFn, applyResult) {
   if (state.actionBusy) return;
   const taskId = state.detail?.id;
-  const panels = state.panels;
-  const stillOpen = () => panels === state.panels && state.detail?.id === taskId && state.selected === taskId;
+  const version = state.repoVersion;
+  const stillOpen = () => version === state.repoVersion && state.detail?.id === taskId && state.selected === taskId;
   state.actionBusy = true;
   syncKanbanDraggable();
   setActionStatus(t("actions.working"), false);
@@ -2835,13 +2926,14 @@ async function runTaskAction(labelFn, requestFn, applyResult) {
   try {
     const result = await requestFn();
     // A confirmed write stays successful even when the next Git read fails.
-    if (panels !== state.panels) return;
+    if (version !== state.repoVersion) return;
     const msg = labelFn(result);
     if (stillOpen()) setActionStatus(msg, false);
     showToast(msg, "ok");
     if (applyResult) {
       if (stillOpen()) applyResult(result);
-      fetchAll().catch(showError);
+      // Note acknowledgements do not require a second full-board read.
+      if (!state.noteUpdates || state.stream?.readyState !== EventSource.OPEN) fetchAll().catch(showError);
       return;
     }
     await fetchAll().catch(showError);
@@ -2849,14 +2941,16 @@ async function runTaskAction(labelFn, requestFn, applyResult) {
       await renderDetail(taskId, { preserveFocus: true });
     }
   } catch (error) {
-    if (panels !== state.panels) return;
+    if (version !== state.repoVersion) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     if (stillOpen()) setActionStatus(msg, true);
     showToast(msg, "error");
   } finally {
-    state.actionBusy = false;
-    syncKanbanDraggable();
-    if (state.detail) renderDetailActions(state.detail);
+    if (version === state.repoVersion) {
+      state.actionBusy = false;
+      syncKanbanDraggable();
+      if (state.detail) renderDetailActions(state.detail);
+    }
   }
 }
 
@@ -3169,6 +3263,44 @@ function renderNoteHistory(detail) {
     : `<p class="muted">${escapeHTML(t("detailSections.notesEmpty"))}</p>`;
 }
 
+async function refreshNoteHistory(id) {
+  if (state.suspended || !state.noteUpdates || state.detail?.id !== id || $("detail-sec").hidden) return;
+  if (state.noteRead?.id === id) {
+    state.noteRead.again = true;
+    return;
+  }
+  cancelNoteRead();
+  const job = { id, controller: new AbortController() };
+  state.noteRead = job;
+  try {
+    do {
+      job.again = false;
+      const payload = await fetchJSON(
+        apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/notes`), job.controller.signal,
+      );
+      if (state.noteRead !== job || state.detail?.id !== id || payload.id !== id) return;
+      if (job.again) continue;
+      state.detail.notes = payload.notes;
+      const history = $("detail-note-history");
+      if (history) history.innerHTML = renderNoteHistory(state.detail);
+    } while (job.again);
+  } catch (error) {
+    if (state.noteRead !== job || state.detail?.id !== id) return;
+    // Leave the old history and the editor intact. Retry only this small read.
+    const history = $("detail-note-history");
+    if (history && !history.querySelector("button")) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "ctrl-btn";
+      retry.textContent = t("live.retryNotes");
+      retry.addEventListener("click", () => refreshNoteHistory(id));
+      history.append(retry);
+    }
+  } finally {
+    if (state.noteRead === job) state.noteRead = null;
+  }
+}
+
 function hasDetailDraft() {
   const note = $("detail-note-input");
   return state.editOpen || !$("rework-box").hidden || Boolean(note && (note.value || note === document.activeElement));
@@ -3198,6 +3330,7 @@ function refreshOpenDetail() {
 async function renderDetail(id, options) {
   const sameTask = state.detail?.id === id;
   const request = ++state.detailRequest;
+  const noteRevision = state.noteRevision;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
     const data = await fetchJSON(
@@ -3804,13 +3937,19 @@ async function renderDetail(id, options) {
           // Use the stored entry immediately. Keep any new draft typed in flight.
           if (!input.isConnected) return;
           if (input.value === draft) input.value = "";
-          detail.notes = [...(detail.notes || []), note];
+          if (state.noteRead?.id === detail.id) state.noteRead.again = true;
+          const list = detail.notes || [];
+          // The stream and the POST response can arrive in either order.
+          if (!list.some(n => n.timestamp === note.timestamp && n.by === note.by && n.text === note.text)) {
+            detail.notes = [...list, note].sort((a, b) => a.timestamp.localeCompare(b.timestamp)).slice(-3);
+          }
           $("detail-note-history").innerHTML = renderNoteHistory(detail);
         },
       );
     });
   }
 
+  if (noteRevision !== state.noteRevision) refreshNoteHistory(id);
   if (!preserveFocus) {
     $("detail-close").focus();
   }
@@ -4170,6 +4309,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
+  cancelNoteRead();
   cancelDetailRefresh();
   state.detailRequest++;
   closePrModal({ skipFocus: true });
@@ -6477,6 +6617,10 @@ async function main() {
     renderSummary();
     renderQuickFilters();
     renderTaskList();
+  });
+  $("latest-update").addEventListener("click", ({ currentTarget }) => {
+    const id = currentTarget.dataset.taskId;
+    if (id) openDetail(id, currentTarget);
   });
   $("workspace-select").addEventListener("change", (event) => {
     switchRepo(event.target.value);
