@@ -11,8 +11,34 @@ import unittest
 from unittest.mock import patch
 
 from agent_taskboard import quiet
-from agent_taskboard.live import BoardFiles
+from agent_taskboard.live import BoardFiles, file_stamp
 from agent_taskboard.web_assets import AssetStore, accepts_gzip
+
+
+class BoardFileStampTests(unittest.TestCase):
+    def test_replacement_with_same_size_and_time_beats_stale_directory_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for suffix in (".md", ".jsonl", ".toml"):
+                with self.subTest(suffix=suffix):
+                    target = root / ("T001" + suffix)
+                    target.write_bytes(b"A")
+                    original = target.stat()
+                    with os.scandir(root) as scan:
+                        entries = list(scan)
+                    for entry in entries:
+                        entry.stat(follow_symlinks=False)
+                    before = file_stamp(root, suffix)
+                    new = root / "new.tmp"
+                    new.write_bytes(b"B")
+                    os.utime(new, ns=(original.st_atime_ns, original.st_mtime_ns))
+                    new.replace(target)
+                    # Replay a directory listing containing the old metadata.
+                    with patch("os.scandir", return_value=nullcontext(iter(entries))):
+                        changed = file_stamp(root, suffix)
+                    self.assertNotEqual(before, changed)
+                    self.assertEqual(changed, file_stamp(root, suffix))
+                    self.assertEqual(changed[0][1], target.stat().st_ino)
 
 
 class ConsoleAssetsTests(unittest.TestCase):

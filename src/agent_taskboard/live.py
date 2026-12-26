@@ -158,7 +158,10 @@ def file_stamp(folder: Path, suffix: str) -> tuple:
                 if not entry.name.lower().endswith(suffix):
                     continue
                 try:
-                    info = entry.stat(follow_symlinks=False)
+                    # On Windows DirEntry may lack the file ID or retain old
+                    # metadata after an atomic save. Read the current entry
+                    # without following links, even when size and time match.
+                    info = os.lstat(entry.path)
                 except OSError:
                     continue
                 items.append((entry.name, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
