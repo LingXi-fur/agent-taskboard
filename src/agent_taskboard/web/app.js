@@ -451,6 +451,11 @@ function cycleTheme() {
 function setViewMode(mode) {
   state.viewMode = BoardUI.views.includes(mode) ? mode : "list";
   try { localStorage.setItem("atb-view", state.viewMode); } catch { /* session only */ }
+  const url = new URL(location.href);
+  if (url.searchParams.has("view") && url.searchParams.get("view") !== state.viewMode) {
+    url.searchParams.set("view", state.viewMode);
+    history.replaceState(history.state, "", url);
+  }
   BoardUI.syncViews();
   renderTaskList();
 }
@@ -1952,9 +1957,9 @@ function renderKanbanBoard(box, rows) {
       } else if (!isSame) {
         event.preventDefault();
       }
-      document.querySelectorAll("#task-rows .kanban-col").forEach((other) => {
-        if (other !== col) other.classList.remove("is-drop-valid", "is-drop-invalid");
-      });
+      const last = grid.querySelector(".is-drop-valid, .is-drop-invalid");
+      if (last === col) return;
+      last?.classList.remove("is-drop-valid", "is-drop-invalid");
       col.classList.toggle("is-drop-valid", Boolean(transition));
       col.classList.toggle("is-drop-invalid", !transition);
     });
@@ -2096,9 +2101,7 @@ function canWriteTasks() {
 
 function scrollToElementSmoothly(el) {
   if (!el || typeof el.scrollIntoView !== "function") return;
-  const reduced = typeof window.matchMedia === "function"
-    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+  el.scrollIntoView({ behavior: BoardUI.canAnimate() ? "smooth" : "instant", block: "start" });
 }
 
 function buildEmptyBoardCard() {
@@ -2256,11 +2259,9 @@ function applyKbdFocusHighlight(scroll) {
   }
   target.classList.add("is-kbd-focused");
   if (scroll && typeof target.scrollIntoView === "function") {
-    const reducedMotion = typeof window.matchMedia === "function"
-      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     target.scrollIntoView({
-      block: "nearest",
-      behavior: reducedMotion ? "auto" : "smooth",
+      block: "nearest", inline: "nearest",
+      behavior: BoardUI.canAnimate() ? "smooth" : "instant",
     });
   }
   return target;
@@ -6541,10 +6542,13 @@ async function main() {
   $("archive-backdrop").addEventListener("click", closeArchiveModal);
   $("archive-refresh-btn").addEventListener("click", () => fetchArchive());
   $("archive-apply-btn").addEventListener("click", applyArchiveEligible);
-  $("task-search").addEventListener("input", (event) => {
-    state.searchQuery = event.target.value || "";
+  function updateSearch(event) {
+    if (event.isComposing || event.target.value === state.searchQuery) return;
+    state.searchQuery = event.target.value;
     renderTaskList();
-  });
+  }
+  $("task-search").addEventListener("input", updateSearch);
+  $("task-search").addEventListener("compositionend", updateSearch);
   $("task-filter-clear").addEventListener("click", BoardUI.clearFilters);
   $("latest-update").addEventListener("click", ({ currentTarget }) => {
     const id = currentTarget.dataset.taskId;
@@ -6561,6 +6565,7 @@ async function main() {
   $("new-task-btn").addEventListener("click", openCreateModal);
   $("cmdk-btn").addEventListener("click", openCmdk);
   $("cmdk-backdrop").addEventListener("click", closeCmdk);
+  $("cmdk-close").addEventListener("click", closeCmdk);
   $("cmdk-input").addEventListener("input", event => {
     if (!event.isComposing) BoardUI.updateCommands();
   });

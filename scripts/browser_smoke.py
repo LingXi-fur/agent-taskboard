@@ -542,7 +542,10 @@ def cross_window(browser, port: int) -> None:
     reader.set_default_timeout(20000)
     errors, visits = [], []
     reader.on("pageerror", lambda exc: errors.append(str(exc)))
-    reader.on("framenavigated", lambda frame: visits.append(frame.url) if frame == reader.main_frame else None)
+    # Updating ?view= via replaceState is same-document navigation. Count
+    # document requests and keep a marker on the original window across edits.
+    reader.on("request", lambda req: visits.append(req.url)
+              if req.is_navigation_request() and req.frame == reader.main_frame else None)
     reader.add_init_script("""const realFetch = window.fetch;
         let release;
         const slow = new Promise(resolve => { release = resolve; });
@@ -569,13 +572,19 @@ def cross_window(browser, port: int) -> None:
         expect(done).to_contain_text("共 75 项任务")
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
         reader.wait_for_function("window.oldPending && !state.syncBatch")
+        reader.evaluate("window.initialBoard = document")
         large_board_check(reader)
         writer.goto(url + "&live=0", wait_until="domcontentloaded")
         writer.locator("#new-task-btn").click()
         writer.locator("#inp-title").fill("New work from a second window")
         writer.locator("#agent-presets").get_by_text("Antigravity (agy)", exact=True).click()
         expect(writer.locator("#inp-agent")).to_have_value("antigravity")
-        writer.locator("#inp-body").fill("Inspect <tag> & data")
+        writer.locator("#inp-depends").fill("t001, #T001")
+        writer.locator("#body-file").set_input_files({
+            "name": "request.md", "mimeType": "text/markdown", "buffer": b"Inspect <tag> & data"
+        })
+        writer.locator("#file-append").click()
+        expect(writer.locator("#inp-body")).to_have_value("Inspect <tag> & data")
         # Keep the previous 75-task Git response in flight during the edit.
         reader.evaluate("window.holdTasks = true")
         live.click()
@@ -583,6 +592,10 @@ def cross_window(browser, port: int) -> None:
         writer.locator("#create-submit").click()
         expect(reader.locator('#task-rows .table-task[data-id="T076"]')).to_be_visible(timeout=20000)
         expect(reader.locator(".table-task")).to_have_count(25)
+        assert reader.evaluate("""() => {
+            const row = state.tasks.find(r => r.id === "T076");
+            return row.created_at && row.depends.length === 1 && row.depends[0] === "T001";
+        }""")
         reader.locator("#view-board-btn").click()
         expect(reader.locator('.kanban-card[data-id="T076"]')).to_be_visible()
         expect(done.locator(".stat-num")).to_have_text("75")
@@ -652,6 +665,7 @@ def cross_window(browser, port: int) -> None:
         expect(draft).to_have_value("keep this draft")
         expect(reader.locator("#detail-heading")).to_have_text("beta ticket 1")
         assert reader.evaluate('state.activeRepo === "beta" && !state.sessions.old')
+        assert reader.evaluate("window.initialBoard === document")
         assert len(visits) == 1 and not errors, (visits, errors)
     finally:
         reader.close()

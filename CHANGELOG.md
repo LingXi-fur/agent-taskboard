@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Console navigation / 看板交互
+
+- [Find tasks and commands](docs/console-interactions.md) with `@agent`, `#status` and `>`. Sort by six columns, filter creation dates and undo cleared filters. / 用命令面板搜索任务和操作，表格支持六列排序、日期筛选和撤销清除。
+- Move cards with a keyboard or touchscreen, preview UTF-8 task notes locally and paste dependencies. / 支持键盘和触屏移卡、本地预览文本与批量粘贴依赖。
+- The task list and progress snapshot include `created_at`. No new client dependencies or background reads. / 任务列表和进度快照携带创建时间，未新增客户端依赖或后台读取。
+
 ### Live notes / 实时备注
 
 - **Latest note** opens the most recently annotated active task. The console patches note previews and the open history without replacing a draft. / 「最新备注」直达最近有备注的活跃任务，局部更新卡片和详情历史，保留草稿。

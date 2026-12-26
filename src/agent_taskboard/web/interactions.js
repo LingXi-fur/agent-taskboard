@@ -86,6 +86,14 @@ const BoardUI = (() => {
       .map(n => String(n).padStart(2, "0")).join("-");
   }
 
+  // Rows are replaced on a new snapshot. Cache date conversion only
+  // for the lifetime of a row so sorting does not parse on every comparison.
+  const rowDays = new WeakMap();
+  function rowDay(row) {
+    if (!rowDays.has(row)) rowDays.set(row, day(row.created_at));
+    return rowDays.get(row);
+  }
+
   const order = ["review", "doing", "rework", "todo", "done", "dropped"];
   function compareRows(a, b) {
     const key = table.key;
@@ -94,8 +102,8 @@ const BoardUI = (() => {
       x = order.indexOf(x);
       y = order.indexOf(y);
     } else if (key === "created_at") {
-      x = day(x);
-      y = day(y);
+      x = rowDay(a);
+      y = rowDay(b);
     }
     // Missing data always follows real values, including in descending order.
     const missingX = x == null || x === "", missingY = y == null || y === "";
@@ -129,7 +137,7 @@ const BoardUI = (() => {
     if (invalid) return [];
     if (!from && !to) return filtered;
     return filtered.filter(row => {
-      const key = day(row.created_at);
+      const key = rowDay(row);
       return key && (!from || key >= from) && (!to || key <= to);
     });
   }
@@ -187,7 +195,7 @@ const BoardUI = (() => {
       tr.insertCell().append(statusBadge(row.status));
       tr.insertCell().append(el("span", "table-agent", row.agent || "—"));
       tr.insertCell().append(el("span", "num", row.changed_files ?? "—"));
-      tr.insertCell().append(el("span", "num", day(row.created_at) || "—"));
+      tr.insertCell().append(el("span", "num", rowDay(row) || "—"));
       tr.addEventListener("click", event => {
         if (!event.target.closest("button") && !window.getSelection()?.toString()) open.click();
       });
@@ -219,10 +227,11 @@ const BoardUI = (() => {
 
   // Keep a single native input for IME, paste, selection and backspace.
   // Only turn a pasted reference into a task ID if that ID exists here.
+  const reference = /^(?:#|(?:.*[\\/])?\.taskboard[\\/]tasks[\\/])?([a-z\d_-]+)(?:\.md)?$/i;
   function taskReference(text) {
     const input = String(text).trim();
     if (!input || input.length > 512) return input;
-    const ref = input.match(/^(?:#|(?:.*[\\/])?\.taskboard[\\/]tasks[\\/])?([a-z\d_-]+)(?:\.md)?$/i);
+    const ref = input.match(reference);
     if (!ref) return input;
     const key = ref[1].toLowerCase();
     const exact = state.tasks.find(row => row.id === ref[1]);
@@ -680,7 +689,7 @@ const BoardUI = (() => {
       const tab = button("lane-step", null, () => scrollToLane(col, true));
       const count = col.querySelector(".kanban-col-count").textContent;
       tab.dataset.status = status;
-      tab.innerHTML = icon(status, 14) + `<span class="num">${escapeHTML(count)}</span>`;
+      tab.append(el("span", "lane-caption", t(`summary.${status}`)), el("span", "num", count));
       tab.setAttribute("aria-label", `${t(`summary.${status}`)} · ${count}`);
       tab.dataset.tip = t(`summary.${status}`);
       track.append(tab);
@@ -737,7 +746,7 @@ const BoardUI = (() => {
       lookup.set(key, lookup.has(key) ? null : id);
     }
     const ids = value.trim().split(/[，、,\s]+/).filter(Boolean).map(input => {
-      const match = input.match(/^(?:#|(?:.*[\\/])?\.taskboard[\\/]tasks[\\/])?([a-z\d_-]+)(?:\.md)?$/i);
+      const match = input.match(reference);
       if (!match) return input;
       const id = match[1];
       return exact.has(id) ? id : lookup.get(id.toLowerCase()) || input;
@@ -882,6 +891,9 @@ const BoardUI = (() => {
     command.dataset.tip = t("cmdk.tooltip");
     command.setAttribute("aria-keyshortcuts", "Meta+k Control+k");
     $("cmdk-results").setAttribute("aria-label", t("ui.results"));
+    const close = $("cmdk-close");
+    close.setAttribute("aria-label", t("close"));
+    close.innerHTML = `<kbd class="kbd-hint">Esc</kbd>${icon("close", 18)}`;
     $("task-search").setAttribute("aria-label", t("toolbar.searchPlaceholder"));
     $("view-modes").setAttribute("aria-label", t("ui.view"));
     $("board-lanes").setAttribute("role", "group");
@@ -951,7 +963,7 @@ const BoardUI = (() => {
   }
 
   return {
-    views, syncViews, translate, bind, countChange, hasDates, byDate, renderTable,
+    views, syncViews, translate, bind, countChange, canAnimate, hasDates, byDate, renderTable,
     queryTerms, matches, commands, setScope, updateCommands, commandKey, toast, clearFilters,
     mountCard, mountLanes, popupKey, beforeRender, afterRender, resetRepo,
     resetImport, pendingImport, dependencies, renderChips,
