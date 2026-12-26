@@ -449,6 +449,16 @@ def note_update_check(page, repo: Path, card, draft, requests) -> None:
     page.wait_for_function("!state.syncBatch && !state.noteRead")
     expect(card.locator(".latest-note")).to_contain_text("newer than snapshot")
     expect(draft).to_have_value("save while hidden")
+    # An ordinary save should refresh neither the list nor the Git detail.
+    begin = len(requests)
+    draft.fill("visible save")
+    draft.press("Enter")
+    expect(draft).to_have_value("")
+    expect(card.locator(".latest-note")).to_contain_text("visible save")
+    page.wait_for_function("!state.actionBusy && !state.noteRead")
+    expect(history.locator("li").filter(has_text="visible save")).to_have_count(1)
+    assert not [u for u in requests[begin:] if u.startswith(("tasks?", "tasks/T005?", "overview"))]
+    draft.fill("save while hidden")
     # Deliver the stream update first, type a new draft and let the saved
     # POST return while the stream is closed. The entry must appear once.
     page.evaluate("""() => {
@@ -480,6 +490,13 @@ def note_update_check(page, repo: Path, card, draft, requests) -> None:
     expect(draft).to_have_value("next draft survives")
     expect(history.locator("li")).to_have_count(3)
     page.locator("#detail-close").click()
+    page.locator("#view-list-btn").click()
+    preview = card.locator(".task-item-body .latest-note")
+    expect(preview).to_contain_text("written while away")
+    notes.append_note(repo, "T005", "also visible in list view", "demo")
+    expect(preview).to_contain_text("also visible in list view")
+    expect(card.locator(".latest-note")).to_have_count(1)
+    page.locator("#view-board-btn").click()
 
 
 def two_window_check(browser) -> None:

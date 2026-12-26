@@ -189,15 +189,14 @@ def _progress_rows(sheets: list[Sheet], note_dir: Path | None) -> list[dict]:
     ]
 
 
-def _note_updates(sheets: list[Sheet], note_dir: Path, filenames: list[str]) -> list[dict]:
+def _note_updates(files: BoardFiles, note_dir: Path, filenames: list[str]) -> list[dict]:
     """Send previews only for known sheets. A removed file clears the old preview."""
-    changed = set(filenames)
     return [
         {
             "id": s.id,
             "latest_note": _note_preview(note_dir, s.id) if s.status in checks.ACTIVE_STATUSES else None,
         }
-        for s in sheets if f"{s.id}.jsonl" in changed
+        for s in files.sheets(_sheets, note_files=filenames)
     ]
 
 
@@ -1742,8 +1741,14 @@ def _worktree_checksum(
         if sheets is None:
             sheets = _sheets(repo_root)
         active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
-        branches = gitops.branch_snapshot(cwd=repo_root)
-        parts.append(branches.get(cfg.target, {}).get("tip"))
+        worktrees = gitops.worktree_list(cwd=repo_root)
+        # Worktree porcelain already carries the tips of checked-out branches.
+        # Targets or tasks without a checkout still need a ref lookup.
+        tips = {w["branch"]: w["head"] for w in worktrees if w.get("branch") and w.get("head")}
+        wanted = {cfg.target, *(s.branch for s in active if s.branch)}
+        if not wanted.issubset(tips):
+            tips = {name: ref["tip"] for name, ref in gitops.branch_snapshot(cwd=repo_root).items()}
+        parts.append(tips.get(cfg.target))
         for sheet in active:
             wt = checks.resolve_worktree(cfg, sheet)
             try:
@@ -1751,8 +1756,8 @@ def _worktree_checksum(
                 stamps = _dirty_stamps(wt, entries) if entries else []
             except (AtbError, OSError, RuntimeError):
                 entries, stamps = None, []
-            parts.append((sheet.id, branches.get(sheet.branch, {}).get("tip"), entries, stamps))
-        parts.append(gitops.worktree_list(cwd=repo_root))
+            parts.append((sheet.id, tips.get(sheet.branch), entries, stamps))
+        parts.append(worktrees)
     except (AtbError, OSError):
         parts.append("unavailable")
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
@@ -2767,7 +2772,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     return f"event: progress\ndata: {data}\n\n".encode()
 
                 def encode_notes(filenames: list[str]) -> bytes:
-                    updates = _note_updates(files.sheets(_sheets), note_dir, filenames)
+                    updates = _note_updates(files, note_dir, filenames)
                     if not updates:
                         return b""
                     data = json.dumps({"updates": updates}, ensure_ascii=False, separators=(",", ":"))

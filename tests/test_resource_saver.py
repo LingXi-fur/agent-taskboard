@@ -101,6 +101,40 @@ class SharedReadTests(unittest.TestCase):
                 self.assertEqual(follower.result(5), leader.result(5))
                 self.assertEqual(git.call_count, 3)
 
+    def test_probe_reuses_registered_heads_and_tracks_unchecked_branches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cfg = config.Config(repo_root=root, target="main", worktree_root="worktrees")
+            active = [sheet.Sheet("T001", "live", "review", branch="work")]
+            (root / "worktrees/T001").mkdir(parents=True)
+            worktrees = [{"branch": "main", "head": "1"}, {"branch": "work", "head": "2"}]
+            refs = {"main": {"tip": "1"}, "work": {"tip": "2"}}
+
+            def probe():
+                return serve._worktree_checksum(root, cfg, active)
+
+            with (
+                patch.object(serve.gitops, "worktree_list", return_value=worktrees) as listing,
+                patch.object(serve.gitops, "branch_snapshot", return_value=refs) as scan,
+                patch.object(serve.gitops, "uncommitted_entries", return_value=[]) as dirty,
+            ):
+                first = probe()
+                self.assertEqual(first, probe())
+                worktrees[1]["head"] = "3"
+                self.assertNotEqual(first, probe())
+                self.assertEqual(listing.call_count, 3)
+                self.assertEqual(dirty.call_count, 3)
+                scan.assert_not_called()
+                worktrees.pop()
+                before = probe()
+                refs["work"]["tip"] = "4"
+                self.assertNotEqual(before, probe())
+                worktrees.clear()
+                before = probe()
+                refs["main"]["tip"] = "5"
+                self.assertNotEqual(before, probe())
+                self.assertEqual(scan.call_count, 4)
+
     def test_identical_probes_back_off_and_change_restores_fast_polling(self):
         root = Path("repo")
         cache = live.LiveSummaries(ttl=1, max_ttl=4)

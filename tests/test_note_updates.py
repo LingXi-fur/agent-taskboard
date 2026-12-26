@@ -68,7 +68,7 @@ class NoteUpdateTests(unittest.TestCase):
             self.assertFalse(live.notes_only(before, stamp))
             self.assertEqual(data, b"all")
         self.delta.assert_not_called()
-        self.full.assert_has_calls([unittest.mock.call()] * 3)
+        self.assertEqual(self.full.call_count, 3)
         before, _ = self.files.sample(None, self.full, previous=stamp, encode_notes=self.delta)
         (self.folder / "T001.jsonl").unlink()
         self.assertEqual(self.files.sample(None, self.full, fresh=True, previous=before), (before, b""))
@@ -101,12 +101,19 @@ class NoteUpdateTests(unittest.TestCase):
         path.write_text("\n".join(map(json.dumps, rows)) + "\n[]\n{bad", encoding="utf-8")
         self.assertEqual(notes.recent_notes(path), notes.read_notes_file(path)[-3:])
         sheets = [sheet.Sheet("T001", "active", "doing"), sheet.Sheet("T002", "done", "done")]
+        store = self.board / "tasks"
+        store.mkdir()
+        for item in sheets:
+            (store / f"{item.id}.md").write_text(sheet.dump(item), encoding="utf-8")
         (self.folder / "T002.jsonl").write_text(json.dumps(rows[0]))
-        updates = serve._note_updates(sheets, self.folder, ["T001.jsonl", "T002.jsonl", "unknown.jsonl"])
+        updates = serve._note_updates(self.files, self.folder, ["T001.jsonl", "T002.jsonl", "unknown.jsonl"])
         self.assertEqual(updates, [
             {"id": "T001", "latest_note": {"timestamp": "3", "text": "测" * 160}},
             {"id": "T002", "latest_note": None},
         ])
         path.unlink()
-        self.assertEqual(serve._note_updates(sheets, self.folder, ["T001.jsonl"]),
+        with patch.object(live, "deepcopy", wraps=live.deepcopy) as copy:
+            self.assertEqual(self.files.sheets(serve._sheets, note_files=["T001.jsonl"])[0].id, "T001")
+            self.assertEqual(len(copy.call_args.args[0]), 1)
+        self.assertEqual(serve._note_updates(self.files, self.folder, ["T001.jsonl"]),
                          [{"id": "T001", "latest_note": None}])

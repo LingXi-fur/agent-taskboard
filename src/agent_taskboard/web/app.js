@@ -1338,7 +1338,10 @@ function renderLatestUpdate() {
   }
   const iso = latest.latest_note.timestamp;
   const today = new Date(newest).toDateString() === new Date().toDateString();
-  const time = today ? localTime(iso) : localDateTime(iso);
+  const time = today ? new Date(newest).toLocaleTimeString(
+    state.lang === "zh" ? "zh-CN" : "en-GB",
+    { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }
+  ) : localDateTime(iso);
   button.dataset.taskId = latest.id;
   button.textContent = t("live.latestNote", { id: latest.id, time });
   button.title = latest.title || latest.id;
@@ -1722,7 +1725,13 @@ function applyNoteUpdates(updates) {
   }
   if (changed.has(state.selected)) {
     state.noteRevision++;
-    refreshNoteHistory(state.selected);
+    if (!state.detail && !$("detail-sec").hidden) {
+      // The drawer may still be waiting for its first Git review.
+      $("detail").querySelector(".latest-note")?.remove();
+      appendNotePreview($("detail"), changed.get(state.selected));
+    } else {
+      refreshNoteHistory(state.selected);
+    }
   }
   if (state.timelineVisible) refreshPanel(fetchEventsAsync);
   if (!state.syncBatch && state.liveState === "live") {

@@ -22,7 +22,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_taskboard import cli, demo, notes, runner, serve, sessions, sheet
+from agent_taskboard import cli, config, demo, notes, runner, serve, sessions, sheet
 
 
 def read_note_event(response, marker: str) -> dict:
@@ -124,7 +124,12 @@ def measure(baseline: bool) -> dict:
             assert counts["scans"] == 0
         # Use each console mode for the list, and the identical full API for detail.
         # Count processes to measure repeated work without a timing threshold.
-        paths = {"board": "tasks?activity=" + mode, "detail": "tasks/T002"}
+        paths = {
+            "board": "tasks?activity=" + mode, "detail": "tasks/T002",
+            # The previous console refreshed an idle drawer by reading it
+            # in full. The new endpoint returns the identical recent notes.
+            "history": "tasks/T002?activity=" + mode if baseline else "tasks/T002/notes",
+        }
         for kind, path in paths.items():
             runs, starts = [], []
             for _ in range(5):
@@ -135,6 +140,8 @@ def measure(baseline: bool) -> dict:
                 starts.append(counts["git"] - prior)
                 if kind == "detail":
                     assert data["issue"] == "#42" and data["has_runner"]
+                elif kind == "history":
+                    assert data["notes"] == detail["notes"] and data["notes"]
                 else:
                     assert len(data["tasks"]) == 80
             report[kind] = {"git_median": statistics.median(starts),
@@ -173,6 +180,16 @@ def measure(baseline: bool) -> dict:
                          "peak_python_bytes": peak}
         if not baseline:
             assert peak < 1024 * 1024, "log tail allocations should be independent of file size"
+
+        # A timed sample may straddle a probe. Count one uncached probe as
+        # well, using identical checkouts with all active branches registered.
+        cfg = config.load_config(env.repo_root)
+        before = counts["git"]
+        serve._worktree_checksum(env.repo_root, cfg)
+        report["worktree_probe_git"] = counts["git"] - before
+        if not baseline:
+            # One worktree list and one status per active checkout.
+            assert report["worktree_probe_git"] == 6
 
         # Exercise real, staggered SSE clients. Read a complete event and
         # leave each socket open during a common fixed idle window.
@@ -229,6 +246,9 @@ def main():
                 ("Rows per note update per tab", ["note", "rows"]),
                 ("SSE bytes for one note update per tab", ["note", "event_bytes"]),
                 ("Automatic session scans for list and drawer", ["automatic_session_scans"]),
+                ("Git calls to reread recent notes in an open drawer", ["history", "git_median"]),
+                ("HTTP median to reread recent notes, ms", ["history", "ms_median"]),
+                ("Git calls per uncached worktree check", ["worktree_probe_git"]),
                 ("Git calls, 3 idle tabs over 15 s", ["idle", "git_calls"]),
                 ("Server and child CPU seconds, idle", ["idle", "cpu_seconds"]),
                 ("Git calls per board read", ["board", "git_median"]),
@@ -253,6 +273,7 @@ def main():
     # Count work, without failing on wall time or CPU speed. A 15-second
     # idle window has room for at most eight full probes of this fixture.
     assert 0 < report["idle"]["git_calls"] <= 8 * 8
+    assert report["history"]["git_median"] <= 1
     if old:
         assert report["detail"]["git_median"] <= old["detail"]["git_median"]
 

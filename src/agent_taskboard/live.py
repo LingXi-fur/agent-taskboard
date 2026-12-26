@@ -201,13 +201,19 @@ class BoardFiles:
         self._wire: bytes | None = None
         self._patch: tuple[tuple, bytes] | None = None
 
-    def sheets(self, read: Callable[[Path], list[Sheet]]) -> list[Sheet]:
+    def sheets(
+        self, read: Callable[[Path], list[Sheet]], *, note_files: list[str] | None = None,
+    ) -> list[Sheet]:
         with self._sheets_lock:
             stamp = file_stamp(self.root / ".taskboard/tasks", ".md")
             if self._sheet_stamp != stamp or not stamp:
                 self._sheets = read(self.root)
                 self._sheet_stamp = stamp
-            # Callers may edit a parsed sheet or its nested lists.
+            # Callers may edit a parsed sheet or its nested lists. For a
+            # note patch, avoid copying unrelated bodies and nested fields.
+            if note_files is not None:
+                changed = set(note_files)
+                return deepcopy([s for s in self._sheets if f"{s.id}.jsonl" in changed])
             return deepcopy(self._sheets)
 
     def _stamp(self, notes_dir: Path | None) -> tuple:
