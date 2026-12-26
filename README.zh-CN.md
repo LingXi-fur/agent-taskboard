@@ -95,6 +95,9 @@ atb done T001 --merge
 **绝不自动推送。** 旧配置 `push_after_done` 已弃用，设置后也会被忽略。
 只有在 `atb done --merge` 时显式加上 `--push` 才会推送目标分支。
 
+用 `atb top` 查看进度。按 `p` 暂停或恢复自动检查，暂停时也能按 `R` 或 `Space` 刷新一次。
+两次完整刷新之间，如果看板和 Git 元数据没有变化，定时检查就会跳过 Git 调用和屏幕重绘。
+
 ### 已有工作树怎么办？
 
 执行 `atb init` 后，可以用 `atb adopt` 代替 `new` 和 `start`。
@@ -129,6 +132,8 @@ OpenCode 2 默认使用 `mcp.servers`，旧版用 `atb mcp-config --format v1 --
 
 > 用 `atb_scan` 检查 `src/cart.ts`，设置 `details=true`。若只有一条重叠记录带编号，把它的 `file` 和 `id` 作为 `file` 和 `finding` 传给 `atb_handoff`，复核后展示共同审查草稿。若结果已过期，请重新扫描。
 
+CLI 解析命令时无需加载运行器。使用 `atb mcp --scan-only` 时，
+客户端可以先列出工具、资源和提示词，此时还不会加载扫描模块。
 演示和仅扫描模式只开放这两个只读工具。交接草稿不会自动发送。
 完整看板有 **24 个工具**，其中 **15 个只读工具**在 `--read-only` 下可用，另有 **9 个写工具**，包括 `atb_edit`。
 写模式可运行本地配置的测试，不能传入自定义测试命令、合并到目标分支或推送。

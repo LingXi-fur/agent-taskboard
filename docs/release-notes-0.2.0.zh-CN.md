@@ -52,6 +52,13 @@
 OpenCode 1 请用 `atb mcp-config --format v1`。
 `atb sessions` 通过包括 Antigravity 在内的 8 个只读会话适配器，将本地活动关联到任务。
 
+### 减少启动和空闲开销
+
+CLI 按需加载运行器。`atb mcp --scan-only` 列出工具、资源和提示词时无需加载扫描或交接模块。
+在 `atb top` 中，雷达和站会模块首次打开时才加载。看板会检查 `.taskboard/runs/` 中的测试记录和 `.taskboard/agent-runs/` 中的运行日志。两次完整刷新之间，元数据检查完整且没有变化时会跳过 Git 调用。
+画面和终端尺寸都不变时不重绘。按 `p` 暂停或恢复自动检查，暂停期间按 `R` 或 `Space`
+可刷新一次看板及当前浮层，随后仍保持暂停。
+
 ### 终端日常操作
 
 - 在 `atb top` 只读终端界面（TUI）查看任务详情与站会摘要。

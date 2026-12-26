@@ -568,11 +568,25 @@ def render_standup(
         return "\n".join(lines)
 
     # Plain terminal text rendering
-    scope_txt = f" [@{agent_filter}]" if agent_filter else ""
+    _ansi_escape_re = re.compile(
+        r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|\Z)"
+        r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]",
+        re.DOTALL,
+    )
+
+    def _one_line(value: Any) -> str:
+        raw = _ansi_escape_re.sub("", str(value or ""))
+        for sep in ("\r\n", "\r", "\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\u2028", "\u2029"):
+            raw = raw.replace(sep, " ")
+        return "".join(ch for ch in raw if ch.isprintable()).strip()
+
+    clean_agent = _one_line(agent_filter) if agent_filter else ""
+    clean_since = _one_line(since_spec)
+    scope_txt = f" [@{clean_agent}]" if clean_agent else ""
     header = (
-        f"每日 Agent 进展简报（最近 {since_spec}）{scope_txt}"
+        f"每日 Agent 进展简报（最近 {clean_since}）{scope_txt}"
         if zh
-        else f"Daily Agent Standup ({since_spec}){scope_txt}"
+        else f"Daily Agent Standup ({clean_since}){scope_txt}"
     )
     kpi_line = (
         f"已交付:{summary.get('shipped', 0)}  可合并:{summary.get('ready', 0)}  "
@@ -585,6 +599,35 @@ def render_standup(
     )
     out = [header, kpi_line]
 
+    _blocker_zh = {
+        "missing_branch": "分支缺失",
+        "scope_violation": "范围越界",
+        "uncommitted": "未提交改动",
+        "behind_target": "落后于目标分支",
+        "merge_conflict": "合并冲突",
+        "test_not_passed": "测试未通过",
+        "test_failed": "测试未通过",
+        "test_missing": "缺少测试记录",
+        "doctor_fail": "环境检查失败",
+        "git_error": "Git 检查错误",
+        "pending_overlap": "未提交文件重叠",
+        "task_conflict": "跨任务冲突",
+        "unmet_depends": "前置依赖未完成",
+        "dirty_worktree": "工作树有未提交改动",
+    }
+    _status_zh = {
+        "todo": "待办",
+        "doing": "进行中",
+        "review": "待审查",
+        "rework": "返工",
+        "done": "已完成",
+        "dropped": "已废弃",
+    }
+
+    def _fmt_blocker(code: Any) -> str:
+        text = _one_line(code)
+        return _blocker_zh.get(text, text) if zh else text
+
     def _add_txt_section(title_en: str, title_zh: str, rows: list[str]) -> None:
         if not rows:
             return
@@ -592,16 +635,26 @@ def render_standup(
         out.append(f"{title_zh if zh else title_en}:")
         out.extend(f"  {row}" for row in rows)
 
+    done_tag = "[已完成]" if zh else "[done]  "
+    ready_tag = "[就绪]  " if zh else "[ready] "
+    block_tag = "[阻塞]  " if zh else "[block] "
+    conf_tag = "[冲突]  " if zh else "[conf]  "
+    drift_tag = "[漂移]  " if zh else "[drift] "
+    todo_tag = "[待办]  " if zh else "[todo]  "
+
     _add_txt_section(
         "Shipped",
         "已交付",
-        [f"[done]   {i['id']} @{i['agent']}  {i['title']}" for i in shipped],
+        [f"{done_tag} {_one_line(i['id'])} @{_one_line(i['agent'])}  {_one_line(i['title'])}" for i in shipped],
     )
     _add_txt_section(
         "Ready to merge",
         "已就绪（可合并）",
         [
-            f"[ready]  {i['id']} @{i['agent']}  {i['title']}  (+{i['ahead']}, {i['files_changed']} files)"
+            (
+                f"{ready_tag} {_one_line(i['id'])} @{_one_line(i['agent'])}  {_one_line(i['title'])}"
+                f"  (+{i['ahead']}, {i['files_changed']} {'个文件' if zh else 'files'})"
+            )
             for i in ready
         ],
     )
@@ -609,15 +662,15 @@ def render_standup(
         "Blocked / Conflicts",
         "阻塞与冲突",
         [
-            f"[block]  {i['id']} @{i['agent']}  {i['title']}  ({', '.join(i.get('blockers') or [])})"
+            f"{block_tag} {_one_line(i['id'])} @{_one_line(i['agent'])}  {_one_line(i['title'])}  ({', '.join(_fmt_blocker(b) for b in (i.get('blockers') or []))})"
             for i in blocked
         ]
         + [
-            f"[conf]   {c['a']} <-> {c['b']}  ({', '.join(c.get('files') or [])})"
+            f"{conf_tag} {_one_line(c['a'])} <-> {_one_line(c['b'])}  ({', '.join(_one_line(f) for f in (c.get('files') or []))})"
             for c in real_conflicts
         ]
         + [
-            f"[drift]  {d['task']}  ({', '.join(d.get('files') or [])})"
+            f"{drift_tag} {_one_line(d['task'])}  ({', '.join(_one_line(f) for f in (d.get('files') or []))})"
             for d in drift_items
         ],
     )
@@ -625,16 +678,21 @@ def render_standup(
     for i in in_progress:
         extra: list[str] = []
         if i.get("stale"):
-            extra.append(f"STALE:{i.get('stale_reason') or _format_idle(i.get('idle_seconds'))}")
+            reason = _one_line(i.get("stale_reason") or _format_idle(i.get("idle_seconds")))
+            extra.append(f"卡住:{reason}" if zh else f"STALE:{reason}")
         if i.get("dirty"):
-            extra.append(f"dirty={i['dirty']}")
+            extra.append(f"未提交={i['dirty']}" if zh else f"dirty={i['dirty']}")
         suffix = f"  [{', '.join(extra)}]" if extra else ""
-        prog_rows.append(f"[{i['status']:<6}] {i['id']} @{i['agent']}  {i['title']}{suffix}")
+        raw_st = _one_line(i.get("status") or "")
+        st_label = _status_zh.get(raw_st, raw_st) if zh else f"{raw_st:<6}"
+        prog_rows.append(
+            f"[{st_label}] {_one_line(i['id'])} @{_one_line(i['agent'])}  {_one_line(i['title'])}{suffix}"
+        )
     _add_txt_section("In progress", "进行中", prog_rows)
     _add_txt_section(
         "Up next",
         "待派发",
-        [f"[todo]   {i['id']} @{i['agent']}  {i['title']}" for i in up_next],
+        [f"{todo_tag} {_one_line(i['id'])} @{_one_line(i['agent'])}  {_one_line(i['title'])}" for i in up_next],
     )
     if waiting_deps:
         out.append("")

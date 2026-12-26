@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 16 · CLI, MCP and terminal dashboard / 第 16 轮 · 命令行、MCP 和终端看板
+
+- The CLI parser defers the runner. `atb mcp --scan-only` handles discovery without importing scan or handoff code. / CLI 解析参数时不加载运行器。`atb mcp --scan-only` 初始化及列出工具、资源和提示词时不加载扫描和交接模块。
+- `atb top` loads radar and standup on demand, skips Git on unchanged ticks between full refreshes and avoids repainting identical frames. Press `p` to pause or resume and `R` or `Space` to refresh once. / `atb top` 按需加载雷达和站会模块。两次完整刷新之间，元数据不变就跳过 Git 调用，画面和尺寸不变就不重绘。按 `p` 暂停或恢复，按 `R` 或 `Space` 刷新一次。
+
 ### Iteration 15 · Lightweight runtime / 第 15 轮 · 轻量化运行时
 
 - Standard-library gzip cuts the initial console transfer by about 79% (515 KB to 108 KB). Strong `ETag` validation returns `304` for unchanged assets. / 标准库 gzip 将控制台首次传输量减少约 79%（515 KB 降至 108 KB），未变更的静态资源通过强 `ETag` 校验后返回 `304`。

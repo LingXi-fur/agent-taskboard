@@ -75,9 +75,15 @@ def _heading_slugs(text: str) -> set[str]:
         hm = _HEADING_RE.match(line)
         if hm:
             base = _github_slug(hm.group(2))
-            idx = counts.get(base, 0)
-            counts[base] = idx + 1
-            slugs.add(base if idx == 0 else f"{base}-{idx}")
+            if base not in slugs:
+                slug = base
+            else:
+                idx = counts.get(base, 1)
+                while f"{base}-{idx}" in slugs:
+                    idx += 1
+                slug = f"{base}-{idx}"
+                counts[base] = idx + 1
+            slugs.add(slug)
     return slugs
 
 

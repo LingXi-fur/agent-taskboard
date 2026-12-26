@@ -6,8 +6,11 @@ import json
 import re
 from pathlib import Path
 
-from . import handoff, scan
+from ._lazy import LazyModule
 from .errors import AtbError
+
+handoff = LazyModule("handoff", globals())
+scan = LazyModule("scan", globals())
 
 _FILE = {"type": "string", "minLength": 1, "maxLength": 4096,
          "description": "Exact Git path relative to the repository, using /. No glob expansion."}

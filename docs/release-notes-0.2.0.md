@@ -60,6 +60,16 @@ Chinese. Generate OpenCode 2 settings with `atb mcp-config --format v2`
 `atb sessions` maps local activity to tasks through eight read-only
 session adapters, including Antigravity.
 
+### Lighter startup and idle checks
+
+The CLI defers the runner, and `atb mcp --scan-only` lists tools, resources and
+prompts without loading scan or handoff code. In `atb top`, radar and standup
+load on first use. The dashboard watches test records in `.taskboard/runs/`
+and runner logs in `.taskboard/agent-runs/`. Between periodic full refreshes,
+a complete, unchanged metadata scan skips Git calls. Identical frames are drawn only once per terminal size.
+Press `p` to pause or resume automatic checks. `R` or `Space` refreshes the
+board and open overlay once without ending a pause.
+
 ### Daily work in the terminal
 
 - Inspect task details and the standup digest in the read-only `atb top` TUI.

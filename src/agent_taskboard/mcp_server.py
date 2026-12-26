@@ -15,24 +15,35 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import (
-    __version__,
-    archive,
-    config,
-    doctor,
-    history,
-    issues,
-    lint,
-    mcp_scan,
-    next_cmd,
-    notes,
-    pr,
-    scan,
-    serve,
-    standup,
-)
+from . import __version__
+from ._lazy import LazyModule
 from .errors import AtbError, CheckError
-from .sheet import to_dict
+
+archive = LazyModule("archive", globals())
+config = LazyModule("config", globals())
+doctor = LazyModule("doctor", globals())
+history = LazyModule("history", globals())
+issues = LazyModule("issues", globals())
+lint = LazyModule("lint", globals())
+mcp_scan = LazyModule("mcp_scan", globals())
+next_cmd = LazyModule("next_cmd", globals())
+notes = LazyModule("notes", globals())
+pr = LazyModule("pr", globals())
+serve = LazyModule("serve", globals())
+sheet = LazyModule("sheet", globals())
+standup = LazyModule("standup", globals())
+
+
+def __getattr__(name: str) -> Any:
+    """Preserve explicit imports of the original MCP re-exports."""
+    if name == "to_dict":
+        return sheet.to_dict
+    if name == "scan":
+        from importlib import import_module
+
+        return import_module(".scan", __package__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOLS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
@@ -512,11 +523,11 @@ class McpServer:
 
         if name == "atb_show":
             tid = self._validate_id(args.get("id"))
-            sheet = cli._load_task(self.repo_root, tid)
-            if sheet.branch and sheet.base:
+            task = cli._load_task(self.repo_root, tid)
+            if task.branch and task.base:
                 return serve._payload_task(self.repo_root, cfg, tid)
-            data = to_dict(sheet)
-            data["body"] = sheet.body or ""
+            data = sheet.to_dict(task)
+            data["body"] = task.body or ""
             return data
 
         if name == "atb_prompt":
@@ -535,10 +546,10 @@ class McpServer:
                 targets = [s for s in sheets if s.status == "todo"]
             known_ids = {s.id for s in sheets}
             lint_issues = []
-            for sheet in targets:
+            for task in targets:
                 lint_issues.extend(
                     lint.lint_sheet(
-                        sheet, self.repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix
+                        task, self.repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix
                     )
                 )
             return {
@@ -553,8 +564,8 @@ class McpServer:
 
         if name == "atb_log":
             tid = self._validate_id(args.get("id"))
-            sheet = cli._load_task(self.repo_root, tid)
-            return history.collect_task_history(self.repo_root, cfg, sheet)
+            task = cli._load_task(self.repo_root, tid)
+            return history.collect_task_history(self.repo_root, cfg, task)
 
         if name == "atb_diff":
             tid = self._validate_id(args.get("id"))
@@ -570,11 +581,11 @@ class McpServer:
 
         if name == "atb_pr":
             tid = self._validate_id(args.get("id"))
-            sheet = cli._load_task(self.repo_root, tid)
+            task = cli._load_task(self.repo_root, tid)
             lang = str(args.get("lang") or "en")
             include_notes = bool(args.get("include_notes", True))
             return pr.build_pr(
-                self.repo_root, cfg, sheet, include_notes=include_notes, lang=lang
+                self.repo_root, cfg, task, include_notes=include_notes, lang=lang
             )
 
         if name == "atb_standup":
@@ -837,11 +848,11 @@ class McpServer:
             data["text"] = standup.render_standup(data, lang="en", fmt="text")
         elif uri.startswith("atb://tasks/"):
             tid = self._validate_id(uri[len("atb://tasks/"):])
-            sheet = _cli()._load_task(self.repo_root, tid)
+            task = _cli()._load_task(self.repo_root, tid)
             data = (
                 serve._payload_task(self.repo_root, cfg, tid)
-                if (sheet.branch and sheet.base)
-                else {**to_dict(sheet), "body": sheet.body or ""}
+                if (task.branch and task.base)
+                else {**sheet.to_dict(task), "body": task.body or ""}
             )
         else:
             raise AtbError(f"unknown resource URI: {uri}")
@@ -1145,7 +1156,10 @@ def serve_stdio(
             _write_framed_message(out_stream, response, framing)
 
 
-PRINT_CONFIG_CLIENTS = config.MCP_CONFIG_CHOICES
+# Keep discovery independent of config. Tests enforce exact CLI parity.
+PRINT_CONFIG_CLIENTS: tuple[str, ...] = (
+    "claude", "cursor", "codex", "antigravity", "opencode", "opencode-v1", "all",
+)
 
 
 def _mcp_args(repo_root: Path | None, *, read_only: bool = False, scan_only: bool = False) -> list[str]:

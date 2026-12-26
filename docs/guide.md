@@ -709,7 +709,7 @@ Notes:
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | Opt-in worktree-aware git `pre-commit` scope guard and `pre-push` protection (instant no-op on main worktree). |
 | `atb report ID [--json] [--output FILE]` | Fill-in Markdown report skeleton from the sheet, check scope and last test record. |
 | `atb status [--json] [--stale]` | Board metrics, `DIRTY`, `IDLE` (with `⚠` and a reason for stuck `doing` tasks), last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target; `--stale` lists only stuck tasks. |
-| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (strictly read-only; keyboard navigation `↑/↓`/`j/k`, `d`/`Enter` task detail inspector with scopes/depends/issue/test/blockers/notes, `u` live 24h daily standup overlay, `s` stale-only, `r` Worktree Radar, `l` zh/en, `?` help, `Esc` close overlay, `q`/`Ctrl-C` quit; single-frame snapshot with `--once` or non-TTY). |
+| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (strictly read-only; keyboard navigation `↑/↓`/`j/k`, `d`/`Enter` task detail inspector with scopes/depends/issue/test/blockers/notes, `u` live 24h daily standup overlay, `s` stale-only, `r` Worktree Radar, `p` pause/resume, `R`/`Space` refresh once, `l` zh/en, `?` help, `Esc` close overlay, `q`/`Ctrl-C` quit; single-frame snapshot with `--once` or non-TTY). |
 | `atb next [--agent NAME] [--json]` | Read-only triage: awaiting review, in progress, and dispatchable tasks with per-agent `doing` counts. |
 | `atb standup [--since SPEC] [--agent NAME] [--lang en\|zh] [--format text\|markdown] [--copy] [--json]` | Strictly read-only daily multi-agent standup digest (shipped in `--since`, merge-ready reviews, blocked reviews, in-progress/rework with stale warnings & latest notes, dispatchable `todo`, and cross-task conflicts) as terminal text, GitHub/Slack Markdown (`--format markdown`, `--copy`), or JSON. |
 | `atb conflicts [--json]` | File overlap, merge-tree conflicts, and drift. |
@@ -971,21 +971,25 @@ atb standup --agent claude --since 12h --json   # filter to one agent and emit s
 When you prefer staying in your terminal instead of opening a browser, `atb top` renders a zero-dependency, strictly read-only live dashboard using ANSI escape sequences and `termios` (POSIX) / `msvcrt` (Windows):
 
 ```bash
-atb top                                # interactive live dashboard (2s refresh)
-atb top --interval 1.5 --lang zh       # faster refresh in Chinese
+atb top                                # check for changes every 2 seconds
+atb top --interval 1.5 --lang zh       # check more often in Chinese
 atb top --stale-only                   # focus only on stale doing/rework tasks
 atb top --once --no-color              # single non-interactive snapshot (great for scripts/CI)
 ```
 
-- **Strictly read-only**: never modifies task sheets, git branches, or worktrees.
+Each tick checks task sheets, notes, configuration, events, test records in `.taskboard/runs/`, runner logs in `.taskboard/agent-runs/` and Git metadata, including linked worktree indexes. If a monitored board directory has more than 512 entries or Git lists more than 128 linked worktrees, the dashboard refreshes on every tick. When the metadata is unchanged, the dashboard skips Git calls and reuses the active overlay. It redraws only when the frame or terminal size changes. Radar and standup load when you open them.
+
+Some changes, including unstaged edits, may leave the index untouched. To catch these, the dashboard refreshes fully after 15 intervals or 30 seconds, whichever is longer. Press `R` to check sooner.
+
 - **Interactive keyboard shortcuts**:
   - `↑` / `↓` or `j` / `k` — select a task to inspect its branch, blockers, stale reason, and latest note in the footer (also switches tasks while the detail inspector is open)
   - `d` / `Enter` — toggle the full **Task Detail Inspector** overlay showing `allow`/`deny` scopes, `depends`, linked `issue` reference, test status/duration/command, blockers/warnings/stale reason, and up to 3 latest progress notes
   - `u` — toggle the live **24h Daily Standup Digest** overlay (switch language with `l`)
   - `s` — toggle stale-only filter (`--stale-only`)
   - `r` — open the live **Worktree Radar** overlay to inspect Git conflicts, overlapping lines and worktrees eligible for adoption
-  - `R` / `Space` — force an immediate refresh of the dashboard (and active Standup / Radar overlay)
-  - `l` — toggle English / 中文 live
+  - `p` / `P` — pause or resume automatic checks. While `PAUSED` is visible, you can still navigate, filter and open overlays.
+  - `R` / `Space` — refresh the dashboard and active standup or radar once, keeping the pause state
+  - `l` — switch English / 中文 and refresh task messages once, even while paused
   - `?` — toggle the keyboard shortcuts help overlay
   - `Esc` — close any active overlay (detail inspector, standup digest, radar or help)
   - `q` / `Ctrl-C` — restore the terminal screen/cursor cleanly and exit
@@ -1031,6 +1035,8 @@ atb workspace status --json
 - **`atb workspace status [--file FILE]`**: reads `--file` (default `~/.config/atb/workspace.toml`), isolates any missing/broken repo without aborting, prints a per-repo summary (`active`, `review`, `todo`, `done`, plus `conflicts`/`stale`/`blocked`/`ready` flags), and lists a priority-sorted **cross-repo attention queue** (`conflict → stale → blocked → ready`, up to 24 items). Pass the same file to `atb serve --workspace FILE` to open the Web Console command center.
 
 ## Native MCP server (`atb mcp`)
+
+The CLI builds its parser without loading the agent runner. In `atb mcp --scan-only`, initialization and listing tools, resources or prompts load neither the scanner nor the handoff module. Calling `atb_scan` loads the scanner without importing the Web Console or session adapters.
 
 The server uses stdio and the Python standard library. Print settings for the host and review them before connecting. Explicitly set the repository for clients that start in a different directory.
 

@@ -708,7 +708,7 @@ stateDiagram-v2
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选的 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 零开销直通）。 |
 | `atb report ID [--json] [--output FILE]` | 从任务单生成可填写的 Markdown 回报骨架，含范围检查与最近测试记录。 |
 | `atb status [--json] [--stale]` | 看板指标、`DIRTY`、`IDLE`（卡住的 `doing` 任务带 `⚠` 和原因）、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议；`--stale` 只列卡住的任务。 |
-| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`d`/`Enter` 任务详情面板（范围/依赖/Issue/测试/阻塞/备注）、`u` 实时 24h 每日站会摘要浮层、`s` 仅卡住、`r` 工作树雷达、`l` 中/英、`?` 帮助、`Esc` 关闭浮层、`q`/`Ctrl-C` 退出；`--once` 或非 TTY 下优雅输出单帧快照）。 |
+| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`d`/`Enter` 任务详情面板（范围/依赖/Issue/测试/阻塞/备注）、`u` 实时 24h 每日站会摘要浮层、`s` 仅卡住、`r` 工作树雷达、`p` 暂停或恢复、`R`/`Space` 刷新一次、`l` 中/英、`?` 帮助、`Esc` 关闭浮层、`q`/`Ctrl-C` 退出；`--once` 或非 TTY 下优雅输出单帧快照）。 |
 | `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务，附各 agent 在做数量。 |
 | `atb standup [--since SPEC] [--agent NAME] [--lang en\|zh] [--format text\|markdown] [--copy] [--json]` | 严格只读生成每日多 Agent 进展简报（汇总 `--since` 窗口内已交付、可合并、被阻塞、进行中/返工含卡住告警与最新备注、可派发 `todo` 及跨任务冲突），支持终端文本、可直接发 GitHub/Slack 的 Markdown（`--format markdown`、`--copy`）与 JSON。 |
 | `atb conflicts [--json]` | 文件重叠、merge-tree 冲突和基线漂移。 |
@@ -956,21 +956,25 @@ atb standup --agent claude --since 12h --json   # 按单个 Agent 过滤并输�
 如果你希望全程留在终端里监控多 Agent 进度，无需打开浏览器，`atb top` 基于纯 Python 标准库（ANSI 转义序列 + POSIX `termios` / Windows `msvcrt`）提供严格只读的实时交互终端看板：
 
 ```bash
-atb top                                # 启动实时交互看板（默认每 2 秒刷新）
-atb top --interval 1.5 --lang zh       # 以中文界面、1.5 秒间隔刷新
+atb top                                # 启动实时交互看板（默认每 2 秒检查变化）
+atb top --interval 1.5 --lang zh       # 中文界面，每 1.5 秒检查变化
 atb top --stale-only                   # 仅显示卡住的 doing/rework 任务
 atb top --once --no-color              # 输出单帧无色快照后立即退出（适合脚本与 CI）
 ```
 
-- **严格只读**：绝不修改任何任务单、git 分支或 worktree。
+每次定时检查看板配置、任务单、备注、事件、`.taskboard/runs/` 中的测试记录、`.taskboard/agent-runs/` 中的运行日志和 Git 元数据，包括关联工作树的索引。受监控的看板子目录中有超过 512 个条目，或关联工作树超过 128 个时，每次检查都会刷新。没有变化时，看板会跳过 Git 调用和当前浮层的数据采集。只有画面内容或终端尺寸变化时才会重绘。雷达和站会模块在打开相应浮层时才加载。
+
+未暂存的修改有时不会改变索引。为捕获这类变化，看板每隔 15 个检查周期或 30 秒做一次完整刷新，取较长者。需要立即核对时可按 `R`。
+
 - **交互快捷键**：
   - `↑` / `↓` 或 `j` / `k` — 上下选中任务，底部详情栏实时展示分支、阻塞代码、卡住原因与最近备注（打开任务详情面板期间同样可用于切换上下任务）
   - `d` / `Enter` — 显示或关闭完整**任务详情面板**（展示 `allow`/`deny` 范围、前置依赖 `depends`、关联 Issue、测试状态/耗时/命令、阻塞项/提醒/卡住原因与最近最多 3 条进度备注）
   - `u` — 显示或关闭实时 **24h 每日站会摘要**浮层（按 `l` 切换中英文）
   - `s` — 切换「仅显示卡住」过滤（同 `--stale-only`）
   - `r` — 打开**工作树雷达（Worktree Radar）**浮层，实时查看 Git 冲突、重叠行和可接管的工作树
-  - `R` / `Space` — 立即刷新看板（以及当前打开的站会摘要或工作树雷达浮层）
-  - `l` — 实时切换中文 / English
+  - `p` / `P` — 暂停或恢复自动检查。显示「已暂停」时仍可选择任务、筛选和打开浮层。
+  - `R` / `Space` — 立即刷新一次看板及当前打开的站会摘要或雷达，保持原有暂停状态
+  - `l` — 切换中文 / English 并刷新一次任务提示，暂停时也可用
   - `?` — 显示或关闭快捷键帮助浮层
   - `Esc` — 关闭当前打开的浮层（任务详情、每日站会摘要、工作树雷达或帮助）
   - `q` / `Ctrl-C` — 干净恢复终端屏幕与光标后退出
@@ -1016,6 +1020,8 @@ atb workspace status --json
 - **`atb workspace status [--file FILE]`**：读取 `--file`（默认 `~/.config/atb/workspace.toml`），对缺失或异常仓库自动隔离报错不中断全局扫描，输出逐仓库状态汇总（`active`、`review`、`todo`、`done` 与 `conflicts`/`stale`/`blocked`/`ready` 告警标志）以及按优先级排序的**跨仓库待处理队列**（`conflict → stale → blocked → ready`，最多 24 条）。将同一份配置传给 `atb serve --workspace FILE` 即可在浏览器中查看并一键跳转处理。
 
 ## 零依赖原生 MCP 服务（`atb mcp`）
+
+CLI 构建参数解析器时无需加载运行器。`atb mcp --scan-only` 初始化及列出工具、资源、提示词时，均不加载扫描和交接模块。调用 `atb_scan` 时才加载扫描模块，无需加载 Web 控制台或会话适配器。
 
 服务通过标准输入输出通信，只使用 Python 标准库。先生成并检查配置。若客户端的启动目录与项目不同，请显式指定仓库。
 

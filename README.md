@@ -97,6 +97,10 @@ atb done T001 --merge
 **Never auto-pushes.** The legacy `push_after_done` setting is deprecated and ignored.
 Only an explicit `--push` with `atb done --merge` pushes the target branch.
 
+Watch progress with `atb top`. Press `p` to pause or resume automatic checks and
+`R` or `Space` to refresh once, even while paused. Between full refreshes,
+unchanged board and Git metadata mean no Git processes or screen redraws.
+
 ### Already have a worktree?
 
 After `atb init`, use `atb adopt` in place of `new` and `start`.
@@ -131,6 +135,8 @@ If your client lacks prompts, ask it directly.
 
 > Check `src/cart.ts` with `atb_scan` and `details=true`. If exactly one overlap has an ID, pass its `file` and `id` as `file` and `finding` to `atb_handoff`. Recheck the edits and show a joint review draft. Scan again if the result is stale.
 
+The CLI parses commands without loading the runner. With `atb mcp --scan-only`,
+clients can list tools, resources and prompts before loading the scanner.
 Demo and scan-only modes expose just these two read-only tools. Drafts stay unsent.
 The full board has **24 tools**. With `--read-only` you get **15 read-only tools**.
 Write mode adds **9 write tools**, including `atb_edit`. Clients can run configured tests.

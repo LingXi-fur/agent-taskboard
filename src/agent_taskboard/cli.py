@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, gitops
+from ._lazy import LazyModule
 from .errors import AtbError, CheckError, ConfigError, SheetError
 from .sheet import (
     STATUSES,
@@ -40,33 +41,12 @@ from .sheet import (
 )
 
 
-class _LazyModule:
-    """Defer heavy submodule imports until first attribute access."""
+# Keep the CLI-local constructor for existing callers and aliases.
+class _LazyModule(LazyModule):
+    __slots__ = ()
 
     def __init__(self, name: str, *, global_name: str | None = None) -> None:
-        object.__setattr__(self, "_name", name)
-        object.__setattr__(self, "_global_name", global_name or name)
-
-    def _load(self):
-        import importlib
-
-        name = object.__getattribute__(self, "_name")
-        global_name = object.__getattribute__(self, "_global_name")
-        mod = importlib.import_module(f".{name}", __package__)
-        globals()[global_name] = mod
-        return mod
-
-    def __getattr__(self, item: str):
-        return getattr(self._load(), item)
-
-    def __setattr__(self, item: str, value) -> None:
-        setattr(self._load(), item, value)
-
-    def __delattr__(self, item: str) -> None:
-        delattr(self._load(), item)
-
-    def __dir__(self):
-        return dir(self._load())
+        super().__init__(name, globals(), global_name=global_name)
 
 
 adapters = _LazyModule("adapters")
@@ -1809,19 +1789,30 @@ def _task_board_row(
         row["test"] = checks.last_test_result(repo_root, sheet.id)
         return row
     if not sheet.branch:
-        return _mark_missing_row(row, sheet, reason="no branch set", lang=lang)
+        return _mark_missing_row(
+            row,
+            sheet,
+            reason="未设置分支" if lang != "en" else "no branch set",
+            lang=lang,
+        )
     worktree = checks.resolve_worktree(cfg, sheet)
     entry = branches.get(sheet.branch) if (branches is not None and sheet.branch) else None
     if branches is not None:
         if entry is None or not worktree.exists():
             return _mark_missing_row(
-                row, sheet, reason="branch or worktree missing", lang=lang
+                row,
+                sheet,
+                reason="分支或 worktree 缺失" if lang != "en" else "branch or worktree missing",
+                lang=lang,
             )
         commit_ts = entry["committer_time"]
     else:
         if not gitops.branch_exists(sheet.branch, cwd=repo_root) or not worktree.exists():
             return _mark_missing_row(
-                row, sheet, reason="branch or worktree missing", lang=lang
+                row,
+                sheet,
+                reason="分支或 worktree 缺失" if lang != "en" else "branch or worktree missing",
+                lang=lang,
             )
         commit_ts = None
     try:
@@ -1908,7 +1899,10 @@ def _task_board_row(
             row["warnings"] = warnings
     except (gitops.GitError, OSError):
         return _mark_missing_row(
-            row, sheet, reason="branch or worktree error", lang=lang
+            row,
+            sheet,
+            reason="分支或 worktree 异常" if lang != "en" else "branch or worktree error",
+            lang=lang,
         )
     return row
 
@@ -4300,6 +4294,10 @@ def _port_arg(value: str) -> int:
     return number
 
 
+# Checked against sorted(runner.PRESETS) without loading the runner for help.
+_RUNNER_PRESET_NAMES = ("aider", "antigravity", "claude", "codex", "gemini", "opencode")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atb",
@@ -4840,7 +4838,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="override [runners.<agent>].command template for this run",
     )
     run_source.add_argument(
-        "--preset", choices=sorted(runner.PRESETS),
+        "--preset", choices=_RUNNER_PRESET_NAMES,
         help="use one built-in runner just for this invocation, without editing config",
     )
     p_run.add_argument(
