@@ -93,7 +93,10 @@ def _parse_vars(block: str) -> dict[str, str]:
 
 class WebThemeTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.css = _strip_comments(STYLE_CSS.read_text(encoding="utf-8"))
+        self.css = _strip_comments(
+            STYLE_CSS.read_text(encoding="utf-8") + "\n"
+            + (WEB_DIR / "interactions.css").read_text(encoding="utf-8")
+        )
         self.html = INDEX_HTML.read_text(encoding="utf-8")
         self.js = APP_JS.read_text(encoding="utf-8")
 

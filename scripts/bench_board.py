@@ -101,11 +101,16 @@ def measure(baseline: bool) -> dict:
         # before measuring Git commands or allocations.
         conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
         try:
-            for path, needle in (("/", b"</head>"), ("/app.js", b"EventSource")):
+            assets = [("/", b"</head>"), ("/app.js", b"EventSource")]
+            if not baseline or "/interactions.js" in serve.STATIC_FILES:
+                assets.extend([("/interactions.js", b"const BoardUI"), ("/interactions.css", b".task-table")])
+            report["asset_bytes"] = {}
+            for path, needle in assets:
                 conn.request("GET", path)
                 with conn.getresponse() as response:
                     body = response.read()
                     assert response.status == 200 and needle in body
+                    report["asset_bytes"][path] = len(body)
                     if path == "/" and saver:
                         assert b'name="atb-low-resource"' in body
         finally:
@@ -126,9 +131,9 @@ def measure(baseline: bool) -> dict:
         # Count processes to measure repeated work without a timing threshold.
         paths = {
             "board": "tasks?activity=" + mode, "detail": "tasks/T002",
-            # The previous console refreshed an idle drawer by reading it
-            # in full. The new endpoint returns the identical recent notes.
-            "history": "tasks/T002?activity=" + mode if baseline else "tasks/T002/notes",
+            # Use the same compact read for every baseline that supports it.
+            "history": ("tasks/T002?activity=" + mode
+                        if baseline and not hasattr(notes, "recent_notes") else "tasks/T002/notes"),
         }
         for kind, path in paths.items():
             runs, starts = [], []

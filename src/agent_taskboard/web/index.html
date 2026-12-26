@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>atb</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/interactions.css">
 </head>
 <body>
   <div class="liquid-stage" aria-hidden="true">
@@ -153,9 +154,10 @@
             <button id="batch-sync-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
             <button id="archive-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
           </div>
-          <div class="segmented" role="group" aria-label="View mode">
+          <div id="view-modes" class="segmented" role="group" aria-label="View mode">
             <button id="view-list-btn" class="seg-btn" type="button" aria-pressed="true"></button>
             <button id="view-board-btn" class="seg-btn" type="button" aria-pressed="false"></button>
+            <button id="view-table-btn" class="seg-btn" type="button" aria-pressed="false"></button>
           </div>
         </div>
       </div>
@@ -173,6 +175,20 @@
         <div id="quick-filters" class="quick-filters"></div>
       </div>
 
+      <div id="table-tools" hidden>
+        <span class="date-range">
+          <span id="range-label"></span>
+          <input id="date-from" type="date">
+          <span aria-hidden="true">–</span>
+          <input id="date-to" type="date">
+        </span>
+        <span class="range-buttons">
+          <button id="last-week" class="plain-btn" type="button"></button>
+          <button id="clear-dates" class="plain-btn" type="button"></button>
+        </span>
+        <p id="date-error" class="form-error" role="status" hidden></p>
+      </div>
+      <div id="board-lanes" hidden></div>
       <div id="task-rows" class="task-list" role="list"></div>
     </section>
 
@@ -313,12 +329,25 @@
         </div>
         <label class="form-field">
           <span id="lbl-depends" class="form-label"></span>
-          <input id="inp-depends" class="form-input" type="text">
+          <input id="inp-depends" class="form-input" type="text" autocomplete="off" aria-describedby="dependency-help">
         </label>
+        <div id="dependency-help" class="field-hint"></div>
+        <div id="dependency-chips" hidden></div>
         <label class="form-field">
           <span id="lbl-body" class="form-label"></span>
           <textarea id="inp-body" class="form-textarea" rows="4"></textarea>
         </label>
+        <div id="body-drop">
+          <input type="file" id="body-file" accept=".txt,.md,.markdown" hidden>
+          <button type="button" id="choose-file" class="plain-btn" aria-describedby="file-hint"></button>
+          <span id="file-hint" class="field-hint"></span>
+          <p id="file-feedback" role="status" hidden></p>
+          <div id="file-review" hidden>
+            <pre id="file-excerpt"></pre>
+            <button type="button" class="ctrl-btn ctrl-btn-compact" id="file-append"></button>
+            <button type="button" class="plain-btn" id="file-discard"></button>
+          </div>
+        </div>
         <p id="create-error" class="form-error" hidden></p>
         <div class="modal-foot">
           <button id="create-cancel" class="ctrl-btn" type="button"></button>
@@ -339,9 +368,11 @@
           </svg>
         </span>
         <label id="cmdk-label" for="cmdk-input" class="sr-only"></label>
-        <input id="cmdk-input" class="cmdk-input" type="search" autocomplete="off">
+        <input id="cmdk-input" class="cmdk-input" type="search" role="combobox" autocomplete="off"
+               aria-autocomplete="list" aria-expanded="true" aria-controls="cmdk-results">
         <kbd class="kbd-hint">Esc</kbd>
       </div>
+      <div id="cmdk-scopes" role="group"></div>
       <div id="cmdk-results" class="cmdk-results" role="listbox"></div>
       <div id="cmdk-foot" class="cmdk-foot"></div>
     </div>
@@ -499,11 +530,14 @@
   </section>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+  <div id="move-menu" role="menu" hidden></div>
+  <div id="board-tip" role="tooltip" hidden></div>
 
   <footer class="site-footer">
     <span id="status-line"></span>
   </footer>
 
+  <script src="/interactions.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

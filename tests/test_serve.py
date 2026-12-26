@@ -181,7 +181,8 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("text/html", content_type)
         for marker in ('id="summary"', 'id="swimlanes"', 'id="task-rows"',
-                       'id="detail"', 'id="theme-toggle"', "/app.js", "/style.css"):
+                       'id="detail"', 'id="theme-toggle"', 'id="view-table-btn"',
+                       "/interactions.js", "/interactions.css", "/app.js", "/style.css"):
             self.assertIn(marker, body)
 
     def test_static_assets_and_locales(self):
@@ -190,6 +191,15 @@ class ServeTests(unittest.TestCase):
         self.assertIn("text/javascript", content_type)
         self.assertIn("EventSource", js)  # live updates without any CDN
         self.assertNotIn("http://", js.replace("http://127.0.0.1", ""))
+
+        for ext, mime, marker in (
+            ("js", "text/javascript", "const BoardUI"),
+            ("css", "text/css", ".task-table"),
+        ):
+            status, asset, content_type = self._get(f"/interactions.{ext}")
+            self.assertEqual(status, 200)
+            self.assertIn(mime, content_type)
+            self.assertIn(marker, asset)
 
         status, css, _ = self._get("/style.css")
         self.assertEqual(status, 200)

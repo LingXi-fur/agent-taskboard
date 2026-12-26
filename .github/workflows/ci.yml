@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      ui_only:
+        description: "Run only console tests and synthetic browser checks"
+        type: boolean
+        default: false
       compare_commit:
         description: "Optional full ancestor SHA for the synthetic board benchmark"
         type: string
@@ -23,6 +27,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name != 'workflow_dispatch' || !inputs.ui_only
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     # Use bash everywhere (Git Bash on Windows) so PYTHONPATH=... and heredocs
@@ -134,18 +139,35 @@ jobs:
           .pkg-venv/bin/python -m pip install "mcp==2.4.1"
           .pkg-venv/bin/python scripts/mcp_smoke.py --installed
 
+  console-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Verify console assets and translations
+        run: |
+          git config --global user.name "CI Runner"
+          git config --global user.email "ci@example.com"
+          node --check src/agent_taskboard/web/app.js
+          node --check src/agent_taskboard/web/interactions.js
+          TZ=UTC PYTHONPATH=src:tests python -m unittest test_web_locales test_web_theme -v
+
       - name: Smoke-test offline reports and the live console
         env:
           ATB_SMOKE_ARTIFACTS: ${{ runner.temp }}/atb-screen-check
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: |
           python -m pip install playwright==1.66.1
           python -m playwright install --with-deps chromium firefox
           python scripts/browser_smoke.py chromium firefox
 
       - name: Save synthetic board screenshots
-        if: always() && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: synthetic-board
@@ -154,6 +176,7 @@ jobs:
           if-no-files-found: warn
 
   board-cost:
+    if: github.event_name != 'workflow_dispatch' || !inputs.ui_only
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
