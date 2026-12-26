@@ -197,7 +197,7 @@ jobs:
           git config --global user.name "CI Runner"
           git config --global user.email "ci@example.com"
           python -m unittest -v \
-            test_console_cost \
+            test_console_cost test_note_updates \
             test_live.LiveBoardTests.test_saver_probe_tracks_edits_saves_and_staging \
             test_serve_security.ServeSecurityTests.test_static_revalidation_does_not_cover_dynamic_responses
       - name: Measure an isolated 80-task board

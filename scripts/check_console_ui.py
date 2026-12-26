@@ -351,6 +351,19 @@ def restricted_storage_check(page, port):
     field.press("Enter")
     expect(root).to_have_attribute("data-theme", "dark")
     print("Blocked browser storage: language, view and theme choices passed", flush=True)
+    # Browsing did not need creation presets. Opening twice should fetch once.
+    def reads():
+        return page.evaluate("""performance.getEntriesByType("resource")
+          .map(e => new URL(e.name).pathname.split("/").pop())
+          .filter(name => ["templates", "runners"].includes(name)).sort()""")
+    assert reads() == []
+    for _ in range(2):
+        page.locator("#new-task-btn").click()
+        page.wait_for_function("state.runners && !state.panels.has(fetchTemplatesAsync)")
+        expect(page.locator("#agent-presets button").first).to_be_visible()
+        page.locator("#create-cancel").click()
+        assert reads() == ["runners", "templates"]
+    print("Resource saver: templates and runners fetched once on demand", flush=True)
 
 
 def interaction_check(browser, port):

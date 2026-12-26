@@ -38,6 +38,7 @@ from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from . import archive, budgets, checks, config, diffview, gitops, history, issues, lint, notes, pr, prompts, runner, scope, standup, stats
@@ -1678,7 +1679,9 @@ def _action_preview_issue(
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
 
-def _state_checksum(repo_root: Path | None, *, progress: bool = False) -> str:
+def _state_checksum(
+    repo_root: Path | None, *, progress: bool = False, low_resource: bool = False,
+) -> str:
     """Fingerprint board metadata. A progress stream samples its hot stores separately."""
     if repo_root is None:
         return f"observe:{time.time_ns()}"
@@ -1696,15 +1699,19 @@ def _state_checksum(repo_root: Path | None, *, progress: bool = False) -> str:
         return "unavailable"
     for folder, dirs, filenames in os.walk(board):
         current = Path(folder)
-        if progress and current == board:
+        if progress and low_resource:
+            # The remaining console stores are flat. A private export or
+            # build directory under .taskboard must not become a live input.
+            dirs[:] = [d for d in dirs if d in {"agent-runs", "archive"}] if current == board else []
+        elif progress and current == board:
             dirs[:] = [d for d in dirs if d not in {"tasks", "notes", "runs"}]
         dirs.sort()
         for name in sorted(filenames):
             path = current / name
             try:
-                if path.is_symlink() or not path.is_file():
+                stat = path.lstat()
+                if not S_ISREG(stat.st_mode):
                     continue
-                stat = path.stat()
             except OSError:
                 continue
             parts.append(f"{path.relative_to(board)}:{stat.st_mtime_ns}:{stat.st_size}:{stat.st_ctime_ns}")
@@ -1927,7 +1934,7 @@ class _ServeServer(ThreadingHTTPServer):
             return sorted(task for repo, task in self._active_runs if repo == root)
 
     def stream_checksum(self, repo_root: Path | None, *, progress: bool = False) -> str:
-        state = _state_checksum(repo_root, progress=progress)
+        state = _state_checksum(repo_root, progress=progress, low_resource=self.low_resource)
         if repo_root is None:
             return state
         # Share the more expensive Git checks across tabs. Keep fast sheet

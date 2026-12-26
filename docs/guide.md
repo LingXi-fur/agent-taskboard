@@ -24,7 +24,7 @@ atb scan --json --fail-on overlap
 
 Only committed tips go through pairwise `git merge-tree`. It can create unreferenced Git objects, leaving files, indexes, branches and commits in place. This is a snapshot. Changes made during a scan may require another run. Ignored files, semantic interactions, and the result of merging three or more branches together are outside the check. Review filenames and branches before sharing JSON or HTML.
 
-Already using the board? `atb conflicts` focuses on active sheets. Pending overlaps are advisory in `atb review`, `atb top` and the Web Console. The live console also watches active branch tips and changed path/status sets, sharing checks across tabs with a five-second minimum interval. A second edit that leaves the same path and status may require manual refresh.
+Already using the board? `atb conflicts` focuses on active sheets. Pending overlaps are advisory in `atb review`, `atb top` and the Web Console. The live console shares Git checks across tabs and watches branch tips, changed paths and repeated saves. After a quiet period, a Git-only change can take a few seconds to appear. Click the live indicator for an immediate read.
 
 ### Check a file before editing
 
@@ -856,6 +856,8 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 ## Interactive local console, demo & multi-repo workspace (`atb serve`)
 
 On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. **Resource saver** beside the task count switches this tab between modes.
+
+Start the server with `--low-resource` to reduce background Git work across tabs. It checks small, clean worktrees for changes before repeating `git status`. Switching the page toggle changes that tab’s analytics and motion settings. The console loads templates when you create a task and runner settings when you create or inspect one. Reviews and writes always consult current repository state.
 
 When the completed count stays still, choose **Latest note** beside the count to open the most recently annotated active task. On writable, unredacted boards, a note updates its card without reloading the whole list. You can keep typing in the drawer.
 

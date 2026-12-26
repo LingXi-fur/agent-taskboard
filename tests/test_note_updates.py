@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -89,6 +90,33 @@ class NoteUpdateTests(unittest.TestCase):
             (self.board / "agent-runs").mkdir()
             (self.board / "agent-runs/log.jsonl").write_text("changed")
             self.assertNotEqual(updated, probe())
+
+    def test_saver_watches_live_stores_without_walking_exports(self):
+        artifact = self.board / "export" / "assets" / "example.txt"
+        artifact.parent.mkdir(parents=True)
+        before = serve._state_checksum(self.root, progress=True)
+        visited = []
+        real_scan = os.scandir
+
+        def track(path):
+            visited.append(Path(path))
+            return real_scan(path)
+
+        def check():
+            with patch.object(os, "scandir", side_effect=track):
+                return serve._state_checksum(self.root, progress=True, low_resource=True)
+
+        saved = check()
+        artifact.write_text("unrelated")
+        self.assertEqual(check(), saved)
+        self.assertNotIn(self.board / "export", visited)
+        self.assertNotEqual(serve._state_checksum(self.root, progress=True), before)
+        for name in ("config.toml", "events.jsonl", "archive/T001.md", "agent-runs/T001-agent.log"):
+            target = self.board / name
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(b"change")
+            self.assertNotEqual(check(), saved, name)
+            saved = check()
 
     def test_bounded_history_matches_stable_sort_and_limits_preview(self):
         path = self.folder / "T001.jsonl"

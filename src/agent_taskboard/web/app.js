@@ -33,7 +33,7 @@ const state = {
   runLogText: null,
   runners: null,
   runnersRepo: null,
-  runnersLoading: false,
+  runnersLoading: null,
   runLogData: null,
   runLogFetchToken: null,
   runPreview: null,
@@ -715,10 +715,11 @@ async function fetchRunnersAsync() {
   const panels = state.panels;
   const repoKey = state.activeRepo || "__default__";
   if (state.runners && state.runnersRepo === repoKey) return;
-  if (state.runnersLoading === repoKey) return;
-  state.runnersLoading = repoKey;
+  if (state.suspended || state.runnersLoading) return;
+  const controller = new AbortController();
+  state.runnersLoading = controller;
   try {
-    const payload = await fetchJSON(apiUrl("/api/v1/runners"));
+    const payload = await fetchJSON(apiUrl("/api/v1/runners"), controller.signal);
     if (panels !== state.panels || (state.activeRepo || "__default__") !== repoKey || state.observe) return;
     state.runners = payload && typeof payload === "object"
       ? {
@@ -734,7 +735,7 @@ async function fetchRunnersAsync() {
   } catch (error) {
     /* non-fatal: runner controls degrade softly */
   } finally {
-    if (panels === state.panels && state.runnersLoading === repoKey) state.runnersLoading = false;
+    if (state.runnersLoading === controller) state.runnersLoading = null;
   }
 }
 
@@ -786,7 +787,8 @@ function resetReads() {
   for (const job of state.panels.values()) job.controller.abort();
   state.panels = new Map();
   state.panelTimes.clear();
-  state.runnersLoading = false;
+  state.runnersLoading?.abort();
+  state.runnersLoading = null;
   state.sessionsLoading = false;
 }
 
@@ -888,8 +890,11 @@ async function readBoard(batch, signal) {
     if (state.timelineVisible) refreshPanel(fetchEventsAsync);
     // A file save need not reread every session, template or history panel.
     refreshPanel(fetchStatsAsync, 15000);
-    refreshPanel(fetchTemplatesAsync, 60000);
-    fetchRunnersAsync();
+    // Resource saver needs these only for task creation and the drawer.
+    if (!state.lowResource || !$("create-modal").hidden) {
+      if (canWriteTasks()) refreshPanel(fetchTemplatesAsync, 60000);
+      fetchRunnersAsync();
+    }
     refreshPanel(fetchSessionsAsync, 60000);
   }
 }
@@ -1055,7 +1060,6 @@ function switchRepo(repoName, options) {
   state.conflicts = { conflicts: [], mergeable: [], drift: [] };
   state.runners = null;
   state.runnersRepo = null;
-  state.runnersLoading = false;
   state.runLogData = null;
   state.runLogFetchToken = null;
   state.runPreview = null;
@@ -4532,6 +4536,10 @@ function openCreateModal() {
   }
   $("create-error").hidden = true;
   $("create-modal").hidden = false;
+  if (state.lowResource) {
+    refreshPanel(fetchTemplatesAsync, 60000);
+    fetchRunnersAsync();
+  }
   syncBodyScrollLock();
   $("inp-title").focus();
 }

@@ -96,7 +96,7 @@ atb pr T001 --copy
 
 ## Live Local Console (`atb serve`)
 
-On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. **Resource saver** beside the task count switches this tab between modes.
+On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. The server skips redundant status checks on small, unchanged worktrees. **Resource saver** beside the task count controls analytics and animations in this tab.
 
 When the completed count stays still, choose **Latest note** beside the count to open the most recently annotated active task. On writable, unredacted boards, a note updates its card without reloading the whole list. You can keep typing in the drawer.
 

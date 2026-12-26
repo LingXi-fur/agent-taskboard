@@ -18,6 +18,8 @@ All notable changes to `atb` are documented in this file.
 
 ### Resource saver / 低占用模式
 
+- Revalidate static resources and compact JSON while keeping HTML and task data out of the asset cache. / 脚本和样式经校验后复用，首页与任务接口保持不缓存。
+- Reduce repeat Git calls for clean checkouts and recent notes. / 减少干净工作树检查和近期备注读取时的重复 Git 调用。
 - `atb serve --low-resource` pauses automatic session and analytics reads while keeping tasks, notes and conflicts live. The switch beside the task count applies to one tab. / 在任务总数旁切换低占用模式，可暂停会话和统计的自动读取，保留任务、备注和冲突更新。
 - Hidden tabs release their event stream. Visible tabs share concurrent reads and back off unchanged Git checks. A reconnect checks for new saves immediately. / 页面隐藏时释放实时连接，前台标签共享并发读取，空闲时减少 Git 调用，重连后立即检查最新保存。
 - Task details check only related pairs and read a bounded log tail. / 任务详情只比对相关任务，并按需读取日志末尾。

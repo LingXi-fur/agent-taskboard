@@ -330,6 +330,7 @@ def resource_check(browser, port: int, repo: Path) -> None:
         expect(active).to_have_text("antigravity")
         active.click()
         expect(picker).to_have_value("")
+        assert not [url for url in requests if url.startswith(("templates", "runners"))], requests
         card.click()
         draft = page.locator("#detail-note-input")
         draft.wait_for(state="visible")
