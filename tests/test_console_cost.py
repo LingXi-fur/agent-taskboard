@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import gzip
 import os
 from pathlib import Path
@@ -78,6 +79,8 @@ class QuietCheckoutsTests(unittest.TestCase):
         self.assertEqual(self.calls.call_count, 1)
         other = self.src / "other.txt"
         other.write_bytes(b"new")
+        original = self.file.stat()
+        os.utime(other, ns=(original.st_atime_ns, original.st_mtime_ns))
         other.replace(self.file)
         self.read()
         self.assertEqual(self.calls.call_count, 2)
@@ -92,6 +95,58 @@ class QuietCheckoutsTests(unittest.TestCase):
         other.unlink()
         self.read()
         self.assertEqual(self.calls.call_count, 6)
+
+    def test_directory_order_does_not_trigger_a_fresh_git_status(self):
+        (self.src / "second.txt").write_bytes(b"second")
+        with os.scandir(self.src) as scan:
+            entries = list(scan)
+        self.assertEqual(len(entries), 2)
+        real_scan = os.scandir
+
+        def reordered(folder):
+            if Path(folder) == self.src:
+                entries.reverse()
+                return nullcontext(iter(entries))
+            return real_scan(folder)
+
+        with patch.object(quiet.os, "scandir", side_effect=reordered):
+            self.read()
+            self.read()
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_saved_file_is_detected_even_if_directory_metadata_is_stale(self):
+        with os.scandir(self.src) as scan:
+            entries = list(scan)
+        for entry in entries:
+            entry.stat(follow_symlinks=False)  # Freeze the directory record.
+        real_scan = os.scandir
+
+        def stale(folder):
+            if Path(folder) == self.src:
+                return nullcontext(iter(entries))
+            return real_scan(folder)
+
+        with patch.object(quiet.os, "scandir", side_effect=stale):
+            self.read()
+            self.file.write_bytes(b"updated contents")
+            self.calls.return_value = [(" M", ["src/example.txt"])]
+            self.assertEqual(self.read(), self.calls.return_value)
+        self.assertEqual(self.calls.call_count, 2)
+
+    def test_oversized_directory_stops_enumeration_at_the_limit(self):
+        with os.scandir(self.src) as scan:
+            first = next(scan)
+
+        def bounded():
+            for _ in range(2):
+                yield first
+            self.fail("enumerated the rest of the checkout")
+
+        with patch.object(quiet, "_MAX_ENTRIES", 1), patch.object(
+            quiet.os, "scandir", return_value=nullcontext(bounded())
+        ):
+            self.read()
+        self.assertEqual(self.calls.call_count, 1)
 
     def test_unchanged_clean_entry_expires_and_unregistered_entries_never_hit(self):
         with patch.object(quiet.time, "monotonic", side_effect=[0, 9, 18, 27, 31]):

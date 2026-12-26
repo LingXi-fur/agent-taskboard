@@ -7,6 +7,7 @@ serializes probes per repository. No timers, listeners or helper processes.
 from __future__ import annotations
 
 import hashlib
+from itertools import islice
 import os
 import stat
 import time
@@ -64,25 +65,29 @@ def _signature(root: Path, tree: Path) -> bytes | None:
             return None
         digest.update(repr(_stamp(info)).encode())
 
-    # File timestamps alone miss renames. Include entry names, inodes, modes
-    # and directory boundaries. An order change just causes an extra Git read.
+    # Enumerate at most one extra name to detect overflow. Directory order
+    # can change between scans even when all file metadata stays the same.
     pending = [os.fspath(tree)]
-    count = 0
+    remaining = _MAX_ENTRIES
     while pending:
         folder = pending.pop()
         digest.update(os.fsencode(folder) + b"\0")
         with os.scandir(folder) as scan:
-            for entry in scan:
-                count += 1
-                if count > _MAX_ENTRIES:
-                    return None
-                info = entry.stat(follow_symlinks=False)
-                if not _plain(info) or (entry.name == ".git" and folder != os.fspath(tree)):
-                    return None
-                digest.update(os.fsencode(entry.name) + b"\0")
-                digest.update(repr(_stamp(info)).encode())
-                if stat.S_ISDIR(info.st_mode):
-                    pending.append(entry.path)
+            entries = list(islice(scan, remaining + 1))
+        remaining -= len(entries)
+        if remaining < 0:
+            return None
+        entries.sort(key=lambda entry: entry.name)
+        for entry in entries:
+            # A Windows DirEntry can have stale attributes and a zero inode.
+            # Fetch the file's own identity without following symbolic links.
+            info = os.lstat(entry.path)
+            if not _plain(info) or (entry.name == ".git" and folder != os.fspath(tree)):
+                return None
+            digest.update(os.fsencode(entry.name) + b"\0")
+            digest.update(repr(_stamp(info)).encode())
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(entry.path)
     return digest.digest()
 
 
