@@ -113,7 +113,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
 .summary-grid .stat-icon, .kanban-col-title svg, .lane-step svg, .task-table .badge-icon, .cmdk-item[data-status] .cmd-mark {
   color: var(--tone);
 }
-.summary-grid .stat-icon { background: color-mix(in srgb, var(--tone) 12%, transparent); }
+.summary-grid .stat-card .stat-icon { color: var(--tone); background: color-mix(in srgb, var(--tone) 12%, transparent); }
 .summary-grid .stat-card .stat-label { color: var(--ui-quiet); font-weight: 550; }
 .summary-grid .stat-card[data-status="doing"]:not(.is-zero) .stat-num { color: var(--text-primary); }
 .stat-track {
@@ -171,13 +171,12 @@ body.low-resource #topbar { background: var(--ui-panel); }
   .page { padding-inline: clamp(14px, 2vw, 24px); }
   .summary-grid .stat-card {
     min-height: 118px;
-    padding: 14px 17px 16px;
+    padding: 14px 17px 20px;
     border-radius: 15px;
     gap: 6px;
   }
   .summary-grid .stat-num { font-size: 34px; }
   .stat-track { left: 17px; width: calc(100% - 34px); bottom: 9px; border-radius: 3px; }
-  .summary-grid .stat-card { padding-bottom: 20px; }
   #task-list-sec, .page .conflicts-card, .page .stale-card { padding: 18px 20px; }
   #task-list-sec .card-head { align-items: center; margin-bottom: 14px; }
   #task-list-sec .task-head-right { justify-content: flex-end; }
@@ -192,15 +191,23 @@ body.low-resource #topbar { background: var(--ui-panel); }
   #view-modes .seg-btn { padding-inline: 9px; }
 }
 @media (max-width: 720px) {
-  .summary-grid .stat-card { border-radius: 11px; }
+  .summary-grid .stat-card { border-radius: 11px; padding-bottom: 13px; }
   #view-modes .seg-btn { height: 32px; }
   .stat-track { width: calc(100% - 18px); left: 9px; bottom: 6px; border-radius: 3px; }
-  .summary-grid .stat-card { padding-bottom: 13px; }
+  #task-list-sec .card-head > div:first-child { min-width: 0; flex: 1 1 0; }
+  #task-list-sub { font-size: 12px; }
+  .topbar .topbar-controls { width: 100%; justify-content: space-between; gap: 4px; }
+  .page .conflicts-card .conflict-item { flex-wrap: nowrap; align-items: center; }
+  .page .conflicts-card .conflict-item-left { flex: 1; }
+  .page .conflicts-card .conflict-task-btn { padding-inline: 7px; }
   #task-list-sec .filter-bar { width: 100%; justify-content: space-between; }
 }
 @media (max-width: 370px) {
   #view-modes .seg-btn { padding-inline: 7px; font-size: 12px; }
   #cmdk-btn { width: 32px; }
+  .brand .brand-mark { display: none; }
+  .topbar .brand-line { gap: 4px 6px; }
+  .topbar .brand-title { font-size: 21px; }
 }
 
 /* Cards and status navigation */
@@ -248,10 +255,14 @@ body.low-resource #topbar { background: var(--ui-panel); }
 }
 .kanban-col .latest-note { margin-top: 0; }
 .kanban-col .kanban-empty { color: var(--text-secondary); }
-.card-shell { position: relative; min-width: 0; }
+/* The card contents sit above the pointer highlight. Keep that stacking
+   context inside the card so it cannot intercept the sibling move button. */
+.card-shell { position: relative; min-width: 0; isolation: isolate; }
+.card-shell .kanban-card { isolation: isolate; }
 .card-shell .kanban-card-top { padding-right: 25px; }
 .move-trigger {
   position: absolute;
+  z-index: 2;
   top: 5px;
   right: 4px;
   width: 30px;
@@ -413,6 +424,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
 .task-table tbody tr { cursor: pointer; }
 .task-table tbody tr:is(:focus-within, :hover) td { background: var(--ui-subtle); }
 .task-table .badge { color: var(--text-primary); font-size: 12px; }
+.task-table .badge .badge-icon { color: var(--tone); }
 .task-table .task-id { color: var(--ui-quiet); font-weight: 550; }
 .task-table .sort-col {
   color: var(--ui-quiet);

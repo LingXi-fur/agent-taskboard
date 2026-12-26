@@ -152,6 +152,9 @@ def move_check(page):
     trigger = page.locator('[data-move="T003"]')
     expect(trigger).to_be_focused()
     expect(menu).to_be_hidden()
+    trigger.click()
+    expect(menu).to_be_visible()
+    page.keyboard.press("Escape")
     # A text or file drag from another window is never a task transition.
     page.locator('.kanban-col[data-status="doing"]').evaluate("""el => {
       const transfer = new DataTransfer();
