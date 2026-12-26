@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from build_scan_demo import build, sample
+from check_console_ui import interaction_check, large_board_check
 from playwright.sync_api import expect, sync_playwright
 
 # isort: split
@@ -174,6 +175,7 @@ def console_check(browser) -> None:
                 run_console(browser, server.server_port, env.root)
                 server.low_resource = True
                 resource_check(browser, server.server_port, env.repo_root)
+                interaction_check(browser, server.server_port)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -567,6 +569,7 @@ def cross_window(browser, port: int) -> None:
         expect(done).to_contain_text("共 75 项任务")
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
         reader.wait_for_function("window.oldPending && !state.syncBatch")
+        large_board_check(reader)
         writer.goto(url + "&live=0", wait_until="domcontentloaded")
         writer.locator("#new-task-btn").click()
         writer.locator("#inp-title").fill("New work from a second window")
@@ -578,7 +581,10 @@ def cross_window(browser, port: int) -> None:
         live.click()
         reader.wait_for_function("typeof window.releaseTasks === 'function'")
         writer.locator("#create-submit").click()
-        expect(reader.locator('#task-rows [data-id="T076"]')).to_be_visible(timeout=20000)
+        expect(reader.locator('#task-rows .table-task[data-id="T076"]')).to_be_visible(timeout=20000)
+        expect(reader.locator(".table-task")).to_have_count(25)
+        reader.locator("#view-board-btn").click()
+        expect(reader.locator('.kanban-card[data-id="T076"]')).to_be_visible()
         expect(done.locator(".stat-num")).to_have_text("75")
         expect(done).to_contain_text("共 76 项任务")
         expect(reader.locator('#summary [data-status="todo"] .stat-num')).to_have_text("1")

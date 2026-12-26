@@ -1,0 +1,344 @@
+"""Interactive console checks for the isolated Playwright fixtures."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from playwright.sync_api import expect
+
+
+def capture(page, name):
+    if out := os.environ.get("ATB_SMOKE_ARTIFACTS"):
+        directory = Path(out)
+        directory.mkdir(parents=True, exist_ok=True)
+        engine = page.context.browser.browser_type.name
+        page.screenshot(path=directory / f"saver-{engine}-{name}.png")
+
+
+def assert_fits(page, selector):
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    loc = page.locator(selector)
+    box = loc.bounding_box()
+    assert box and box["x"] >= -1 and box["x"] + box["width"] <= page.viewport_size["width"] + 1, box
+
+
+def palette_check(page):
+    page.locator("#cmdk-btn").focus()
+    page.keyboard.press("Control+k")
+    field = page.locator("#cmdk-input")
+    expect(field).to_be_focused()
+    expect(page.locator(".cmd-group")).to_have_count(2)
+    expect(page.locator('.cmdk-item[aria-selected="true"]')).to_have_count(1)
+    capture(page, "commands")
+    field.fill("@opencode #review")
+    expect(page.locator(".cmdk-item")).to_have_count(1)
+    expect(page.locator(".cmd-code")).to_have_text("T002")
+    field.fill(".taskboard/tasks/T003.md")
+    expect(page.locator(".cmd-code")).to_have_text("T003")
+    field.evaluate("""el => el.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Enter", isComposing: true, bubbles: true, cancelable: true
+    }))""")
+    expect(field).to_be_focused()
+    expect(page.locator("#detail-sec")).to_be_hidden()
+    field.fill("not-a-task-4510000")
+    expect(page.locator("#cmdk-results .empty-state")).to_be_visible()
+    assert field.get_attribute("aria-activedescendant") is None
+    field.press("ArrowDown")
+    field.fill("")
+    page.locator('[data-scope="actions"]').click()
+    expect(page.locator(".cmd-code")).to_have_count(0)
+    field.press("ArrowUp")
+    total = page.locator(".cmdk-item").count()
+    expect(field).to_have_attribute("aria-activedescendant", f"cmd-option-{total - 1}")
+    expect(page.locator(".cmdk-item").last).to_have_attribute("aria-selected", "true")
+    field.press("ArrowDown")
+    expect(field).to_have_attribute("aria-activedescendant", "cmd-option-0")
+    field.press("Escape")
+    expect(page.locator("#cmdk-btn")).to_be_focused()
+    page.keyboard.press("Control+k")
+    field.fill("> table")
+    expect(page.locator(".cmdk-item")).to_have_count(1)
+    field.press("Enter")
+    expect(page.locator("#view-table-btn")).to_have_attribute("aria-pressed", "true")
+
+
+def table_check(page):
+    table = page.locator("table.task-table")
+    rows = table.locator("tbody tr")
+    expect(rows).to_have_count(8)
+    expect(rows.first.locator(".table-task")).to_have_attribute("data-id", "T008")
+    order = table.locator('[data-sort="id"]')
+    order.click()
+    expect(order).to_be_focused()
+    expect(table.locator("th").first).to_have_attribute("aria-sort", "ascending")
+    expect(rows.first.locator(".table-task")).to_have_attribute("data-id", "T001")
+    page.locator('[data-sort="status"]').click()
+    expect(rows.first).to_have_attribute("data-status", "review")
+    page.locator('[data-sort="changed_files"]').click()
+    values = rows.locator("td:nth-child(5)").all_text_contents()
+    assert values == sorted(values, key=lambda s: -1 if s == "—" else int(s), reverse=True), values
+    page.locator('[data-sort="created_at"]').click()
+    page.locator("#last-week").click()
+    expect(rows).to_have_count(8)
+    capture(page, "table")
+    # A live note updates just the preview, including on a sorted view.
+    task = page.locator('.table-task[data-id="T005"]')
+    task.focus()
+    handle = task.element_handle()
+    page.evaluate("""applyNoteUpdates([{id:'T005', latest_note:{
+      text:'Table note <b>text</b>',timestamp:'2026-01-01T00:00:00Z'
+    }}])""")
+    expect(task).to_contain_text("Table note <b>text</b>")
+    expect(task.locator("b")).to_have_count(0)
+    assert handle.evaluate("el => el.isConnected && document.activeElement === el")
+    end = page.locator("#date-to")
+    start = page.locator("#date-from")
+    start.fill("2099-03-01")
+    expect(page.locator("#date-error")).to_be_visible()
+    expect(rows).to_have_count(0)
+    end.fill("2099-04-01")
+    expect(page.locator("#date-error")).to_be_hidden()
+    expect(page.locator("#task-rows .empty-state")).to_be_visible()
+    page.locator("#clear-dates").click()
+    today = rows.first.locator("td").last.inner_text()
+    assert today and today != "—"
+    start.fill(today)
+    end.fill(today)
+    assert rows.count() > 0 and set(rows.locator("td:last-child").all_text_contents()) == {today}
+    page.locator("#last-week").click()
+    query = page.locator("#task-search")
+    query.fill("@opencode #review")
+    expect(rows).to_have_count(1)
+    date = start.input_value()
+    page.locator("#task-filter-clear").click()
+    expect(start).to_have_value("")
+    expect(rows).to_have_count(8)
+    page.locator(".toast-action").click()
+    expect(query).to_have_value("@opencode #review")
+    expect(start).to_have_value(date)
+    expect(rows).to_have_count(1)
+    rows.first.locator(".table-task").click()
+    expect(page.locator("#detail-sec")).to_be_visible()
+    page.locator("#detail-close").click()
+    page.locator("#task-filter-clear").click()
+    page.locator(".toast-close").last.click()
+    for width in (390, 320):
+        page.set_viewport_size({"width": width, "height": 840})
+        assert_fits(page, ".table-frame")
+        assert_fits(page, "#date-to")
+        frame = page.locator(".table-frame")
+        frame.evaluate("el => el.scrollLeft = el.scrollWidth")
+        assert frame.evaluate("el => el.scrollLeft > 0")
+        assert_fits(page, ".task-table th:first-child")
+    page.set_viewport_size({"width": 1320, "height": 880})
+
+
+def move_check(page):
+    page.locator("#view-board-btn").click()
+    task = page.locator('.kanban-card[data-id="T003"]')
+    task.focus()
+    task.press("Alt+ArrowDown")
+    menu = page.locator("#move-menu")
+    expect(menu).to_be_visible()
+    expect(menu.locator(".move-option")).to_have_count(2)
+    expect(menu.locator('[data-to="rework"]')).to_be_focused()
+    page.keyboard.press("End")
+    expect(menu.locator('[data-to="done"]')).to_be_focused()
+    page.keyboard.press("Home")
+    page.keyboard.press("Enter")
+    expect(page.locator("#dnd-rework-note")).to_be_focused()
+    page.keyboard.press("Escape")
+    trigger = page.locator('[data-move="T003"]')
+    expect(trigger).to_be_focused()
+    expect(menu).to_be_hidden()
+    # A text or file drag from another window is never a task transition.
+    page.locator('.kanban-col[data-status="doing"]').evaluate("""el => {
+      const transfer = new DataTransfer();
+      transfer.setData('text/plain', 'T008');
+      el.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer}));
+    }""")
+    # Mouse drag and keyboard menu should reach the same confirmation.
+    task.drag_to(page.locator('.kanban-col[data-status="rework"]'))
+    expect(page.locator("#dnd-rework-note")).to_be_focused()
+    page.locator("#dnd-cancel").click()
+    page.set_viewport_size({"width": 390, "height": 844})
+    lane = page.locator('.lane-step[data-status="review"]')
+    lane.click()
+    expect(lane).to_have_attribute("aria-pressed", "true")
+    expect(task).to_be_in_viewport()
+    trigger.click()
+    expect(menu).to_be_visible()
+    assert_fits(page, "#move-menu")
+    capture(page, "move")
+    page.keyboard.press("Escape")
+    expect(trigger).to_be_focused()
+    expect(menu).to_be_hidden()
+    trigger.hover()
+    tip = page.locator("#board-tip")
+    expect(tip).to_contain_text("T003")
+    expect(tip).to_be_visible()
+    assert_fits(page, "#board-tip")
+    page.keyboard.press("Escape")
+    expect(tip).to_be_hidden()
+    grid = page.locator(".kanban-grid")
+    grid.evaluate("el => el.scrollLeft = el.scrollWidth")
+    expect(page.locator('.lane-step[data-status="done"]')).to_have_attribute("aria-pressed", "true")
+    page.evaluate("renderTaskList()")
+    expect(page.locator('.kanban-col[data-status="done"]')).to_be_in_viewport()
+    grid.evaluate("el => el.scrollLeft = 0")
+    expect(page.locator(".lane-step").first).to_have_attribute("aria-pressed", "true")
+    page.set_viewport_size({"width": 1320, "height": 880})
+
+
+def import_check(page):
+    page.locator("#new-task-btn").click()
+    page.locator("#inp-title").fill("Review the API change")
+    page.locator("#inp-agent").fill("codex")
+    dep = page.locator("#inp-depends")
+    dep.focus()
+    dep.evaluate("""el => {
+      const paste = new Event('paste',{bubbles:true,cancelable:true});
+      Object.defineProperty(paste,'clipboardData',{value:{
+        getData: () => 't001，#T002 .taskboard/tasks/T001.md T999'
+      }});
+      el.dispatchEvent(paste);
+    }""")
+    expect(dep).to_have_value("T001, T002, T999")
+    expect(page.locator(".dep-chip")).to_have_count(3)
+    page.locator(".dep-chip.is-unknown").click()
+    expect(dep).to_have_value("T001, T002")
+    body = page.locator("#inp-body")
+    body.fill("Existing draft")
+    file = page.locator("#body-file")
+    for name, payload in (("big.md", b"x" * 16385), ("bad.html", b"hello"),
+                          ("broken.txt", b"\xff"), ("binary.md", b"a\x00b"), ("blank.md", b" ")):
+        file.set_input_files({"name": name, "mimeType": "text/plain", "buffer": payload})
+        expect(page.locator("#file-feedback.is-error")).to_be_visible()
+        expect(page.locator("#file-review")).to_be_hidden()
+        expect(body).to_have_value("Existing draft")
+    file.set_input_files({"name": "draft.txt", "mimeType": "text/plain", "buffer": b"second"})
+    page.locator("#file-discard").click()
+    expect(body).to_have_value("Existing draft")
+    drop = page.locator("#body-drop")
+    drop.evaluate("""el => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File(['## Checklist\\n- [ ] 检查 <b>API</b>'], 'task.md'));
+      el.dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer}));
+    }""")
+    preview = page.locator("#file-excerpt")
+    expect(preview).to_contain_text("检查 <b>API</b>")
+    expect(preview.locator("b")).to_have_count(0)
+    expect(body).to_have_value("Existing draft")
+    page.locator("#create-submit").click()
+    expect(page.locator("#file-append")).to_be_focused()
+    expect(page.locator("#create-modal")).to_be_visible()
+    page.locator("#create-cancel").scroll_into_view_if_needed()
+    capture(page, "create")
+    page.locator("#file-append").click()
+    expect(body).to_have_value("Existing draft\n\n## Checklist\n- [ ] 检查 <b>API</b>")
+    expect(preview).to_be_hidden()
+    # A pending File read from a dismissed modal cannot affect another draft.
+    page.evaluate("""() => {
+      File.prototype.arrayBuffer = () => new Promise(resolve => {
+        window.finishRead = () => resolve(new TextEncoder().encode("OLD").buffer);
+      });
+    }""")
+    file.set_input_files({"name": "late.md", "mimeType": "text/plain", "buffer": b"x"})
+    page.wait_for_function("typeof window.finishRead === 'function'")
+    page.keyboard.press("Escape")
+    page.locator("#new-task-btn").click()
+    page.evaluate("window.finishRead()")
+    expect(page.locator("#file-review")).to_be_hidden()
+    expect(dep).to_have_value("")
+    expect(page.locator(".dep-chip")).to_have_count(0)
+    page.keyboard.press("Escape")
+
+
+def feedback_check(page):
+    page.evaluate("""() => {
+      for (const text of ["one", "two", "three", "four", "four"]) showToast(text, "ok");
+    }""")
+    notices = page.locator(".toast")
+    expect(notices).to_have_count(3)
+    expect(notices.first).to_contain_text("two")
+    page.locator(".toast-close").last.click()
+    expect(notices).to_have_count(2)
+    page.evaluate("""() => {
+      document.querySelectorAll('.toast-close').forEach(btn => btn.click());
+      const card = document.querySelector('.stat-card');
+      window.animateCount = () => {
+        card.querySelector('.stat-num').textContent = "76";
+        BoardUI.countChange(card, 75, 76);
+        return card.querySelectorAll('.count-digit').length;
+      };
+    }""")
+    assert page.evaluate("state.lowResource && animateCount() === 0")
+    page.emulate_media(reduced_motion="reduce")
+    assert page.evaluate("() => { state.lowResource = false; return animateCount() === 0; }")
+    page.emulate_media(reduced_motion="no-preference")
+    assert page.evaluate("animateCount() === 2")
+    page.evaluate("""() => {
+      state.lowResource = true;
+      state.readOnly = true;
+      renderSummary();
+      renderTaskList();
+    }""")
+    expect(page.locator(".move-trigger")).to_have_count(0)
+    expect(page.locator('.kanban-card[draggable="true"]')).to_have_count(0)
+    page.keyboard.press("Control+k")
+    page.locator("#cmdk-input").fill("> new task")
+    expect(page.locator(".cmdk-item")).to_have_count(0)
+    page.keyboard.press("Escape")
+
+
+def interaction_check(browser, port):
+    page = browser.new_page(viewport={"width": 1320, "height": 880}, locale="zh-CN",
+                            timezone_id="Asia/Shanghai")
+    page.set_default_timeout(12000)
+    writes, errors = [], []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.on("request", lambda req: writes.append(req.url) if req.method != "GET" else None)
+    try:
+        # Stable demo fixture. The dedicated live checks use real SSE and writes.
+        page.goto(f"http://127.0.0.1:{port}/?lang=zh&view=list&theme=light&live=0")
+        page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+        palette_check(page)
+        table_check(page)
+        move_check(page)
+        import_check(page)
+        feedback_check(page)
+        assert not errors and not writes, (errors, writes)
+        print(f"{browser.browser_type.name}: table, search, move, local import and feedback passed", flush=True)
+    except Exception:
+        print("console errors:", errors, "unexpected requests:", writes, flush=True)
+        capture(page, "failed")
+        raise
+    finally:
+        page.close()
+
+
+def large_board_check(page):
+    # A full page of tasks used to displace every command from the palette.
+    page.keyboard.press("Control+k")
+    expect(page.locator(".cmd-code")).to_have_count(6)
+    expect(page.locator('[data-scope="repos"]')).to_be_visible()
+    expect(page.locator(".cmd-group")).to_have_count(3)
+    page.locator("#cmdk-input").fill("T001")
+    expect(page.locator(".cmd-code").first).to_have_text("T001")
+    page.keyboard.press("Escape")
+    page.locator("#view-table-btn").click()
+    rows = page.locator(".table-task")
+    expect(rows).to_have_count(25)
+    expect(rows.first).to_have_attribute("data-id", "T075")
+    page.locator('[data-page="next"]').click()
+    expect(rows.first).to_have_attribute("data-id", "T050")
+    field = page.locator("#task-search")
+    field.fill("T074")
+    expect(rows).to_have_count(1)
+    field.fill("")
+    expect(rows.first).to_have_attribute("data-id", "T075")
+    page.locator("#date-from").fill("2010-01-01")
+    expect(rows).to_have_count(0)  # synthetic historical tasks have no creation day
+    page.locator("#clear-dates").click()
+    expect(rows).to_have_count(25)
