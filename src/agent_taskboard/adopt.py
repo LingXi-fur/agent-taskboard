@@ -104,6 +104,8 @@ def inspect_worktree(
     deny: list[str] | None = None,
     depends: list[str] | None = None,
     existing_sheets: list[Sheet] | None = None,
+    expected_branch: str | None = None,
+    expected_head: str | None = None,
 ) -> dict[str, Any]:
     """Plan adoption without writing to Git or the board. Paths are repo-relative."""
     path = (repo_root / worktree_path).resolve()
@@ -122,12 +124,16 @@ def inspect_worktree(
     branch = entry.get("branch")
     if not branch or entry.get("detached"):
         raise AtbError("cannot adopt a detached HEAD. Check out a local branch first.")
+    if expected_branch is not None and branch != expected_branch:
+        raise AtbError("worktree branch changed during inspection. Try again.")
     target = cfg.target.removeprefix("refs/heads/")
     if branch == target:
         raise AtbError(f"cannot adopt the target branch {branch!r}")
     head = entry.get("head")
     if not head or not head.strip("0"):
         raise AtbError(f"worktree has no HEAD commit: {path}")
+    if expected_head is not None and head != expected_head:
+        raise AtbError("worktree HEAD changed during inspection. Try again.")
     # A supplied snapshot can contain pending tasks or miss a newer disk owner.
     if existing_sheets:
         _check_ownership(repo_root, cfg, existing_sheets, branch, path)
@@ -171,21 +177,28 @@ def adopt_worktree(
     depends: list[str] | None = None,
     dry_run: bool = False,
     existing_sheets: list[Sheet] | None = None,
+    expected_branch: str | None = None,
+    expected_head: str | None = None,
 ) -> dict[str, Any]:
     """Preview or create a doing sheet for an existing worktree."""
     plan = inspect_worktree(
         repo_root, cfg, worktree_path, agent=agent, title=title, allow=allow,
         deny=deny, depends=depends, existing_sheets=existing_sheets,
+        expected_branch=expected_branch, expected_head=expected_head,
     )
     if dry_run:
         return {**plan, "dry_run": True, "adopted": False, "id": None, "path": None}
 
     path = Path(plan["worktree"])
     branch = plan["branch"]
+    head = plan["head"]
 
     def factory(task_id: str) -> Sheet:
-        # Recheck on every allocation attempt, including after a competing claim.
+        # Recheck ownership and live checkout identity on every allocation attempt.
         _check_ownership(repo_root, cfg, _read_sheets(repo_root), branch, path)
+        ref = gitops._run(["symbolic-ref", "-q", "HEAD"], cwd=path).stdout.strip()
+        if ref != f"refs/heads/{branch}" or gitops.rev_parse("HEAD", path) != head:
+            raise AtbError("worktree changed during inspection. Try again.")
         return Sheet(
             id=task_id, title=plan["title"], status="doing", agent=agent,
             branch=branch, base=plan["base"], allow=plan["allow"], deny=plan["deny"],

@@ -40,7 +40,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from . import archive, budgets, checks, config, diffview, gitops, history, issues, lint, notes, pr, prompts, render, runner, scope, standup, stats, storage, usage
+from . import adopt, archive, budgets, checks, config, diffview, gitops, handoff, history, issues, lint, notes, pr, prompts, render, runner, scan, scope, standup, stats, storage, usage
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
@@ -678,6 +678,176 @@ def _payload_sessions(
         "sessions": rows,
         "unmapped": sum(1 for row in rows if not row["mapped"]),
     }
+
+
+_WORKTREE_ID_RE = re.compile(r"^W[1-9][0-9]*$")
+_FINDING_ID_RE = re.compile(r"^[0-9a-f]{20}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+_MAX_ADOPT_TITLE_CHARS = 200
+_MAX_ADOPT_AGENT_CHARS = 64
+
+
+def _resolve_scan_target(repo_root: Path, cfg: config.Config | None) -> str | None:
+    """Use the board's configured target branch when it exists in Git."""
+    if cfg is None or not cfg.target:
+        return None
+    branch = cfg.target.removeprefix("refs/heads/")
+    if branch and gitops.branch_exists(branch, cwd=repo_root):
+        return branch
+    return None
+
+
+def _payload_scan(
+    repo_root: Path,
+    cfg: config.Config,
+    sheets: list[Sheet],
+    *,
+    file_filter: str | None = None,
+    include_lines: bool = True,
+    demo: bool = False,
+) -> dict[str, Any]:
+    """Build live worktree scan, line-range overlap, and adoptability payload.
+
+    Never exposes server-resolved host worktree root paths (only safe checkout
+    basenames).
+    """
+    if file_filter is not None:
+        try:
+            scan.validate_file(file_filter)
+        except AtbError as exc:
+            raise AtbError(f"invalid file: {exc}") from exc
+
+    worktree_paths: dict[str, str] = {}
+    data = scan.collect_scan(
+        repo_root,
+        target=_resolve_scan_target(repo_root, cfg),
+        lines=include_lines,
+        file=file_filter,
+        with_tasks=True,
+        sample=demo,
+        worktree_paths=worktree_paths,
+    )
+
+    by_branch: dict[str, Sheet] = {}
+    by_path: dict[Path, Sheet] = {}
+    for sheet in sheets:
+        if sheet.status not in ("todo", "doing", "review", "rework"):
+            continue
+        if sheet.branch:
+            by_branch[sheet.branch.removeprefix("refs/heads/")] = sheet
+        try:
+            by_path[checks.resolve_worktree(cfg, sheet).resolve()] = sheet
+        except OSError:
+            pass
+
+    main_path = (
+        Path(worktree_paths["W1"]).resolve()
+        if "W1" in worktree_paths
+        else repo_root.resolve()
+    )
+    target_branch = cfg.target.removeprefix("refs/heads/")
+
+    for row in data["worktrees"]:
+        branch = row.get("branch")
+        wt_raw = worktree_paths.get(row["id"])
+        wt_resolved: Path | None = None
+        if wt_raw:
+            try:
+                wt_resolved = Path(wt_raw).resolve()
+            except OSError:
+                wt_resolved = None
+        matched = (by_branch.get(branch) if branch else None) or (
+            by_path.get(wt_resolved) if wt_resolved is not None else None
+        )
+        row["task_id"] = matched.id if matched else None
+        row["task_title"] = matched.title if matched else None
+        row["task_status"] = matched.status if matched else None
+        row["task_agent"] = matched.agent if matched else None
+
+        if row["id"] == "W1" or (wt_resolved is not None and wt_resolved == main_path):
+            adoptable, adopt_reason = False, "main"
+        elif row.get("error"):
+            adoptable, adopt_reason = False, str(row["error"])
+        elif matched is not None:
+            adoptable, adopt_reason = False, "tracked"
+        elif not branch:
+            adoptable, adopt_reason = False, "detached"
+        elif branch == target_branch:
+            adoptable, adopt_reason = False, "target_branch"
+        elif wt_resolved is None:
+            adoptable, adopt_reason = False, "scan_incomplete"
+        else:
+            adoptable, adopt_reason = True, None
+        row["adoptable"] = adoptable
+        row["adopt_reason"] = adopt_reason
+
+    reviews = data.get("reviews", [])
+    for item in reviews:
+        item["location_en"] = handoff.location(item, "en")
+        item["location_zh"] = handoff.location(item, "zh")
+
+    counts = scan.summary_counts(data)
+    counts["conflicts"] = counts["conflicting_pairs"]
+    counts["pending"] = counts["pending_pairs"]
+    counts["mergeable"] = counts["mergeable_pairs"]
+    counts["unmerged"] = counts["unmerged_worktrees"]
+    counts["tracked"] = sum(1 for r in data["worktrees"] if r.get("task_id"))
+    counts["adoptable"] = sum(1 for r in data["worktrees"] if r.get("adoptable"))
+
+    return {
+        "target": data["target"],
+        "counts": counts,
+        "exit_code": scan.exit_code(data, "conflict"),
+        "demo": bool(demo),
+        "worktrees": data["worktrees"],
+        "reviews": reviews,
+        "unreviewed": data.get("unreviewed", 0),
+        "errors": data.get("errors", []),
+        "generated_at": data["generated_at"],
+    }
+
+
+def _payload_handoff(
+    repo_root: Path,
+    cfg: config.Config | None = None,
+    *,
+    finding: str,
+    file_path: str,
+    owner: str | None = None,
+    lang: str = "en",
+    demo: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Revalidate one scan finding against live Git state and draft a handoff."""
+    if not isinstance(finding, str) or not _FINDING_ID_RE.fullmatch(finding):
+        return 400, {"error": "invalid finding id"}
+    try:
+        scan.validate_file(file_path)
+    except AtbError:
+        return 400, {"error": "invalid file path"}
+    clean_owner: str | None = None
+    if owner is not None and owner != "":
+        if not isinstance(owner, str) or not _WORKTREE_ID_RE.fullmatch(owner):
+            return 400, {"error": "invalid owner"}
+        clean_owner = owner
+    if lang not in ("en", "zh"):
+        return 400, {"error": "invalid lang: must be en or zh"}
+
+    data = scan.collect_scan(
+        repo_root,
+        target=_resolve_scan_target(repo_root, cfg),
+        lines=True,
+        file=file_path,
+        with_tasks=True,
+        sample=demo,
+    )
+    try:
+        result = handoff.find_draft(data, finding, clean_owner, lang)
+    except AtbError as exc:
+        msg = str(exc)
+        if msg.startswith("Owner must be"):
+            return 400, {"error": msg}
+        return 409, {"error": msg, "stale": True}
+    return 200, {**result, "file": file_path, "lang": lang}
 
 
 # --------------------------------------------------------------------------- #
@@ -1497,6 +1667,170 @@ def _action_batch_check(
         "ok": ok_count,
         "failed": total - ok_count,
         "results": results,
+    }
+
+
+def _parse_adopt_globs(value: Any, field: str) -> list[str]:
+    """Validate raw adopt scope globs without trimming or hiding control chars."""
+    if not isinstance(value, list):
+        raise AtbError(f"{field} must be a list of strings")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise AtbError(f"{field} entries must be strings")
+        if not item:
+            raise AtbError(f"{field} entries must be non-empty strings")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
+            raise AtbError(f"{field} entries must not contain control characters")
+        out.append(item)
+    return out
+
+
+def _action_adopt_worktree(
+    repo_root: Path, cfg: config.Config, data: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    """Preview or adopt an existing registered linked worktree by scan ID.
+
+    Never accepts arbitrary host filesystem paths; resolves only live registered
+    worktrees by ``worktree_id`` (``W<n>``) paired with ``expected_branch``.
+    """
+    if "test" in data:
+        return 400, {"error": _CUSTOM_TEST_DENIED_MSG}
+    if "worktree" in data or "path" in data:
+        return 400, {
+            "error": "adopt requires worktree_id from /api/v1/scan, not a filesystem path"
+        }
+
+    wt_id = data.get("worktree_id")
+    if not isinstance(wt_id, str) or not _WORKTREE_ID_RE.fullmatch(wt_id):
+        return 400, {"error": "worktree_id must match W<n>"}
+
+    raw_branch = data.get("expected_branch")
+    if not isinstance(raw_branch, str) or not raw_branch.strip():
+        return 400, {"error": "expected_branch is required"}
+    expected_branch = raw_branch.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in expected_branch):
+        return 400, {"error": "expected_branch must not contain control characters"}
+
+    dry_run = _parse_bool(data, "dry_run", False)
+
+    raw_agent = data.get("agent")
+    if raw_agent is None or raw_agent == "":
+        agent = "codex"
+    elif not isinstance(raw_agent, str):
+        return 400, {"error": "agent must be a string"}
+    else:
+        agent = raw_agent.strip()
+        if not agent:
+            agent = "codex"
+        elif len(agent) > _MAX_ADOPT_AGENT_CHARS:
+            return 400, {"error": f"agent must be at most {_MAX_ADOPT_AGENT_CHARS} characters"}
+        elif any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in agent):
+            return 400, {"error": "agent must not contain control characters"}
+
+    raw_title = data.get("title")
+    title: str | None = None
+    if raw_title is not None:
+        if not isinstance(raw_title, str):
+            return 400, {"error": "title must be a string"}
+        cleaned_title = raw_title.strip()
+        if len(cleaned_title) > _MAX_ADOPT_TITLE_CHARS:
+            return 400, {"error": f"title must be at most {_MAX_ADOPT_TITLE_CHARS} characters"}
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned_title):
+            return 400, {"error": "title must not contain control characters"}
+        if cleaned_title:
+            title = cleaned_title
+
+    raw_head = data.get("expected_head")
+    expected_head: str | None = None
+    if raw_head is not None and raw_head != "":
+        if not isinstance(raw_head, str) or not _COMMIT_SHA_RE.fullmatch(raw_head.strip()):
+            return 400, {"error": "expected_head must be a lowercase hex commit SHA"}
+        expected_head = raw_head.strip()
+
+    allow = (
+        _parse_adopt_globs(data.get("allow"), "allow")
+        if "allow" in data and data.get("allow") is not None
+        else None
+    )
+    deny = (
+        _parse_adopt_globs(data.get("deny"), "deny")
+        if "deny" in data and data.get("deny") is not None
+        else None
+    )
+    depends: list[str] | None = None
+    if "depends" in data and data.get("depends") is not None:
+        depends = _clean_str_list(data.get("depends"), "depends")
+        cli = _cli()
+        tasks_dir = cli._tasks_dir(repo_root)
+        for dep in depends:
+            if not cli._TASK_ID_RE.fullmatch(dep) or not (tasks_dir / f"{dep}.md").is_file():
+                return 400, {"error": "invalid or unknown dependency task"}
+
+    entries = [e for e in gitops.worktree_list(cwd=repo_root) if not e.get("bare")]
+    idx = int(wt_id[1:]) - 1
+    if idx < 0 or idx >= len(entries):
+        return 404, {"error": "worktree not found — rescan", "stale": True}
+    entry = entries[idx]
+    if entry is entries[0]:
+        return 400, {"error": "cannot adopt the main worktree"}
+    live_branch = entry.get("branch") or ""
+    if live_branch != expected_branch:
+        return 409, {
+            "error": "worktree branch changed since last scan — rescan",
+            "stale": True,
+        }
+    if expected_head is not None and (entry.get("head") or "") != expected_head:
+        return 409, {
+            "error": "worktree HEAD changed since preview — rescan",
+            "stale": True,
+        }
+
+    try:
+        plan = adopt.adopt_worktree(
+            repo_root,
+            cfg,
+            Path(entry["path"]),
+            agent=agent,
+            title=title,
+            allow=allow,
+            deny=deny,
+            depends=depends,
+            dry_run=dry_run,
+            expected_branch=expected_branch,
+            expected_head=expected_head,
+        )
+    except AtbError as exc:
+        msg = str(exc)
+        lower = msg.lower()
+        if "already belongs to active task" in lower:
+            return 409, {"error": "worktree or branch already belongs to an active task"}
+        if "changed during inspection" in lower:
+            return 409, {"error": "worktree changed during inspection — rescan", "stale": True}
+        if os.sep in msg or (os.altsep and os.altsep in msg):
+            return 400, {"error": "cannot adopt this worktree"}
+        return 400, {"error": msg}
+
+    task_id = plan.get("id")
+    return (200 if dry_run else 201), {
+        "id": task_id,
+        "sheet_path": f".taskboard/tasks/{task_id}.md" if task_id else None,
+        "worktree_name": Path(plan["worktree"]).name,
+        "branch": plan["branch"],
+        "base": plan["base"],
+        "head": plan["head"],
+        "agent": plan["agent"],
+        "title": plan["title"],
+        "allow": plan["allow"],
+        "deny": plan["deny"],
+        "depends": plan["depends"],
+        "changed_files": plan["changed_files"],
+        "committed_files": plan["committed_files"],
+        "uncommitted_files": plan["uncommitted_files"],
+        "dirty": plan["dirty"],
+        "warnings": plan["warnings"],
+        "dry_run": plan["dry_run"],
+        "adopted": plan["adopted"],
     }
 
 
@@ -2668,6 +3002,44 @@ class _RequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/conflicts":
                 repo_root, cfg, sheets, _ = self._context(query)
                 self._send_json(_payload_conflicts(repo_root, cfg, sheets))
+            elif path == "/api/v1/scan":
+                repo_root, cfg, sheets, _ = self._context(query)
+                file_filter = (query.get("file") or [None])[0]
+                if file_filter == "":
+                    file_filter = None
+                lines_raw = (query.get("lines") or ["1"])[0]
+                if lines_raw not in ("0", "1"):
+                    self._send_json(
+                        {"error": "invalid lines parameter: must be 0 or 1"},
+                        status=400,
+                    )
+                    return
+                self._send_json(
+                    _payload_scan(
+                        repo_root,
+                        cfg,
+                        sheets,
+                        file_filter=file_filter,
+                        include_lines=(lines_raw == "1"),
+                        demo=bool(self.server.demo),
+                    )
+                )
+            elif path == "/api/v1/handoff":
+                repo_root, cfg, _sheets, _ = self._context(query)
+                finding_id = (query.get("finding") or [""])[0]
+                file_path = (query.get("file") or [""])[0]
+                owner = (query.get("owner") or [None])[0]
+                lang = (query.get("lang") or ["en"])[0]
+                status, payload = _payload_handoff(
+                    repo_root,
+                    cfg,
+                    finding=finding_id,
+                    file_path=file_path,
+                    owner=owner,
+                    lang=lang,
+                    demo=bool(self.server.demo),
+                )
+                self._send_json(payload, status=status)
             elif path == "/api/v1/templates":
                 repo_root, cfg, _sheets_list, _ = self._context(query)
                 self._send_json(_payload_templates(cfg))
@@ -2885,6 +3257,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
             if path == "/api/v1/tasks":
                 with self.server.repo_lock(repo_root):
                     status, payload = _action_create_task(repo_root, cfg, body)
+                self._send_json(payload, status=status)
+                return
+
+            if path == "/api/v1/adopt":
+                with self.server.repo_lock(repo_root):
+                    status, payload = _action_adopt_worktree(repo_root, cfg, body)
                 self._send_json(payload, status=status)
                 return
 

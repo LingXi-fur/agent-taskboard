@@ -903,6 +903,16 @@ atb serve --workspace ~/.config/atb/workspace.toml --open
 atb serve --read-only                  # disable write endpoints (GET-only mode)
 ```
 
+### Worktree Radar & Handoff Studio
+
+Open the radar from the Web Console’s top bar, press `r`, or find it in the `⌘K` command palette.
+
+1. Check the overlapping line ranges for each file alongside Git’s conflict verdict.
+2. Open a handoff for joint review or choose a lead worktree. Pick English or Chinese. The console rechecks the finding before showing the brief. Copy it yourself, or rescan if it’s stale. Nothing is sent automatically.
+3. For an eligible unmanaged worktree, preview the branch and suggested scope, then adopt it in one click. The new `doing` task preserves local edits.
+
+`--read-only` allows scanning and copying briefs. Adoption requires a writable board. The radar is unavailable in `--observe` mode.
+
 ### Live progress and task sources
 
 Start `atb serve --poll 1 --open` in an initialized repository. In another terminal, run `atb note T001 "API tests passed"` with an active task ID. Sheets and recent notes arrive first, followed by Git checks and session activity. The time at the top records the last successful board read. After a disconnect the console retains its data and retries. Click the time to refresh manually.

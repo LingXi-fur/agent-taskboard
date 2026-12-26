@@ -353,6 +353,14 @@
   display: none !important;
 }
 
+body.modal-open { overflow: hidden; }
+
+.clipboard-fallback {
+  position: fixed;
+  opacity: 0;
+  pointer-events: none;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -1398,22 +1406,19 @@ button:focus-visible,
 }
 
 .budget-fill {
-  display: block;
-  height: 100%;
-  border-radius: var(--radius-pill);
-  background: var(--accent);
+  fill: var(--accent);
 }
 
 .budget-fill.status-near {
-  background: var(--status-warning);
+  fill: var(--status-warning);
 }
 
 .budget-fill.status-over {
-  background: var(--status-error);
+  fill: var(--status-error);
 }
 
 .budget-fill.status-no_data {
-  background: var(--rank-4);
+  fill: var(--rank-4);
 }
 
 .budget-status {
@@ -3043,10 +3048,7 @@ button:focus-visible,
 }
 
 .stats-bar-fill {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-  border-radius: var(--radius-pill);
+  fill: var(--accent);
 }
 
 .stats-table td.stats-warn {
@@ -6039,6 +6041,149 @@ kbd,
   flex-shrink: 0;
 }
 
+/* Worktree Radar */
+#conflicts-sec .stale-head,
+.radar-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+#conflicts-sec .stale-title-row { flex: 1 1 260px; }
+.radar-card { width: min(860px, 100%); overflow-wrap: anywhere; }
+.radar-card .modal-body { overscroll-behavior: contain; }
+.radar-card .modal-body > * { flex: none; }
+.radar-card .card-title { font-size: 16px; }
+#radar-status:empty { display: none; }
+#radar-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#radar-kpis .standup-kpi-label { white-space: normal; }
+
+.radar-card .is-accent { --tone: var(--accent); }
+.radar-card .is-ok { --tone: var(--status-success); }
+.radar-card .is-error { --tone: var(--status-error); }
+.radar-card .is-warn { --tone: var(--status-warning); }
+
+.radar-list,
+.radar-row,
+.radar-panel,
+.radar-scope {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+}
+
+.radar-list { margin-top: 10px; }
+.radar-row,
+.radar-panel,
+.radar-note {
+  padding: 13px 15px;
+  border: 1px solid var(--glass-outline);
+  border-radius: var(--radius-inner);
+  background: var(--glass-tray);
+  box-shadow: var(--glass-rim);
+  font-size: 13px;
+  margin: 0;
+}
+
+.radar-row {
+  background: var(--glass-card-inner);
+  transition: border-color 180ms ease;
+}
+.radar-row:focus-within { border-color: var(--glass-outline-hover); }
+.radar-panel {
+  gap: 12px;
+  background: var(--glass-surface);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  animation: glassSheetIn 180ms ease-out;
+  scroll-margin: 12px;
+}
+.radar-line > *,
+.radar-panel .form-field { min-width: 0; max-width: 100%; }
+.radar-action,
+.radar-line .segmented { margin-inline-start: auto; }
+.radar-meta,
+.radar-feedback { color: var(--text-secondary); font-size: 12px; }
+.radar-meta { gap: 12px; }
+.radar-feedback { flex: 1 1 150px; }
+.radar-feedback.form-error { color: var(--status-error); }
+.radar-warning { color: var(--status-warning); }
+#radar-error {
+  border-color: var(--status-error);
+  white-space: pre-wrap;
+}
+
+.radar-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-outline);
+  background: var(--glass-pill);
+}
+.radar-path { font-size: 13px; font-weight: 600; white-space: pre-wrap; }
+.radar-location { background: var(--accent-tint); }
+.radar-severity {
+  color: var(--tone);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+.radar-severity,
+#radar-kpis .standup-kpi {
+  background: color-mix(in srgb, var(--tone, var(--text-secondary)) 9%, var(--glass-tray));
+}
+
+button.radar-pill,
+.radar-panel .preset-chip {
+  min-height: 30px;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+button.radar-task { color: var(--accent-soft); font-weight: 600; }
+button.radar-pill:hover { background: var(--glass-pill-hover); }
+.radar-choice[aria-pressed="true"],
+.radar-row .radar-action[aria-expanded="true"] {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  box-shadow: var(--glass-rim);
+}
+.radar-handoff-pre {
+  margin: 0;
+  max-height: min(32vh, 300px);
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--glass-outline);
+  background: var(--glass-tray);
+  white-space: pre-wrap;
+  font: 13px/1.6 var(--font-sans);
+}
+.radar-panel .form-input:focus-visible { outline: 2px solid var(--accent); }
+.radar-scope { gap: 5px; }
+.radar-scope code { white-space: pre-wrap; }
+
+@media (max-width: 960px) {
+  .topbar-controls { flex-shrink: 1; flex-wrap: wrap; }
+}
+@media (max-width: 560px) {
+  #radar-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .radar-card .detail-head { gap: 8px; padding: 14px; }
+  .radar-card .detail-title { font-size: 17px; }
+  .radar-card .detail-head .card-sub { font-size: 12px; }
+  .radar-card .modal-body { padding: 12px; }
+  .radar-row, .radar-panel { padding: 10px; }
+  .radar-panel .form-two-col { grid-template-columns: minmax(0, 1fr); }
+  .radar-panel .form-input { font-size: 16px; }
+  .radar-path, .radar-feedback { flex-basis: 100%; }
+  #radar-btn svg { display: none; }
+}
+
 /* High-contrast accessibility mode disables optical translucency & orbs */
 [data-theme="contrast"] .liquid-stage {
   display: none;
@@ -6050,6 +6195,12 @@ kbd,
 [data-theme="contrast"] .kanban-card,
 [data-theme="contrast"] .detail-panel,
 [data-theme="contrast"] .modal-card,
+[data-theme="contrast"] .radar-row,
+[data-theme="contrast"] .radar-panel,
+[data-theme="contrast"] .radar-pill,
+[data-theme="contrast"] .radar-note,
+[data-theme="contrast"] .radar-handoff-pre,
+[data-theme="contrast"] #radar-kpis .standup-kpi,
 [data-theme="contrast"] .cmdk-card,
 [data-theme="contrast"] .standup-card,
 [data-theme="contrast"] .archive-card,
@@ -6085,6 +6236,8 @@ kbd,
   box-shadow: none;
 }
 
+[data-theme="contrast"] .radar-card [aria-pressed="true"],
+[data-theme="contrast"] .radar-card .ctrl-btn-accent,
 [data-theme="contrast"] .preset-chip.is-selected {
   background: var(--accent);
   border-color: #000000;

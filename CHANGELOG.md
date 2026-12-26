@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Web Console and architecture / Web 控制台与架构图
+
+- **Worktree Radar & Handoff Studio** lets you inspect overlapping lines (`GET /api/v1/scan`), copy a revalidated brief (`GET /api/v1/handoff`) and preview or adopt a worktree (`POST /api/v1/adopt`). / **工作树雷达与交接工作台**支持查看重叠行、复制重新核验的双语交接简报，以及预览和一键接管工作树。
+- Updated the description and label in `architecture.svg` to reflect **24 Native MCP Tools** and added a regression assertion. / 同步 `architecture.svg` 的说明和标签，标明 24 个原生 MCP 工具，并新增回归断言。
+
 ### Resource saver / 低占用模式
 
 - `atb serve --low-resource` pauses automatic session and analytics reads while keeping tasks, notes and conflicts live. The switch beside the task count applies to one tab. / 在任务总数旁切换低占用模式，可暂停会话和统计的自动读取，保留任务、备注和冲突更新。
@@ -208,7 +213,7 @@ All notable changes to `atb` are documented in this file.
 
 - **Push workflow and unpushed-commit visibility**: `atb done --merge --push` pushes the target branch after merging (never uses `--force`; a rejected push keeps the merge and explains how to resolve it). `atb status`, `board --html`, and `atb doctor` (WARN) show how many target commits are unpushed from local refs only. / **合并后推送与未推送提交数**：`atb done --merge --push` 在合并后推送目标分支（从不 `--force`；推送被拒时保留合并并给出处理提示）。`atb status`、`board --html` 和 `atb doctor`（WARN）仅凭本地引用显示目标分支未推送提交数。
 
-- **Windows support and CI matrix**: CI runs on Windows, macOS, and Ubuntu (Python 3.11–3.13). All subprocess and console I/O uses UTF-8 (Chinese titles no longer fail on cp1252 consoles), `--isolate-home` also redirects `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`, and recorded paths are normalized to `/`. / **支持 Windows 与跨平台 CI**：CI 覆盖 Windows、macOS、Ubuntu（Python 3.11–3.13）。所有子进程与终端输出统一 UTF-8（中文标题在 cp1252 终端不再报错），`--isolate-home` 同时重定向 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`，记录的路径统一使用 `/`。
+- **Windows support and CI matrix**: CI runs on Ubuntu (Python 3.11–3.14), macOS and Windows (Python 3.13). All subprocess and console I/O uses UTF-8 (Chinese titles no longer fail on cp1252 consoles), `--isolate-home` also redirects `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`, and recorded paths are normalized to `/`. / **支持 Windows 与跨平台 CI**：CI 覆盖 Ubuntu（Python 3.11–3.14）、macOS 和 Windows（Python 3.13）。所有子进程与终端输出统一 UTF-8（中文标题在 cp1252 终端不再报错），`--isolate-home` 同时重定向 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`，记录的路径统一使用 `/`。
 
 - **Documentation refresh**: English and Chinese guides (`docs/guide.md`, `docs/guide.zh-CN.md`) and READMEs cover the full coordinator workflow (`doctor`, `log`, `gc`, `watch`, enriched `review`, `review --json`, `done --merge --push`, and the `READY` column), and document GitHub installation via `pipx install git+https://github.com/LingXi-fur/agent-taskboard`. / **文档补齐**：中英文指南（`docs/guide.md`、`docs/guide.zh-CN.md`）与 README 补全完整协调者工作流（`doctor`、`log`、`gc`、`watch`、增强后的 `review`、`review --json`、`done --merge --push` 与 `READY` 列），并说明通过 `pipx install git+https://github.com/LingXi-fur/agent-taskboard` 从 GitHub 安装。
 
@@ -270,7 +275,7 @@ All notable changes to `atb` are documented in this file.
 
 - The web console (`atb serve`) dark theme now uses an Apple-style neutral greyscale with a single `#0A84FF` accent, WCAG AA contrast and no card shadows (T058). / Web 控制台（`atb serve`）暗色主题改为苹果风中性灰阶，单一 `#0A84FF` 主色，满足 WCAG AA 对比度，去掉卡片阴影（T058）。
 
-- CI runs Python 3.11–3.13 on Ubuntu and Python 3.13 on `macos-15` and Windows, with 30-minute job timeouts; superseded pull-request runs are cancelled, pushes to `main` never are. A small workflow reruns a failed run once when every non-successful job was cancelled before a runner picked it up, and never when a step failed. CONTRIBUTING.md explains how to tell infrastructure failures from real ones (T046). / CI 在 Ubuntu 上跑 Python 3.11–3.13，在 `macos-15` 和 Windows 上各跑 Python 3.13，单 job 超时 30 分钟；PR 有新提交时取消旧运行，推送到 `main` 的运行从不取消。新增一个小 workflow：只有当所有未成功的 job 都是还没分到 runner 就被取消、且没有步骤失败时，才自动重跑一次。CONTRIBUTING.md 说明了怎样区分基础设施问题和真实失败（T046）。
+- CI runs Python 3.11–3.14 on Ubuntu and Python 3.13 on `macos-15` and Windows, with 30-minute job timeouts; superseded pull-request runs are cancelled, pushes to `main` never are. A small workflow reruns a failed run once when every non-successful job was cancelled before a runner picked it up, and never when a step failed. CONTRIBUTING.md explains how to tell infrastructure failures from real ones (T046). / CI 在 Ubuntu 上跑 Python 3.11–3.14，在 `macos-15` 和 Windows 上各跑 Python 3.13，单 job 超时 30 分钟；PR 有新提交时取消旧运行，推送到 `main` 的运行从不取消。新增一个小 workflow：只有当所有未成功的 job 都是还没分到 runner 就被取消、且没有步骤失败时，才自动重跑一次。CONTRIBUTING.md 说明了怎样区分基础设施问题和真实失败（T046）。
 
 ### Performance / 性能
 

@@ -3,6 +3,7 @@
 
 const state = {
   lang: null,
+  localeToken: 0,
   texts: {},
   tasks: [],
   conflicts: { conflicts: [], mergeable: [], drift: [] },
@@ -84,6 +85,10 @@ const state = {
   standupLoading: false,
   standupToken: null,
   standupReturnFocus: null,
+  radarFetchToken: 0,
+  handoffFetchToken: 0,
+  radarReturnFocus: null,
+  radarWrites: new Map(),
   archiveData: null,
   archiveLoading: false,
   archiveBusy: false,
@@ -156,12 +161,15 @@ function apiUrl(base, extraParams, repoOverride) {
   return qs ? `${base}?${qs}` : base;
 }
 
-async function fetchJSON(url, signal) {
-  const response = await fetch(url, { signal });
+async function fetchJSON(url, signal, cache = "default") {
+  const response = await fetch(url, { signal, cache });
   if (!response.ok) {
-    let detail = "";
-    try { detail = (await response.json()).error || ""; } catch (e) { /* ignore */ }
-    throw new Error(detail || `${url} → ${response.status}`);
+    let payload;
+    try { payload = await response.json(); } catch (e) { /* ignore */ }
+    const error = new Error(payload?.error || `${url} → ${response.status}`);
+    error.status = response.status;
+    error.payload = payload;
+    throw error;
   }
   return response.json();
 }
@@ -485,8 +493,12 @@ function setViewMode(mode) {
 }
 
 async function loadTexts() {
-  state.lang = detectLanguage();
-  state.texts = await fetchJSON(`/locales/${state.lang}.json`);
+  const token = ++state.localeToken;
+  const lang = detectLanguage();
+  const texts = await fetchJSON(`/locales/${lang}.json`);
+  if (token !== state.localeToken) return false;
+  state.lang = lang;
+  state.texts = texts;
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   document.title = `${t("appTitle")} — ${t("taskList")}`;
   $("summary-heading").textContent = t("overview.heading");
@@ -510,6 +522,17 @@ async function loadTexts() {
   $("lbl-template").textContent = t("create.template");
   $("standup-btn").innerHTML = `${svgIcon("digest", 15)}<span>${escapeHTML(t("standup.button"))}</span>`;
   $("standup-btn").title = t("standup.tooltip");
+  $("radar-btn").querySelector("span").textContent = radarText("button");
+  $("radar-btn").title = `${radarText("heading")} (r)`;
+  $("conflicts-radar-btn").textContent = radarText("conflictsButton");
+  $("radar-heading").textContent = radarText("heading");
+  $("radar-sub").textContent = radarText("sub");
+  $("radar-refresh-btn").textContent = t("standup.refresh");
+  $("radar-close").setAttribute("aria-label", t("close"));
+  $("radar-close").title = `${t("close")} (Esc)`;
+  $("radar-findings-heading").textContent = radarText("findings");
+  $("radar-worktrees-heading").textContent = radarText("worktreesHeading");
+  $("radar-readonly").textContent = radarText("readOnly");
   $("standup-btn").setAttribute("aria-label", t("standup.tooltip"));
   $("standup-heading").textContent = t("standup.heading");
   $("standup-sub").textContent = t("standup.sub");
@@ -586,6 +609,7 @@ async function loadTexts() {
   $("lang-toggle").title = t("languageTooltip");
   renderThemeLabel();
   renderAgentPresets();
+  return true;
 }
 
 function renderAgentPresets() {
@@ -887,6 +911,7 @@ async function readBoard(batch, signal) {
   if (state.syncBatch !== batch || isStaleFetch(gen, repo, true)) return;
   const observe = overview.mode === "observe";
   state.workspace = ws;
+  const modeChanged = state.readOnly !== Boolean(ws.read_only);
   state.readOnly = Boolean(ws.read_only);
   state.demo = Boolean(ws.demo);
   if (ws.enabled && ws.active && !state.activeRepo) {
@@ -896,6 +921,8 @@ async function readBoard(batch, signal) {
     if (liveEnabled) startStream();
   }
   state.observe = observe;
+  if (observe) closeRadarModal();
+  else if (modeChanged && !$("radar-modal").hidden) fetchRadar();
   if (!state.overview) {
     state.overview = overview;
     showProgress();
@@ -1104,6 +1131,7 @@ function switchRepo(repoName, options) {
   $("task-search").value = "";
   closeCreateModal();
   closeStandupModal();
+  closeRadarModal();
   state.standupData = null;
   closeArchiveModal();
   state.archiveData = null;
@@ -1170,6 +1198,7 @@ function renderModeBadges() {
     $("demo-pr").disabled = !state.tasks.some(row => row.id === "T002");
   }
   roBadge.hidden = state.observe || !state.readOnly;
+  $("radar-btn").hidden = $("conflicts-radar-btn").hidden = !radarAvailable();
   if (standupBtn) {
     standupBtn.hidden = Boolean(state.observe);
     standupBtn.disabled = Boolean(state.observe);
@@ -2429,6 +2458,7 @@ function pendingDetail(id) {
 }
 
 function openDetail(id, triggerEl) {
+  closeRadarModal();
   closeStandupModal();
   closeArchiveModal();
   closePrModal({ skipFocus: true });
@@ -3202,9 +3232,7 @@ async function copyTextToClipboard(text) {
   const ta = document.createElement("textarea");
   ta.value = value;
   ta.setAttribute("readonly", "");
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  ta.style.pointerEvents = "none";
+  ta.className = "clipboard-fallback";
   document.body.append(ta);
   ta.select();
   const ok = document.execCommand("copy");
@@ -3523,7 +3551,7 @@ async function renderDetail(id, options) {
   const row = state.tasks.find((item) => item.id === detail.id) || {};
   const overlay = $("detail-sec");
   overlay.hidden = false;
-  document.body.style.overflow = "hidden";
+  syncBodyScrollLock();
 
   renderDetailHeader(detail);
   $("copy-handoff").hidden = false;
@@ -4445,12 +4473,12 @@ async function copyPrGhCommand() {
 }
 
 function syncBodyScrollLock() {
-  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "archive-modal", "pr-modal"]
+  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "radar-modal", "archive-modal", "pr-modal"]
     .some((id) => {
       const el = $(id);
       return el && !el.hidden;
     });
-  document.body.style.overflow = anyOpen ? "hidden" : "";
+  document.body.classList.toggle("modal-open", anyOpen);
 }
 
 function closeDetail() {
@@ -4617,6 +4645,7 @@ async function importIssuePreview() {
 
 function openCreateModal() {
   if (state.readOnly || state.observe || !state.actionToken) return;
+  closeRadarModal();
   closeStandupModal();
   closeArchiveModal();
   closePrModal({ skipFocus: true });
@@ -4864,7 +4893,7 @@ function renderStats() {
       : (entry.test_failure_rate === 0 ? "stats-ok" : "");
     return (
       `<tr>` +
-        `<td><span class="stats-agent-cell"><span>${escapeHTML(entry.agent)}</span><span class="stats-bar" aria-hidden="true"><span class="stats-bar-fill" style="width:${pct}%"></span></span></span></td>` +
+        `<td><span class="stats-agent-cell"><span>${escapeHTML(entry.agent)}</span><svg class="stats-bar" aria-hidden="true"><rect class="stats-bar-fill" width="${pct}%" height="100%" rx="2.5"/></svg></span></td>` +
         `<td class="is-num">${escapeHTML(String(entry.done || 0))}</td>` +
         `<td class="is-num">${escapeHTML(String(entry.active || 0))}</td>` +
         `<td class="is-num ${reworkCls}">${escapeHTML(fmtPercent(entry.rework_rate))}</td>` +
@@ -4929,6 +4958,7 @@ function buildCmdkItems(query) {
   if (!state.observe) {
     actions.push(
       { title: t("cmdk.actStandup"), meta: "s", run: () => openStandupModal() },
+      ...(radarAvailable() ? [{ title: radarText("command"), meta: "r", run: () => openRadarModal($("cmdk-btn")) }] : []),
       { title: t("cmdk.actArchive"), meta: "a", run: () => openArchiveModal($("cmdk-btn")) },
     );
     if (!state.readOnly && state.actionToken) {
@@ -5031,7 +5061,7 @@ function openCmdk() {
   if (!modal) return;
   state.cmdkReturnFocus = document.activeElement;
   modal.hidden = false;
-  document.body.style.overflow = "hidden";
+  syncBodyScrollLock();
   const input = $("cmdk-input");
   input.value = "";
   state.cmdkItems = buildCmdkItems("");
@@ -5065,6 +5095,7 @@ function renderHelp() {
     ["v", t("help.toggleView")],
     ["n", t("help.newTask")],
     ["s", t("help.standup")],
+    ...(radarAvailable() ? [["r", radarText("command")]] : []),
     ["a", t("help.archive")],
     ["c", t("help.copy")],
     ["p", t("help.copyPr")],
@@ -5083,6 +5114,7 @@ function renderHelp() {
 function openHelp() {
   const modal = $("help-modal");
   if (!modal) return;
+  closeRadarModal();
   state.helpReturnFocus = document.activeElement;
   renderHelp();
   modal.hidden = false;
@@ -5100,6 +5132,450 @@ function closeHelp() {
   if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body) {
     prev.focus();
   }
+}
+
+/* ------------------------------------------------------- worktree radar */
+
+function radarText(key, params) {
+  return t(`radar.${key}`, params);
+}
+
+function radarAvailable() {
+  return Boolean(state.overview) && !state.observe;
+}
+
+function radarNode(tag, className, text) {
+  const el = document.createElement(tag);
+  el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+function radarButton(label, run, className = "ctrl-btn ctrl-btn-compact") {
+  const button = radarNode("button", className, label);
+  button.type = "button";
+  button.addEventListener("click", run);
+  return button;
+}
+
+function openRadarModal(trigger) {
+  const modal = $("radar-modal");
+  if (!radarAvailable() || !modal.hidden || state.dndModal?.submitting) return;
+  closeHelp();
+  closeStandupModal();
+  closeArchiveModal();
+  closeCreateModal();
+  closeDndModal();
+  closeDetail();
+  state.radarReturnFocus = trigger || document.activeElement;
+  modal.hidden = false;
+  syncBodyScrollLock();
+  $("radar-close").focus();
+  fetchRadar();
+}
+
+function closeRadarModal() {
+  const modal = $("radar-modal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  state.radarFetchToken++;
+  state.handoffFetchToken++;
+  $("radar-findings").replaceChildren();
+  $("radar-worktrees").replaceChildren();
+  syncBodyScrollLock();
+  const prev = state.radarReturnFocus;
+  state.radarReturnFocus = null;
+  if (prev?.isConnected && prev !== document.body && !prev.closest("[hidden]")) prev.focus();
+  else if (!state.observe) $("radar-btn").focus();
+}
+
+function renderRadarKpis(counts) {
+  const tiles = [
+    ["worktrees", "is-accent"], ["adoptable", "is-ok"],
+    ["conflicts", "is-error"], ["pending", "is-warn"],
+  ];
+  $("radar-kpis").replaceChildren(...tiles.map(([key, tone]) => {
+    const value = counts?.[key];
+    const tile = radarNode("div", "standup-kpi " + (value ? tone : "is-zero"));
+    tile.append(radarNode("span", "standup-kpi-value num", value ?? "—"),
+      radarNode("span", "standup-kpi-label", radarText(key)));
+    return tile;
+  }));
+}
+
+async function fetchRadar() {
+  const modal = $("radar-modal");
+  if (!radarAvailable() || modal.hidden) return;
+  const repo = activeRepoKey();
+  const token = ++state.radarFetchToken;
+  state.handoffFetchToken++;
+  const current = () => token === state.radarFetchToken && !modal.hidden &&
+    repo === activeRepoKey() && !state.observe;
+  const error = $("radar-error");
+  const status = $("radar-status");
+  const findings = $("radar-findings");
+  const trees = $("radar-worktrees");
+  const refresh = $("radar-refresh-btn");
+  if (findings.contains(document.activeElement) || trees.contains(document.activeElement)) refresh.focus();
+  modal.querySelector(".modal-body").scrollTop = 0;
+  findings.replaceChildren();
+  trees.replaceChildren();
+  renderRadarKpis();
+  error.hidden = true;
+  status.textContent = radarText("scanning");
+  $("radar-readonly").hidden = canWriteTasks();
+  refresh.setAttribute("aria-busy", "true");
+  try {
+    // A refresh or reopen during confirmation must scan the resulting checkout.
+    const write = state.radarWrites.get(repo);
+    if (write) {
+      await write.catch(() => {});
+      if (!current()) return;
+    }
+    const data = await fetchJSON(apiUrl("/api/v1/scan", { lines: 1 }, repo), undefined, "no-store");
+    if (!current()) return;
+    const { counts, worktrees, reviews, errors = [], unreviewed = 0 } = data;
+    const byId = new Map(worktrees.map(tree => [tree.id, tree]));
+    renderRadarKpis(counts);
+    const time = localDateTime(data.generated_at);
+    status.textContent = [
+      data.target?.ref && radarText("target", { ref: data.target.ref }),
+      time && t("standup.generatedAt", { time }),
+    ].filter(Boolean).join(" · ");
+    const incomplete = errors.length || counts.errors || unreviewed || counts.unmerged ||
+      worktrees.some(tree => tree.error || tree.unmerged?.length || tree.adopt_reason === "scan_incomplete");
+    if (incomplete) {
+      error.hidden = false;
+      error.textContent = [radarText("incomplete", {
+        errors: counts.errors || errors.length, unreviewed, unmerged: counts.unmerged || 0,
+      }), ...errors.map(item => (
+        item?.error || item?.message || (
+          item?.code
+            ? `${item.code}${item.tasks?.length ? ` (${item.tasks.join(", ")})` : ""}`
+            : String(item)
+        )
+      ))].join("\n");
+    }
+    for (const item of reviews) findings.append(radarFinding(item, byId, current));
+    if (!reviews.length) {
+      const empty = incomplete || counts.conflicts || counts.pending || counts.mergeable || !worktrees.length
+        ? "noReviews" : "clear";
+      findings.append(radarNode("p", "radar-note", radarText(empty)));
+    }
+    for (const tree of worktrees) trees.append(radarWorktree(tree, current));
+  } catch (err) {
+    if (!current()) return;
+    status.textContent = "";
+    error.hidden = false;
+    error.textContent = radarText("scanFailed", { error: err.message });
+  } finally {
+    if (current()) refresh.removeAttribute("aria-busy");
+  }
+}
+
+function radarTask(id, status) {
+  return radarButton(status ? `${id} · ${status}` : id,
+    () => openDetail(id, $("radar-btn")), "radar-pill radar-task num");
+}
+
+// Keep one panel of each kind open. Removing the old panel also retires its requests.
+function radarDisclosure(card, panelId, label, populate) {
+  const button = radarButton(label, () => {
+    const previous = $(panelId);
+    const closing = previous?.parentElement === card;
+    if (previous) {
+      const trigger = previous.parentElement.querySelector(`[aria-controls="${panelId}"]`);
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.removeAttribute("aria-controls");
+      previous.remove();
+    }
+    if (closing) return;
+    const panel = radarNode("div", "radar-panel");
+    panel.id = panelId;
+    button.setAttribute("aria-controls", panelId);
+    button.setAttribute("aria-expanded", "true");
+    card.append(panel);
+    populate(panel);
+    panel.scrollIntoView?.({ block: "nearest" });
+  }, "ctrl-btn ctrl-btn-compact radar-action");
+  button.setAttribute("aria-expanded", "false");
+  return button;
+}
+
+function radarFinding(item, byId, current) {
+  const card = radarNode("article", "radar-row");
+  const head = radarNode("div", "radar-line");
+  const kind = item.kind === "conflicts" ? "conflict" : item.kind;
+  const position = ["overlap", "adjacent", "identical", "separate"].includes(item.position)
+    ? item.position : "unknown";
+  const location = state.lang === "zh" ? item.location_zh : item.location_en;
+  head.append(radarNode("span", "radar-pill radar-severity " +
+    (kind === "conflict" ? "is-error" : kind === "mergeable" ? "is-ok" : "is-warn"), radarText(`severity.${kind}`)),
+    radarNode("span", "radar-pill", radarText(`position.${position}`)),
+    radarNode("code", "radar-path", item.file));
+  if (location) head.append(radarNode("span", "radar-pill radar-location num", location));
+
+  const pair = radarNode("div", "radar-line");
+  const treeLabel = id => {
+    const tree = byId.get(id);
+    return tree ? `${id} (${tree.branch || tree.name})` : id;
+  };
+  for (const id of [item.a, item.b]) {
+    if (pair.childElementCount) pair.append(radarNode("span", "muted", "↔"));
+    const side = radarNode("div", "radar-line");
+    side.append(radarNode("span", "radar-pill", treeLabel(id)));
+    const task = item.tasks?.[id]?.id || byId.get(id)?.task_id;
+    if (task) side.append(radarTask(task));
+    pair.append(side);
+  }
+  if (item.id) {
+    pair.append(radarDisclosure(card, "radar-handoff-panel", radarText("draft"),
+      panel => openRadarHandoff(panel, item, treeLabel, current)));
+  } else {
+    const reason = item.index_blocked ? "indexBlocked" : item.local_edits ? "localEdits" : "unverified";
+    pair.append(radarNode("span", "radar-pill muted radar-action", radarText(reason)));
+  }
+  card.append(head, pair);
+  return card;
+}
+
+function radarChoices(label, options, selected, onChange, segmented = false) {
+  const group = radarNode("div", segmented ? "segmented" : "radar-line");
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", label);
+  for (const [value, text] of options) {
+    const button = radarButton(text, () => {
+      if (selected === value) return;
+      selected = value;
+      for (const child of group.children) child.setAttribute("aria-pressed", String(child === button));
+      onChange(value);
+    }, segmented ? "seg-btn pr-lang-btn" : "radar-pill radar-choice");
+    button.setAttribute("aria-pressed", String(selected === value));
+    group.append(button);
+  }
+  return group;
+}
+
+function openRadarHandoff(panel, item, treeLabel, current) {
+  let owner = "";
+  let lang = state.lang;
+  const owners = [["", radarText("joint")]];
+  for (const id of item.owners || []) {
+    const label = treeLabel(id);
+    owners.push([id, item.suggested_owner === id ? radarText("suggested", { label }) : label]);
+  }
+  const header = radarNode("div", "radar-line");
+  header.append(radarNode("strong", "", radarText("studio")),
+    radarChoices(radarText("language"), [["en", radarText("en")], ["zh", radarText("zh")]], lang, value => {
+      lang = value;
+      loadDraft();
+    }, true));
+  const status = radarNode("span", "radar-feedback");
+  status.setAttribute("role", "status");
+  const draft = radarNode("pre", "radar-handoff-pre");
+  draft.tabIndex = 0;
+  const footer = radarNode("div", "radar-line");
+  const copy = radarButton(radarText("copy"), async () => {
+    const token = state.handoffFetchToken;
+    try {
+      await copyTextToClipboard(draft.textContent);
+      if (active(token)) status.textContent = radarText("copied");
+    } catch (err) {
+      if (active(token)) status.textContent = t("copyFailed", { error: err.message });
+    }
+  }, "ctrl-btn ctrl-btn-compact ctrl-btn-accent");
+  const rescan = radarButton(radarText("rescan"), fetchRadar);
+  footer.append(status, rescan, copy);
+  panel.append(header, radarChoices(radarText("owner"), owners, owner, value => {
+    owner = value;
+    loadDraft();
+  }), draft, footer);
+
+  function active(token) {
+    return current() && panel.isConnected && token === state.handoffFetchToken;
+  }
+
+  async function loadDraft() {
+    const token = ++state.handoffFetchToken;
+    const params = { finding: item.id, file: item.file, lang };
+    if (owner) params.owner = owner;
+    draft.hidden = copy.hidden = rescan.hidden = true;
+    draft.textContent = "";
+    status.classList.remove("form-error");
+    status.textContent = radarText("drafting");
+    try {
+      const data = await fetchJSON(apiUrl("/api/v1/handoff", params), undefined, "no-store");
+      if (!active(token)) return;
+      draft.lang = lang;
+      draft.textContent = data.draft;
+      draft.hidden = copy.hidden = false;
+      status.textContent = radarText("unsent");
+    } catch (err) {
+      if (!active(token)) return;
+      status.classList.add("form-error");
+      status.textContent = err.status === 409 && err.payload?.stale
+        ? radarText("stale") : err.message;
+      rescan.hidden = false;
+    }
+  }
+  loadDraft();
+}
+
+function radarWorktree(tree, current) {
+  const card = radarNode("article", "radar-row");
+  const head = radarNode("div", "radar-line");
+  head.append(radarNode("strong", "num", tree.id),
+    radarNode("span", "radar-pill radar-location", tree.branch || radarText("reason.detached")),
+    radarNode("span", "radar-pill", tree.name));
+  if (tree.task_id) {
+    const task = radarTask(tree.task_id, tree.task_status);
+    task.classList.add("radar-action");
+    head.append(task);
+  } else if (tree.adoptable === true && canWriteTasks()) {
+    head.append(radarDisclosure(card, "radar-adopt-panel", radarText("adopt"),
+      panel => openRadarAdopt(panel, tree, current)));
+  } else {
+    const reason = tree.adoptable ? t("modes.readOnly") :
+      tree.error || radarText(`reason.${tree.adopt_reason}`);
+    head.append(radarNode("span", "radar-pill muted radar-action", reason));
+  }
+  const stats = radarNode("div", "radar-line radar-meta num");
+  stats.append(radarNode("span", "", `+${tree.ahead ?? "—"} / -${tree.behind ?? "—"}`),
+    radarNode("span", "", radarText("files", {
+      committed: tree.committed?.length ?? "—", dirty: tree.uncommitted?.length ?? "—",
+    })));
+  if (tree.unmerged?.length) stats.append(radarNode("span", "form-error",
+    radarText("unmerged", { count: tree.unmerged.length })));
+  if (tree.error && tree.task_id) stats.append(radarNode("span", "form-error", tree.error));
+  card.append(head, stats);
+  return card;
+}
+
+function openRadarAdopt(panel, tree, current) {
+  const repo = activeRepoKey();
+  const fields = radarNode("div", "form-two-col");
+  function field(text) {
+    const label = radarNode("label", "form-field");
+    const input = radarNode("input", "form-input");
+    input.autocomplete = "off";
+    input.addEventListener("input", invalidate);
+    label.append(radarNode("span", "form-label", text), input);
+    fields.append(label);
+    return input;
+  }
+  const title = field(radarText("title"));
+  title.placeholder = radarText("derived", { branch: tree.branch });
+  const agent = field(t("create.agent"));
+  agent.required = true;
+  agent.value = AGENT_PRESETS.find(name => tree.branch.startsWith(name + "/")) || "";
+  const presets = radarNode("div", "preset-row");
+  for (const name of AGENT_PRESETS) {
+    presets.append(radarButton(name, () => {
+      agent.value = name;
+      invalidate();
+    }, "preset-chip"));
+  }
+
+  const preview = radarNode("div", "radar-note radar-scope");
+  preview.tabIndex = 0;
+  const status = radarNode("span", "radar-feedback");
+  status.setAttribute("role", "status");
+  const actions = radarNode("div", "radar-line");
+  const check = radarButton(radarText("preview"), () => submit(true));
+  const rescan = radarButton(radarText("rescan"), fetchRadar);
+  rescan.hidden = true;
+  const confirm = radarButton(radarText("confirm"), () => submit(false),
+    "ctrl-btn ctrl-btn-compact ctrl-btn-accent");
+  actions.append(status, rescan, check, confirm);
+  panel.append(fields, presets, preview, actions);
+  let reviewed = null;
+  let busy = false;
+
+  function invalidate() {
+    reviewed = null;
+    preview.hidden = confirm.hidden = rescan.hidden = true;
+    status.textContent = "";
+    check.disabled = !agent.value.trim();
+    for (const chip of presets.children) {
+      const selected = chip.textContent === agent.value.trim();
+      chip.setAttribute("aria-pressed", String(selected));
+      chip.classList.toggle("is-selected", selected);
+    }
+  }
+
+  function showScope(data) {
+    preview.replaceChildren(radarNode("strong", "", data.title),
+      radarNode("span", "num", radarText("dirty", { count: data.uncommitted_files.length })),
+      radarNode("span", "form-label", radarText("allow")));
+    for (const path of data.allow) preview.append(radarNode("code", "", path));
+    if (!data.allow.length) preview.append(radarNode("span", "muted", radarText("noPaths")));
+    for (const warning of data.warnings) {
+      preview.append(radarNode("span", "radar-warning", warning));
+    }
+    preview.hidden = confirm.hidden = false;
+  }
+
+  async function submit(dryRun) {
+    if (busy || !current() || !panel.isConnected || !canWriteTasks() || !agent.value.trim()) return;
+    if (!dryRun && (!reviewed || reviewed.title !== title.value.trim() ||
+      reviewed.agent !== agent.value.trim())) {
+      invalidate();
+      return;
+    }
+    const request = {
+      worktree_id: tree.id, expected_branch: tree.branch,
+      agent: agent.value.trim(), title: title.value.trim(), dry_run: dryRun,
+    };
+    if (!dryRun) {
+      request.allow = [...reviewed.allow];
+      if (reviewed.head) request.expected_head = reviewed.head;
+    }
+    const controls = [title, agent, check, confirm, rescan, ...presets.children];
+    if (!dryRun) controls.push(...$("radar-worktrees").querySelectorAll(".radar-action.ctrl-btn"));
+    busy = true;
+    for (const el of controls) el.disabled = true;
+    rescan.hidden = true;
+    status.classList.remove("form-error");
+    status.textContent = radarText(dryRun ? "previewing" : "adopting");
+    try {
+      const result = postJSON(apiUrl("/api/v1/adopt", null, repo), request);
+      if (!dryRun) state.radarWrites.set(repo, result);
+      const data = await result;
+      if (!dryRun && data.adopted && repo === activeRepoKey()) fetchAll().catch(showError);
+      if (!current() || !panel.isConnected) return;
+      if (dryRun && data.dry_run && !data.adopted) {
+        showScope(data);
+        reviewed = {
+          title: request.title,
+          agent: request.agent,
+          allow: Array.isArray(data.allow) ? [...data.allow] : [],
+          head: typeof data.head === "string" ? data.head : "",
+        };
+        status.textContent = radarText("review");
+      } else if (!dryRun && data.adopted && data.id) {
+        showToast(radarText("adopted", { id: data.id }), "ok");
+        if (document.activeElement === document.body) $("radar-refresh-btn").focus();
+        fetchRadar();
+      } else {
+        throw new Error(radarText("invalidResponse"));
+      }
+    } catch (err) {
+      if (!current() || !panel.isConnected) return;
+      invalidate();
+      status.classList.add("form-error");
+      const isStale = (err.status === 409 || err.status === 404) && err.payload?.stale;
+      status.textContent = isStale ? radarText("adoptStale") : err.message;
+      rescan.hidden = !isStale;
+    } finally {
+      if (!dryRun) state.radarWrites.delete(repo);
+      busy = false;
+      for (const el of controls) el.disabled = false;
+      if (current() && panel.isConnected && document.activeElement === document.body) {
+        (reviewed ? preview : check).focus();
+      }
+    }
+  }
+  invalidate();
 }
 
 /* -------------------------------------------------- daily standup digest */
@@ -5245,6 +5721,7 @@ async function fetchStandup(since) {
 
 function openStandupModal(triggerEl) {
   if (state.observe) return;
+  closeRadarModal();
   const modal = $("standup-modal");
   if (!modal) return;
   closeHelp();
@@ -5674,6 +6151,7 @@ async function restoreArchivedTask(taskId) {
 
 function openArchiveModal(triggerEl) {
   if (state.observe) return;
+  closeRadarModal();
   const modal = $("archive-modal");
   if (!modal) return;
   closeHelp();
@@ -5991,7 +6469,7 @@ function budgetScope(entry, scope) {
   if (limit == null) return "";
   const used = isDay ? entry.used_today : entry.used_week;
   const ratio = isDay ? entry.day_ratio : entry.week_ratio;
-  const status = isDay ? entry.day_status : entry.week_status;
+  const status = escapeHTML(isDay ? entry.day_status : entry.week_status);
   const label = t(`budget.${scope}`);
   if (used == null) {
     return `<span class="budget-scope"><span>${escapeHTML(label)}</span> ` +
@@ -6001,7 +6479,7 @@ function budgetScope(entry, scope) {
   const percent = ratio == null ? "?" : Math.round(ratio * 100);
   const width = Math.min(100, Math.max(0, ratio == null ? 0 : ratio * 100));
   return `<span class="budget-scope"><span>${escapeHTML(label)}</span> ` +
-    `<span class="budget-bar"><span class="budget-fill status-${status}" style="width:${width}%"></span></span>` +
+    `<svg class="budget-bar" aria-hidden="true"><rect class="budget-fill status-${status}" width="${width}%" height="100%" rx="3"/></svg>` +
     `<span class="num">${escapeHTML(fmt(t("budget.of"), {
       used: fmtTokens(used), limit: fmtTokens(limit), percent,
     }))}</span>` +
@@ -6461,6 +6939,16 @@ function onKeyDown(event) {
     return;
   }
 
+  if (!$("radar-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeRadarModal();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer($("radar-modal").querySelector(".modal-card"), event);
+    }
+    return;
+  }
+
   if (!$("standup-modal").hidden) {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -6569,6 +7057,12 @@ function onKeyDown(event) {
       event.preventDefault();
       openCreateModal();
     }
+    return;
+  }
+
+  if ((event.key === "r" || event.key === "R") && radarAvailable()) {
+    event.preventDefault();
+    openRadarModal();
     return;
   }
 
@@ -6772,10 +7266,12 @@ async function main() {
   });
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("lang-toggle").addEventListener("click", () => {
-    localStorage.setItem("atb-lang", state.lang === "zh" ? "en" : "zh");
-    loadTexts().then(() => {
+    localStorage.setItem("atb-lang", detectLanguage() === "zh" ? "en" : "zh");
+    loadTexts().then(loaded => {
+      if (!loaded) return;
       renderAll();
       refreshOpenDetail();
+      if (!$("radar-modal").hidden) fetchRadar();
       if (!state.observe && !$("standup-modal").hidden) {
         fetchStandup(state.standupWindow);
       } else {
@@ -6822,6 +7318,11 @@ async function main() {
     switchRepo(event.target.value);
   });
   $("standup-btn").addEventListener("click", () => openStandupModal($("standup-btn")));
+  $("radar-btn").addEventListener("click", () => openRadarModal($("radar-btn")));
+  $("conflicts-radar-btn").addEventListener("click", () => openRadarModal($("conflicts-radar-btn")));
+  $("radar-close").addEventListener("click", closeRadarModal);
+  $("radar-backdrop").addEventListener("click", closeRadarModal);
+  $("radar-refresh-btn").addEventListener("click", fetchRadar);
   $("standup-close").addEventListener("click", closeStandupModal);
   $("standup-backdrop").addEventListener("click", closeStandupModal);
   $("standup-refresh-btn").addEventListener("click", () => fetchStandup(state.standupWindow));

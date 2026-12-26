@@ -55,7 +55,8 @@ repository and no `.taskboard/` are needed.
   `/api/v1/tasks/{id}/run`, `/api/v1/tasks/{id}/run/cancel`, `/api/v1/issues/preview`, `/api/v1/conflicts`,
   `/api/v1/templates`, `/api/v1/standup`, `/api/v1/stats`, `/api/v1/events`,
   `/api/v1/archive`, `/api/v1/archive/restore`, `/api/v1/batch/check`,
-  `/api/v1/batch/sync-preview`, `/api/v1/runners` —
+  `/api/v1/batch/sync-preview`, `/api/v1/runners`, `/api/v1/scan`,
+  `/api/v1/handoff`, `/api/v1/adopt` —
   both `GET` and `POST`) returns `404` with
   `{"error": "task endpoints are unavailable in observe mode ..."}`.
 - `GET /api/v1/stream` keeps sending `refresh` events; in observe mode the
@@ -226,6 +227,50 @@ Cross-task conflicts and baseline drift across active tasks (same payload as
 `atb conflicts --json` plus `generated_at`): `{"conflicts", "mergeable",
 "pending", "drift", "errors", "generated_at"}`.
 
+## `GET /api/v1/scan`
+
+Worktree Radar scans the selected repository, including worktrees without
+task sheets. Both this endpoint and `GET /api/v1/handoff` work in
+`--read-only` and `--demo` modes and return `404` in `--observe` mode.
+
+| Optional query parameter | Meaning |
+|---|---|
+| `repo` | Workspace repository name. Use the same name for handoff and adoption. |
+| `file` | Exact repository-relative Git path, such as `src/cart.ts`. |
+| `lines` | `lines=1` (default) requests line reviews. `lines=0` turns off the explicit request. Task matching can still produce reviews. Other values return `400`. |
+
+For example, `GET /api/v1/scan?file=src%2Fcart.ts&lines=1` returns a
+snapshot without server-resolved host worktree root paths (only safe checkout
+basenames are returned; repository-relative file names, branch names, and
+stored task metadata can still be private).
+
+- `worktrees[]` includes each worktree's scan-local `id` (such as `W2`),
+  `branch`, linked `task_id` (null if unmanaged) and eligibility flag
+  `adoptable`. When false, `adopt_reason` explains why, for example
+  `main`, `tracked`, `detached` or `target_branch`.
+- `counts.tracked` and `counts.adoptable` count worktrees already linked to
+  tasks and those eligible for adoption, respectively.
+- `reviews[]` adds English and Chinese locations (`location_en` and
+  `location_zh`) to the [line reviews](#atb-scan---lines---json). Only
+  findings with an `id` can produce a draft. Pass that `id` and the same
+  record's `file` to Handoff Studio.
+- Check `errors`, `exit_code` and `unreviewed` before treating an empty
+  list of reviews as a clean scan.
+
+## `GET /api/v1/handoff`
+
+Supply `finding` (the 20-hex-digit lowercase review ID) and `file` (the exact
+repository-relative Git path). Optional parameters are `repo` (workspace
+name), `owner` (an eligible `W<n>` worktree ID, omitted for joint review)
+and `lang` (`en` by default, or `zh`). Invalid arguments return `400`.
+
+The server revalidates the finding against the live repository and returns
+a private, copy-ready draft (`200` with `id`, `file`, `lang`, `action`,
+`owner`, `recipient`, `draft` and `sent: false`). It neither changes Git
+state nor sends a message. If the worktrees have changed and the finding
+is stale, the response is `409` with `{"stale": true}` and an `error`
+message. Scan again and select a fresh finding before requesting another draft.
+
 ## `GET /api/v1/templates`
 
 Configured `[templates.<name>]` presets from `.taskboard/config.toml`:
@@ -382,6 +427,30 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
 `X-ATB-Token` alongside the existing Host, Origin, and `Sec-Fetch-Site` checks
 (and supports `?repo=<name>` in workspace mode):
 
+- `POST /api/v1/adopt` — preview or register an unmanaged worktree from
+  Worktree Radar. Both actions require the `X-ATB-Token` CSRF header and
+  return `501` under `--read-only` or `404` in `--observe` mode.
+  Send JSON `{worktree_id, expected_branch, expected_head?, agent?, title?, allow?, deny?, depends?, dry_run?}`.
+  Copy `worktree_id` (matching `^W[1-9][0-9]*$`) and `expected_branch` from
+  the same scan row's `id` and `branch`. The server revalidates the branch (and
+  optional `expected_head` commit SHA) both before and inside adoption so a
+  concurrent checkout or commit cannot silently select a different branch or
+  revision. A changed branch or HEAD returns `409` (`{"stale": true}`) and a
+  missing worktree returns `404`.
+  Rescan in either case. Arbitrary filesystem paths are never accepted.
+  Providing `worktree`, `path` or `test` returns `400`.
+
+  ```json
+  {"worktree_id":"W2","expected_branch":"feature/cart","agent":"codex","dry_run":true}
+  ```
+
+  **Omitting `dry_run` creates a task.** Use a strict JSON boolean
+  (`dry_run: true`) for a preview (`200`, `id` and `sheet_path` are null).
+  After reviewing the scope, send the previewed `allow` globs and `expected_head`
+  with `dry_run: false` to pin the confirmed scope and revision (`201`). Both
+  responses use a sanitized `worktree_name` (basename only) rather than the
+  server-resolved host worktree root. The new task's `sheet_path` is
+  repository-relative, for example `.taskboard/tasks/T002.md`.
 - `POST /api/v1/issues/preview` — fetch a strictly read-only GitHub Issue
   preview via local `gh issue view` for the `+ New task` quick-import bar
   (CSRF-protected, loopback-only, returns `404` in observe mode, `501` under

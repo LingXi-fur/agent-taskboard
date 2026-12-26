@@ -42,6 +42,13 @@
       <div class="topbar-controls">
         <button id="cmdk-btn" class="ctrl-btn ctrl-btn-cmdk" type="button"></button>
         <button id="standup-btn" class="ctrl-btn" type="button" hidden></button>
+        <button id="radar-btn" class="ctrl-btn" type="button" aria-haspopup="dialog" aria-controls="radar-modal" aria-keyshortcuts="r" hidden>
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="8"/>
+            <path d="M14 10a4 4 0 1 1-4-4m0 4 6-6"/>
+          </svg>
+          <span></span>
+        </button>
         <button id="new-task-btn" class="ctrl-btn ctrl-btn-accent" type="button" hidden></button>
         <button id="theme-toggle" class="ctrl-btn" type="button"></button>
         <button id="lang-toggle" class="ctrl-btn" type="button"></button>
@@ -113,6 +120,7 @@
             <p id="conflicts-sub" class="card-sub"></p>
           </div>
         </div>
+        <button id="conflicts-radar-btn" class="ctrl-btn ctrl-btn-compact" type="button" aria-haspopup="dialog" aria-controls="radar-modal" hidden></button>
       </div>
       <div id="conflicts-list" class="stale-list"></div>
     </section>
@@ -410,6 +418,38 @@
             <button id="standup-copy-btn" class="ctrl-btn ctrl-btn-accent" type="button"></button>
           </div>
         </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="radar-modal" class="modal-overlay standup-overlay" role="dialog" aria-modal="true" aria-labelledby="radar-heading" aria-describedby="radar-sub" hidden>
+    <div id="radar-backdrop" class="detail-backdrop"></div>
+    <div class="modal-card standup-card radar-card" tabindex="-1">
+      <div class="detail-head">
+        <div class="standup-head-copy">
+          <h2 id="radar-heading" class="detail-title"></h2>
+          <p id="radar-sub" class="card-sub"></p>
+        </div>
+        <button id="radar-refresh-btn" class="ctrl-btn ctrl-btn-compact" type="button"></button>
+        <button id="radar-close" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body standup-body">
+        <div id="radar-kpis" class="standup-kpi-grid" aria-live="polite"></div>
+        <p id="radar-status" class="card-sub" role="status"></p>
+        <p id="radar-error" class="form-error radar-note" role="alert" hidden></p>
+        <section aria-labelledby="radar-findings-heading">
+          <h3 id="radar-findings-heading" class="card-title"></h3>
+          <div id="radar-findings" class="radar-list"></div>
+        </section>
+        <section aria-labelledby="radar-worktrees-heading">
+          <h3 id="radar-worktrees-heading" class="card-title"></h3>
+          <p id="radar-readonly" class="card-sub" hidden></p>
+          <div id="radar-worktrees" class="radar-list"></div>
+        </section>
       </div>
     </div>
   </section>

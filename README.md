@@ -53,8 +53,8 @@ Press Ctrl-C in the terminal to stop the demo.
 
 </details>
 
-In an initialized repo, `atb serve --low-resource --open` pauses automatic session and analytics reads.
-Tasks, notes and Git conflicts still update across tabs. Toggle **Resource saver** per tab. Press `?` for shortcuts.
+- **Web Console** — Press `r` for **Worktree Radar & Handoff Studio**. Inspect overlapping lines, copy a revalidated handoff or preview an unmanaged worktree before **One-Click Adopt**.
+- **Resource saver** — In an initialized repo, `atb serve --low-resource --open` pauses automatic session and analytics reads. Tasks, notes and Git conflicts stay live across tabs. Toggle it per tab. Press `?` for shortcuts.
 
 ## How it works
 

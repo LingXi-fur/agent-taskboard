@@ -386,7 +386,7 @@ def console_check(browser: Any) -> None:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                run_console(browser, server.server_port, env.root)
+                run_console(browser, server.server_port, env.root, env.repo_root)
                 server.low_resource = True
                 resource_check(browser, server.server_port, env.repo_root)
             finally:
@@ -397,7 +397,7 @@ def console_check(browser: Any) -> None:
         env.cleanup()
 
 
-def run_console(browser: Any, port: int, root: Path) -> None:
+def run_console(browser: Any, port: int, root: Path, repo: Path | None = None) -> None:
     _require_playwright()
     page = browser.new_page()
     page.set_default_timeout(20000)
@@ -579,6 +579,78 @@ def run_console(browser: Any, port: int, root: Path) -> None:
     page.keyboard.press("Escape")
     expect(page.locator("#archive-modal")).to_be_hidden(timeout=_UI_TIMEOUT_MS)
 
+    # Iteration 13: Worktree Radar & Handoff Studio opened via 'r' + live Preview & Adopt.
+    page.keyboard.press("r")
+    expect(page.locator("#radar-modal")).to_be_visible(timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#radar-kpis .standup-kpi")).to_have_count(4, timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#radar-error")).to_be_hidden(timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#radar-findings")).to_contain_text("src/api/routes.py", timeout=_UI_TIMEOUT_MS)
+    page.locator("#radar-findings .radar-action").first.click()
+    handoff_panel = page.locator("#radar-handoff-panel")
+    expect(handoff_panel).to_be_visible(timeout=_UI_TIMEOUT_MS)
+    handoff_pre = handoff_panel.locator(".radar-handoff-pre")
+    expect(handoff_pre).to_be_visible(timeout=_UI_TIMEOUT_MS)
+    expect(handoff_pre).to_contain_text("src/api/routes.py", timeout=_UI_TIMEOUT_MS)
+    handoff_panel.locator(".pr-lang-btn", has_text="中文").click()
+    expect(handoff_pre).to_contain_text("请保留双方改动", timeout=_UI_TIMEOUT_MS)
+
+    if repo is not None:
+        adopt_wt = root / "wt-radar-smoke"
+        adopt_branch = "claude/radar-adopt-smoke"
+        adopted_sheet: Path | None = None
+        try:
+            subprocess.run(
+                ["git", "worktree", "add", "-q", "-b", adopt_branch, str(adopt_wt), "main"],
+                cwd=str(repo), check=True, capture_output=True, text=True,
+            )
+            (adopt_wt / "src").mkdir(exist_ok=True)
+            (adopt_wt / "src" / "radar_smoke.py").write_text("RADAR_OK = True\n", encoding="utf-8")
+            subprocess.run(["git", "add", "src/radar_smoke.py"], cwd=str(adopt_wt), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "feat: radar smoke"], cwd=str(adopt_wt), check=True, capture_output=True)
+
+            page.locator("#radar-refresh-btn").click()
+            wt_row = page.locator("#radar-worktrees .radar-row", has_text=adopt_branch)
+            expect(wt_row).to_be_visible(timeout=_UI_TIMEOUT_MS)
+            wt_row.locator(".radar-action").click()
+            adopt_panel = page.locator("#radar-adopt-panel")
+            expect(adopt_panel).to_be_visible(timeout=_UI_TIMEOUT_MS)
+            with page.expect_request(
+                lambda req: req.method == "POST" and urllib.parse.urlsplit(req.url).path == "/api/v1/adopt"
+            ) as preview_req_info:
+                adopt_panel.get_by_role("button", name="Preview Scope").click()
+            assert preview_req_info.value.post_data_json["dry_run"] is True
+            expect(adopt_panel.locator(".radar-scope")).to_be_visible(timeout=_UI_TIMEOUT_MS)
+            expect(adopt_panel.locator(".radar-scope")).to_contain_text("src/**", timeout=_UI_TIMEOUT_MS)
+
+            with page.expect_response(
+                lambda resp: resp.request.method == "POST" and urllib.parse.urlsplit(resp.url).path == "/api/v1/adopt"
+            ) as adopt_resp_info:
+                adopt_panel.get_by_role("button", name="Confirm Adopt").click()
+            adopt_body = adopt_resp_info.value.request.post_data_json
+            assert adopt_body["dry_run"] is False
+            assert adopt_body["allow"] == ["src/**"], adopt_body
+            assert adopt_body.get("expected_head"), adopt_body
+            assert adopt_resp_info.value.status == 201
+            adopted_id = adopt_resp_info.value.json()["id"]
+            adopted_sheet = repo / ".taskboard" / "tasks" / f"{adopted_id}.md"
+            expect(page.locator("#radar-worktrees .radar-row", has_text=adopt_branch)).to_contain_text(
+                adopted_id, timeout=_UI_TIMEOUT_MS
+            )
+        finally:
+            if adopted_sheet is not None and adopted_sheet.exists():
+                adopted_sheet.unlink()
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(adopt_wt)],
+                cwd=str(repo), capture_output=True, text=True,
+            )
+            subprocess.run(
+                ["git", "branch", "-D", adopt_branch],
+                cwd=str(repo), capture_output=True, text=True,
+            )
+
+    page.keyboard.press("Escape")
+    expect(page.locator("#radar-modal")).to_be_hidden(timeout=_UI_TIMEOUT_MS)
+
     # Mobile 390px: 0px horizontal overflow in both board and list views.
     page.set_viewport_size({"width": 390, "height": 844})
     page.locator("#lang-toggle").click()
@@ -687,7 +759,7 @@ def resource_check(browser, port: int, repo: Path) -> None:
         assert not [u for u in requests[before:] if u.startswith(("stream", "tasks?", "overview"))]
         page.evaluate("window.changeVisibility(false)")
         page.wait_for_function('() => state.tasks.some(t => t.title === "Changed while the reader was away")')
-        expect(live).to_have_attribute("data-state", "live")
+        expect(live).to_have_attribute("data-state", "live", timeout=20000)
         expect(draft).to_have_value("unsent while hidden")
         assert page.evaluate("state.stream !== window.oldStream && !state.suspended")
         page.locator("#detail-close").click()

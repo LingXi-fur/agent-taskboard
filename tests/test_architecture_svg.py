@@ -92,6 +92,8 @@ class ArchitectureSvgTests(_SafeSvgMixin, unittest.TestCase):
                 f"Expected architecture concept {concept!r} in SVG text",
             )
 
+        self.assertIn("24 Native MCP Tools", text_content)
+
         for stage in (
             "Spec & Intake",
             "Isolated Execution",
