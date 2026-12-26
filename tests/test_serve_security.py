@@ -1345,14 +1345,19 @@ class ServeSecurityTests(unittest.TestCase):
             serve._action_start_task(repo, cfg, tid, {})
             serve._action_review_task(repo, cfg, tid)
 
-            # 1. String "false" MUST NOT coerce to True and bypass blockers!
+            # 1. String "false" and explicit JSON null MUST NOT coerce or apply defaults!
             for fn, payload in (
                 (lambda d: serve._action_done_task(repo, cfg, tid, d), {"force": "false"}),
+                (lambda d: serve._action_done_task(repo, cfg, tid, d), {"force": None}),
                 (lambda d: serve._action_done_task(repo, cfg, tid, d), {"merge": "false"}),
+                (lambda d: serve._action_done_task(repo, cfg, tid, d), {"merge": None}),
                 (lambda d: serve._action_done_task(repo, cfg, tid, d), {"clean": "false"}),
+                (lambda d: serve._action_done_task(repo, cfg, tid, d), {"clean": None}),
                 (lambda d: serve._action_check_task(repo, cfg, tid, d), {"run_tests": "false"}),
+                (lambda d: serve._action_check_task(repo, cfg, tid, d), {"run_tests": None}),
                 (lambda d: serve._action_check_task(repo, cfg, tid, d), {"strict": "false"}),
                 (lambda d: serve._action_sync_task(repo, cfg, tid, d), {"dry_run": "false"}),
+                (lambda d: serve._action_sync_task(repo, cfg, tid, d), {"dry_run": None}),
             ):
                 with self.subTest(payload=payload):
                     with self.assertRaisesRegex(AtbError, "must be a boolean"):
@@ -1390,10 +1395,30 @@ class ServeSecurityTests(unittest.TestCase):
                     serve._action_done_task(repo, cfg, tid, {"merge": True})
                 spy_merge.assert_not_called()
 
-            # 3. After re-testing, merge_no_ff receives the exact pinned commit SHA (not branch name)!
+            # 2b. Newly failed evidence after passing readiness must block even under force=True!
             serve._action_check_task(repo, cfg, tid, {"run_tests": True})
             new_sha = gitops.rev_parse("HEAD", cwd=wt)
             self.assertNotEqual(new_sha, pinned_sha)
+            from agent_taskboard import checks as checks_mod
+            with (
+                mock.patch.object(serve._cli(), "_done_readiness", return_value=([], [])),
+                mock.patch.object(
+                    checks_mod,
+                    "evaluate_test_evidence",
+                    return_value={
+                        "passed": False,
+                        "current_head": new_sha,
+                        "reason": "last test run did not pass",
+                        "next_step": f"atb check {tid} --test",
+                    },
+                ),
+                mock.patch.object(gitops, "merge_no_ff") as spy_merge2,
+            ):
+                with self.assertRaisesRegex(CheckError, "cannot merge"):
+                    serve._action_done_task(repo, cfg, tid, {"merge": True, "force": True})
+                spy_merge2.assert_not_called()
+
+            # 3. After re-testing, merge_no_ff receives the exact pinned commit SHA (not branch name)!
             merged_refs: list[str] = []
             orig_merge = gitops.merge_no_ff
 

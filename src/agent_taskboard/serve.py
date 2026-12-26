@@ -858,8 +858,8 @@ def _load_task_with_revision(repo_root: Path, task_id: str) -> tuple[Sheet, Path
 
 
 def _parse_bool(data: dict[str, Any], key: str, default: bool = False) -> bool:
-    """Strictly parse an optional JSON boolean flag; reject strings/ints."""
-    if key not in data or data[key] is None:
+    """Strictly parse an optional JSON boolean flag; reject null, strings, and ints."""
+    if key not in data:
         return default
     val = data[key]
     if not isinstance(val, bool):
@@ -1117,11 +1117,8 @@ def _action_done_task(
         raise CheckError(
             f"task HEAD changed during readiness checks. Run atb check {sheet.id} --test"
         )
-    if (
-        not force
-        and cfg.require_ready_for_done
-        and not evidence["passed"]
-        and not any(b["code"] == "test_not_passed" for b in merge_blockers)
+    if not evidence["passed"] and not any(
+        b["code"] == "test_not_passed" for b in merge_blockers
     ):
         raise CheckError(
             f"cannot merge: {evidence['reason']}. Run {evidence['next_step']}"
