@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       ui_only:
-        description: "Run only console tests and synthetic browser checks"
+        description: "Run console checks only (include the benchmark when comparing commits)"
         type: boolean
         default: false
       compare_commit:
@@ -179,7 +179,7 @@ jobs:
           if-no-files-found: warn
 
   board-cost:
-    if: github.event_name != 'workflow_dispatch' || !inputs.ui_only
+    if: github.event_name != 'workflow_dispatch' || !inputs.ui_only || inputs.compare_commit != ''
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
@@ -190,6 +190,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      - name: Check resource reuse and live change detection
+        env:
+          PYTHONPATH: src:tests
+        run: |
+          git config --global user.name "CI Runner"
+          git config --global user.email "ci@example.com"
+          python -m unittest -v \
+            test_console_cost \
+            test_live.LiveBoardTests.test_saver_probe_tracks_edits_saves_and_staging \
+            test_serve_security.ServeSecurityTests.test_static_revalidation_does_not_cover_dynamic_responses
       - name: Measure an isolated 80-task board
         shell: bash
         env:

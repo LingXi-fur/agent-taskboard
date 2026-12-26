@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import threading
 import time
 from collections.abc import Callable
@@ -12,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypeVar
 
-from . import config, sessions
+from . import config, notes, sessions
 from .sheet import Sheet
 
 
@@ -196,6 +197,7 @@ class BoardFiles:
         self._sheet_stamp: tuple | None = None
         self._sheets: list[Sheet] = []
         self._sample_lock = threading.Lock()
+        self._main_stamp: tuple | None = None
         self._until = 0.0
         self._sample: tuple | None = None
         self._wire: bytes | None = None
@@ -215,6 +217,28 @@ class BoardFiles:
                 changed = set(note_files)
                 return deepcopy([s for s in self._sheets if f"{s.id}.jsonl" in changed])
             return deepcopy(self._sheets)
+
+    def notes_dir(self) -> Path:
+        """Remember an ordinary main checkout only after Git confirmed it.
+
+        Linked worktrees, redirected/common directories and uncertain layouts
+        still resolve through Git. Replacing the directory invalidates the hit.
+        """
+        git = self.root / ".git"
+        stamp = None
+        try:
+            info = git.lstat()
+            if (stat.S_ISDIR(info.st_mode)
+                    and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and not os.path.lexists(git / "commondir")):
+                stamp = (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns)
+        except OSError:
+            pass
+        if stamp and self._main_stamp == stamp:
+            return self.root / ".taskboard/notes"
+        root = notes.storage_root(self.root)
+        self._main_stamp = stamp if root == self.root else None
+        return root / ".taskboard/notes"
 
     def _stamp(self, notes_dir: Path | None) -> tuple:
         board = self.root / ".taskboard"

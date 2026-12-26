@@ -277,6 +277,36 @@ class LiveBoardTests(unittest.TestCase):
                     server.server_close()
                     thread.join(5)
 
+    def test_saver_probe_tracks_edits_saves_and_staging(self):
+        path = self.wt / "tests" / "quiet_probe.py"
+        self.assertFalse(path.exists())
+        rows = [s for s in serve._sheets(self.repo) if s.id == "T005"]
+        self.assertEqual(len(rows), 1)
+        quiet = serve.QuietCheckouts(self.repo)
+
+        def probe():
+            result = serve._worktree_checksum(self.repo, self.cfg, rows, quiet=quiet)
+            self.assertEqual(result, serve._worktree_checksum(self.repo, self.cfg, rows))
+            return result
+
+        initial = probe()
+        self.assertEqual(initial, probe())
+        try:
+            path.write_bytes(b"value = 1\n")
+            os.utime(path, (1600000000, 1600000000))
+            edited = probe()
+            self.assertNotEqual(initial, edited)
+            path.write_bytes(b"value = 2\n")
+            os.utime(path, (1600000001, 1600000001))
+            saved = probe()
+            self.assertNotEqual(edited, saved)
+            gitops._run(["add", "--", "tests/quiet_probe.py"], cwd=self.wt)
+            self.assertNotEqual(saved, probe())
+        finally:
+            gitops._run(["restore", "--staged", "--", "tests/quiet_probe.py"], cwd=self.wt, check=False)
+            path.unlink(missing_ok=True)
+        self.assertEqual(initial, probe())
+
     def test_same_modified_path_with_same_size_still_refreshes(self):
         file = self.wt / "src/cache/store.py"
         before = file.read_bytes()

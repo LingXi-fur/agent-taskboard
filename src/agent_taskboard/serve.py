@@ -47,6 +47,8 @@ from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
 from .live import BoardFiles, ConcurrentReads, LiveSummaries, linked_activity, notes_only
 from .paths import local_record
+from .quiet import QuietCheckouts
+from .web_assets import AssetStore, accepts_gzip
 from .sheet import (
     STATUSES,
     TEMPLATE_BODY,
@@ -1753,6 +1755,7 @@ def _other_worktree_count(repo_root: Path, cfg: config.Config, sheets: list[Shee
 
 def _worktree_checksum(
     repo_root: Path, cfg: config.Config, sheets: list[Sheet] | None = None,
+    *, quiet: QuietCheckouts | None = None,
 ) -> str:
     """Fingerprint registered checkouts, the target and live task edits."""
     parts = []
@@ -1768,10 +1771,13 @@ def _worktree_checksum(
         if not wanted.issubset(tips):
             tips = {name: ref["tip"] for name, ref in gitops.branch_snapshot(cwd=repo_root).items()}
         parts.append(tips.get(cfg.target))
-        for sheet in active:
-            wt = checks.resolve_worktree(cfg, sheet)
+        paths = [checks.resolve_worktree(cfg, sheet) for sheet in active]
+        if quiet is not None:
+            quiet.begin(worktrees, paths)
+        status = quiet.entries if quiet is not None else gitops.uncommitted_entries
+        for sheet, wt in zip(active, paths):
             try:
-                entries = gitops.uncommitted_entries(wt) if wt.exists() else None
+                entries = status(wt) if wt.exists() else None
                 stamps = _dirty_stamps(wt, entries) if entries else []
             except (AtbError, OSError, RuntimeError):
                 entries, stamps = None, []
@@ -1890,7 +1896,9 @@ class _ServeServer(ThreadingHTTPServer):
         if repo_root is not None:
             roots.add(repo_root)
         self._worktree_locks = {root: threading.Lock() for root in roots}
+        self._quiet = {root: QuietCheckouts(root) for root in roots}
         self.files = {root: BoardFiles(root, self.poll) for root in roots}
+        self.assets = AssetStore()
         self.reads = ConcurrentReads()
         self.summaries = LiveSummaries()
         # Keep the sheet clock fast. Only repeated, identical Git checks back
@@ -1931,6 +1939,7 @@ class _ServeServer(ThreadingHTTPServer):
                     tip = _worktree_checksum(
                         repo_root, config.load_config(repo_root),
                         self.files[repo_root].sheets(_sheets),
+                        quiet=self._quiet[repo_root] if progress and self.low_resource else None,
                     )
                 except (AtbError, OSError):
                     tip = "unavailable"
@@ -2247,12 +2256,23 @@ class _RequestHandler(BaseHTTPRequestHandler):
         for name, value in _SECURITY_HEADERS:
             self.send_header(name, value)
 
-    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+    def _send(
+        self, body: bytes, content_type: str, status: int = 200, *,
+        tag: str | None = None, compressed: bool = False,
+    ) -> None:
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            if status != 304:
+                self.send_header("Content-Length", str(len(body)))
+                if compressed:
+                    self.send_header("Content-Encoding", "gzip")
+            if tag is not None:
+                self.send_header("ETag", tag)
+                self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Cache-Control", "private, no-cache")
+            else:
+                self.send_header("Cache-Control", "no-store")
             self._send_security_headers()
             self.end_headers()
             if getattr(self, "command", "") != "HEAD":
@@ -2263,7 +2283,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, payload: Any, status: int = 200) -> None:
         self._send(
-            json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
             "application/json; charset=utf-8",
             status,
         )
@@ -2304,7 +2324,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         paused = query["activity"] == ["paused"]
         note_dir = None
         if not server.redact and not server.read_only:
-            note_dir = notes.storage_root(repo_root) / ".taskboard/notes"
+            note_dir = self.server.files[repo_root].notes_dir()
         running = tuple(server.running_tasks(repo_root))
         key = (
             "tasks", repo_root, paused, server.files[repo_root].read_key(note_dir),
@@ -2493,7 +2513,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     repo_root, _ = self._resolve_repo(query)
                     if _cli()._load_task(repo_root, task_id).id != task_id:
                         raise AtbError("task not found")
-                    recent = notes.recent_notes(notes.notes_path(repo_root, task_id))
+                    directory = self.server.files[repo_root].notes_dir()
+                    recent = notes.recent_notes(directory / f"{task_id}.jsonl")
                     self._send_json({"id": task_id, "notes": recent})
                     return
                 repo_root, cfg, sheets, _ = self._context(query)
@@ -2728,7 +2749,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def _serve_static(self, path: str) -> None:
         filename, content_type = STATIC_FILES[path]
         try:
-            body = _WEB_DIR.joinpath(*filename.split("/")).read_bytes()
+            source = _WEB_DIR.joinpath(*filename.split("/"))
+            # Only non-personalized resources. HTML includes a per-server
+            # action token, and API responses can include private task data.
+            if filename.endswith((".js", ".css")) or filename.startswith("locales/"):
+                compressed = accepts_gzip(",".join(self.headers.get_all("Accept-Encoding", [])))
+                tag, data = self.server.assets.get(
+                    filename, source, compressed, ",".join(self.headers.get_all("If-None-Match", [])),
+                )
+                self._send(data or b"", content_type, 304 if data is None else 200,
+                           tag=tag, compressed=compressed)
+                return
+            body = source.read_bytes()
         except (KeyError, OSError):
             self._send_json({"error": "internal server error"}, status=500)
             return
@@ -2776,7 +2808,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             progress = repo_root is not None and query.get("progress") == ["1"]
             note_dir = None
             if progress and not self.server.redact and not self.server.read_only:
-                note_dir = notes.storage_root(repo_root) / ".taskboard/notes"
+                note_dir = self.server.files[repo_root].notes_dir()
             compact = note_dir is not None and query.get("delta") == ["notes"]
             previous_stamp = None
             if progress:
