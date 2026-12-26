@@ -458,6 +458,10 @@ function setViewMode(mode) {
   }
   BoardUI.syncViews();
   renderTaskList();
+  const list = $("task-list-sec");
+  if (!list.hidden && window.matchMedia("(max-width: 720px)").matches) {
+    list.scrollIntoView({ block: "start", behavior: BoardUI.canAnimate() ? "smooth" : "instant" });
+  }
 }
 
 async function loadTexts() {

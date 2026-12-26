@@ -196,13 +196,27 @@ body.low-resource #topbar { background: var(--ui-panel); }
   .stat-track { width: calc(100% - 18px); left: 9px; bottom: 6px; border-radius: 3px; }
   #task-list-sec .card-head > div:first-child { min-width: 0; flex: 1 1 0; }
   #task-list-sub { font-size: 12px; }
+  #topbar { position: relative; top: 0; }
+  #task-list-sec { scroll-margin-top: 10px; }
+  #task-quick-actions .ctrl-btn { min-height: 34px; }
   .topbar .topbar-controls { width: 100%; justify-content: space-between; gap: 4px; }
   .page .conflicts-card .conflict-item { flex-wrap: nowrap; align-items: center; }
   .page .conflicts-card .conflict-item-left { flex: 1; }
   .page .conflicts-card .conflict-task-btn { padding-inline: 7px; }
   #task-list-sec .filter-bar { width: 100%; justify-content: space-between; }
 }
+@media (max-width: 460px) {
+  .board-source { gap: 2px 8px; align-items: center; }
+  #task-source[open], #latest-update { max-width: 100%; }
+  .board-source .resource-options { display: contents; }
+  #resource-toggle { order: 1; margin-inline-start: auto; }
+  #activity-state { order: 2; }
+  #latest-update { order: 3; }
+  #task-quick-actions .ctrl-btn { flex: 1; padding: 0 5px; font-size: 12px; }
+  :lang(en) #task-quick-actions .ctrl-btn svg { display: none; }
+}
 @media (max-width: 370px) {
+  #task-quick-actions .ctrl-btn svg { display: none; }
   #view-modes .seg-btn { padding-inline: 7px; font-size: 12px; }
   #cmdk-btn { width: 32px; }
   .brand .brand-mark { display: none; }
@@ -324,7 +338,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
   .kanban-col { scroll-snap-align: start; min-height: 156px; }
   .kanban-col:not(.is-current) { contain: size; overflow: clip; }
   .card-shell .kanban-card-top { padding-right: 33px; }
-  .kanban-col .kanban-card { scroll-margin-top: 152px; }
+  .kanban-col .kanban-card { scroll-margin-top: 12px; }
   .move-trigger { height: 38px; width: 38px; top: 2px; right: 2px; }
 }
 @media (max-width: 470px) {
@@ -496,7 +510,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
     box-shadow: inset -1px 0 var(--ui-line);
   }
   .task-table tbody tr:is(:focus-within, :hover) td:first-child { background: var(--ui-layer); }
-  .table-task { scroll-margin-top: 160px; scroll-margin-inline: 64px; }
+  .table-task { scroll-margin-top: 12px; scroll-margin-inline: 64px; }
 }
 
 /* Command search */

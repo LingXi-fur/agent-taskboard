@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from build_scan_demo import build, sample
-from check_console_ui import interaction_check, large_board_check
+from check_console_ui import interaction_check, large_board_check, touch_check
 from playwright.sync_api import expect, sync_playwright
 
 # isort: split
@@ -162,7 +162,7 @@ def restricted_report() -> str:
     return scan_report.render_report(data, "en")
 
 
-def console_check(browser) -> None:
+def console_check(browser, *, touch_only: bool = False) -> None:
     env = demo.create_demo_env()
     try:
         with demo.isolated_git_environment(), patch.dict(os.environ, env.sessions_env):
@@ -172,6 +172,10 @@ def console_check(browser) -> None:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
+                if touch_only:
+                    server.low_resource = True
+                    touch_check(browser, server.server_port)
+                    return
                 run_console(browser, server.server_port, env.root)
                 server.low_resource = True
                 resource_check(browser, server.server_port, env.repo_root)
@@ -678,7 +682,14 @@ if __name__ == "__main__":
         preview.write_text(build(), encoding="utf-8")
         restricted = Path(tmp) / "report.html"
         restricted.write_text(restricted_report(), encoding="utf-8")
-        for engine in sys.argv[1:] or ["chromium", "firefox"]:
+        desktop = [value for value in sys.argv[1:] if value != "--touch-webkit"]
+        if "--touch-webkit" in sys.argv:
+            mobile = pw.webkit.launch(timeout=30000)
+            try:
+                console_check(mobile, touch_only=True)
+            finally:
+                mobile.close()
+        for engine in desktop if sys.argv[1:] else ["chromium", "firefox"]:
             browser = getattr(pw, engine).launch(timeout=30000)
             try:
                 preview_check(browser, preview)

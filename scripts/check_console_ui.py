@@ -343,11 +343,70 @@ def interaction_check(browser, port):
         assert_fits(page, "#date-to")
         page.locator("#last-week").click()
         expect(page.locator(".table-task")).to_have_count(8)
+        expect(page.locator(".table-task").first).to_be_in_viewport()
         capture(page, "contrast")
+        if browser.browser_type.name == "chromium":
+            page.set_viewport_size({"width": 1320, "height": 920})
+            page.goto(f"http://127.0.0.1:{port}/?lang=en&theme=light&view=table&live=0")
+            page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+            page.locator('[data-sort="status"]').click()
+            page.locator("#last-week").click()
+            capture(page, "table-en")
+            page.locator("#cmdk-btn").click()
+            page.locator("#cmdk-input").fill("@opencode")
+            expect(page.locator(".cmd-code")).to_have_count(2)
+            capture(page, "search-en")
         assert not errors and not writes, (errors, writes)
         print(f"{browser.browser_type.name}: table, search, move, local import and feedback passed", flush=True)
     except Exception:
         print("console errors:", errors, "unexpected requests:", writes, flush=True)
+        capture(page, "failed")
+        raise
+    finally:
+        page.close()
+
+
+def touch_check(browser, port):
+    """Use WebKit's mobile viewport and actual taps. No mouse or keyboard."""
+    page = browser.new_page(viewport={"width": 390, "height": 844}, locale="zh-CN",
+                            has_touch=True, is_mobile=True, timezone_id="Asia/Shanghai")
+    page.set_default_timeout(12000)
+    errors, writes = [], []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.on("request", lambda req: writes.append(req.url) if req.method != "GET" else None)
+    try:
+        page.goto(f"http://127.0.0.1:{port}/?lang=zh&view=board&live=0")
+        page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+        expect(page.locator("#resource-toggle")).to_have_attribute("aria-checked", "true")
+        page.locator('.lane-step[data-status="review"]').tap()
+        card = page.locator('[data-move="T002"]')
+        expect(card).to_be_in_viewport()
+        card.tap()
+        menu = page.locator("#move-menu")
+        expect(menu).to_be_visible()
+        assert_fits(page, "#move-menu")
+        page.locator('.move-option[data-to="rework"]').tap()
+        expect(page.locator("#dnd-rework-note")).to_be_visible()
+        page.locator("#dnd-cancel").tap()
+        page.locator("#view-table-btn").tap()
+        page.locator("#last-week").tap()
+        expect(page.locator(".table-task")).to_have_count(8)
+        expect(page.locator(".table-task").first).to_be_in_viewport()
+        assert_fits(page, "#date-to")
+        capture(page, "touch-table")
+        page.locator("#task-filter-clear").tap()
+        page.locator(".toast-action").tap()
+        assert page.locator("#date-from").input_value()
+        page.locator("#cmdk-btn").tap()
+        expect(page.locator("#cmdk-modal")).to_be_visible()
+        page.locator('[data-scope="actions"]').tap()
+        capture(page, "touch-commands")
+        page.locator("#cmdk-close").tap()
+        expect(page.locator("#cmdk-modal")).to_be_hidden()
+        assert not errors and not writes, (errors, writes)
+        print("webkit: touch moves, dates, undo and commands passed", flush=True)
+    except Exception:
+        print("touch errors:", errors, "unexpected requests:", writes, flush=True)
         capture(page, "failed")
         raise
     finally:
