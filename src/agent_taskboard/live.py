@@ -158,6 +158,11 @@ def file_stamp(folder: Path, suffix: str) -> tuple:
                     continue
                 try:
                     info = entry.stat(follow_symlinks=False)
+                    # On Windows, DirEntry.stat() populates from FindFirstFile
+                    # with st_ino == 0; fall back to os.lstat() so same-mtime
+                    # atomic replacements still invalidate reliably.
+                    if info.st_ino == 0:
+                        info = os.lstat(entry.path)
                 except OSError:
                     continue
                 items.append((entry.name, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size))
