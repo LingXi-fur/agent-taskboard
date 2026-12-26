@@ -101,11 +101,19 @@ def measure(baseline: bool) -> dict:
         # before measuring Git commands or allocations.
         conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
         try:
-            for path, needle in (("/", b"</head>"), ("/app.js", b"EventSource")):
+            assets = [
+                ("/", b"</head>"), ("/app.js", b"EventSource"), ("/style.css", b":root"),
+                ("/locales/zh.json", b'"appTitle"'), ("/locales/en.json", b'"appTitle"'),
+            ]
+            if not baseline or "/interactions.js" in serve.STATIC_FILES:
+                assets.extend([("/interactions.js", b"const BoardUI"), ("/interactions.css", b".task-table")])
+            asset_bytes = {}
+            for path, needle in assets:
                 conn.request("GET", path)
                 with conn.getresponse() as response:
                     body = response.read()
                     assert response.status == 200 and needle in body
+                    asset_bytes[path] = len(body)
                     if path == "/" and saver:
                         assert b'name="atb-low-resource"' in body
         finally:
@@ -117,7 +125,11 @@ def measure(baseline: bool) -> dict:
         detail = request("tasks/T002?activity=" + mode)
         assert len(board["tasks"]) == 80 and detail["issue"] == "#42"
         assert board["conflicts"]["conflicts"]
-        report = {"tasks": len(board["tasks"]), "automatic_session_scans": counts["scans"]}
+        report = {
+            "tasks": len(board["tasks"]), "automatic_session_scans": counts["scans"],
+            "asset_bytes": asset_bytes,
+            "console_zh_bytes": sum(asset_bytes.values()) - asset_bytes["/locales/en.json"],
+        }
         report["activity"] = mode
         if saver:
             assert board["activity_state"] == detail["usage_state"] == "paused"
@@ -126,9 +138,9 @@ def measure(baseline: bool) -> dict:
         # Count processes to measure repeated work without a timing threshold.
         paths = {
             "board": "tasks?activity=" + mode, "detail": "tasks/T002",
-            # The previous console refreshed an idle drawer by reading it
-            # in full. The new endpoint returns the identical recent notes.
-            "history": "tasks/T002?activity=" + mode if baseline else "tasks/T002/notes",
+            # Use the same compact read for every baseline that supports it.
+            "history": ("tasks/T002?activity=" + mode
+                        if baseline and not hasattr(notes, "recent_notes") else "tasks/T002/notes"),
         }
         for kind, path in paths.items():
             runs, starts = [], []
@@ -243,6 +255,7 @@ def main():
             print("| Metric | Baseline | Candidate |\n|---|---:|---:|", file=f)
             for label, path in (
                 ("Board activity mode", ["activity"]),
+                ("Console HTML, styles, scripts and Chinese locale, bytes", ["console_zh_bytes"]),
                 ("Rows per note update per tab", ["note", "rows"]),
                 ("SSE bytes for one note update per tab", ["note", "event_bytes"]),
                 ("Automatic session scans for list and drawer", ["automatic_session_scans"]),
@@ -267,7 +280,8 @@ def main():
                     return obj
                 print(f"| {label} | {value(old)} | {value(report)} |", file=f)
             print("\nFive HTTP reads per median. Timings describe this runner. "
-                  "Three tabs received identical note frames. Bytes exclude refresh and heartbeat events. "
+                  "Console sizes are raw response bodies before browser caching. "
+                  "Three tabs received identical note frames. SSE bytes exclude refresh and heartbeat events. "
                   "Full detail uses the same URL in both. "
                   "Log memory is peak allocation during one isolated read, not total RSS.", file=f)
     # Count work, without failing on wall time or CPU speed. A 15-second

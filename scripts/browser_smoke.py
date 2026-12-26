@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from build_scan_demo import build, sample
+from check_console_ui import interaction_check, large_board_check, touch_check
 from playwright.sync_api import expect, sync_playwright
 
 # isort: split
@@ -161,7 +162,7 @@ def restricted_report() -> str:
     return scan_report.render_report(data, "en")
 
 
-def console_check(browser) -> None:
+def console_check(browser, *, touch_only: bool = False) -> None:
     env = demo.create_demo_env()
     try:
         with demo.isolated_git_environment(), patch.dict(os.environ, env.sessions_env):
@@ -171,9 +172,14 @@ def console_check(browser) -> None:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
+                if touch_only:
+                    server.low_resource = True
+                    touch_check(browser, server.server_port)
+                    return
                 run_console(browser, server.server_port, env.root)
                 server.low_resource = True
                 resource_check(browser, server.server_port, env.repo_root)
+                interaction_check(browser, server.server_port)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -540,7 +546,10 @@ def cross_window(browser, port: int) -> None:
     reader.set_default_timeout(20000)
     errors, visits = [], []
     reader.on("pageerror", lambda exc: errors.append(str(exc)))
-    reader.on("framenavigated", lambda frame: visits.append(frame.url) if frame == reader.main_frame else None)
+    # Updating ?view= via replaceState is same-document navigation. Count
+    # document requests and keep a marker on the original window across edits.
+    reader.on("request", lambda req: visits.append(req.url)
+              if req.is_navigation_request() and req.frame == reader.main_frame else None)
     reader.add_init_script("""const realFetch = window.fetch;
         let release;
         const slow = new Promise(resolve => { release = resolve; });
@@ -567,18 +576,32 @@ def cross_window(browser, port: int) -> None:
         expect(done).to_contain_text("共 75 项任务")
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
         reader.wait_for_function("window.oldPending && !state.syncBatch")
+        reader.evaluate("window.initialBoard = document")
+        large_board_check(reader)
         writer.goto(url + "&live=0", wait_until="domcontentloaded")
         writer.locator("#new-task-btn").click()
         writer.locator("#inp-title").fill("New work from a second window")
         writer.locator("#agent-presets").get_by_text("Antigravity (agy)", exact=True).click()
         expect(writer.locator("#inp-agent")).to_have_value("antigravity")
-        writer.locator("#inp-body").fill("Inspect <tag> & data")
+        writer.locator("#inp-depends").fill("t001, #T001")
+        writer.locator("#body-file").set_input_files({
+            "name": "request.md", "mimeType": "text/markdown", "buffer": b"Inspect <tag> & data"
+        })
+        writer.locator("#file-append").click()
+        expect(writer.locator("#inp-body")).to_have_value("Inspect <tag> & data")
         # Keep the previous 75-task Git response in flight during the edit.
         reader.evaluate("window.holdTasks = true")
         live.click()
         reader.wait_for_function("typeof window.releaseTasks === 'function'")
         writer.locator("#create-submit").click()
-        expect(reader.locator('#task-rows [data-id="T076"]')).to_be_visible(timeout=20000)
+        expect(reader.locator('#task-rows .table-task[data-id="T076"]')).to_be_visible(timeout=20000)
+        expect(reader.locator(".table-task")).to_have_count(25)
+        assert reader.evaluate("""() => {
+            const row = state.tasks.find(r => r.id === "T076");
+            return row.created_at && row.depends.length === 1 && row.depends[0] === "T001";
+        }""")
+        reader.locator("#view-board-btn").click()
+        expect(reader.locator('.kanban-card[data-id="T076"]')).to_be_visible()
         expect(done.locator(".stat-num")).to_have_text("75")
         expect(done).to_contain_text("共 76 项任务")
         expect(reader.locator('#summary [data-status="todo"] .stat-num')).to_have_text("1")
@@ -646,6 +669,7 @@ def cross_window(browser, port: int) -> None:
         expect(draft).to_have_value("keep this draft")
         expect(reader.locator("#detail-heading")).to_have_text("beta ticket 1")
         assert reader.evaluate('state.activeRepo === "beta" && !state.sessions.old')
+        assert reader.evaluate("window.initialBoard === document")
         assert len(visits) == 1 and not errors, (visits, errors)
     finally:
         reader.close()
@@ -658,7 +682,14 @@ if __name__ == "__main__":
         preview.write_text(build(), encoding="utf-8")
         restricted = Path(tmp) / "report.html"
         restricted.write_text(restricted_report(), encoding="utf-8")
-        for engine in sys.argv[1:] or ["chromium", "firefox"]:
+        desktop = [value for value in sys.argv[1:] if value != "--touch-webkit"]
+        if "--touch-webkit" in sys.argv:
+            mobile = pw.webkit.launch(timeout=30000)
+            try:
+                console_check(mobile, touch_only=True)
+            finally:
+                mobile.close()
+        for engine in desktop if sys.argv[1:] else ["chromium", "firefox"]:
             browser = getattr(pw, engine).launch(timeout=30000)
             try:
                 preview_check(browser, preview)

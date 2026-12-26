@@ -28,6 +28,17 @@ def wait_for(condition):
 
 
 class LiveSummariesTests(unittest.TestCase):
+    def test_task_dates_preserve_recorded_days_and_ignore_invalid_metadata(self):
+        for raw, expected in (
+            (None, None), ("", None), ("unrecognized", None), ("2026-02-29", None),
+            ("2024-02-29", "2024-02-29"),
+            ("2025-02-01T22:01:00Z", "2025-02-01T22:01:00+00:00"),
+            (datetime(2024, 6, 1, tzinfo=timezone.utc), "2024-06-01T00:00:00+00:00"),
+        ):
+            with self.subTest(raw=raw):
+                task = sheet.Sheet("T100", "Day filter", "todo", created=raw)
+                self.assertEqual(serve._progress_rows([task], None)[0]["created_at"], expected)
+
     def test_slow_result_after_a_remap_never_wins(self):
         cache = LiveSummaries()
         root = Path("a")
@@ -129,6 +140,7 @@ class LiveBoardTests(unittest.TestCase):
                     self.assertFalse(any(r["stale"] for r in data["tasks"]))
                     row = next(r for r in data["tasks"] if r["id"] == "T005")
                     self.assertEqual("latest_note" in row, not private)
+                    self.assertIsNotNone(datetime.fromisoformat(row["created_at"]))
                 server.redact = False
                 detail = json.loads(get("api/v1/tasks/T005?activity=paused"))
                 self.assertEqual((detail["usage_state"], detail["usage"]), ("paused", {}))
@@ -243,6 +255,7 @@ class LiveBoardTests(unittest.TestCase):
                             row = next(item for item in data["tasks"] if item["id"] == "T005")
                             self.assertNotIn("ready", row)
                             self.assertNotIn("body", row)
+                            self.assertIsNotNone(datetime.fromisoformat(row["created_at"]))
                             if read_only or redact:
                                 self.assertFalse(data["note_updates"])
                                 self.assertIsNone(row["latest_note"])

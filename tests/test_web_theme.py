@@ -93,7 +93,10 @@ def _parse_vars(block: str) -> dict[str, str]:
 
 class WebThemeTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.css = _strip_comments(STYLE_CSS.read_text(encoding="utf-8"))
+        self.css = _strip_comments(
+            STYLE_CSS.read_text(encoding="utf-8") + "\n"
+            + (WEB_DIR / "interactions.css").read_text(encoding="utf-8")
+        )
         self.html = INDEX_HTML.read_text(encoding="utf-8")
         self.js = APP_JS.read_text(encoding="utf-8")
 
@@ -137,9 +140,11 @@ class WebThemeTests(unittest.TestCase):
                 f"soft light {surface} must not use pure #FFFFFF",
             )
 
-    def test_default_theme_is_dark_and_three_state_cycle(self):
+    def test_dark_default_and_all_supported_themes_in_cycle(self):
         self.assertIn('data-theme="dark"', self.html)
-        self.assertIn('themes: ["dark", "light", "auto"]', self.js)
+        self.assertIn('themes: ["dark", "light", "auto", "contrast"]', self.js)
+        self.assertIn("state.themes.includes(theme)", self.js)
+        self.assertIn("state.themes.includes(saved)", self.js)
 
     def test_no_monospace_gradients_or_external_urls_and_reduced_motion(self):
         lowered_css = self.css.lower()

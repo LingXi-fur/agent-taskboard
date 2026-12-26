@@ -34,7 +34,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
@@ -64,6 +64,8 @@ from .sheet import (
 STATIC_FILES: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/interactions.js": ("interactions.js", "text/javascript; charset=utf-8"),
+    "/interactions.css": ("interactions.css", "text/css; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/locales/en.json": ("locales/en.json", "application/json; charset=utf-8"),
     "/locales/zh.json": ("locales/zh.json", "application/json; charset=utf-8"),
@@ -177,12 +179,28 @@ def _note_preview(note_dir: Path | None, task_id: str) -> dict | None:
     return {"text": recent["text"][:160], "timestamp": recent["timestamp"]}
 
 
+def _created_at(sheet: Sheet) -> str | None:
+    """Expose the recorded date, leaving undated tasks undated."""
+    if isinstance(sheet.created, datetime):
+        return sheet.created.isoformat()
+    value = sheet.created
+    if not value:
+        return None
+    try:
+        if len(value) == 10:
+            return date.fromisoformat(value).isoformat()
+        return datetime.fromisoformat(value).isoformat()
+    except ValueError:
+        return None
+
+
 def _progress_rows(sheets: list[Sheet], note_dir: Path | None) -> list[dict]:
     """A sheet-only snapshot, intentionally without readiness or conflict claims."""
     return [
         {
             "id": s.id, "title": s.title, "agent": s.agent, "branch": s.branch,
             "status": s.status, "depends": s.depends, "pr_url": _pull_request_url(s),
+            "created_at": _created_at(s),
             "latest_note": _note_preview(note_dir, s.id) if s.status in checks.ACTIVE_STATUSES else None,
         }
         for s in sheets
@@ -279,6 +297,7 @@ def _payload_tasks(
     for row in rows:
         sheet = by_id.get(row["id"])
         row["depends"] = list(sheet.depends or []) if sheet is not None else []
+        row["created_at"] = _created_at(sheet) if sheet is not None else None
         issue, issue_url = _extract_issue_meta(sheet)
         row["issue"] = issue
         row["issue_url"] = issue_url

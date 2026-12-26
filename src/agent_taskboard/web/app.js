@@ -47,7 +47,7 @@ const state = {
   agentFilter: null,
   quickFilter: null, // "stale" | "ready" | null
   searchQuery: "",
-  viewMode: "list", // "list" | "board"
+  viewMode: "list", // "list" | "board" | "table"
   showCompleted: false,
   lastFocus: null,
   lastFocusId: null,
@@ -94,7 +94,7 @@ const state = {
   prToken: null,
   prReturnFocus: null,
   repoSwitchToken: null,
-  themes: ["dark", "light", "auto"],
+  themes: ["dark", "light", "auto", "contrast"],
 };
 
 const AGENT_PRESETS = ["claude", "codex", "opencode", "gemini", "cursor", "antigravity"];
@@ -174,16 +174,7 @@ function escapeHTML(text) {
 }
 
 function showToast(message, kind) {
-  const stack = $("toast-stack");
-  if (!stack || !message) return;
-  const item = document.createElement("div");
-  const kindCls = kind === "ok" ? " is-ok" : (kind === "error" ? " is-error" : (kind === "warn" ? " is-warn" : ""));
-  item.className = "toast" + kindCls;
-  item.textContent = String(message);
-  stack.append(item);
-  setTimeout(() => {
-    if (item.parentNode) item.parentNode.removeChild(item);
-  }, 3400);
+  BoardUI.toast(message, kind);
 }
 
 function svgIcon(name, size) {
@@ -399,37 +390,57 @@ function readActionToken() {
   state.actionToken = meta ? String(meta.getAttribute("content") || "") : "";
 }
 
+// Keep URL overrides and explicit choices usable even in a storage-blocked tab.
+const pagePreferences = new Map();
+function readPreference(name) {
+  if (pagePreferences.has(name)) return pagePreferences.get(name);
+  try { return localStorage.getItem(`atb-${name}`); } catch { return null; }
+}
+
+function savePreference(name, value) {
+  pagePreferences.set(name, value);
+  let persisted = false;
+  try {
+    localStorage.setItem(`atb-${name}`, value);
+    persisted = true;
+  } catch { /* retain the in-page choice */ }
+  const url = new URL(location.href);
+  if (url.searchParams.get(name) === value || (persisted && !url.searchParams.has(name))) return;
+  url.searchParams.set(name, value);
+  try { history.replaceState(history.state, "", url); } catch { /* restricted history */ }
+}
+
 function applyUrlOverrides() {
   const params = new URLSearchParams(location.search);
   const theme = params.get("theme");
-  if (["dark", "light", "auto", "contrast"].includes(theme)) {
-    localStorage.setItem("atb-theme", theme);
+  if (state.themes.includes(theme)) {
+    savePreference("theme", theme);
   }
   const lang = params.get("lang");
   if (["zh", "en"].includes(lang)) {
-    localStorage.setItem("atb-lang", lang);
+    savePreference("lang", lang);
   }
   const view = params.get("view");
-  if (view === "board" || view === "list") {
+  if (BoardUI.views.includes(view)) {
     state.viewMode = view;
-    localStorage.setItem("atb-view", view);
+    savePreference("view", view);
   } else {
-    const savedView = localStorage.getItem("atb-view");
-    if (savedView === "board" || savedView === "list") state.viewMode = savedView;
+    const savedView = readPreference("view");
+    if (BoardUI.views.includes(savedView)) state.viewMode = savedView;
   }
   const repo = params.get("repo");
   if (repo) state.activeRepo = repo;
 }
 
 function detectLanguage() {
-  const saved = localStorage.getItem("atb-lang");
+  const saved = readPreference("lang");
   if (saved === "en" || saved === "zh") return saved;
   return (navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
 function getSavedTheme() {
-  const saved = localStorage.getItem("atb-theme");
-  if (["dark", "light", "auto", "contrast"].includes(saved)) return saved;
+  const saved = readPreference("theme");
+  if (state.themes.includes(saved)) return saved;
   return "dark";
 }
 
@@ -448,26 +459,33 @@ function renderThemeLabel() {
   button.setAttribute("aria-label", `${t("themeTooltip")}: ${t(`theme.${theme}`)}`);
 }
 
-function cycleTheme() {
-  const current = document.documentElement.dataset.theme || "dark";
-  const idx = state.themes.indexOf(current);
-  const next = state.themes[(idx + 1) % state.themes.length];
-  localStorage.setItem("atb-theme", next);
-  document.documentElement.dataset.theme = next;
+function setTheme(theme) {
+  if (!state.themes.includes(theme)) return;
+  savePreference("theme", theme);
+  document.documentElement.dataset.theme = theme;
   renderThemeLabel();
 }
 
-function setViewMode(mode) {
-  state.viewMode = mode === "board" ? "board" : "list";
-  localStorage.setItem("atb-view", state.viewMode);
-  $("view-list-btn").setAttribute("aria-pressed", String(state.viewMode === "list"));
-  $("view-board-btn").setAttribute("aria-pressed", String(state.viewMode === "board"));
-  renderTaskList();
+function cycleTheme() {
+  const current = document.documentElement.dataset.theme || "dark";
+  const idx = state.themes.indexOf(current);
+  setTheme(state.themes[(idx + 1) % state.themes.length]);
 }
 
-async function loadTexts() {
-  state.lang = detectLanguage();
-  state.texts = await fetchJSON(`/locales/${state.lang}.json`);
+function setViewMode(mode) {
+  state.viewMode = BoardUI.views.includes(mode) ? mode : "list";
+  savePreference("view", state.viewMode);
+  BoardUI.syncViews();
+  renderTaskList();
+  const list = $("task-list-sec");
+  if (!list.hidden && window.matchMedia("(max-width: 720px)").matches) {
+    list.scrollIntoView({ block: "start", behavior: BoardUI.canAnimate() ? "smooth" : "instant" });
+  }
+}
+
+async function loadTexts(lang = detectLanguage()) {
+  state.texts = await fetchJSON(`/locales/${lang}.json`);
+  state.lang = lang;
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   document.title = `${t("appTitle")} — ${t("taskList")}`;
   $("summary-heading").textContent = t("overview.heading");
@@ -477,10 +495,6 @@ async function loadTexts() {
   $("sessions-loading").textContent = t("sessionsLoading");
   $("task-list-heading").textContent = t("taskList");
   $("task-filter-clear").textContent = t("clearFilter");
-  $("view-list-btn").textContent = t("view.list");
-  $("view-board-btn").textContent = t("view.board");
-  $("view-list-btn").setAttribute("aria-pressed", String(state.viewMode === "list"));
-  $("view-board-btn").setAttribute("aria-pressed", String(state.viewMode === "board"));
   $("task-search").placeholder = t("toolbar.searchPlaceholder");
   $("detail-heading").textContent = t("detail");
   $("detail-close").title = `${t("close")} (Esc)`;
@@ -517,12 +531,11 @@ async function loadTexts() {
   renderBatchButtons();
   if (state.liveState) setLiveState(state.liveState);
   $("new-task-btn").innerHTML = `${svgIcon("plus", 15)}<span>${escapeHTML(t("actions.newTask"))}</span>`;
-  $("cmdk-btn").textContent = t("cmdk.button");
-  $("cmdk-btn").title = t("cmdk.tooltip");
   $("cmdk-btn").setAttribute("aria-label", t("cmdk.tooltip"));
   $("cmdk-label").textContent = t("cmdk.tooltip");
   $("cmdk-input").placeholder = t("cmdk.placeholder");
   $("cmdk-foot").textContent = t("cmdk.hint");
+  BoardUI.translate();
   $("help-heading").textContent = t("help.heading");
   $("help-close").setAttribute("aria-label", t("close"));
   $("dnd-close").title = `${t("close")} (Esc)`;
@@ -1019,6 +1032,8 @@ function startStream() {
 
 function switchRepo(repoName, options) {
   state.repoVersion++;
+  closeCmdk();
+  BoardUI.resetRepo();
   state.noteUpdates = false;
   state.actionBusy = false;
   const openTaskId = options && options.openTaskId ? String(options.openTaskId) : null;
@@ -1053,7 +1068,7 @@ function switchRepo(repoName, options) {
   closeArchiveModal();
   state.archiveData = null;
   closePrModal({ skipFocus: true });
-  closeDndModal();
+  closeDndModal(true);
   closeDetail();
   // The URL now refers to another repository. Clear the previous cards and
   // controls before any request can stall, even when both have a T001.
@@ -1352,6 +1367,8 @@ function renderSummary() {
   const overview = state.overview;
   if (!overview) return;
   const box = $("summary");
+  const previous = new Map([...box.children].map(el => [el.dataset.status, Number(el.dataset.count)]));
+  const active = box.contains(document.activeElement) ? document.activeElement.dataset.status : null;
   box.textContent = "";
 
   const counts = { todo: 0, doing: 0, review: 0, rework: 0, done: 0 };
@@ -1408,6 +1425,7 @@ function renderSummary() {
     btn.type = "button";
     btn.className = "stat-card" + (item.count === 0 ? " is-zero" : "");
     btn.dataset.status = item.key;
+    btn.dataset.count = String(item.count);
     btn.setAttribute("aria-label", [t(`summary.${item.key}`), item.count, item.sub].join(" · "));
     btn.setAttribute("aria-pressed", String(state.statusFilter === item.key));
     btn.innerHTML =
@@ -1422,7 +1440,14 @@ function renderSummary() {
       renderSummary();
       renderTaskList();
     });
+    const track = document.createElement("span");
+    track.className = "stat-track";
+    track.setAttribute("aria-hidden", "true");
+    track.style.setProperty("--share", `${100 * item.count / Math.max(1, state.tasks.length)}%`);
+    btn.append(track);
     box.append(btn);
+    BoardUI.countChange(btn, previous.get(item.key), item.count);
+    if (active === item.key) btn.focus({ preventScroll: true });
   }
 
   const info = overview.upstream || {};
@@ -1621,7 +1646,10 @@ function renderQuickFilters() {
       renderTaskList();
     };
     select.addEventListener("change", () => choose(select.value));
-    box.append(select);
+    const wrap = document.createElement("span");
+    wrap.className = "agent-picker-wrap";
+    wrap.append(select);
+    box.append(wrap);
     if (restorePicker) select.focus({ preventScroll: true });
     if (agents.length > 8) return;
     const pills = document.createElement("div");
@@ -1669,17 +1697,12 @@ function depCountBadge(row) {
 
 const STATUS_RANK = { review: 0, doing: 1, rework: 1, todo: 2, done: 3, dropped: 4 };
 
-function matchesFilters(row) {
+function matchesFilters(row, words) {
   if (state.statusFilter && row.status !== state.statusFilter) return false;
   if (state.agentFilter && row.agent !== state.agentFilter) return false;
   if (state.quickFilter === "stale" && !row.stale) return false;
   if (state.quickFilter === "ready" && row.ready !== true) return false;
-  const q = state.searchQuery.trim().toLowerCase();
-  if (q) {
-    const haystack = `${row.id || ""} ${row.title || ""} ${row.agent || ""} ${row.branch || ""}`.toLowerCase();
-    if (!haystack.includes(q)) return false;
-  }
-  return true;
+  return BoardUI.matches(row, words);
 }
 
 function appendLatestNote(element, row) {
@@ -1833,6 +1856,7 @@ function getKanbanTransition(fromStatus, toStatus) {
 
 function syncKanbanDraggable() {
   const enabled = canDragKanban();
+  document.querySelectorAll("#task-rows .move-trigger").forEach(btn => { btn.disabled = !enabled; });
   document.querySelectorAll("#task-rows .kanban-card").forEach((card) => {
     card.draggable = enabled;
     card.setAttribute("draggable", enabled ? "true" : "false");
@@ -1863,25 +1887,40 @@ function invalidTransitionMessage(dragged, targetStatus) {
   return fmt(t("dnd.invalidGeneric"), { id, from: fromLabel, to: toLabel });
 }
 
+// The write may already have succeeded when the follow-up read fails.
+// Never invite a second submission just because the refresh went offline.
+async function refreshAfterWrite(version) {
+  try {
+    await fetchAll();
+    return version === state.repoVersion;
+  } catch (error) {
+    if (version === state.repoVersion) {
+      showToast(t("ui.refreshFailed"), "warn");
+      showError(error);
+    }
+    return false;
+  }
+}
+
 async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
-  if (state.actionBusy) return;
+  if (!canDragKanban()) return;
+  const version = state.repoVersion;
   state.actionBusy = true;
   syncKanbanDraggable();
   try {
     const result = await requestFn();
-    await fetchAll();
-    if (state.detail && !$("detail-sec").hidden && state.detail.id === taskId) {
-      await renderDetail(state.detail.id, { preserveFocus: true });
-    }
-    const msg = labelFn(result);
-    showToast(msg, "ok");
+    if (version !== state.repoVersion) return;
+    showToast(labelFn(result), "ok");
+    await refreshAfterWrite(version);
   } catch (error) {
-    const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
-    showToast(msg, "error");
+    if (version === state.repoVersion) showToast(t("actions.actionFailed", { error: error.message || error }), "error");
   } finally {
-    state.actionBusy = false;
-    syncKanbanDraggable();
-    if (state.detail) renderDetailActions(state.detail);
+    if (version === state.repoVersion) {
+      state.actionBusy = false;
+      syncKanbanDraggable();
+      if (state.detail) renderDetailActions(state.detail);
+      if (state.detail?.id === taskId) refreshOpenDetail();
+    }
   }
 }
 
@@ -1925,6 +1964,7 @@ function renderKanbanBoard(box, rows) {
   const grid = document.createElement("div");
   grid.className = "kanban-grid";
   const draggable = canDragKanban();
+  const version = state.repoVersion;
 
   for (const status of KANBAN_STATUSES) {
     const col = document.createElement("div");
@@ -1943,9 +1983,9 @@ function renderKanbanBoard(box, rows) {
       } else if (!isSame) {
         event.preventDefault();
       }
-      document.querySelectorAll("#task-rows .kanban-col").forEach((other) => {
-        if (other !== col) other.classList.remove("is-drop-valid", "is-drop-invalid");
-      });
+      const last = grid.querySelector(".is-drop-valid, .is-drop-invalid");
+      if (last === col) return;
+      last?.classList.remove("is-drop-valid", "is-drop-invalid");
       col.classList.toggle("is-drop-valid", Boolean(transition));
       col.classList.toggle("is-drop-invalid", !transition);
     });
@@ -1959,16 +1999,11 @@ function renderKanbanBoard(box, rows) {
       event.preventDefault();
       clearKanbanDropStates();
       if (!canDragKanban()) return;
-      let dragged = state.dragTask;
-      if (!dragged && event.dataTransfer) {
-        const id = (event.dataTransfer.getData("text/plain") || "").trim();
-        if (id) {
-          const found = state.tasks.find((item) => item.id === id);
-          if (found) dragged = { id: found.id, status: found.status, title: found.title };
-        }
-      }
+      const dragged = state.dragTask;
       state.dragTask = null;
-      if (!dragged) return;
+      if (!dragged || version !== state.repoVersion || !grid.isConnected) return;
+      const current = state.tasks.find(item => item.id === dragged.id);
+      if (current?.status !== dragged.status) return;
       handleKanbanDrop(dragged, status);
     });
 
@@ -2064,7 +2099,7 @@ function renderKanbanBoard(box, rows) {
           if (state.dragJustEnded) return;
           openDetail(row.id, card);
         });
-        col.append(card);
+        BoardUI.mountCard(col, card, row);
       }
       if (status === "done" && items.length > RECENT_DONE_LIMIT) {
         const more = document.createElement("button");
@@ -2083,6 +2118,7 @@ function renderKanbanBoard(box, rows) {
     grid.append(col);
   }
   box.append(grid);
+  BoardUI.mountLanes(grid);
 }
 
 function canWriteTasks() {
@@ -2091,9 +2127,7 @@ function canWriteTasks() {
 
 function scrollToElementSmoothly(el) {
   if (!el || typeof el.scrollIntoView !== "function") return;
-  const reduced = typeof window.matchMedia === "function"
-    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  el.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
+  el.scrollIntoView({ behavior: BoardUI.canAnimate() ? "smooth" : "instant", block: "start" });
 }
 
 function buildEmptyBoardCard() {
@@ -2251,11 +2285,9 @@ function applyKbdFocusHighlight(scroll) {
   }
   target.classList.add("is-kbd-focused");
   if (scroll && typeof target.scrollIntoView === "function") {
-    const reducedMotion = typeof window.matchMedia === "function"
-      && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     target.scrollIntoView({
-      block: "nearest",
-      behavior: reducedMotion ? "auto" : "smooth",
+      block: "nearest", inline: "nearest",
+      behavior: BoardUI.canAnimate() ? "smooth" : "instant",
     });
   }
   return target;
@@ -2263,9 +2295,11 @@ function applyKbdFocusHighlight(scroll) {
 
 function renderTaskList() {
   const box = $("task-rows");
+  const saved = BoardUI.beforeRender(box);
   box.textContent = "";
   renderTaskListContent(box);
   applyKbdFocusHighlight(false);
+  BoardUI.afterRender(box, saved);
 }
 
 function renderTaskListContent(box) {
@@ -2276,10 +2310,11 @@ function renderTaskListContent(box) {
     total: state.tasks.length,
   });
 
-  const filtered = state.tasks.filter(matchesFilters);
+  const words = BoardUI.queryTerms(state.searchQuery);
+  const filtered = BoardUI.byDate(state.tasks.filter(row => matchesFilters(row, words)));
   const filterBar = $("task-filter-bar");
   const hasExplicitFilter = Boolean(
-    state.statusFilter || state.agentFilter || state.quickFilter || state.searchQuery.trim()
+    state.statusFilter || state.agentFilter || state.quickFilter || state.searchQuery.trim() || BoardUI.hasDates()
   );
   if (hasExplicitFilter) {
     filterBar.hidden = false;
@@ -2306,6 +2341,11 @@ function renderTaskListContent(box) {
     } else {
       box.append(buildEmptyBoardCard());
     }
+    return;
+  }
+
+  if (state.viewMode === "table") {
+    BoardUI.renderTable(box, filtered);
     return;
   }
 
@@ -4478,11 +4518,13 @@ async function importIssuePreview() {
 }
 
 function openCreateModal() {
-  if (state.readOnly || state.observe || !state.actionToken) return;
+  if (!canWriteTasks() || $("create-submit").disabled) return;
   closeStandupModal();
   closeArchiveModal();
   closePrModal({ skipFocus: true });
   $("create-form").reset();
+  BoardUI.resetImport();
+  BoardUI.renderChips();
   resetCreateIssueState();
   const issueField = $("issue-import-field");
   if (issueField) {
@@ -4498,6 +4540,7 @@ function closeCreateModal() {
   const modal = $("create-modal");
   if (modal.hidden) return;
   modal.hidden = true;
+  BoardUI.resetImport();
   resetCreateIssueState();
   syncBodyScrollLock();
   $("new-task-btn").focus();
@@ -4505,13 +4548,15 @@ function closeCreateModal() {
 
 async function submitCreateForm(event) {
   event.preventDefault();
+  if (!canWriteTasks() || $("create-submit").disabled || BoardUI.pendingImport()) return;
+  const version = state.repoVersion;
   const errEl = $("create-error");
   errEl.hidden = true;
   const title = $("inp-title").value.trim();
   const agent = $("inp-agent").value.trim();
   const allow = $("inp-allow").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   const deny = $("inp-deny").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-  const depends = $("inp-depends").value.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
+  const depends = BoardUI.dependencies();
   const body = $("inp-body").value;
 
   const payload = { title, agent, allow, deny, depends, body };
@@ -4524,15 +4569,18 @@ async function submitCreateForm(event) {
   submitBtn.disabled = true;
   try {
     const res = await postJSON(apiUrl("/api/v1/tasks"), payload);
-    closeCreateModal();
-    await fetchAll();
-    if (res.task && res.task.id) {
-      openDetail(res.task.id, $("new-task-btn"));
-      const msg = fmt(t("create.createdOk"), { id: res.task.id });
-      setActionStatus(msg, false);
-      showToast(msg, "ok");
+    if (version !== state.repoVersion) return;
+    const original = !$("create-modal").hidden;
+    if (original) closeCreateModal();
+    const id = res.task?.id;
+    if (id) showToast(t("create.createdOk", { id }), "ok");
+    if (await refreshAfterWrite(version) && id && original &&
+      $("create-modal").hidden && $("detail-sec").hidden) {
+      openDetail(id, $("new-task-btn"));
+      setActionStatus(t("create.createdOk", { id }), false);
     }
   } catch (error) {
+    if (version !== state.repoVersion) return;
     errEl.textContent = error.message || String(error);
     errEl.hidden = false;
   } finally {
@@ -4752,129 +4800,63 @@ function renderStats() {
 /* ------------------------------------------------------- command palette */
 
 function buildCmdkItems(query) {
-  const q = String(query || "").trim().toLowerCase();
-  const items = [];
-
-  if (!state.observe) {
-    for (const row of state.tasks) {
-      const hay = `${row.id || ""} ${row.title || ""} ${row.agent || ""} ${row.status || ""} ${row.branch || ""}`.toLowerCase();
-      if (!q || hay.includes(q)) {
-        items.push({
-          group: "tasks",
-          title: `${row.id} · ${row.title}`,
-          meta: `${t(`summary.${row.status}`)} · ${row.agent || t("taskMeta.noAgent")}`,
-          run: () => openDetail(row.id, $("cmdk-btn")),
-        });
-      }
-    }
-  }
-
   const actions = [];
   if (!state.observe && !state.readOnly && state.actionToken) {
     actions.push({
-      title: t("cmdk.actNewTask"),
+      title: t("cmdk.actNewTask"), icon: "plus", keywords: "new create task 新建任务",
       meta: "n",
       run: () => openCreateModal(),
     });
   }
   if (!state.observe) {
     actions.push(
-      { title: t("cmdk.actStandup"), meta: "s", run: () => openStandupModal() },
-      { title: t("cmdk.actArchive"), meta: "a", run: () => openArchiveModal($("cmdk-btn")) },
+      { title: t("cmdk.actStandup"), icon: "digest", keywords: "standup report 站会 日报", meta: "s", run: () => openStandupModal() },
+      { title: t("cmdk.actArchive"), icon: "archive", keywords: "archive 归档", meta: "a", run: () => openArchiveModal($("cmdk-btn")) },
     );
     if (!state.readOnly && state.actionToken) {
       actions.push({
-        title: t("cmdk.actBatchCheck"),
+        title: t("cmdk.actBatchCheck"), icon: "checkAll", keywords: "batch check 批量检查",
         meta: t("batch.checkAll"),
         run: () => runBatchCheck(),
       });
     }
     actions.push(
-      { title: t("cmdk.actBatchSync"), meta: t("batch.syncPreview"), run: () => runBatchSyncPreview() },
-      { title: t("cmdk.actViewBoard"), meta: "v", run: () => setViewMode("board") },
-      { title: t("cmdk.actViewList"), meta: "v", run: () => setViewMode("list") },
+      { title: t("cmdk.actBatchSync"), icon: "sync", keywords: "sync 同步", meta: t("batch.syncPreview"), run: () => runBatchSyncPreview() },
+      { title: t("cmdk.actViewBoard"), icon: "board", keywords: "kanban board 看板", meta: "v", run: () => setViewMode("board") },
+      { title: t("cmdk.actViewList"), icon: "list", keywords: "list 列表", meta: "v", run: () => setViewMode("list") },
+      { title: t("ui.actViewTable"), icon: "table", keywords: "table date 表格 日期", meta: "v", run: () => setViewMode("table") },
     );
   }
+  if (String(query || "").replace(/^\s*>?\s*/, "")) {
+    const aliases = {
+      dark: "dark 暗色 深色", light: "soft light 浅色 柔和浅色",
+      auto: "auto system 跟随系统", contrast: "high contrast 高对比度",
+    };
+    for (const theme of state.themes) {
+      actions.push({
+        title: t("cmdk.selectTheme", { name: t(`theme.${theme}`) }),
+        icon: theme, keywords: `theme 主题 ${aliases[theme]}`,
+        run: () => setTheme(theme),
+      });
+    }
+  } else {
+    actions.push({ title: t("cmdk.actTheme"), icon: "auto", meta: "t", run: cycleTheme });
+  }
   actions.push(
-    { title: t("cmdk.actTheme"), meta: "t", run: () => cycleTheme() },
     {
-      title: t("cmdk.actLang"),
+      title: t("cmdk.actLang"), keywords: "language 中文 english 语言",
       meta: t("language"),
       run: () => $("lang-toggle").click(),
     },
     {
-      title: t("cmdk.actRefresh"),
+      title: t("cmdk.actRefresh"), icon: "sync", keywords: "refresh reload 刷新",
       meta: "↻",
       run: () => fetchAll().catch(showError),
     },
-    { title: t("cmdk.actHelp"), meta: "?", run: () => openHelp() },
+    { title: t("cmdk.actHelp"), icon: "unknown", keywords: "help keys 帮助 快捷键", meta: "?", run: () => openHelp() },
   );
 
-  for (const act of actions) {
-    if (!q || act.title.toLowerCase().includes(q) || act.meta.toLowerCase().includes(q)) {
-      items.push({ group: "actions", ...act });
-    }
-  }
-
-  const ws = state.workspace;
-  if (ws && ws.enabled && Array.isArray(ws.repos)) {
-    for (const repo of ws.repos) {
-      if (!repo.available) continue;
-      if (!q || repo.name.toLowerCase().includes(q)) {
-        items.push({
-          group: "repos",
-          title: repo.name,
-          meta: fmt(t("workspace.activeSummary"), { active: repo.active, total: repo.total }),
-          run: () => switchRepo(repo.name),
-        });
-      }
-    }
-  }
-
-  return items.slice(0, 24);
-}
-
-function renderCmdkResults() {
-  const box = $("cmdk-results");
-  if (!box) return;
-  box.textContent = "";
-  const items = state.cmdkItems;
-  if (!items.length) {
-    const empty = document.createElement("p");
-    empty.className = "empty-state";
-    empty.textContent = t("cmdk.empty");
-    box.append(empty);
-    return;
-  }
-
-  const groupLabels = {
-    tasks: t("cmdk.groupTasks"),
-    actions: t("cmdk.groupActions"),
-    repos: t("cmdk.groupRepos"),
-  };
-  let lastGroup = null;
-  items.forEach((item, idx) => {
-    if (item.group !== lastGroup) {
-      lastGroup = item.group;
-      const lbl = document.createElement("div");
-      lbl.className = "cmdk-group-label";
-      lbl.textContent = groupLabels[item.group] || item.group;
-      box.append(lbl);
-    }
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "cmdk-item" + (idx === state.cmdkIndex ? " is-active" : "");
-    btn.setAttribute("role", "option");
-    btn.setAttribute("aria-selected", String(idx === state.cmdkIndex));
-    btn.innerHTML =
-      `<span class="cmdk-item-main"><span class="cmdk-item-title">${escapeHTML(item.title)}</span></span>` +
-      `<span class="cmdk-item-meta num">${escapeHTML(item.meta || "")}</span>`;
-    btn.addEventListener("click", () => {
-      closeCmdk();
-      item.run();
-    });
-    box.append(btn);
-  });
+  return BoardUI.commands(query, actions);
 }
 
 function openCmdk() {
@@ -4885,17 +4867,17 @@ function openCmdk() {
   document.body.style.overflow = "hidden";
   const input = $("cmdk-input");
   input.value = "";
-  state.cmdkItems = buildCmdkItems("");
-  state.cmdkIndex = 0;
-  renderCmdkResults();
-  input.focus();
+  input.setAttribute("aria-expanded", "true");
+  BoardUI.setScope("all");
 }
 
 function closeCmdk() {
   const modal = $("cmdk-modal");
   if (!modal || modal.hidden) return;
   const input = $("cmdk-input");
-  if (input) input.blur();
+  input.setAttribute("aria-expanded", "false");
+  input.removeAttribute("aria-activedescendant");
+  input.blur();
   modal.hidden = true;
   syncBodyScrollLock();
   const prev = state.cmdkReturnFocus;
@@ -4914,6 +4896,8 @@ function renderHelp() {
     ["j / k", t("help.arrows")],
     ["Enter", t("help.open")],
     ["v", t("help.toggleView")],
+    ["Alt + ↓", t("ui.moveKey")],
+    ["@ · # · >", t("ui.searchKey")],
     ["n", t("help.newTask")],
     ["s", t("help.standup")],
     ["a", t("help.archive")],
@@ -5565,6 +5549,15 @@ function closeDndModal(force) {
   }
 }
 
+function currentTransition(task, target, token) {
+  const current = state.tasks.find(item => item.id === task.id);
+  if (!canDragKanban() || token !== state.dndModalToken) return false;
+  if (current?.status === task.status && getKanbanTransition(current.status, target)) return true;
+  $("dnd-error").textContent = t("ui.changed");
+  $("dnd-error").hidden = false;
+  return false;
+}
+
 function openDndReworkModal(task) {
   const modal = $("dnd-modal");
   const body = $("dnd-body");
@@ -5572,7 +5565,9 @@ function openDndReworkModal(task) {
   state.dndReturnFocus = document.activeElement;
   state.dndReturnTaskId = task.id;
   state.dndModal = { kind: "rework", taskId: task.id, submitting: false };
-  state.dndModalToken = Symbol("dnd-rework");
+  const version = state.repoVersion;
+  const token = Symbol("dnd-rework");
+  state.dndModalToken = token;
 
   setDndModalHeader(task.id, task.status, "rework", t("dnd.reworkTitle"));
   body.innerHTML =
@@ -5609,7 +5604,7 @@ function openDndReworkModal(task) {
       noteInput.focus();
       return;
     }
-    if (state.actionBusy) return;
+    if (!currentTransition(task, "rework", token)) return;
     state.actionBusy = true;
     if (state.dndModal) state.dndModal.submitting = true;
     syncKanbanDraggable();
@@ -5618,13 +5613,12 @@ function openDndReworkModal(task) {
     submitBtn.textContent = t("actions.working");
     try {
       await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/rework`), { note });
+      if (version !== state.repoVersion) return;
       closeDndModal(true);
-      await fetchAll();
-      if (state.detail && !$("detail-sec").hidden && state.detail.id === task.id) {
-        await renderDetail(state.detail.id, { preserveFocus: true });
-      }
-      showToast(fmt(t("actions.reworkOk"), { id: task.id }), "ok");
+      showToast(t("actions.reworkOk", { id: task.id }), "ok");
+      await refreshAfterWrite(version);
     } catch (error) {
+      if (version !== state.repoVersion) return;
       const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
       errEl.textContent = msg;
       errEl.hidden = false;
@@ -5634,9 +5628,12 @@ function openDndReworkModal(task) {
       submitBtn.textContent = t("actions.reworkSubmit");
       if (state.dndModal) state.dndModal.submitting = false;
     } finally {
-      state.actionBusy = false;
-      syncKanbanDraggable();
-      if (state.detail) renderDetailActions(state.detail);
+      if (version === state.repoVersion) {
+        state.actionBusy = false;
+        syncKanbanDraggable();
+        if (state.detail) renderDetailActions(state.detail);
+        if (state.detail?.id === task.id) refreshOpenDetail();
+      }
     }
   });
 
@@ -5647,6 +5644,7 @@ async function openDndDoneModal(task) {
   const modal = $("dnd-modal");
   const body = $("dnd-body");
   if (!modal || !body) return;
+  const version = state.repoVersion;
   const token = Symbol("dnd-done");
   state.dndReturnFocus = document.activeElement;
   state.dndReturnTaskId = task.id;
@@ -5742,7 +5740,7 @@ async function openDndDoneModal(task) {
   const errEl = $("dnd-error");
 
   const runMerge = async (clean) => {
-    if (blocked || state.actionBusy) return;
+    if (blocked || !currentTransition(task, "done", token)) return;
     errEl.hidden = true;
     state.actionBusy = true;
     if (state.dndModal) state.dndModal.submitting = true;
@@ -5758,13 +5756,12 @@ async function openDndDoneModal(task) {
         merge: true,
         clean: Boolean(clean),
       });
+      if (version !== state.repoVersion) return;
       closeDndModal(true);
-      await fetchAll();
-      if (state.detail && !$("detail-sec").hidden && state.detail.id === task.id) {
-        await renderDetail(state.detail.id, { preserveFocus: true });
-      }
-      showToast(fmt(t("actions.doneOk"), { id: task.id }), "ok");
+      showToast(t("actions.doneOk", { id: task.id }), "ok");
+      await refreshAfterWrite(version);
     } catch (error) {
+      if (version !== state.repoVersion) return;
       const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
       errEl.textContent = msg;
       errEl.hidden = false;
@@ -5775,9 +5772,12 @@ async function openDndDoneModal(task) {
       cancelBtn.disabled = false;
       if (state.dndModal) state.dndModal.submitting = false;
     } finally {
-      state.actionBusy = false;
-      syncKanbanDraggable();
-      if (state.detail) renderDetailActions(state.detail);
+      if (version === state.repoVersion) {
+        state.actionBusy = false;
+        syncKanbanDraggable();
+        if (state.detail) renderDetailActions(state.detail);
+        if (state.detail?.id === task.id) refreshOpenDetail();
+      }
     }
   };
 
@@ -5785,11 +5785,8 @@ async function openDndDoneModal(task) {
   mergeDoneBtn.addEventListener("click", () => runMerge(false));
   mergeCleanBtn.addEventListener("click", () => runMerge(true));
 
-  if (!blocked) {
-    mergeDoneBtn.focus();
-  } else {
-    cancelBtn.focus();
-  }
+  // Holding Enter while opening the menu must never trigger a merge.
+  cancelBtn.focus();
 }
 
 /* --------------------------------------------------------------- budgets */
@@ -6187,7 +6184,7 @@ function trapFocusInContainer(container, event) {
   if (!container) return;
   const focusables = [...container.querySelectorAll(
     'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-  )].filter((el) => el.offsetParent !== null);
+  )].filter((el) => el.tabIndex >= 0 && el.offsetParent !== null);
   if (!focusables.length) return;
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
@@ -6208,44 +6205,16 @@ function trapDetailFocus(event) {
 }
 
 function onKeyDown(event) {
+  if (event.isComposing || event.keyCode === 229 || BoardUI.popupKey(event)) return;
   if ((event.metaKey || event.ctrlKey) && (event.key === "k" || event.key === "K")) {
     event.preventDefault();
-    if ($("cmdk-modal").hidden) openCmdk();
-    else closeCmdk();
+    if (!$("cmdk-modal").hidden) closeCmdk();
+    else if (!document.querySelector(".modal-overlay:not([hidden])") && $("detail-sec").hidden) openCmdk();
     return;
   }
 
   if (!$("cmdk-modal").hidden) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeCmdk();
-      return;
-    }
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      if (state.cmdkItems.length) {
-        state.cmdkIndex = (state.cmdkIndex + 1) % state.cmdkItems.length;
-        renderCmdkResults();
-      }
-      return;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      if (state.cmdkItems.length) {
-        state.cmdkIndex = (state.cmdkIndex - 1 + state.cmdkItems.length) % state.cmdkItems.length;
-        renderCmdkResults();
-      }
-      return;
-    }
-    if (event.key === "Enter") {
-      event.preventDefault();
-      const chosen = state.cmdkItems[state.cmdkIndex];
-      if (chosen) {
-        closeCmdk();
-        chosen.run();
-      }
-      return;
-    }
+    BoardUI.commandKey(event);
     return;
   }
 
@@ -6311,6 +6280,7 @@ function onKeyDown(event) {
 
   const createOpen = !$("create-modal").hidden;
   if (createOpen) {
+    if (event.key === "Tab") trapFocusInContainer($("create-modal").querySelector(".modal-card"), event);
     if (event.key === "Escape") {
       event.preventDefault();
       closeCreateModal();
@@ -6400,12 +6370,9 @@ function onKeyDown(event) {
   if (event.key === "v" || event.key === "V") {
     if (!state.observe) {
       event.preventDefault();
-      const next = state.viewMode === "board" ? "list" : "board";
+      const next = BoardUI.views[(BoardUI.views.indexOf(state.viewMode) + 1) % BoardUI.views.length];
       setViewMode(next);
-      showToast(
-        next === "board" ? t("view.switchedBoard") : t("view.switchedList"),
-        "ok",
-      );
+      showToast(t("ui.viewChanged", { view: t(`view.${next}`) }), "ok");
     }
     return;
   }
@@ -6561,6 +6528,7 @@ async function main() {
   applyTheme();
   initLiquidGlint();
   await loadTexts();
+  BoardUI.bind();
   try {
     const saved = sessionStorage.getItem("atb-low-resource");
     if (saved === "true" || saved === "false") state.lowResource = saved === "true";
@@ -6581,8 +6549,9 @@ async function main() {
   });
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("lang-toggle").addEventListener("click", () => {
-    localStorage.setItem("atb-lang", state.lang === "zh" ? "en" : "zh");
-    loadTexts().then(() => {
+    $("lang-toggle").disabled = true;
+    loadTexts(state.lang === "zh" ? "en" : "zh").then(() => {
+      savePreference("lang", state.lang);
       renderAll();
       refreshOpenDetail();
       if (!state.observe && !$("standup-modal").hidden) {
@@ -6602,10 +6571,11 @@ async function main() {
       if (!$("help-modal").hidden) {
         renderHelp();
       }
-    }).catch(showError);
+    }).catch(showError).finally(() => { $("lang-toggle").disabled = false; });
   });
-  $("view-list-btn").addEventListener("click", () => setViewMode("list"));
-  $("view-board-btn").addEventListener("click", () => setViewMode("board"));
+  for (const view of BoardUI.views) {
+    $(`view-${view}-btn`).addEventListener("click", () => setViewMode(view));
+  }
   $("batch-check-btn").addEventListener("click", runBatchCheck);
   $("batch-sync-btn").addEventListener("click", runBatchSyncPreview);
   $("archive-btn").addEventListener("click", () => openArchiveModal($("archive-btn")));
@@ -6613,20 +6583,14 @@ async function main() {
   $("archive-backdrop").addEventListener("click", closeArchiveModal);
   $("archive-refresh-btn").addEventListener("click", () => fetchArchive());
   $("archive-apply-btn").addEventListener("click", applyArchiveEligible);
-  $("task-search").addEventListener("input", (event) => {
-    state.searchQuery = event.target.value || "";
+  function updateSearch(event) {
+    if (event.isComposing || event.target.value === state.searchQuery) return;
+    state.searchQuery = event.target.value;
     renderTaskList();
-  });
-  $("task-filter-clear").addEventListener("click", () => {
-    state.statusFilter = null;
-    state.agentFilter = null;
-    state.quickFilter = null;
-    state.searchQuery = "";
-    $("task-search").value = "";
-    renderSummary();
-    renderQuickFilters();
-    renderTaskList();
-  });
+  }
+  $("task-search").addEventListener("input", updateSearch);
+  $("task-search").addEventListener("compositionend", updateSearch);
+  $("task-filter-clear").addEventListener("click", BoardUI.clearFilters);
   $("latest-update").addEventListener("click", ({ currentTarget }) => {
     const id = currentTarget.dataset.taskId;
     if (id) openDetail(id, currentTarget);
@@ -6642,11 +6606,11 @@ async function main() {
   $("new-task-btn").addEventListener("click", openCreateModal);
   $("cmdk-btn").addEventListener("click", openCmdk);
   $("cmdk-backdrop").addEventListener("click", closeCmdk);
-  $("cmdk-input").addEventListener("input", (event) => {
-    state.cmdkItems = buildCmdkItems(event.target.value || "");
-    state.cmdkIndex = 0;
-    renderCmdkResults();
+  $("cmdk-close").addEventListener("click", closeCmdk);
+  $("cmdk-input").addEventListener("input", event => {
+    if (!event.isComposing) BoardUI.updateCommands();
   });
+  $("cmdk-input").addEventListener("compositionend", BoardUI.updateCommands);
   $("help-close").addEventListener("click", closeHelp);
   $("help-backdrop").addEventListener("click", closeHelp);
   $("dnd-close").addEventListener("click", () => closeDndModal());

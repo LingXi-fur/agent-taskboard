@@ -1,6 +1,6 @@
 /* atb console — Apple HIG dark-first Bento design aligned with tokens spec.md.
    Dark default (#000000 / #1C1C1E / #2C2C2E), soft light (#E8E8ED / #F6F6F8 / #E2E2E8,
-   zero large-area #FFFFFF), 3-state theme cycle (dark / light / auto), single system blue
+   zero large-area #FFFFFF), 4-state theme cycle (dark / light / auto / contrast), single system blue
    accent + monochrome shapes for statuses, zero monospace fonts, zero gradients, offline. */
 
 :root {

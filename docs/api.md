@@ -91,6 +91,11 @@ one row per task, the same shape `atb status --json` uses: `id`, `status`,
 `issue_url` is strictly sanitized to `https://github.com/<owner>/<repo>/issues/<n>`
 only — any invalid or unsafe URL is sanitized to `null`.
 
+The console adds `created_at` to task rows and the SSE `progress` snapshot.
+It contains the recorded ISO calendar date or timestamp, or `null` for missing
+or invalid metadata. Date filtering and sorting run in the browser and do not
+change the CLI output or the compact `notes` event.
+
 Resource saver uses `?activity=paused` on the overview, task list and task
 detail reads. The overview omits automatic budget calculations and returns an
 empty `budgets` array. The list returns `activity_state: "paused"` and
