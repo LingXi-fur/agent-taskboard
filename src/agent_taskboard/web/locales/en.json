@@ -337,7 +337,8 @@
     "actBatchSync": "Preview sync for all active tasks",
     "actViewBoard": "Switch to Kanban board view",
     "actViewList": "Switch to List view",
-    "actTheme": "Cycle theme (Dark / Soft Light / System)",
+    "actTheme": "Cycle theme",
+    "selectTheme": "Use {name} theme",
     "actLang": "Switch language (EN / 中文)",
     "actHelp": "Show keyboard shortcuts (?)",
     "actRefresh": "Refresh data now"

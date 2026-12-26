@@ -337,7 +337,8 @@
     "actBatchSync": "预演所有活跃任务与目标分支同步",
     "actViewBoard": "切换到看板视图",
     "actViewList": "切换到列表视图",
-    "actTheme": "切换界面主题（暗色 / 柔和浅色 / 跟随系统）",
+    "actTheme": "切换主题",
+    "selectTheme": "使用{name}主题",
     "actLang": "切换语言（中文 / EN）",
     "actHelp": "查看键盘快捷键 (?)",
     "actRefresh": "立即刷新数据"

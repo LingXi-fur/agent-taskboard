@@ -390,22 +390,42 @@ function readActionToken() {
   state.actionToken = meta ? String(meta.getAttribute("content") || "") : "";
 }
 
+// Keep URL overrides and explicit choices usable even in a storage-blocked tab.
+const pagePreferences = new Map();
+function readPreference(name) {
+  if (pagePreferences.has(name)) return pagePreferences.get(name);
+  try { return localStorage.getItem(`atb-${name}`); } catch { return null; }
+}
+
+function savePreference(name, value) {
+  pagePreferences.set(name, value);
+  let persisted = false;
+  try {
+    localStorage.setItem(`atb-${name}`, value);
+    persisted = true;
+  } catch { /* retain the in-page choice */ }
+  const url = new URL(location.href);
+  if (url.searchParams.get(name) === value || (persisted && !url.searchParams.has(name))) return;
+  url.searchParams.set(name, value);
+  try { history.replaceState(history.state, "", url); } catch { /* restricted history */ }
+}
+
 function applyUrlOverrides() {
   const params = new URLSearchParams(location.search);
   const theme = params.get("theme");
   if (state.themes.includes(theme)) {
-    localStorage.setItem("atb-theme", theme);
+    savePreference("theme", theme);
   }
   const lang = params.get("lang");
   if (["zh", "en"].includes(lang)) {
-    localStorage.setItem("atb-lang", lang);
+    savePreference("lang", lang);
   }
   const view = params.get("view");
   if (BoardUI.views.includes(view)) {
     state.viewMode = view;
-    localStorage.setItem("atb-view", view);
+    savePreference("view", view);
   } else {
-    const savedView = localStorage.getItem("atb-view");
+    const savedView = readPreference("view");
     if (BoardUI.views.includes(savedView)) state.viewMode = savedView;
   }
   const repo = params.get("repo");
@@ -413,13 +433,13 @@ function applyUrlOverrides() {
 }
 
 function detectLanguage() {
-  const saved = localStorage.getItem("atb-lang");
+  const saved = readPreference("lang");
   if (saved === "en" || saved === "zh") return saved;
   return (navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
 function getSavedTheme() {
-  const saved = localStorage.getItem("atb-theme");
+  const saved = readPreference("theme");
   if (state.themes.includes(saved)) return saved;
   return "dark";
 }
@@ -439,27 +459,22 @@ function renderThemeLabel() {
   button.setAttribute("aria-label", `${t("themeTooltip")}: ${t(`theme.${theme}`)}`);
 }
 
-function updateViewParam(name, value) {
-  const url = new URL(location.href);
-  if (!url.searchParams.has(name) || url.searchParams.get(name) === value) return;
-  url.searchParams.set(name, value);
-  history.replaceState(history.state, "", url);
+function setTheme(theme) {
+  if (!state.themes.includes(theme)) return;
+  savePreference("theme", theme);
+  document.documentElement.dataset.theme = theme;
+  renderThemeLabel();
 }
 
 function cycleTheme() {
   const current = document.documentElement.dataset.theme || "dark";
   const idx = state.themes.indexOf(current);
-  const next = state.themes[(idx + 1) % state.themes.length];
-  localStorage.setItem("atb-theme", next);
-  updateViewParam("theme", next);
-  document.documentElement.dataset.theme = next;
-  renderThemeLabel();
+  setTheme(state.themes[(idx + 1) % state.themes.length]);
 }
 
 function setViewMode(mode) {
   state.viewMode = BoardUI.views.includes(mode) ? mode : "list";
-  try { localStorage.setItem("atb-view", state.viewMode); } catch { /* session only */ }
-  updateViewParam("view", state.viewMode);
+  savePreference("view", state.viewMode);
   BoardUI.syncViews();
   renderTaskList();
   const list = $("task-list-sec");
@@ -468,9 +483,9 @@ function setViewMode(mode) {
   }
 }
 
-async function loadTexts() {
-  state.lang = detectLanguage();
-  state.texts = await fetchJSON(`/locales/${state.lang}.json`);
+async function loadTexts(lang = detectLanguage()) {
+  state.texts = await fetchJSON(`/locales/${lang}.json`);
+  state.lang = lang;
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   document.title = `${t("appTitle")} — ${t("taskList")}`;
   $("summary-heading").textContent = t("overview.heading");
@@ -4812,8 +4827,22 @@ function buildCmdkItems(query) {
       { title: t("ui.actViewTable"), icon: "table", keywords: "table date 表格 日期", meta: "v", run: () => setViewMode("table") },
     );
   }
+  if (String(query || "").replace(/^\s*>?\s*/, "")) {
+    const aliases = {
+      dark: "dark 暗色 深色", light: "soft light 浅色 柔和浅色",
+      auto: "auto system 跟随系统", contrast: "high contrast 高对比度",
+    };
+    for (const theme of state.themes) {
+      actions.push({
+        title: t("cmdk.selectTheme", { name: t(`theme.${theme}`) }),
+        icon: theme, keywords: `theme 主题 ${aliases[theme]}`,
+        run: () => setTheme(theme),
+      });
+    }
+  } else {
+    actions.push({ title: t("cmdk.actTheme"), icon: "auto", meta: "t", run: cycleTheme });
+  }
   actions.push(
-    { title: t("cmdk.actTheme"), icon: "auto", keywords: "theme light dark 主题", meta: "t", run: () => cycleTheme() },
     {
       title: t("cmdk.actLang"), keywords: "language 中文 english 语言",
       meta: t("language"),
@@ -6520,8 +6549,9 @@ async function main() {
   });
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("lang-toggle").addEventListener("click", () => {
-    localStorage.setItem("atb-lang", state.lang === "zh" ? "en" : "zh");
-    loadTexts().then(() => {
+    $("lang-toggle").disabled = true;
+    loadTexts(state.lang === "zh" ? "en" : "zh").then(() => {
+      savePreference("lang", state.lang);
       renderAll();
       refreshOpenDetail();
       if (!state.observe && !$("standup-modal").hidden) {
@@ -6541,7 +6571,7 @@ async function main() {
       if (!$("help-modal").hidden) {
         renderHelp();
       }
-    }).catch(showError);
+    }).catch(showError).finally(() => { $("lang-toggle").disabled = false; });
   });
   for (const view of BoardUI.views) {
     $(`view-${view}-btn`).addEventListener("click", () => setViewMode(view));

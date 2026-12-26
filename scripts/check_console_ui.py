@@ -310,6 +310,49 @@ def feedback_check(page):
     page.keyboard.press("Escape")
 
 
+def restricted_storage_check(page, port):
+    """URL choices survive a reload even if Web Storage throws SecurityError."""
+    page.add_init_script("""{
+      for (const name of ["localStorage", "sessionStorage"]) {
+        Object.defineProperty(window, name, {
+          configurable: true,
+          get() { throw new DOMException("Storage unavailable", "SecurityError"); },
+        });
+      }
+    }""")
+    page.set_viewport_size({"width": 960, "height": 740})
+    page.goto(f"http://127.0.0.1:{port}/?lang=zh&live=0")
+    page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+    root = page.locator("html")
+    expect(root).to_have_attribute("lang", "zh-CN")
+    page.keyboard.press("Control+k")
+    field = page.locator("#cmdk-input")
+    field.fill("> theme")
+    expect(page.locator(".cmdk-item")).to_have_count(4)
+    field.fill("> 高对比")
+    expect(page.locator(".cmdk-item")).to_have_count(1)
+    field.press("Enter")
+    expect(root).to_have_attribute("data-theme", "contrast")
+    page.locator("#view-table-btn").click()
+    expect(page.locator(".table-task")).to_have_count(8)
+    page.locator("#lang-toggle").click()
+    expect(root).to_have_attribute("lang", "en")
+    expect(page.locator("#lang-toggle")).to_be_enabled()
+    for param in ("lang=en", "theme=contrast", "view=table", "live=0"):
+        assert param in page.url, page.url
+    page.reload()
+    page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+    expect(root).to_have_attribute("lang", "en")
+    expect(root).to_have_attribute("data-theme", "contrast")
+    expect(page.locator(".table-task")).to_have_count(8)
+    page.keyboard.press("Control+k")
+    field.fill("> 暗色")
+    expect(page.locator(".cmdk-item")).to_have_count(1)
+    field.press("Enter")
+    expect(root).to_have_attribute("data-theme", "dark")
+    print("Blocked browser storage: language, view and theme choices passed", flush=True)
+
+
 def interaction_check(browser, port):
     page = browser.new_page(viewport={"width": 1320, "height": 880}, locale="zh-CN",
                             timezone_id="Asia/Shanghai")
@@ -362,6 +405,7 @@ def interaction_check(browser, port):
             page.locator("#cmdk-input").fill("@opencode")
             expect(page.locator(".cmd-code")).to_have_count(2)
             capture(page, "search-en")
+        restricted_storage_check(page, port)
         assert not errors and not writes, (errors, writes)
         print(f"{browser.browser_type.name}: table, search, move, local import and feedback passed", flush=True)
     except Exception:

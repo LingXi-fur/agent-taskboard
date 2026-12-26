@@ -11,6 +11,7 @@ buttons work with a pointer, a keyboard or a touchscreen.
 | Find work | Press `/` to filter the current view. Combine words, a branch, `@agent` and `#status`. In the demo, try `@opencode #review`. |
 | Jump to a task | Press `⌘K` or `Ctrl+K`, then paste `T003` or `.taskboard/tasks/T003.md`. Use the arrow keys and Enter. Escape closes the panel. |
 | Run a command | Type `> table` or pick the commands group. Use the repository group in a workspace. Active tasks come first, and the default group reserves space for commands. |
+| Choose a theme | Type `> contrast` to go straight to high contrast. Use `> theme` to see all four modes or press `T` outside the palette to cycle. |
 | Review a long history | Press `V` to cycle through list, board and table. Use the table headers to sort. Dates are inclusive. Each page shows up to 25 rows. |
 | Move work | Drag a card to a legal column, use its move button or press `Alt+↓` on the focused card. On a phone, swipe across columns or use the status buttons. |
 | Restore a filter | Clear filters and choose **Undo** in the notification. This only restores the previous filters. It never reverses a repository change. |
@@ -39,7 +40,9 @@ See the [Kanban board](assets/console-dark-board.png) and
   narrow a list, or use `⌘K` / `Ctrl+K` to jump across it. In **All**, up to six
   tasks are shown. In **Tasks**, refine the query for matches beyond the first 32.
 - The console remembers the last view. A URL ending in `?view=list`, `?view=board`
-  or `?view=table` selects that view on load. Browser refresh can discard a draft.
+  or `?view=table` selects that view on load. When browser storage is blocked,
+  changing language, view or theme updates those options in the URL instead.
+  Save unfinished drafts before reloading the page.
 - Resource saver and the system reduced-motion setting skip rolling digits.
   Switching views does not start another stream, timer or background index.
 
@@ -53,6 +56,7 @@ See the [Kanban board](assets/console-dark-board.png) and
 | 快速定位 | 按 `/` 输入任务编号、标题、分支，或组合 `@Agent #状态`。示例项目可试 `@opencode #review`。 |
 | 直接打开 | 按 `⌘K` 或 `Ctrl+K`，输入 `T003` 或粘贴 `.taskboard/tasks/T003.md`。方向键选中，回车打开，Esc 关闭。 |
 | 只搜操作 | 在命令面板输入 `> table` 或 `> 表格`。多仓库模式也可以在这里切换仓库。 |
+| 切换主题 | 输入 `> 高对比` 直接启用高对比主题，输入 `> 主题` 查看四种选项。在面板外按 `T` 轮换。 |
 | 筛查历史 | 按 `V` 轮换列表、看板和表格。点列头排序，重复点击反向。日期包含首尾两天，每页最多 25 行。 |
 | 移动任务 | 拖动卡片、点卡片右上角的移动按钮，或聚焦后按 `Alt+↓`。手机上可左右滑动或点状态按钮跳列。 |
 | 找回筛选 | 清除筛选后，点通知里的“撤销”。只恢复筛选条件，不会对仓库做回滚。 |
@@ -65,7 +69,7 @@ See the [Kanban board](assets/console-dark-board.png) and
 
 **写入边界**　开始、提交审查会执行已有操作。返工仍需说明，完成仍需核对就绪状态并确认本地合并。只读模式隐藏移动入口。文件在浏览器内以纯文本预览，创建任务时才发送最终正文。不会存储原文件。提交前请检查正文中是否含有敏感信息，整份请求仍受服务端大小限制。
 
-**日期与视图**　只有日期的记录保留原日，带时间的记录按浏览器时区换算。无日期的任务排在最后，指定日期范围时不显示。切换到列表或看板会暂时停用日期筛选。网址末尾可指定 `?view=table`、`?view=board` 或 `?view=list`。刷新网页前请先保存草稿。
+**日期与视图**　只有日期的记录保留原日，带时间的记录按浏览器时区换算。无日期的任务排在最后，指定日期范围时不显示。切换到列表或看板会暂时停用日期筛选。网址末尾可指定 `?view=table`、`?view=board` 或 `?view=list`。浏览器禁用本地存储时，更改语言、主题、视图会同步更新网址中的选项。刷新网页前请先保存草稿。
 
 **搜索与节能**　命令面板可跨当前筛选找任务。“全部”显示最多 6 项任务，“任务列表”最多 32 项，继续输入可缩小范围。切换视图不增加事件流或轮询。低占用模式和系统“减少动态效果”都会关闭数字滚动。
 
