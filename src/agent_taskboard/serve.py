@@ -3266,6 +3266,61 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         return server.reads.run(key, collect)
 
+    def _drain_small_body(self) -> None:
+        """Drain a small unread POST body before an early HTTP error reply.
+
+        On Windows (Winsock), closing a socket while unread request bytes sit
+        in the receive buffer sends TCP RST, causing ``http.client`` /
+        ``urllib`` clients to raise ``ConnectionAbortedError (WinError 10053)``
+        instead of reading the 400/403/404/501 JSON error response.
+        """
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return
+        get_all = getattr(self.headers, "get_all", None)
+        lengths = get_all("Content-Length") if callable(get_all) else None
+        if lengths is None:
+            single = self.headers.get("Content-Length")
+            lengths = [single] if single is not None else []
+        if not lengths:
+            return
+        if len(lengths) != 1:
+            self.close_connection = True
+            return
+        raw_len = lengths[0].strip()
+        if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
+            self.close_connection = True
+            return
+        length = int(raw_len)
+        if length == 0:
+            return
+        if length > _MAX_POST_BODY_BYTES:
+            self.close_connection = True
+            return
+        conn = getattr(self, "connection", None)
+        old_timeout = None
+        timeout_changed = False
+        if conn is not None and hasattr(conn, "gettimeout") and hasattr(conn, "settimeout"):
+            try:
+                old_timeout = conn.gettimeout()
+                if old_timeout is None or old_timeout > 0.25:
+                    conn.settimeout(0.25)
+                    timeout_changed = True
+            except OSError:
+                pass
+        try:
+            drained = self.rfile.read(length)
+            if len(drained) < length:
+                self.close_connection = True
+        except OSError:
+            self.close_connection = True
+        finally:
+            if timeout_changed and conn is not None:
+                try:
+                    conn.settimeout(old_timeout)
+                except OSError:
+                    pass
+
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
@@ -3282,6 +3337,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             return {}
         ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if ctype and ctype != "application/json":
+            self._drain_small_body()
             raise AtbError("Content-Type must be application/json")
         raw = self.rfile.read(length)
         try:
@@ -3602,6 +3658,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - http.server API
         if self.server.observe:
+            self._drain_small_body()
             self._send_json(
                 {
                     "error": "task endpoints are unavailable in observe "
@@ -3612,6 +3669,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             )
             return
         if self.server.read_only:
+            self._drain_small_body()
             self._send_json(
                 {"error": "write endpoints are disabled in read-only mode"},
                 status=501,
@@ -3620,6 +3678,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         provided = (self.headers.get("X-ATB-Token") or "").strip()
         if not provided or not hmac.compare_digest(provided, self.server.csrf_token):
+            self._drain_small_body()
             self._send_json({"error": "invalid or missing action token"}, status=403)
             return
 

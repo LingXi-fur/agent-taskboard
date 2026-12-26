@@ -49,8 +49,17 @@ def _init_repo(root: Path) -> Path:
 
 
 class ServeLightweightRuntimeTests(unittest.TestCase):
-    def _start_server(self, repo: Path) -> tuple[serve.TaskboardServer, int]:
-        server = serve.build_server(repo, host="127.0.0.1", port=0, poll=0.5, read_only=False)
+    def _start_server(
+        self, repo: Path | None, *, read_only: bool = False, observe: bool = False
+    ) -> tuple[serve._ServeServer, int]:
+        server = serve.build_server(
+            repo,
+            host="127.0.0.1",
+            port=0,
+            poll=0.5,
+            read_only=read_only,
+            observe=observe,
+        )
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
@@ -230,6 +239,101 @@ class ServeLightweightRuntimeTests(unittest.TestCase):
         comp_parser = sub.choices["completion"]
         shell_action = next(a for a in comp_parser._actions if a.dest == "shell")
         self.assertEqual(set(shell_action.choices), set(completion.SUPPORTED_SHELLS))
+
+    def test_early_reject_post_drains_small_body_safely(self):
+        import io
+        from email.message import Message
+
+        # Unit check on _drain_small_body: small bodies are drained completely;
+        # oversized / chunked / duplicate Content-Length never read and close socket.
+        def _fake_handler(headers_pairs: list[tuple[str, str]], payload: bytes):
+            handler = serve._RequestHandler.__new__(serve._RequestHandler)
+            msg = Message()
+            for k, v in headers_pairs:
+                msg[k] = v
+            handler.headers = msg
+            handler.rfile = io.BytesIO(payload)
+            handler.close_connection = False
+            return handler
+
+        h_small = _fake_handler([("Content-Length", "11")], b'{"ok":true}')
+        h_small._drain_small_body()
+        self.assertEqual(h_small.rfile.read(), b"")
+        self.assertFalse(h_small.close_connection)
+
+        h_big = _fake_handler(
+            [("Content-Length", str(serve._MAX_POST_BODY_BYTES + 1))], b"abcdef"
+        )
+        h_big._drain_small_body()
+        self.assertEqual(h_big.rfile.read(), b"abcdef")
+        self.assertTrue(h_big.close_connection)
+
+        h_dup = _fake_handler(
+            [("Content-Length", "4"), ("Content-Length", "4")], b"abcd"
+        )
+        h_dup._drain_small_body()
+        self.assertEqual(h_dup.rfile.read(), b"abcd")
+        self.assertTrue(h_dup.close_connection)
+
+        h_chunked = _fake_handler(
+            [("Transfer-Encoding", "chunked"), ("Content-Length", "4")], b"abcd"
+        )
+        h_chunked._drain_small_body()
+        self.assertEqual(h_chunked.rfile.read(), b"abcd")
+        self.assertTrue(h_chunked.close_connection)
+
+        # Live HTTP check: early-reject POST (missing CSRF 403, read-only 501,
+        # observe 404) returns JSON cleanly with a non-empty POST payload.
+        payload = json.dumps({"title": "test", "pad": "x" * 2048}).encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            _, port_rw = self._start_server(repo)
+            conn = http.client.HTTPConnection("127.0.0.1", port_rw, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/v1/tasks",
+                    body=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 403)
+                self.assertIn("token", body.get("error", "").lower())
+            finally:
+                conn.close()
+
+            _, port_ro = self._start_server(repo, read_only=True)
+            conn_ro = http.client.HTTPConnection("127.0.0.1", port_ro, timeout=5)
+            try:
+                conn_ro.request(
+                    "POST",
+                    "/api/v1/adopt",
+                    body=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                resp_ro = conn_ro.getresponse()
+                body_ro = json.loads(resp_ro.read().decode("utf-8"))
+                self.assertEqual(resp_ro.status, 501)
+                self.assertIn("read-only", body_ro.get("error", "").lower())
+            finally:
+                conn_ro.close()
+
+            _, port_obs = self._start_server(None, observe=True)
+            conn_obs = http.client.HTTPConnection("127.0.0.1", port_obs, timeout=5)
+            try:
+                conn_obs.request(
+                    "POST",
+                    "/api/v1/adopt",
+                    body=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                resp_obs = conn_obs.getresponse()
+                body_obs = json.loads(resp_obs.read().decode("utf-8"))
+                self.assertEqual(resp_obs.status, 404)
+                self.assertIn("observe", body_obs.get("error", "").lower())
+            finally:
+                conn_obs.close()
 
 
 if __name__ == "__main__":
