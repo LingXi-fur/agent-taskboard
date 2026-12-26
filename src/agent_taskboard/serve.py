@@ -552,7 +552,7 @@ def _task_prompt(
     sheet = cli._load_task(repo_root, task_id)
     if not sheet.branch:
         raise AtbError(f"task {task_id} has no branch; run 'atb start' first")
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    worktree = checks.resolve_worktree(cfg, sheet)
     chosen = lang if lang in ("en", "zh") else "en"
     text = prompts.render_prompt(
         sheet, str(worktree), sheet.branch, sheet.test or cfg.test, lang=chosen
@@ -857,6 +857,16 @@ def _load_task_with_revision(repo_root: Path, task_id: str) -> tuple[Sheet, Path
     return sheet, path, revision
 
 
+def _parse_bool(data: dict[str, Any], key: str, default: bool = False) -> bool:
+    """Strictly parse an optional JSON boolean flag; reject strings/ints."""
+    if key not in data or data[key] is None:
+        return default
+    val = data[key]
+    if not isinstance(val, bool):
+        raise AtbError(f"{key} must be a boolean")
+    return val
+
+
 def _action_start_task(
     repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
 ) -> tuple[int, dict]:
@@ -870,7 +880,7 @@ def _action_start_task(
             f"task {task_id} has status {sheet.status!r}; only 'todo' or 'rework' can start"
         )
 
-    force = bool(data.get("force", False))
+    force = _parse_bool(data, "force", False)
     unmet: list[str] = []
     for dep in sheet.depends:
         dep_path = tasks_dir / f"{dep}.md"
@@ -883,7 +893,7 @@ def _action_start_task(
     branch = sheet.branch or cli._render_branch(
         cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
     )
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    worktree = checks.resolve_worktree(cfg, sheet)
 
     created_worktree = False
     if sheet.status == "todo":
@@ -936,7 +946,7 @@ def _action_check_task(
     if not sheet.base or not sheet.branch:
         raise AtbError(f"task {task_id} is not started yet")
 
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    worktree = checks.resolve_worktree(cfg, sheet)
     committed = checks.task_committed(sheet, cfg, repo_root)
     uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
     all_paths = cli._dedup(committed + uncommitted)
@@ -946,8 +956,10 @@ def _action_check_task(
     ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
 
     ok = not (denied or outside)
+    run_tests = _parse_bool(data, "run_tests", False)
+    strict = _parse_bool(data, "strict", False)
     test_result: dict | None = None
-    if bool(data.get("run_tests", False)):
+    if run_tests:
         if not worktree.exists():
             raise AtbError(f"worktree for {task_id} does not exist")
         command = sheet.test or cfg.test
@@ -968,7 +980,7 @@ def _action_check_task(
         if test_result["exit_code"] != 0 or test_result.get("home_writes"):
             ok = False
 
-    if uncommitted and bool(data.get("strict", False)):
+    if uncommitted and strict:
         ok = False
 
     payload: dict[str, Any] = {
@@ -1042,9 +1054,9 @@ def _action_done_task(
     cli = _cli()
     cli._require_commits(repo_root)
     sheet, sheet_path, expected_revision = _load_task_with_revision(repo_root, task_id)
-    merge = bool(data.get("merge", True))
-    clean = bool(data.get("clean", False))
-    force = bool(data.get("force", False))
+    merge = _parse_bool(data, "merge", True)
+    clean = _parse_bool(data, "clean", False)
+    force = _parse_bool(data, "force", False)
 
     if clean and not merge:
         raise AtbError("clean requires merge=true")
@@ -1072,6 +1084,7 @@ def _action_done_task(
         )
         return 200, {"id": sheet.id, "status": "done", "merged": False, "cleaned": False}
 
+    task_head = gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=repo_root)
     merge_blockers, merge_warnings = cli._done_readiness(sheet, cfg, repo_root)
     if merge_blockers and not force and cfg.require_ready_for_done:
         return 409, {
@@ -1088,7 +1101,7 @@ def _action_done_task(
             f"merge requires current branch {cfg.target!r} (currently on {current!r})"
         )
     target_head = gitops.rev_parse(cfg.target, cwd=repo_root)
-    merge_files = gitops.changed_files(target_head, sheet.branch, cwd=repo_root)
+    merge_files = gitops.changed_files(target_head, task_head, cwd=repo_root)
     dirty = gitops.uncommitted_files(repo_root)
     overlap = sorted(set(merge_files) & set(dirty))
     if overlap:
@@ -1098,17 +1111,32 @@ def _action_done_task(
         raise RevisionConflictError(
             f"revision conflict for task {sheet.id}. Reload and retry."
         )
+    # Revalidate evidence and merge the exact pinned SHA so concurrent commits cannot slip in.
+    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet)
+    if evidence["current_head"] != task_head:
+        raise CheckError(
+            f"task HEAD changed during readiness checks. Run atb check {sheet.id} --test"
+        )
+    if (
+        not force
+        and cfg.require_ready_for_done
+        and not evidence["passed"]
+        and not any(b["code"] == "test_not_passed" for b in merge_blockers)
+    ):
+        raise CheckError(
+            f"cannot merge: {evidence['reason']}. Run {evidence['next_step']}"
+        )
     message = cfg.merge_message.format(
         branch=sheet.branch, id=sheet.id, title=sheet.title
     )
-    proc = gitops.merge_no_ff(sheet.branch, message, cwd=repo_root)
+    proc = gitops.merge_no_ff(task_head, message, cwd=repo_root)
     if proc.returncode != 0:
         gitops.merge_abort(cwd=repo_root)
         raise CheckError(f"merge of {sheet.branch!r} into {cfg.target!r} conflicted; aborted")
 
     cleaned = False
     if clean:
-        worktree = config.resolve_worktree_root(cfg) / sheet.id
+        worktree = checks.resolve_worktree(cfg, sheet)
         if worktree.exists():
             gitops.worktree_remove(worktree, cwd=repo_root)
         if gitops.branch_exists(sheet.branch, cwd=repo_root):
@@ -1223,14 +1251,14 @@ def _action_sync_task(
     sheet = cli._load_task(repo_root, task_id)
     if not sheet.branch:
         raise AtbError(f"task {task_id} has no branch; run 'atb start {task_id}' first")
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    worktree = checks.resolve_worktree(cfg, sheet)
     if not worktree.is_dir():
         raise AtbError(f"worktree for {task_id} does not exist")
 
     mode = str(data.get("mode") or "rebase").strip().lower()
     if mode not in ("rebase", "merge"):
         raise AtbError("mode must be 'rebase' or 'merge'")
-    dry_run = bool(data.get("dry_run", False))
+    dry_run = _parse_bool(data, "dry_run", False)
 
     if not dry_run:
         try:
@@ -1421,8 +1449,8 @@ def _action_batch_check(
     *,
     write_lock: threading.Lock | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    run_tests = bool(data.get("run_tests", False))
-    strict = bool(data.get("strict", False))
+    run_tests = _parse_bool(data, "run_tests", False)
+    strict = _parse_bool(data, "strict", False)
     sheets = _sheets(repo_root)
     active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
 
@@ -1564,7 +1592,7 @@ def _action_run_task(
             )
         }
 
-    worktree = config.resolve_worktree_root(cfg, repo_root) / sheet.id
+    worktree = checks.resolve_worktree(cfg, sheet)
 
     if dry_run:
         try:
@@ -1610,7 +1638,7 @@ def _action_run_task(
                 "start the task first or pass start=true"
             )
         }
-    worktree = config.resolve_worktree_root(cfg, repo_root) / sheet.id
+    worktree = checks.resolve_worktree(cfg, sheet)
     if not worktree.is_dir():
         return 400, {"error": f"worktree for {task_id} does not exist"}
 

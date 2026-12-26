@@ -332,6 +332,25 @@ class RunnerPlanAndExecuteTests(unittest.TestCase):
             self.assertFalse(plan3["worktree_exists"])
             self.assertEqual(plan3["worktree"], str(missing_wt))
 
+    def test_plan_and_run_use_adopted_external_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo, wt, cfg, sheet = _init_started_task(
+                base, command=f'{_py_cmd()} -c "import os; print(os.getcwd())" {{worktree}}'
+            )
+            adopted = base / "external checkout"
+            _git(repo, base, "worktree", "move", str(wt), str(adopted))
+            for raw in (str(adopted), "../external checkout"):
+                with self.subTest(worktree=raw):
+                    sheet.extra["worktree"] = raw
+                    plan = runner.plan_run(repo, cfg, sheet)
+                    self.assertTrue(plan["worktree_exists"])
+                    self.assertEqual(Path(plan["worktree"]), adopted)
+                    self.assertIn(str(adopted), plan["command"])
+            result = runner.run_agent(repo, cfg, sheet)
+            self.assertEqual(result["exit_code"], 0, result)
+            self.assertEqual(Path(result["output_tail"].strip()), adopted)
+
     def test_execute_run_streams_live_log_truncates_stale_and_caps_noisy_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

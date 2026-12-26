@@ -121,26 +121,31 @@ def evaluate_test_evidence(
     reason = None
     if record is None:
         state, reason = "missing", "no test run recorded"
+    elif cfg.isolate_home and record.get("isolated") is not True:
+        state, reason = "stale", "tests ran without HOME isolation"
     elif failure := _failure_reason(record):
         state, reason = "failed", failure
     elif not current_head:
         state, reason = "stale", "cannot verify the current task HEAD"
-    elif tested_head and tested_head != current_head:
+    elif "head_sha" in record and (
+        not isinstance(tested_head, str)
+        or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tested_head)
+    ):
+        state, reason = "stale", "invalid tested HEAD"
+    elif "head_sha" in record and tested_head != current_head:
         state = "stale"
-        reason = "invalid tested HEAD"
-        if isinstance(tested_head, str) and re.fullmatch(r"[0-9a-f]{7,64}", tested_head):
-            reason = f"tests passed on {tested_head[:7]}, current HEAD is {current_head[:7]}"
-            try:
-                commits_since, _ = gitops.rev_list_count(tested_head, current_head, cwd=repo_root)
-            except gitops.GitError:
-                pass  # The old commit may no longer be reachable after a rebase.
-            else:
-                reason += f" ({commits_since} commit(s) since verification)"
+        reason = f"tests passed on {tested_head[:7]}, current HEAD is {current_head[:7]}"
+        try:
+            commits_since, _ = gitops.rev_list_count(tested_head, current_head, cwd=repo_root)
+        except gitops.GitError:
+            pass  # The old commit may no longer be reachable after a rebase.
+        else:
+            reason += f" ({commits_since} commit(s) since verification)"
     elif record.get("dirty"):
         state, reason = "stale", "tests ran with uncommitted changes"
         if uncommitted:
             reason += ", commit or discard local changes before retesting"
-    elif not tested_head:
+    elif "head_sha" not in record:
         try:
             stamp = datetime.fromisoformat(record["timestamp"])
             if stamp.tzinfo is None:

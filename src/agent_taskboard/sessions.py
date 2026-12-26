@@ -105,13 +105,14 @@ def session_task_maps(
     cfg: config.Config, sheets: list[Sheet]
 ) -> tuple[list[tuple[Path, str]], dict[str, str]]:
     """Worktree paths and branches of started tasks, for session mapping."""
-    root = config.resolve_worktree_root(cfg)
+    from . import checks
+
     worktrees: list[tuple[Path, str]] = []
     branches: dict[str, str] = {}
     for sheet in sheets:
         if not sheet.branch:
             continue
-        worktrees.append(((root / sheet.id).resolve(), sheet.id))
+        worktrees.append((checks.resolve_worktree(cfg, sheet).resolve(), sheet.id))
         branches.setdefault(sheet.branch, sheet.id)
     worktrees.sort(key=lambda item: item[1])
     return worktrees, branches

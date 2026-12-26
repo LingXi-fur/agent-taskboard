@@ -479,7 +479,7 @@ def run_console(browser: Any, port: int, root: Path) -> None:
       };
     }""")
     note.press("Enter")
-    page.wait_for_function("window.stored")
+    page.wait_for_function("() => Boolean(window.stored)")
     note.fill("next draft")
     page.evaluate("window.releaseNote()")
     expect(page.locator("#copy-result")).to_have_text("Note saved.", timeout=20000)
@@ -614,7 +614,7 @@ def resource_check(browser, port: int, repo: Path) -> None:
         expect(toggle).to_have_attribute("aria-checked", "true")
         expect(live).to_have_attribute("data-state", "live")
         expect(page.locator(".liquid-stage")).to_be_hidden()
-        page.wait_for_function('!state.syncBatch && state.overview.activityState === "paused"')
+        page.wait_for_function('() => !state.syncBatch && state.overview.activityState === "paused"')
         for width, height in ((1320, 840), (390, 844), (320, 740)):
             page.set_viewport_size({"width": width, "height": height})
             assert_zero_horizontal_overflow(page, context=f"low-resource {width}px zh-CN")
@@ -642,7 +642,7 @@ def resource_check(browser, port: int, repo: Path) -> None:
         card.click()
         draft = page.locator("#detail-note-input")
         draft.wait_for(state="visible")
-        page.wait_for_function("!state.detailRefresh && !state.syncBatch")
+        page.wait_for_function("() => !state.detailRefresh && !state.syncBatch")
         # Hold only the automatic drawer refresh. Backgrounding should abort
         # this GET without changing the editor or the agent.
         page.evaluate("""() => {
@@ -686,7 +686,7 @@ def resource_check(browser, port: int, repo: Path) -> None:
         }""")
         assert not [u for u in requests[before:] if u.startswith(("stream", "tasks?", "overview"))]
         page.evaluate("window.changeVisibility(false)")
-        page.wait_for_function('state.tasks.some(t => t.title === "Changed while the reader was away")')
+        page.wait_for_function('() => state.tasks.some(t => t.title === "Changed while the reader was away")')
         expect(live).to_have_attribute("data-state", "live")
         expect(draft).to_have_value("unsent while hidden")
         assert page.evaluate("state.stream !== window.oldStream && !state.suspended")
@@ -694,11 +694,11 @@ def resource_check(browser, port: int, repo: Path) -> None:
         expect(card).to_contain_text(updated.title)
         toggle.click()
         expect(toggle).to_have_attribute("aria-checked", "false")
-        page.wait_for_function('state.sessions !== null && !state.sessionsLoading && !state.syncBatch')
+        page.wait_for_function('() => state.sessions !== null && !state.sessionsLoading && !state.syncBatch')
         assert any(url.startswith("sessions") for url in requests)
         toggle.click()
         expect(toggle).to_have_attribute("aria-checked", "true")
-        page.wait_for_function('state.sessions === null && state.overview.activityState === "paused"')
+        page.wait_for_function('() => state.sessions === null && state.overview.activityState === "paused"')
         diag.assert_clean(page, context="low-resource console")
         page.reload(wait_until="domcontentloaded")
         expect(toggle).to_have_attribute("aria-checked", "true")
@@ -780,7 +780,7 @@ def cross_window(browser, port: int) -> None:
         expect(done.locator(".stat-num")).to_have_text("75", timeout=20000)
         expect(done).to_contain_text("共 75 项任务")
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
-        reader.wait_for_function("window.oldPending && !state.syncBatch")
+        reader.wait_for_function("() => Boolean(window.oldPending) && !state.syncBatch")
         response = writer.goto(url + "&live=0", wait_until="domcontentloaded")
         assert response is not None and response.status == 200
         assert_strict_csp_header(response.headers.get("content-security-policy", ""))
@@ -792,7 +792,7 @@ def cross_window(browser, port: int) -> None:
         # Keep the previous 75-task Git response in flight during the edit.
         reader.evaluate("window.holdTasks = true")
         live.click()
-        reader.wait_for_function("typeof window.releaseTasks === 'function'")
+        reader.wait_for_function("() => typeof window.releaseTasks === 'function'")
         writer.locator("#create-submit").click()
         expect(reader.locator('#task-rows [data-id="T076"]')).to_be_visible(timeout=20000)
         expect(done.locator(".stat-num")).to_have_text("75")
@@ -800,7 +800,7 @@ def cross_window(browser, port: int) -> None:
         expect(reader.locator('#summary [data-status="todo"] .stat-num')).to_have_text("1")
         expect(live).to_have_attribute("data-state", "syncing")
         reader.evaluate("window.releaseTasks()")
-        reader.wait_for_function("!state.syncBatch")
+        reader.wait_for_function("() => !state.syncBatch")
         expect(done).to_contain_text("共 76 项任务")
         # A single 503 can be followed immediately by a successful SSE-
         # triggered reconciliation. Hold the outage until we have actually
@@ -837,7 +837,7 @@ def cross_window(browser, port: int) -> None:
         expect(reader.locator(".run-prompt tag")).to_have_count(0)
         reader.locator("#detail-close").click()
         reader.locator("#workspace-select").select_option("beta")
-        reader.wait_for_function('state.activeRepo === "beta" && state.tasks.length === 1')
+        reader.wait_for_function('() => state.activeRepo === "beta" && state.tasks.length === 1')
         reader.evaluate("""() => {
           const original = window.fetch;
           const wait = new Promise(resolve => { window.releaseDetail = resolve; });
@@ -859,7 +859,7 @@ def cross_window(browser, port: int) -> None:
         draft = reader.locator("#detail-note-input")
         draft.fill("keep this draft")
         reader.evaluate("window.releaseOld()")
-        reader.wait_for_function("state.sessions !== null && !state.sessionsLoading && !state.syncBatch")
+        reader.wait_for_function("() => state.sessions !== null && !state.sessionsLoading && !state.syncBatch")
         expect(draft).to_have_value("keep this draft")
         expect(reader.locator("#detail-heading")).to_have_text("beta ticket 1")
         assert reader.evaluate('state.activeRepo === "beta" && !state.sessions.old')

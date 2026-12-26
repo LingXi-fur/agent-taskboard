@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Barrier
 from unittest import mock
 
-from agent_taskboard import notes, sheet, storage
+from agent_taskboard import checks, cli, notes, sheet, storage
 from agent_taskboard.errors import AtbError
 
 
@@ -31,6 +31,8 @@ class ConcurrentStorageTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.tasks = self.root / ".taskboard" / "tasks"
 
+    @unittest.skipIf(os.environ.get("ATB_SKIP_MULTIPROCESS_TESTS") == "1",
+                     "20-process stress test disabled for single-process runs")
     def test_twenty_processes_create_unique_complete_sheets_and_append_notes(self):
         # Use spawn even on POSIX so the test also exercises Windows semantics.
         ctx = multiprocessing.get_context("spawn")
@@ -104,6 +106,73 @@ class ConcurrentStorageTests(unittest.TestCase):
             storage.update_task_sheet(path, item, expected_revision=revision)
         self.assertEqual(path.read_bytes(), b"other\r\n")
         self.assertEqual(storage.sheet_revision(path), hashlib.sha256(b"other\r\n").hexdigest())
+
+    def test_cli_revision_matches_parsed_bytes_even_if_replaced_during_parse(self):
+        path = self.tasks / "T001.md"
+        self.tasks.mkdir(parents=True)
+        item = sheet.Sheet("T001", "雪", "review")
+        raw = sheet.dump(item).replace("\n", "\r\n").encode("utf-8-sig")
+        path.write_bytes(raw)
+
+        def replace_during_parse(text):
+            storage.update_task_sheet(path, sheet.Sheet("T001", "new", "rework"))
+            return sheet.parse(text)
+
+        with mock.patch.object(cli, "parse", side_effect=replace_during_parse):
+            loaded, revision = cli._load_task_with_revision(self.root, "T001")
+        self.assertEqual(loaded.status, "review")
+        self.assertEqual(revision, hashlib.sha256(raw).hexdigest())
+        self.assertNotEqual(revision, storage.sheet_revision(path))
+
+    def test_cli_done_preserves_rework_before_and_during_merge_and_without_merge(self):
+        self.tasks.mkdir(parents=True)
+        (self.tasks.parent / "config.toml").write_text('target = "main"\n', encoding="utf-8")
+        path = self.tasks / "T001.md"
+        parser = cli.build_parser()
+        rework = parser.parse_args(["rework", "T001", "--note", "keep this correction"])
+        head = "a" * 40
+
+        def edit():
+            with mock.patch("builtins.print"):
+                cli.cmd_rework(rework)
+
+        def evidence(*args):
+            if phase == "before":
+                edit()
+            return {"current_head": head, "passed": True}
+
+        def merge(*args, **kwargs):
+            if phase == "during":
+                edit()
+            return mock.Mock(returncode=0)
+
+        def blockers(*args):
+            edit()
+            return []
+
+        for phase in ("before", "during", "no merge"):
+            with (
+                self.subTest(phase=phase),
+                mock.patch.object(cli.config, "find_repo_root", return_value=self.root),
+                mock.patch.object(cli, "gitops") as git,
+                mock.patch.object(cli, "_done_blockers", side_effect=blockers),
+                mock.patch.object(cli, "_done_readiness", return_value=([], [])),
+                mock.patch.object(checks, "evaluate_test_evidence", side_effect=evidence),
+            ):
+                storage.update_task_sheet(
+                    path, sheet.Sheet("T001", "task", "review", branch="worker", base="main")
+                )
+                git.rev_parse.return_value = head
+                git.current_branch.return_value = "main"
+                git.changed_files.return_value = git.uncommitted_files.return_value = []
+                git.merge_no_ff.side_effect = merge
+                flags = [] if phase == "no merge" else ["--merge"]
+                with self.assertRaises(storage.RevisionConflictError):
+                    cli.cmd_done(parser.parse_args(["done", "T001", *flags]))
+                self.assertEqual(git.merge_no_ff.call_count, int(phase == "during"))
+                saved = cli._load_task(self.root, "T001")
+                self.assertEqual(saved.status, "rework")
+                self.assertIn("keep this correction", saved.body)
 
     def test_only_one_concurrent_update_accepts_the_same_revision(self):
         item, path = storage.create_task_sheet(self.root, lambda tid: sheet.Sheet(tid, "old", "todo"))

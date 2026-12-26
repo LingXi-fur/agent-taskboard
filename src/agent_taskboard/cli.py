@@ -7,6 +7,7 @@ in ``config.py``, ``sheet.py``, ``scope.py``, ``gitops.py`` and ``prompts.py``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -218,6 +219,11 @@ _TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _load_task(repo_root: Path, task_id: str) -> Sheet:
+    return _load_task_with_revision(repo_root, task_id)[0]
+
+
+def _load_task_with_revision(repo_root: Path, task_id: str) -> tuple[Sheet, str]:
+    """Parse and fingerprint the same snapshot, including any BOM and CRLF."""
     if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
         raise AtbError("invalid task id")
     board_dir = repo_root / ".taskboard"
@@ -238,14 +244,21 @@ def _load_task(repo_root: Path, task_id: str) -> Sheet:
     if not path.is_file():
         raise AtbError(f"task {task_id!r} not found")
     try:
-        sheet = parse(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        sheet = parse(raw.decode("utf-8"))
     except SheetError as exc:
         raise SheetError(f"{path.name}: {exc}") from exc
     except (UnicodeDecodeError, OSError) as exc:
         raise SheetError(f"{path.name}: cannot read task sheet") from exc
     if sheet.id != task_id:
         raise SheetError(f"{path.name}: task id mismatch: expected {task_id!r}, found {sheet.id!r}")
-    return sheet
+    return sheet, hashlib.sha256(raw).hexdigest()
+
+
+def _check_task_revision(repo_root: Path, task_id: str, expected_revision: str) -> None:
+    path = _tasks_dir(repo_root) / f"{task_id}.md"
+    if storage.sheet_revision(path) != expected_revision:
+        raise storage.RevisionConflictError(f"revision conflict for task {task_id}. Reload and retry.")
 
 
 def _load_tasks(
@@ -829,6 +842,7 @@ def _preflight_lint(
 def _start_task(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *,
     base_ref: str | None = None, force: bool = False,
+    expected_revision: str | None = None,
 ) -> Path:
     tasks_dir = _tasks_dir(repo_root)
     # dependency check: all depends must be done (--force skips with a warning)
@@ -865,6 +879,8 @@ def _start_task(
             raise AtbError(f"branch {branch!r} already exists")
         if worktree.exists():
             raise AtbError(f"worktree path {worktree} already exists")
+        if expected_revision is not None:
+            _check_task_revision(repo_root, sheet.id, expected_revision)
         gitops.worktree_add(worktree, branch, base, cwd=repo_root)
     else:  # rework: reuse the existing worktree and branch
         if not worktree.exists():
@@ -875,7 +891,7 @@ def _start_task(
     sheet.branch = branch
     sheet.status = "doing"
     sheet_path = tasks_dir / f"{sheet.id}.md"
-    storage.update_task_sheet(sheet_path, sheet)
+    storage.update_task_sheet(sheet_path, sheet, expected_revision=expected_revision)
 
     return worktree
 
@@ -885,7 +901,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
-    sheet = _load_task(repo_root, args.id)
+    sheet, expected_revision = _load_task_with_revision(repo_root, args.id)
 
     if sheet.status not in ("todo", "rework"):
         raise AtbError(
@@ -896,7 +912,10 @@ def cmd_start(args: argparse.Namespace) -> int:
     if lint_blocked:
         return 1
 
-    worktree = _start_task(repo_root, cfg, sheet, base_ref=args.base, force=args.force)
+    worktree = _start_task(
+        repo_root, cfg, sheet, base_ref=args.base, force=args.force,
+        expected_revision=expected_revision,
+    )
     sheet_path = _tasks_dir(repo_root) / f"{sheet.id}.md"
     if args.json:
         print(json.dumps({
@@ -1422,7 +1441,7 @@ def _append_run(repo_root: Path, task_id: str, command: str, result: dict) -> No
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "head_sha": result.get("head_sha"),
         "dirty": bool(result.get("dirty")),
-        "isolated": bool(result.get("isolated", "home_writes" in result)),
+        "isolated": bool(result.get("isolated", False)),
         "home_writes": bool(result.get("home_writes")),
         "passed": result["exit_code"] == 0 and not result.get("home_writes"),
         "exit_code": result["exit_code"],
@@ -2403,7 +2422,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         raise AtbError("multiple task ids require --peer")
 
     task_id = args.ids[0]
-    sheet = _load_task(repo_root, task_id)
+    sheet, expected_revision = _load_task_with_revision(repo_root, task_id)
     if sheet.status not in ("doing", "review", "rework"):
         raise AtbError(
             f"task {task_id} has status {sheet.status!r}; "
@@ -2425,7 +2444,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 
     if changed:
         path = _tasks_dir(repo_root) / f"{sheet.id}.md"
-        storage.update_task_sheet(path, sheet)
+        storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
 
     if args.out:
         Path(args.out).write_text(output_text + "\n", encoding="utf-8")
@@ -2442,7 +2461,7 @@ def cmd_review(args: argparse.Namespace) -> int:
 def cmd_rework(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
-    sheet = _load_task(repo_root, args.id)
+    sheet, expected_revision = _load_task_with_revision(repo_root, args.id)
     if sheet.status not in ("doing", "review", "rework"):
         raise AtbError(
             f"task {args.id} has status {sheet.status!r}; "
@@ -2460,7 +2479,7 @@ def cmd_rework(args: argparse.Namespace) -> int:
     sheet.status = "rework"
     sheet.body = append_rework_note(sheet.body, note, timestamp)
     path = _tasks_dir(repo_root) / f"{sheet.id}.md"
-    storage.update_task_sheet(path, sheet)
+    storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
     print(f"rework {sheet.id}: note appended")
     return 0
 
@@ -2469,10 +2488,10 @@ def cmd_rework(args: argparse.Namespace) -> int:
 # done
 # --------------------------------------------------------------------------- #
 
-def _write_status(repo_root: Path, sheet: Sheet, status: str) -> None:
+def _write_status(repo_root: Path, sheet: Sheet, status: str, *, expected_revision: str) -> None:
     sheet.status = status
     path = _tasks_dir(repo_root) / f"{sheet.id}.md"
-    storage.update_task_sheet(path, sheet)
+    storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
 
 
 def _done_blockers(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[str]:
@@ -2571,7 +2590,7 @@ def cmd_done(args: argparse.Namespace) -> int:
             "pass --push explicitly",
             file=sys.stderr,
         )
-    sheet = _load_task(repo_root, args.id)
+    sheet, expected_revision = _load_task_with_revision(repo_root, args.id)
 
     reviewed_ref: str | None = None
     if args.reviewed is not None:
@@ -2623,7 +2642,7 @@ def cmd_done(args: argparse.Namespace) -> int:
             raise CheckError("cannot mark done: " + "; ".join(blockers))
         if reviewed_ref is not None:
             sheet.reviewed = reviewed_ref
-        _write_status(repo_root, sheet, "done")
+        _write_status(repo_root, sheet, "done", expected_revision=expected_revision)
         print(f"marked {sheet.id} done; merge branch {sheet.branch!r} yourself (never pushed)")
         print(f"task sheet updated; commit it yourself (not auto-committed)")
         return 0
@@ -2690,6 +2709,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         raise CheckError(f"task HEAD changed during readiness checks. Run atb check {sheet.id} --test")
     if not evidence["passed"] and not any(b["code"] == "test_not_passed" for b in merge_blockers):
         raise CheckError(f"cannot merge: {evidence['reason']}. Run {evidence['next_step']}")
+    _check_task_revision(repo_root, sheet.id, expected_revision)
     proc = gitops.merge_no_ff(task_head, message, cwd=repo_root)
     if proc.returncode != 0:
         gitops.merge_abort(cwd=repo_root)
@@ -2707,6 +2727,7 @@ def cmd_done(args: argparse.Namespace) -> int:
                 f"cannot push {cfg.target!r}: remote {remote!r} does not exist; "
                 "merge kept — push manually"
             )
+        _check_task_revision(repo_root, sheet.id, expected_revision)
         push_proc = gitops.push(remote, cfg.target, cwd=repo_root)
         if push_proc.returncode != 0:
             detail = push_proc.stderr.strip() or "push rejected"
@@ -2718,13 +2739,14 @@ def cmd_done(args: argparse.Namespace) -> int:
         pushed = True
 
     if args.clean:
+        _check_task_revision(repo_root, sheet.id, expected_revision)
         worktree = checks.resolve_worktree(cfg, sheet)
         gitops.worktree_remove(worktree, cwd=repo_root)  # refuses when dirty
         gitops.branch_delete(sheet.branch, cwd=repo_root)  # -d only
 
     if reviewed_ref is not None:
         sheet.reviewed = reviewed_ref
-    _write_status(repo_root, sheet, "done")
+    _write_status(repo_root, sheet, "done", expected_revision=expected_revision)
     print(f"merged {sheet.branch!r} into {cfg.target} with --no-ff")
     if pushed:
         print(f"pushed {cfg.target!r}; marked {sheet.id} done")
@@ -3908,7 +3930,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
-    sheet = _load_task(repo_root, args.id)
+    sheet, expected_revision = _load_task_with_revision(repo_root, args.id)
     if args.status or args.tail or args.cancel:
         return _run_control(repo_root, sheet.id, args)
 
@@ -3916,14 +3938,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     options = dict(cmd_override=args.cmd, preset=args.preset, lang=args.lang, timeout=args.timeout)
     started_now = False
     if args.dry_run:
-        result = runner.plan_run(
-            repo_root, cfg, sheet, worktree_override=checks.resolve_worktree(cfg, sheet),
-            **options,
-        )
+        result = runner.plan_run(repo_root, cfg, sheet, **options)
     else:
         if args.start and sheet.status in ("todo", "rework"):
             _require_commits(repo_root)
-            _start_task(repo_root, cfg, sheet)
+            _start_task(repo_root, cfg, sheet, expected_revision=expected_revision)
             started_now = True
         result = runner.execute_run(repo_root, cfg, sheet, **options)
     result["started"] = started_now

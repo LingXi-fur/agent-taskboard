@@ -269,3 +269,44 @@ class AdoptTests(unittest.TestCase):
                 ):
                     with self.subTest(lang=lang, preview=preview, value=value):
                         self.assertIn(value, text)
+
+    def test_adopted_worktree_works_across_http_check_runner_preview_and_session_maps(self):
+        from agent_taskboard import cli, serve, sessions
+
+        tb_dir = self.repo / ".taskboard"
+        (tb_dir / "tasks").mkdir(parents=True, exist_ok=True)
+        (tb_dir / "config.toml").write_text(
+            config.render_config_toml(target="main", test="true")
+            + '\n[runners.codex]\ncommand = "codex exec - < {prompt_file}"\ntimeout = 60\n',
+            encoding="utf-8",
+        )
+        self.cfg = config.load_config(self.repo)
+        (self.wt / "src").mkdir(parents=True, exist_ok=True)
+        (self.wt / "src" / "wip.py").write_text("dirty = 1\n", encoding="utf-8")
+        result = adopt.adopt_worktree(self.repo, self.cfg, self.wt, agent="codex", allow=["src/**"])
+        tid = result["id"]
+        sheet = cli._load_task(self.repo, tid)
+
+        # 1. HTTP/MCP strict check must inspect the adopted worktree and see uncommitted src/wip.py!
+        status, chk = serve._action_check_task(self.repo, self.cfg, tid, {"strict": True})
+        self.assertEqual(status, 200, chk)
+        self.assertFalse(chk["ok"], chk)
+        self.assertIn("src/wip.py", chk["uncommitted"])
+
+        # 2. HTTP runner dry_run preview must target the adopted worktree directory!
+        server = serve.build_server(self.repo, host="127.0.0.1", port=0, poll=0.5, read_only=False)
+        try:
+            r_status, preview = serve._action_run_task(
+                server, self.repo, self.cfg, tid, {"dry_run": True}
+            )
+            self.assertEqual(r_status, 200, preview)
+            self.assertEqual(Path(preview["worktree"]).resolve(), self.wt.resolve())
+            self.assertTrue(preview["worktree_exists"])
+        finally:
+            server.server_close()
+
+        # 3. session_task_maps (used by sessions & live.linked_activity) maps cwd-only adopted sessions!
+        worktrees, branches = sessions.session_task_maps(self.cfg, [sheet])
+        self.assertIn((self.wt.resolve(), tid), worktrees)
+        fake_session = type("S", (), {"cwd": str(self.wt / "src"), "branch": ""})()
+        self.assertEqual(sessions.map_session_to_task(fake_session, worktrees, branches), tid)

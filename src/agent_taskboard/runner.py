@@ -77,6 +77,7 @@ _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _WIN_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_./:\\@+-]+$")
 _MAX_LOG_BYTES = 256 * 1024
+_AGY_NOT_FOUND = "Antigravity CLI not found. Check that agy is on PATH."
 _DEFAULT_TIMEOUT = 1800
 _COMPACT_INTERVAL_SECONDS = 0.25
 _MACOS_CODEX_FALLBACKS: tuple[Path, ...] = (
@@ -425,7 +426,7 @@ def preview_command(spec: RunnerSpec, context: dict[str, str]) -> str:
 def _agy_result(stdout: str, code: int) -> tuple[int, str]:
     """Only retain the final answer. Step events can include sensitive tool data."""
     if code == 127:
-        return code, "Antigravity CLI not found. Check that agy is on PATH."
+        return code, _AGY_NOT_FOUND
     if code != 0:
         return code, "Antigravity exited with an error. Check agy login and agy models."
     for line in reversed(stdout.splitlines()):
@@ -1024,7 +1025,7 @@ def execute_run(
     lang: str = "en",
     timeout: int | float | None = None,
     max_log_bytes: int = _MAX_LOG_BYTES,
-    _standalone: bool = False,
+    _raise_on_missing_agy: bool = False,
     cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Execute the configured agent runner with streaming logs and process-group control."""
@@ -1089,7 +1090,6 @@ def execute_run(
     tail_buf = bytearray()
     # Keep protocol traffic private even while a live reader polls the log.
     event_buf = bytearray()
-    return_code = 0
     buf_lock = threading.Lock()
     state = {"disk_bytes": 0, "dirty": False, "last_compact": 0.0, "log_closed": False}
     stop_reading = threading.Event()
@@ -1209,23 +1209,6 @@ def execute_run(
 
         if (cancel_event is not None and cancel_event.is_set()) or cancel_flag.is_file():
             cancelled = True
-        elif agy and _standalone and cancel_event is None:
-            # Synchronous client API. CLI and server launches use the monitored
-            # process group below, including for the agy protocol.
-            try:
-                result = subprocess.run(
-                    agy, shell=False, cwd=str(worktree), env=env, input=event,
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                    encoding="utf-8", errors="replace", timeout=effective_timeout,
-                    check=False, start_new_session=os.name != "nt",
-                )
-                return_code = result.returncode
-                _consume_chunk(result.stdout.encode("utf-8"))
-                cancelled = cancel_flag.is_file()
-            except FileNotFoundError as exc:
-                raise AtbError("Antigravity CLI not found. Check that agy is on PATH.") from exc
-            except subprocess.TimeoutExpired:
-                timed_out = True
         else:
             popen_kwargs: dict[str, Any] = {
                 "shell": os.name == "nt" and not agy,
@@ -1242,7 +1225,12 @@ def execute_run(
                 popen_kwargs["start_new_session"] = True
                 # Keep sh as the group leader with a per-run $0 visible to ps.
                 # A trailing comment or continuation cannot swallow the exit.
-                command = ["/bin/sh", "-c", f"{rendered}\n\nexit $?", f"atb-run-{run_id}"]
+                marker = f"atb-run-{run_id}"
+                if agy:
+                    # Forward literal arguments without interpreting them as shell code.
+                    command = ["/bin/sh", "-c", '"$@"\nexit $?', marker, *agy]
+                else:
+                    command = ["/bin/sh", "-c", f"{rendered}\n\nexit $?", marker]
 
             if agy:
                 # An anonymous input file avoids blocking on a full stdin pipe
@@ -1251,7 +1239,10 @@ def execute_run(
                     stdin.write(event.encode("utf-8"))
                     stdin.seek(0)
                     popen_kwargs["stdin"] = stdin
-                    proc = subprocess.Popen(command, **popen_kwargs)
+                    try:
+                        proc = subprocess.Popen(command, **popen_kwargs)
+                    except FileNotFoundError as exc:
+                        raise AtbError(_AGY_NOT_FOUND) from exc
             else:
                 proc = subprocess.Popen(command, **popen_kwargs)
             # Both creation modes give the new group the leader's PID.
@@ -1326,7 +1317,8 @@ def execute_run(
             raw_rc = proc.returncode if proc is not None else None
             exit_code = int(raw_rc) if (raw_rc is not None and raw_rc != 0) else 130
         else:
-            exit_code = int(proc.returncode if proc is not None else return_code)
+            assert proc is not None
+            exit_code = int(proc.returncode)
             if agy:
                 with buf_lock:
                     exit_code, output = _agy_result(event_buf.decode("utf-8", errors="replace"), exit_code)
@@ -1366,6 +1358,11 @@ def execute_run(
         _check_run_files(meta_path, log_path)
         with meta_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        # POSIX sh reports a missing client via its exit status. Keep the
+        # standalone API's exception while CLI/server callers get the receipt.
+        if agy and _raise_on_missing_agy and exit_code == 127 and not cancelled:
+            raise AtbError(_AGY_NOT_FOUND)
 
         tail_text = final_bytes.decode("utf-8", errors="replace")
         output_tail = tail_text[-4096:] if len(tail_text) > 4096 else tail_text
@@ -1436,7 +1433,7 @@ def run_agent(
         return plan
     return execute_run(
         repo_root, cfg, sheet, cmd_override=cmd_override, preset=preset,
-        lang=lang, timeout=timeout, cancel_event=cancel_event, _standalone=True,
+        lang=lang, timeout=timeout, cancel_event=cancel_event, _raise_on_missing_agy=True,
     )
 
 

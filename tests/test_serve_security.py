@@ -1312,11 +1312,12 @@ class ServeSecurityTests(unittest.TestCase):
             serve._action_review_task(repo, cfg, tid)
             sheet_path = repo / ".taskboard" / "tasks" / f"{tid}.md"
 
-            def _merge_and_interleave(branch: str, message: str, *, cwd: Path):
+            def _merge_and_interleave(ref: str, message: str, *, cwd: Path):
                 # Simulate a concurrent rework arriving after precheck passed!
                 serve._action_rework_task(repo, cfg, tid, {"note": "needs fix"})
                 return subprocess.CompletedProcess(args=["git", "merge"], returncode=0)
 
+            serve._action_check_task(repo, cfg, tid, {"run_tests": True})
             with (
                 mock.patch.object(serve._cli(), "_done_readiness", return_value=([], [])),
                 mock.patch.object(gitops, "merge_no_ff", side_effect=_merge_and_interleave),
@@ -1327,6 +1328,83 @@ class ServeSecurityTests(unittest.TestCase):
             # Concurrent rework status must NOT be overwritten with 'done'.
             final = serve.parse(sheet_path.read_text(encoding="utf-8"))
             self.assertEqual(final.status, "rework")
+
+    def test_done_strict_booleans_and_pinned_sha_merge_reject_concurrent_commit(self):
+        """HTTP /done must reject string booleans ('false') and refuse merging a branch moved mid-check."""
+        from agent_taskboard import config, gitops
+        from agent_taskboard.errors import AtbError, CheckError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._make_interactive_repo(root, "done-pin-repo")
+            cfg = config.load_config(repo)
+            _st, created = serve._action_create_task(
+                repo, cfg, {"title": "Pin merge", "agent": "claude", "allow": ["src/**"]}
+            )
+            tid = created["task"]["id"]
+            serve._action_start_task(repo, cfg, tid, {})
+            serve._action_review_task(repo, cfg, tid)
+
+            # 1. String "false" MUST NOT coerce to True and bypass blockers!
+            for fn, payload in (
+                (lambda d: serve._action_done_task(repo, cfg, tid, d), {"force": "false"}),
+                (lambda d: serve._action_done_task(repo, cfg, tid, d), {"merge": "false"}),
+                (lambda d: serve._action_done_task(repo, cfg, tid, d), {"clean": "false"}),
+                (lambda d: serve._action_check_task(repo, cfg, tid, d), {"run_tests": "false"}),
+                (lambda d: serve._action_check_task(repo, cfg, tid, d), {"strict": "false"}),
+                (lambda d: serve._action_sync_task(repo, cfg, tid, d), {"dry_run": "false"}),
+            ):
+                with self.subTest(payload=payload):
+                    with self.assertRaisesRegex(AtbError, "must be a boolean"):
+                        fn(payload)
+
+            # 2. A concurrent commit advancing the task branch after readiness check must block merge!
+            wt = config.resolve_worktree_root(cfg) / tid
+            (wt / "src" / "app.py").write_text("x = 2\n", encoding="utf-8")
+            env = {
+                **os.environ,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_SYSTEM": os.devnull,
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "HOME": str(root),
+            }
+            subprocess.run(["git", "add", "-A"], cwd=str(wt), env=env, check=True)
+            subprocess.run(["git", "commit", "-qm", "tested commit"], cwd=str(wt), env=env, check=True)
+            serve._action_check_task(repo, cfg, tid, {"run_tests": True})
+            pinned_sha = gitops.rev_parse("HEAD", cwd=wt)
+
+            real_readiness = serve._cli()._done_readiness
+
+            def _readiness_with_racing_commit(sheet, cfg_arg, repo_arg):
+                res = real_readiness(sheet, cfg_arg, repo_arg)
+                (wt / "src" / "app.py").write_text("x = 999  # untested!\n", encoding="utf-8")
+                subprocess.run(["git", "add", "-A"], cwd=str(wt), env=env, check=True)
+                subprocess.run(["git", "commit", "-qm", "racing untested commit"], cwd=str(wt), env=env, check=True)
+                return res
+
+            with (
+                mock.patch.object(serve._cli(), "_done_readiness", side_effect=_readiness_with_racing_commit),
+                mock.patch.object(gitops, "merge_no_ff") as spy_merge,
+            ):
+                with self.assertRaisesRegex(CheckError, "HEAD changed"):
+                    serve._action_done_task(repo, cfg, tid, {"merge": True})
+                spy_merge.assert_not_called()
+
+            # 3. After re-testing, merge_no_ff receives the exact pinned commit SHA (not branch name)!
+            serve._action_check_task(repo, cfg, tid, {"run_tests": True})
+            new_sha = gitops.rev_parse("HEAD", cwd=wt)
+            self.assertNotEqual(new_sha, pinned_sha)
+            merged_refs: list[str] = []
+            orig_merge = gitops.merge_no_ff
+
+            def _record_merge(ref: str, msg: str, *, cwd: Path):
+                merged_refs.append(ref)
+                return orig_merge(ref, msg, cwd=cwd)
+
+            with mock.patch.object(gitops, "merge_no_ff", side_effect=_record_merge):
+                status, done_payload = serve._action_done_task(repo, cfg, tid, {"merge": True})
+            self.assertEqual(status, 200, done_payload)
+            self.assertEqual(merged_refs, [new_sha])
 
 
 if __name__ == "__main__":

@@ -129,6 +129,35 @@ class EvidenceTests(unittest.TestCase):
         self.atb("done", "T001", "--merge")
         self.assertEqual(self.git(self.repo, "rev-parse", "HEAD^2"), new)
 
+    def test_required_home_isolation_needs_explicit_true_even_on_matching_head(self):
+        wt = self.start()
+        head = self.git(wt, "rev-parse", "HEAD")
+        self.cfg.isolate_home = True
+        for fields in ({}, {"isolated": False}, {"isolated": 1}, {"isolated": "true"}):
+            with self.subTest(fields=fields):
+                self.record(head_sha=head, **fields)
+                evidence = self.evidence()
+                self.assertEqual(evidence["state"], "stale")
+                self.assertFalse(evidence["passed"])
+                self.assertEqual(evidence["reason"], "tests ran without HOME isolation")
+        self.atb("check", "T001", "--test", "--isolate-home")
+        evidence = self.evidence()
+        self.assertIs(evidence["record"]["isolated"], True)
+        self.assertTrue(evidence["passed"])
+
+    def test_explicit_invalid_head_never_uses_fresh_legacy_timestamp(self):
+        self.start()
+        stamp = datetime.now(timezone.utc).isoformat()
+        self.record(timestamp=stamp)
+        self.assertTrue(self.evidence()["passed"])
+        with mock.patch.object(gitops, "commit_time", side_effect=AssertionError):
+            for head in (None, "", False, 123, [], {}, "abc1234", "x" * 40):
+                with self.subTest(head=head):
+                    self.record(timestamp=stamp, head_sha=head)
+                    evidence = self.evidence()
+                    self.assertEqual(evidence["state"], "stale")
+                    self.assertEqual(evidence["reason"], "invalid tested HEAD")
+
     def test_home_write_blocks_successful_exit(self):
         wt = self.start(test=WRITE_HOME)
         self.commit_file(wt, "src/app.py", "change")

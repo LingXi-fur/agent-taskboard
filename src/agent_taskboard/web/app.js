@@ -2685,6 +2685,8 @@ async function startTaskRunner(detail) {
   const taskId = detail.id;
   const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
   const shouldStart = detail.status === "todo" || detail.status === "rework";
+  // Invalidate any pre-launch /run-log fetch so a delayed response cannot overwrite the new run.
+  state.runLogFetchToken = Symbol("run-log-launch");
   const currentRun = beginRunnerAction("run", detail, repo);
   try {
     const res = await postJSON(
@@ -2703,6 +2705,7 @@ async function startTaskRunner(detail) {
       return;
     }
 
+    state.runLogFetchToken = Symbol("run-log-running");
     state.runLogData = {
       taskId,
       exists: true,
@@ -2739,6 +2742,7 @@ async function cancelTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
   const taskId = detail.id;
   const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
+  state.runLogFetchToken = Symbol("run-log-cancel");
   const currentRun = beginRunnerAction("cancel", detail, repo);
   try {
     const res = await postJSON(
@@ -4057,7 +4061,8 @@ async function renderDetail(id, options) {
     fetchRunnersAsync(state.fetchGen, repo);
   }
   const shouldFetchRunLog = (
-    (!state.runLogData || state.runLogData.taskId !== detail.id)
+    !state.runBusy
+    && (!state.runLogData || state.runLogData.taskId !== detail.id)
     && (["todo", "doing", "review", "rework"].includes(detail.status) || Boolean(detail.last_agent_run))
   );
   if (shouldFetchRunLog) {

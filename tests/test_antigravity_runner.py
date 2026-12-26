@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
-import subprocess
+import os
+import sys
 import tempfile
+import threading
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -30,6 +33,21 @@ class AntigravityRunnerTests(unittest.TestCase):
 
     def invoke(self, **kwargs):
         return runner.run_agent(self.root, self.cfg, self.sheet, **kwargs)
+
+    def fake_client(self, body):
+        """Run a local Python client with the actual agy arguments and stdin."""
+        script = self.root / "fake client.py"
+        script.write_text(
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            "event = sys.stdin.buffer.read().decode('utf-8')\n"
+            "Path('request.json').write_text(json.dumps([sys.argv[1:], event]), encoding='utf-8')\n"
+            + body, encoding="utf-8",
+        )
+        argv = runner._agy_argv
+        return patch.object(
+            runner, "_agy_argv", side_effect=lambda cmd: [sys.executable, str(script), *argv(cmd)]
+        )
 
     def test_presets_stay_opt_in_and_dry_run_never_spawns(self):
         self.sheet.agent = "codex"
@@ -100,24 +118,84 @@ class AntigravityRunnerTests(unittest.TestCase):
             '{"event":"step_update","step_update":{"output":"not-for-display"}}',
             '{"event":"result","result":{"status":"SUCCESS","response":"reviewed"}}',
         ])
-        result = subprocess.CompletedProcess([], 0, stdout=stream, stderr="not-for-display")
-        with patch.object(runner.subprocess, "run", return_value=result) as run:
+        with (
+            self.fake_client(
+                "print('not-for-display', file=sys.stderr)\n"
+                "print('private' * 50000)\n"
+                f"print({stream!r})\n"
+            ),
+            patch.object(runner.subprocess, "Popen", wraps=runner.subprocess.Popen) as spawn,
+        ):
             reply = self.invoke(lang="zh")
         self.assertEqual(reply["exit_code"], 0)
-        args, kwargs = run.call_args
-        self.assertFalse(kwargs["shell"])
-        self.assertEqual(Path(kwargs["cwd"]), self.wt)
-        self.assertEqual(args[0][0], "agy")
-        self.assertIn("my-gemini", args[0])
-        self.assertNotIn("private", repr(args[0]))
-        self.assertEqual(len(kwargs["input"].splitlines()), 1)
-        obj = json.loads(kwargs["input"])
+        launch = spawn.call_args_list[0]
+        self.assertIs(launch.kwargs["shell"], False)
+        self.assertEqual(Path(launch.kwargs["cwd"]), self.wt)
+        self.assertNotIn("Keep this private", repr(launch.args))
+        argv, event = json.loads((self.wt / "request.json").read_text(encoding="utf-8"))
+        self.assertEqual(argv, [
+            "agy", "--mode", "plan", "--model", "my-gemini",
+            "--input-format", "stream-json", "--output-format", "stream-json",
+        ])
+        self.assertNotIn("private", repr(argv))
+        self.assertEqual(len(event.splitlines()), 1)
+        obj = json.loads(event)
         self.assertEqual(obj["event"], "user")
         self.assertIn("$(echo unsafe)", obj["message"]["content"])
         self.assertIn("中文", obj["message"]["content"])
         self.assertEqual(Path(reply["log_file"]).read_text(encoding="utf-8"), "reviewed")
         self.assertEqual(reply["output_tail"], "reviewed")
         self.assertNotIn("not-for-display", str(runner.read_last_run_log(self.root, "T001")))
+
+    def test_standalone_running_identity_and_live_cancel(self):
+        active_path = runner.agent_runs_dir(self.root) / "T001-active.json"
+        ready = self.wt / "ready"
+        result = {}
+
+        def launch():
+            result.update(self.invoke(preset="antigravity", timeout=8))
+
+        with self.fake_client(
+            "print('private step', flush=True)\n"
+            "print('private diagnostic', file=sys.stderr, flush=True)\n"
+            "Path('ready').touch()\n"
+            "time.sleep(15)\n"
+        ):
+            thread = threading.Thread(target=launch)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if ready.exists() and runner.read_run_status(self.root, "T001")["pid"]:
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("standalone agy never published a running PID")
+                active = json.loads(active_path.read_text(encoding="utf-8"))
+                self.assertEqual(active["state"], "running")
+                pid = active["pid"]
+                self.assertGreater(pid, 1)
+                self.assertEqual(active["pgid"], pid)
+                self.assertTrue(active["proc_start"])
+                if os.name != "nt":
+                    self.assertEqual(os.getpgid(pid), pid)
+                    marker = f"atb-run-{active['run_id']}"
+                    self.assertIn(marker, runner._process_identity(pid)["proc_args"].split())
+                self.assertEqual(runner.read_last_run_log(self.root, "T001")["log_tail"], "")
+                cancel = runner.cancel_run(self.root, "T001")
+                self.assertTrue(cancel["cancelled"], cancel)
+                self.assertEqual(cancel["pid"], pid)
+            finally:
+                thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(result["cancelled"])
+        self.assertFalse(result["timed_out"])
+        self.assertFalse(active_path.exists())
+        self.assertFalse(runner._pid_alive(pid))
+        self.assertIn("cancelled", result["output_tail"])
+        saved = runner.read_last_run_log(self.root, "T001")
+        self.assertNotIn("private step", str(saved))
+        self.assertNotIn("private diagnostic", str(saved))
 
     def test_failure_timeout_or_missing_client_does_not_publish_raw_output(self):
         rc, text = runner._agy_result(
@@ -132,13 +210,12 @@ class AntigravityRunnerTests(unittest.TestCase):
             rc, text = runner._agy_result(data, 0)
             self.assertNotEqual(rc, 0)
             self.assertNotIn("private", text)
-        timed_out = subprocess.TimeoutExpired(["agy"], 1, output=b"private intermediate data")
-        with patch.object(runner.subprocess, "run", side_effect=timed_out):
+        with self.fake_client("print('private intermediate data', flush=True)\ntime.sleep(10)\n"):
             reply = self.invoke(preset="antigravity", timeout=1)
             self.assertTrue(reply["timed_out"])
             self.assertEqual(reply["exit_code"], 124)
             self.assertNotIn("private", Path(reply["log_file"]).read_text(encoding="utf-8"))
-        with patch.object(runner.subprocess, "run", side_effect=FileNotFoundError):
+        with patch.object(runner, "_agy_argv", return_value=[str(self.root / "missing" / "agy")]):
             with self.assertRaisesRegex(AtbError, "on PATH"):
                 self.invoke(preset="antigravity")
 
