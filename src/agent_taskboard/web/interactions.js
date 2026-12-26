@@ -539,6 +539,8 @@ const BoardUI = (() => {
     if (!anchor) return;
     const prev = anchor;
     anchor = null;
+    if (placement) cancelAnimationFrame(placement);
+    placement = 0;
     prev.setAttribute("aria-expanded", "false");
     $("move-menu").hidden = true;
     $("move-menu").replaceChildren();
@@ -548,6 +550,26 @@ const BoardUI = (() => {
   function hidePopups() {
     hideTip();
     closeMove();
+  }
+
+  // A queued scroll can arrive just after a pointer click or a keyboard
+  // focus change. Re-anchor while the trigger is visible instead of
+  // discarding an open menu. No frame runs when the UI is idle.
+  let placement = 0;
+  function reposition() {
+    if (tipAnchor) hideTip();
+    if (!anchor || placement) return;
+    placement = requestAnimationFrame(() => {
+      placement = 0;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      if (!anchor.isConnected || rect.bottom <= 0 || rect.top >= innerHeight ||
+          rect.right <= 0 || rect.left >= innerWidth) {
+        closeMove(true);
+      } else {
+        place($("move-menu"), anchor, true);
+      }
+    });
   }
 
   function showMoves(trigger, row) {
@@ -910,10 +932,13 @@ const BoardUI = (() => {
     });
     document.addEventListener("scroll", event => {
       if (anchor && $("move-menu").contains(event.target)) return;
-      if (anchor || tipAnchor) hidePopups();
+      if (anchor || tipAnchor) reposition();
     }, { capture: true, passive: true });
-    window.addEventListener("resize", hidePopups);
-    window.addEventListener("blur", hidePopups);
+    window.addEventListener("resize", reposition);
+    window.addEventListener("blur", () => {
+      hideTip();
+      closeMove(true);
+    });
   }
 
   function resetRepo() {

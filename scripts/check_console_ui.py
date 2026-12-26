@@ -173,7 +173,17 @@ def move_check(page):
     trigger.click()
     expect(menu).to_be_visible()
     assert_fits(page, "#move-menu")
+    # Pending scroll events after focus must not dismiss the menu.
+    page.evaluate("window.scrollBy(0, 85)")
+    page.wait_for_function("""() => {
+        const menu = document.getElementById("move-menu");
+        const button = document.querySelector('[data-move="T003"]');
+        const pop = menu.getBoundingClientRect(), anchor = button.getBoundingClientRect();
+        return !menu.hidden && Math.min(Math.abs(pop.bottom + 7 - anchor.top),
+          Math.abs(anchor.bottom + 7 - pop.top)) < 2;
+    }""")
     capture(page, "move")
+    expect(menu).to_be_visible()
     page.keyboard.press("Escape")
     expect(trigger).to_be_focused()
     expect(menu).to_be_hidden()
