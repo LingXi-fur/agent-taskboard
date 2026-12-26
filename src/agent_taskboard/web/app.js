@@ -94,7 +94,7 @@ const state = {
   prToken: null,
   prReturnFocus: null,
   repoSwitchToken: null,
-  themes: ["dark", "light", "auto"],
+  themes: ["dark", "light", "auto", "contrast"],
 };
 
 const AGENT_PRESETS = ["claude", "codex", "opencode", "gemini", "cursor", "antigravity"];
@@ -393,7 +393,7 @@ function readActionToken() {
 function applyUrlOverrides() {
   const params = new URLSearchParams(location.search);
   const theme = params.get("theme");
-  if (["dark", "light", "auto", "contrast"].includes(theme)) {
+  if (state.themes.includes(theme)) {
     localStorage.setItem("atb-theme", theme);
   }
   const lang = params.get("lang");
@@ -420,7 +420,7 @@ function detectLanguage() {
 
 function getSavedTheme() {
   const saved = localStorage.getItem("atb-theme");
-  if (["dark", "light", "auto", "contrast"].includes(saved)) return saved;
+  if (state.themes.includes(saved)) return saved;
   return "dark";
 }
 
@@ -439,11 +439,19 @@ function renderThemeLabel() {
   button.setAttribute("aria-label", `${t("themeTooltip")}: ${t(`theme.${theme}`)}`);
 }
 
+function updateViewParam(name, value) {
+  const url = new URL(location.href);
+  if (!url.searchParams.has(name) || url.searchParams.get(name) === value) return;
+  url.searchParams.set(name, value);
+  history.replaceState(history.state, "", url);
+}
+
 function cycleTheme() {
   const current = document.documentElement.dataset.theme || "dark";
   const idx = state.themes.indexOf(current);
   const next = state.themes[(idx + 1) % state.themes.length];
   localStorage.setItem("atb-theme", next);
+  updateViewParam("theme", next);
   document.documentElement.dataset.theme = next;
   renderThemeLabel();
 }
@@ -451,11 +459,7 @@ function cycleTheme() {
 function setViewMode(mode) {
   state.viewMode = BoardUI.views.includes(mode) ? mode : "list";
   try { localStorage.setItem("atb-view", state.viewMode); } catch { /* session only */ }
-  const url = new URL(location.href);
-  if (url.searchParams.has("view") && url.searchParams.get("view") !== state.viewMode) {
-    url.searchParams.set("view", state.viewMode);
-    history.replaceState(history.state, "", url);
-  }
+  updateViewParam("view", state.viewMode);
   BoardUI.syncViews();
   renderTaskList();
   const list = $("task-list-sec");

@@ -74,7 +74,7 @@ Use `scan` for existing worktrees. For new work, `atb init` adds a board with sc
 | Review before merging | `atb check --test`, `atb conflicts`, `atb diff` and `atb pr` |
 | Connect existing tools | [MCP setup](#native-mcp-server-atb-mcp) · [Multi-agent recipes](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.md) |
 
-![Local Kanban console with conflict and stale alerts](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
+![Local Kanban demo with eight tasks and a file conflict warning](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
 
 ## Architecture & How It Works
 

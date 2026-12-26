@@ -17,6 +17,12 @@ buttons work with a pointer, a keyboard or a touchscreen.
 | Create from a note | In **New task**, drop or choose one UTF-8 `.md`, `.markdown` or `.txt` file up to 16 KiB. Check the local preview, then append it to the description or discard it. |
 | Reuse dependencies | Paste task IDs, including comma-separated IDs or recognized sheet paths. Remove a tag to remove that ID. Unknown references remain visible for correction. |
 
+![Tasks sorted by status with a date range](assets/console-task-table.png)
+
+These screenshots use the eight sample tasks in the demo.
+See the [Kanban board](assets/console-dark-board.png) and
+[move menu](assets/console-move.png).
+
 ### What changes on disk
 
 - Search, sorting, filtering and moving between columns read the current snapshot.
@@ -52,6 +58,10 @@ buttons work with a pointer, a keyboard or a touchscreen.
 | 找回筛选 | 清除筛选后，点通知里的“撤销”。只恢复筛选条件，不会对仓库做回滚。 |
 | 从文稿新建 | 在“新建任务”里拖入或选择一个不超过 16 KiB 的 UTF-8 文本文件，支持 `.md`、`.markdown` 和 `.txt`。核对后追加到正文，或放弃预览。 |
 | 复用依赖 | 可粘贴任务编号和路径，支持中英文逗号、空格和换行。点标签移除，未识别的编号会提示核对。 |
+
+![用命令面板查找任务和操作](assets/console-commands.png)
+
+以上截图来自含 8 个示例任务的演示仓库。还可以查看[看板全貌](assets/console-dark-board.png)和[移动菜单](assets/console-move.png)。
 
 **写入边界**　开始、提交审查会执行已有操作。返工仍需说明，完成仍需核对就绪状态并确认本地合并。只读模式隐藏移动入口。文件在浏览器内以纯文本预览，创建任务时才发送最终正文。不会存储原文件。提交前请检查正文中是否含有敏感信息，整份请求仍受服务端大小限制。
 

@@ -329,9 +329,14 @@ def interaction_check(browser, port):
         # A narrow English screen with the OS motion setting enabled.
         page.set_viewport_size({"width": 320, "height": 740})
         page.emulate_media(reduced_motion="reduce")
-        page.goto(f"http://127.0.0.1:{port}/?lang=en&theme=contrast&view=board&live=0")
+        page.goto(f"http://127.0.0.1:{port}/?lang=en&theme=dark&view=board&live=0")
         page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
-        expect(page.locator("html")).to_have_attribute("data-theme", "contrast")
+        expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+        for theme in ("light", "auto", "contrast"):
+            page.locator("#theme-toggle").click()
+            expect(page.locator("html")).to_have_attribute("data-theme", theme)
+            assert f"theme={theme}" in page.url
+        expect(page.locator("#theme-toggle")).to_contain_text("Contrast")
         assert_fits(page, "#view-modes")
         expect(page.locator(".lane-caption").first).to_have_text("Todo")
         page.locator("#cmdk-btn").click()

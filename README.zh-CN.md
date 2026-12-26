@@ -74,7 +74,7 @@ PYTHONPATH=src python3 -m agent_taskboard serve --demo --open
 | 合并前审查 | `atb check --test`、`atb conflicts`、`atb diff`、`atb pr` |
 | 接入现有工具 | [MCP 配置](#零依赖原生-mcp-服务atb-mcp) · [多助手协作菜谱](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/recipes.zh-CN.md) |
 
-![本地看板中的并行冲突和任务停滞提醒](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
+![本地演示看板中的 8 个任务和文件冲突提醒](https://raw.githubusercontent.com/LingXi-fur/agent-taskboard/main/docs/assets/console-dark-board.png)
 
 ## 架构与工作流一览
 
