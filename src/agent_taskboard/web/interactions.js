@@ -370,6 +370,7 @@ const BoardUI = (() => {
         current = item.group;
         section = el("div", "cmd-group");
         section.setAttribute("role", "group");
+        section.dataset.group = current;
         section.setAttribute("aria-label", labels[current]);
         const label = el("div", "cmdk-group-label", labels[current]);
         label.setAttribute("aria-hidden", "true");
@@ -891,6 +892,7 @@ const BoardUI = (() => {
     command.dataset.tip = t("cmdk.tooltip");
     command.setAttribute("aria-keyshortcuts", "Meta+k Control+k");
     $("cmdk-results").setAttribute("aria-label", t("ui.results"));
+    if (window.matchMedia("(pointer: coarse)").matches) $("cmdk-foot").textContent = t("ui.tap");
     const close = $("cmdk-close");
     close.setAttribute("aria-label", t("close"));
     close.innerHTML = `<kbd class="kbd-hint">Esc</kbd>${icon("close", 18)}`;

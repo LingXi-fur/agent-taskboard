@@ -324,7 +324,7 @@
   "cmdk": {
     "button": "⌘K",
     "tooltip": "打开命令面板 (⌘K / Ctrl+K)",
-    "placeholder": "搜任务、@Agent、#状态 或 > 命令",
+    "placeholder": "任务、@Agent、#状态、> 命令",
     "empty": "没有匹配的任务或命令。",
     "groupTasks": "任务列表",
     "groupActions": "快捷操作",
@@ -528,6 +528,7 @@
   "budgetHeading": "Token 预算",
   "ui": {
     "search": "搜索",
+    "tap": "点按选择，点 × 关闭",
     "searchIn": "搜索范围",
     "searchKey": "按 Agent、状态或命令搜索",
     "results": "搜索结果",

@@ -324,7 +324,7 @@
   "cmdk": {
     "button": "⌘K",
     "tooltip": "Command palette (⌘K / Ctrl+K)",
-    "placeholder": "Search tasks, @agent, #status or > command",
+    "placeholder": "Task, @agent, #status, > command",
     "empty": "No matching tasks or commands.",
     "groupTasks": "Tasks",
     "groupActions": "Quick commands",
@@ -528,6 +528,7 @@
   "budgetHeading": "Token budgets",
   "ui": {
     "search": "Search",
+    "tap": "Tap a result to open it. Tap × to close.",
     "searchIn": "Search scope",
     "searchKey": "Agent, status or command",
     "results": "Results",

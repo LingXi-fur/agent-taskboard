@@ -344,6 +344,7 @@ def interaction_check(browser, port):
         page.locator("#last-week").click()
         expect(page.locator(".table-task")).to_have_count(8)
         expect(page.locator(".table-task").first).to_be_in_viewport()
+        assert_fits(page, ".task-table tbody tr:first-child .badge")
         capture(page, "contrast")
         if browser.browser_type.name == "chromium":
             page.set_viewport_size({"width": 1320, "height": 920})
@@ -381,6 +382,12 @@ def touch_check(browser, port):
         page.locator('.lane-step[data-status="review"]').tap()
         card = page.locator('[data-move="T002"]')
         expect(card).to_be_in_viewport()
+        picker = page.locator("#agent-picker")
+        expect(picker).to_be_visible()
+        assert picker.evaluate("""el => {
+            const style = getComputedStyle(el);
+            return style.appearance === 'none' && style.color !== style.backgroundColor;
+        }""")
         card.tap()
         menu = page.locator("#move-menu")
         expect(menu).to_be_visible()
@@ -393,6 +400,7 @@ def touch_check(browser, port):
         expect(page.locator(".table-task")).to_have_count(8)
         expect(page.locator(".table-task").first).to_be_in_viewport()
         assert_fits(page, "#date-to")
+        assert_fits(page, ".task-table tbody tr:first-child .badge")
         capture(page, "touch-table")
         page.locator("#task-filter-clear").tap()
         page.locator(".toast-action").tap()

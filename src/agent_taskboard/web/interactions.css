@@ -167,6 +167,46 @@ body.low-resource #topbar { background: var(--ui-panel); }
 .task-toolbar .pill-filter { border-radius: 8px; box-shadow: none; }
 .task-toolbar .pill-filter[aria-pressed="true"] { color: var(--ui-blue); box-shadow: none; }
 .task-toolbar .search-input::placeholder { color: var(--text-secondary); opacity: 1; }
+/* A native select with explicit paint colors also works on mobile WebKit,
+   whose themed popup can otherwise paint light text on a light face. */
+.agent-picker-wrap {
+  position: relative;
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+}
+#agent-picker {
+  width: 100%;
+  min-width: 0;
+  padding-inline: 12px 30px;
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--bg-surface-alt);
+  color: var(--text-primary);
+  -webkit-text-fill-color: currentColor;
+}
+.agent-picker-wrap::after {
+  content: "";
+  position: absolute;
+  right: 13px;
+  width: 6px;
+  height: 6px;
+  border-right: 1.6px solid currentColor;
+  border-bottom: 1.6px solid currentColor;
+  transform: translateY(-2px) rotate(45deg);
+  pointer-events: none;
+}
+@media (min-width: 761px) {
+  .agent-picker-wrap:not(:last-child) { display: none; }
+}
+@media (max-width: 760px) {
+  .agent-picker-wrap { flex: 1 1 124px; }
+}
+@media (forced-colors: active) {
+  #agent-picker { appearance: auto; }
+  .agent-picker-wrap::after { display: none; }
+}
 @media (min-width: 721px) {
   .page { padding-inline: clamp(14px, 2vw, 24px); }
   .summary-grid .stat-card {
@@ -495,7 +535,9 @@ body.low-resource #topbar { background: var(--ui-panel); }
   #table-tools { position: relative; padding-top: 7px; }
   .range-buttons { position: absolute; top: 0; right: 0; gap: 1px; }
   .range-buttons .plain-btn { padding-inline: 7px; font-size: 12px; }
-  .task-table { min-width: 634px; }
+  /* Keep ID, title and status together before the horizontal scroll. */
+  .task-table { min-width: clamp(549px, calc(100% + 291px), 634px); }
+  .task-table .badge { padding-inline: 6px; gap: 4px; }
   .task-table th, .task-table td { padding-inline: 7px; }
   .task-table th:nth-child(1) { width: 59px; }
   .task-table th:nth-child(3) { width: 89px; }
@@ -637,6 +679,9 @@ body.low-resource #topbar { background: var(--ui-panel); }
   }
   #cmdk-results .cmdk-item-meta { grid-column: 2; max-width: 100%; }
   .cmd-enter { grid-column: 3; grid-row: 1; }
+  #cmdk-results .cmd-group[data-group="actions"] .cmdk-item { display: flex; min-height: 44px; }
+  #cmdk-results .cmd-group[data-group="actions"] .cmdk-item-meta { max-width: 25%; }
+  #cmdk-results .cmd-group[data-group="actions"] .cmdk-item-title { white-space: normal; }
   #cmdk-close .kbd-hint { display: none; }
   #cmdk-close svg { display: block; }
   #cmdk-input { font-size: 16px; }

@@ -1627,7 +1627,10 @@ function renderQuickFilters() {
       renderTaskList();
     };
     select.addEventListener("change", () => choose(select.value));
-    box.append(select);
+    const wrap = document.createElement("span");
+    wrap.className = "agent-picker-wrap";
+    wrap.append(select);
+    box.append(wrap);
     if (restorePicker) select.focus({ preventScroll: true });
     if (agents.length > 8) return;
     const pills = document.createElement("div");
