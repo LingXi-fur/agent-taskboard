@@ -70,6 +70,8 @@ mkdir -p "$HOME"
 export XDG_CACHE_HOME="$TMP_ROOT/xdg-cache"
 export XDG_DATA_HOME="$TMP_ROOT/xdg-data"
 export XDG_CONFIG_HOME="$TMP_ROOT/xdg-config"
+export PYTHONPYCACHEPREFIX="$TMP_ROOT/pycache"
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
 export GIT_CONFIG_GLOBAL="$TMP_ROOT/empty-gitconfig"
 : > "$GIT_CONFIG_GLOBAL"
 export ATB_CACHE_DIR="$TMP_ROOT/atb-cache"
@@ -129,6 +131,28 @@ command -v "$PYTHON" >/dev/null 2>&1 || PYTHON=python
 atb() {
   PYTHONPATH="$ATB_SRC" "$PYTHON" -m agent_taskboard "$@"
 }
+
+step "0. atb scan --json (before init)"
+# Start work outside the default demo-repo-tasks/ directory, without a board.
+EXTERNAL="$TMP_ROOT/external-greeting"
+git worktree add -q -b codex/unicode-greeting "$EXTERNAL"
+cat > "$EXTERNAL/tests/test_unicode.py" <<'EOF'
+import unittest
+from pathlib import Path
+from src.app import greet
+
+class UnicodeTests(unittest.TestCase):
+    def test_unicode_name(self):
+        self.assertEqual(greet("世界"), "Hello, 世界!")
+        print("Test worktree:", Path.cwd().name)
+EOF
+atb scan --json | "$PYTHON" -c '
+import json, sys
+rows = {row["branch"]: row for row in json.load(sys.stdin)["worktrees"]}
+assert rows["codex/unicode-greeting"]["uncommitted"] == ["tests/test_unicode.py"], rows
+print("Found before init:", ", ".join(rows))
+'
+test ! -e .taskboard
 
 step "1. atb init"
 atb init
@@ -378,6 +402,43 @@ assert_contains "### Shipped" "$STANDUP_OUT"
 assert_contains "T002" "$STANDUP_OUT"
 assert_contains "### In Progress" "$STANDUP_OUT"
 assert_contains "T001" "$STANDUP_OUT"
+
+step "23d. atb adopt --agent codex --dry-run --json (preview inferred scope)"
+atb adopt "$EXTERNAL" --agent codex --dry-run --json | "$PYTHON" -c '
+import json, sys
+plan = json.load(sys.stdin)
+assert plan["dry_run"] and not plan["adopted"] and plan["allow"] == ["tests/**"], plan
+print(plan["branch"], "allows", *plan["allow"])
+'
+test ! -e .taskboard/tasks/T003.md
+
+step "23e. atb adopt the external worktree and run its tests"
+ADOPTED_ID="$(atb adopt "$EXTERNAL" --agent codex --json | "$PYTHON" -c '
+import json, sys
+from pathlib import Path
+task = json.load(sys.stdin)
+assert task["adopted"] and Path(task["worktree"]).samefile(sys.argv[1]), task
+print(task["id"])
+' "$EXTERNAL")"
+echo "atb check $ADOPTED_ID --test"
+atb check "$ADOPTED_ID" --test --json | "$PYTHON" -c '
+import json, sys
+result = json.load(sys.stdin)["test"]
+assert result["exit_code"] == 0 and "Test worktree: external-greeting" in result["output"], result
+print(result["output"].strip())
+'
+
+step "23f. atb run T001 --status --json and --tail --json (local echo only)"
+atb run T001 --cmd 'echo Offline run for {id}' >/dev/null
+RUN_STATUS="$(atb run T001 --status --json)"
+RUN_TAIL="$(atb run T001 --tail --json)"
+"$PYTHON" - "$RUN_STATUS" "$RUN_TAIL" <<'PY'
+import json, sys
+status, tail = map(json.loads, sys.argv[1:])
+assert status["running"] is False, status
+assert tail["has_run"] and "Offline run for T001" in tail["log_tail"], tail
+print(status["id"], "is idle. Latest log:", tail["log_tail"].strip())
+PY
 
 step "24. offline help for serve, mcp, run, diff, pr, hooks, top, archive, workspace, standup and ci"
 atb serve --help >/dev/null

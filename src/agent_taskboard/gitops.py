@@ -358,6 +358,23 @@ def current_branch(cwd: str | Path | None = None) -> str:
     return proc.stdout.strip()
 
 
+def require_sync_branch(worktree: Path, expected: str) -> None:
+    """Refuse to modify another branch or abort a user's existing operation."""
+    if not (worktree / ".git").exists():
+        raise GitError(f"no Git worktree at {worktree}")
+    git_dir = Path(_run(["rev-parse", "--absolute-git-dir"], cwd=worktree).stdout.strip())
+    for marker, operation in (("MERGE_HEAD", "merge"), ("rebase-merge", "rebase"),
+                              ("rebase-apply", "rebase")):
+        if (git_dir / marker).exists():
+            raise GitError(f"cannot sync {worktree}: {operation} already in progress")
+    actual = _run(["branch", "--show-current"], cwd=worktree).stdout.strip()
+    if actual != expected:
+        raise GitError(
+            f"cannot sync {worktree}: expected branch {expected!r}, "
+            f"found {actual or 'detached HEAD'!r}"
+        )
+
+
 def main_worktree_root(cwd: str | Path | None = None) -> Path:
     """Return the MAIN worktree's root, from either the main repo or a link.
 

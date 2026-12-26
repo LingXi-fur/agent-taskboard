@@ -181,7 +181,10 @@
     "diffScopeOk": "In scope",
     "diffScopeOutside": "Outside scope",
     "diffScopeDenied": "Denied path",
-    "copyBranchTooltip": "Copy branch name: {branch}"
+    "copyBranchTooltip": "Copy branch name: {branch}",
+    "nextStepLabel": "Next step",
+    "nextStepCopyTooltip": "Copy command: {command}",
+    "nextStepCopied": "Copied command: {command}"
   },
   "actions": {
     "newTask": "New task",
@@ -227,6 +230,7 @@
     "issueRefRequired": "Enter an issue reference such as #42 or owner/repo#42.",
     "template": "Template preset (optional)",
     "templateApplied": "Applied template: {name}",
+    "templateCleared": "Cleared template: {name}",
     "title": "Title",
     "titlePlaceholder": "e.g. Add rate limiter for /api/v1/login",
     "agent": "Agent",
@@ -248,6 +252,7 @@
     "scopeBad": "{count} violation(s)",
     "test": "Test",
     "testOk": "Passed",
+    "testStale": "Stale",
     "testBad": "Exit {code}",
     "testNone": "No record",
     "conflict": "Target merge",
@@ -484,6 +489,10 @@
     "preview": "Preview runner",
     "runAgent": "Run agent",
     "running": "Running…",
+    "cancelRun": "Cancel run",
+    "cancelling": "Cancelling…",
+    "cancelledOk": "Cancelled agent run for {id}.",
+    "cancelNotRunning": "No active agent run to cancel for {id}.",
     "readyHint": "Configured runner: {agent}",
     "readyHintTimeout": "Configured runner: {agent} · timeout {timeout}",
     "previewTitle": "Resolved runner command",

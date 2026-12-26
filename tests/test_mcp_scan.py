@@ -129,7 +129,7 @@ class McpScanTests(WorktreeFixture):
             self.assertEqual([r["uri"] for r in resources], ["atb://scan"])
             denied = server.handle_message(request("resources/read", uri="atb://tasks/T001"))
             self.assertIn("error", denied)
-        self.assertEqual(len(mcp_server.McpServer(self.repo)._tools()), 23)
+        self.assertEqual(len(mcp_server.McpServer(self.repo)._tools()), 24)
         self.assertEqual(len(mcp_server.McpServer(self.repo, read_only=True)._tools()), 15)
         self.assertEqual(len(mcp_server.McpServer(self.repo, scan_only=True)._tools()), 2)
 

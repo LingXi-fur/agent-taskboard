@@ -349,6 +349,27 @@ def _sort_tasks(tasks: list[dict[str, Any]], *, stale_only: bool = False) -> lis
     return filtered
 
 
+def _resolve_selection(
+    ordered: list[dict[str, Any]],
+    selected_id: str | None,
+    fallback_idx: int = 0,
+) -> tuple[int, str | None]:
+    """Resolve pinned ``selected_id`` into ``(index, task_id)`` for ``ordered``.
+
+    When the pinned task is still present, selection follows that task across
+    status changes and re-sorts; otherwise it falls back to a clamped index.
+    """
+    if not ordered:
+        return 0, None
+    if selected_id is not None:
+        for idx, row in enumerate(ordered):
+            if row.get("id") == selected_id:
+                return idx, selected_id
+    idx = max(0, min(fallback_idx, len(ordered) - 1))
+    row_id = ordered[idx].get("id")
+    return idx, (str(row_id) if row_id is not None else None)
+
+
 def render_frame(
     snapshot: dict[str, Any],
     *,
@@ -911,6 +932,7 @@ def run_top(
         return 0
 
     selected = 0
+    selected_id: str | None = None
     show_help = False
     show_detail = False
     show_standup = False
@@ -934,6 +956,8 @@ def run_top(
         snap = collect_snapshot(repo_root, cfg, lang=cur_lang)
         last_refresh = time.monotonic()
         while True:
+            ordered = _sort_tasks(snap.get("tasks") or [], stale_only=cur_stale)
+            selected, selected_id = _resolve_selection(ordered, selected_id, selected)
             size = shutil.get_terminal_size((100, 30))
             frame = render_frame(
                 snap,
@@ -960,15 +984,18 @@ def run_top(
             if key in ("q", "Q", "\x03"):
                 return 0
             if key in ("j", "J", "DOWN"):
-                visible_count = len(_sort_tasks(snap.get("tasks") or [], stale_only=cur_stale))
-                if visible_count:
-                    selected = min(visible_count - 1, selected + 1)
+                if ordered:
+                    selected = min(len(ordered) - 1, selected + 1)
+                    row_id = ordered[selected].get("id")
+                    selected_id = str(row_id) if row_id is not None else None
             elif key in ("k", "K", "UP"):
-                visible_count = len(_sort_tasks(snap.get("tasks") or [], stale_only=cur_stale))
-                if visible_count:
-                    selected = max(0, min(visible_count - 1, selected) - 1)
+                if ordered:
+                    selected = max(0, min(len(ordered) - 1, selected) - 1)
+                    row_id = ordered[selected].get("id")
+                    selected_id = str(row_id) if row_id is not None else None
                 else:
                     selected = 0
+                    selected_id = None
             elif key in ("\r", "\n", "d", "D"):
                 show_detail = not show_detail
                 if show_detail:
@@ -986,7 +1013,8 @@ def run_top(
                     )
             elif key in ("s", "S"):
                 cur_stale = not cur_stale
-                selected = 0
+                next_ordered = _sort_tasks(snap.get("tasks") or [], stale_only=cur_stale)
+                selected, selected_id = _resolve_selection(next_ordered, selected_id, 0)
             elif key in ("l", "L"):
                 cur_lang = "en" if cur_lang.startswith("zh") else "zh"
                 snap = collect_snapshot(repo_root, cfg, lang=cur_lang)

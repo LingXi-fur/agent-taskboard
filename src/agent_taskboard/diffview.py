@@ -166,20 +166,55 @@ def parse_unified_diff(
 def _run_diff(
     argv: list[str], cwd: Path, max_bytes: int
 ) -> tuple[str, bool]:
-    proc = subprocess.run(
-        ["git", *argv],
+    cap = max(0, int(max_bytes))
+    read_cap = cap + 4096
+    proc = subprocess.Popen(
+        ["git", "-c", "core.quotePath=false", *argv],
         cwd=str(cwd),
         env=gitops.git_env(),
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
+        stderr=subprocess.DEVNULL,
     )
-    if proc.returncode not in (0, 1):
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    try:
+        assert proc.stdout is not None
+        while total < read_cap:
+            to_read = min(65536, read_cap - total)
+            chunk = proc.stdout.read(to_read)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > cap:
+                truncated = True
+                break
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if truncated:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+        else:
+            proc.wait()
+
+    if not truncated and proc.returncode not in (0, 1):
         return "", False
-    raw = proc.stdout or b""
-    truncated = len(raw) > max_bytes
-    if truncated:
-        raw = raw[:max_bytes]
+    raw = b"".join(chunks)
+    if len(raw) > cap:
+        truncated = True
+        raw = raw[:cap]
     return raw.decode("utf-8", errors="replace"), truncated
 
 

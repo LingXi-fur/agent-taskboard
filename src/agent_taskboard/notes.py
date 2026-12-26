@@ -11,13 +11,15 @@ last three.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import gitops
+from . import gitops, storage
 from .errors import AtbError
 from .paths import local_record
+from .sheet import validate_task_id
 
 #: Maximum length of a single note, in characters (no truncation).
 NOTE_LIMIT = 4000
@@ -33,13 +35,18 @@ def storage_root(repo_root: Path) -> Path:
     checkout.
     """
     try:
-        return gitops.main_worktree_root(repo_root)
-    except gitops.GitError:
+        # Ignore GIT_DIR etc. inherited from a hook in a different checkout.
+        with gitops.per_worktree():
+            return gitops.main_worktree_root(repo_root)
+    except (gitops.GitError, OSError) as exc:
+        if (repo_root / ".git").is_file():
+            raise AtbError("cannot locate the main worktree for task notes") from exc
         return Path(repo_root)
 
 
 def notes_path(repo_root: Path, task_id: str) -> Path:
     """Return the JSONL file that stores ``task_id``'s notes."""
+    validate_task_id(task_id)
     return storage_root(repo_root) / ".taskboard" / "notes" / f"{task_id}.jsonl"
 
 
@@ -69,9 +76,14 @@ def append_note(
     path = notes_path(repo_root, task_id)
     if not local_record(path, allow_missing=True):
         raise AtbError("notes must be stored in a regular local file")
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    # Keep each complete JSON record together, even for multi-byte text on
+    # Windows where append mode alone cannot serialize concurrent writers.
+    with storage._directory_lock(path.parent), path.open("ab") as handle:
+        handle.write(line)
+        handle.flush()
+        os.fsync(handle.fileno())
     return record
 
 

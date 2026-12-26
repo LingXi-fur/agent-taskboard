@@ -60,7 +60,7 @@ atb check T001 --test
 ```
 
 - `atb diff T001 --stat` shows per-file insertions/deletions with `[ok]`, `[OUTSIDE]`, and `[DENIED]` scope badges (run `atb diff T001` for the full colorized unified diff).
-- `atb check T001 --test` validates committed + uncommitted changes against `allow`/`deny` and records the test command, exit code, and duration under `.taskboard/runs/` (add `--strict` to fail on uncommitted files, or `--isolate-home` to run tests with a throwaway `HOME`).
+- `atb check T001 --test` validates committed + uncommitted changes against `allow`/`deny` and records the task commit (`head_sha`), dirty state, test command, exit code and duration under `.taskboard/runs/` (add `--strict` to fail on uncommitted files, or `--isolate-home` to run tests with a throwaway `HOME`).
 
 ### 5. Generate the PR description (auto-appends `Closes #42`)
 
@@ -111,6 +111,12 @@ atb dispatch --lang en --copy
 
 Every task receives its own branch and worktree folder (`../<repo>-tasks/T001`, `T002`, `T003`), so three agents can edit, build, and run tests in parallel without stomping on each other.
 
+For an existing linked worktree on its own branch, skip creating and starting that task. Preview its scope, then drop `--dry-run` to register it as doing.
+
+```bash
+atb adopt ../api-fix --agent codex --dry-run
+```
+
 ### 3. Monitor all three agents live (terminal TUI or Web Console)
 
 Choose whichever cockpit fits your workflow (or run both side by side):
@@ -153,6 +159,7 @@ atb sync --all --dry-run
 When `T001` merges into `main` first and `T002`/`T003` fall behind, bring the remaining branches up to date cleanly (any conflicting branch is auto-aborted back to its original commit without disturbing the others):
 
 ```bash
+atb review T001 --lang en
 atb done T001 --merge --clean
 atb sync --all --rebase
 ```
@@ -174,13 +181,17 @@ Try a handoff in a disposable repository, then choose how much of a trusted proj
 
 ```bash
 # Print snippets for every built-in target (claude, cursor, codex, antigravity, opencode)
-atb mcp --print-config all
+atb mcp --print-config all --read-only
 atb mcp --demo --print-config codex
 atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 
 # Or target a single client pinned to a specific repo (optionally read-only)
 atb mcp --print-config claude --repo /path/to/your-repo
 atb mcp --print-config cursor --repo /path/to/your-repo --read-only
+
+# OpenCode 2 / OpenCode 1
+atb mcp-config --format v2 --repo /path/to/your-repo --read-only
+atb mcp-config --format v1 --repo /path/to/your-repo --read-only
 ```
 
 ### 2. Drop the snippet into your client
@@ -238,12 +249,15 @@ atb mcp --repo /path/to/your-repo --read-only
 | Mode | Exposed Capabilities |
 |---|---|
 | `--demo` or `--scan-only` | `atb_scan`, `atb_handoff` and the counts resource `atb://scan`. Repos without boards start in scan-only mode. |
-| Board with `--read-only` | 15 read tools including `atb_scan`, `atb_handoff`, `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list`. Fixed resources include `atb://scan`, `atb://status`, `atb://conflicts`, `atb://stats` and `atb://standup`, plus `atb://tasks/<ID>` per task. |
-| **Board default (read + write)** | All 15 read-only tools + **8 write tools**: `atb_new` (supports `template` and `from_issue`), `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync` (`dry_run: true` by default), `atb_archive_apply`. Local merges (`done --merge`) and `git push` are **never** exposed over MCP. |
+| Board with `--read-only` | 15 read-only tools including `atb_scan`, `atb_handoff`, `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`, `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`, `atb_standup`, `atb_archive_list`. |
+| **Board default (24 tools)** | All 15 read-only tools + **9 write tools**: `atb_new` (supports `template` and `from_issue`), `atb_edit`, `atb_start`, `atb_check`, `atb_note`, `atb_review`, `atb_rework`, `atb_sync` (`dry_run: true` by default), `atb_archive_apply`. Local merges (`done --merge`) and `git push` are **never** exposed over MCP. |
+
+Both board modes expose five fixed resources including `atb://scan`, `atb://status`, `atb://conflicts`, `atb://stats` and `atb://standup`, plus `atb://tasks/<ID>` per task.
+Use `atb_edit` to revise the scope of an unfinished task. Both `atb_new` and `atb_edit` reject the `test` field. Configure test commands locally.
 
 ### 4. Copy-pasteable agent prompts using MCP tools
 
-In a client with MCP prompts, select `atb_review_file` with `file=src/cart.ts` for a guided review. Otherwise try this request.
+In a client with MCP prompts, select `atb_review_file` with `file=src/cart.ts` and `lang=en` or `lang=zh` for a guided review. Otherwise try this request.
 
 > Before I edit `src/cart.ts`, use `atb_scan` with that file and `details=true`. Look at `edits` even if I haven't started. If `findings` contains an overlap, pass that record's `file` and `id` to `atb_handoff` as `file` and `finding`. Show a joint review draft. Keep both versions. Don't send anything. If the reference is stale, scan again.
 
@@ -272,7 +286,7 @@ Or browse the complete commented template in [`examples/runners.toml`](../exampl
 
 ### 2. Configure only the runners you trust in `.taskboard/config.toml`
 
-Paste only the `[runners.<agent>]` blocks you want into `.taskboard/config.toml`. All five supported placeholders (`{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`) are automatically shell-quoted by `atb`:
+Use bare placeholders (`{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`). The runner quotes their values for the shell. Leave the placeholders themselves unquoted.
 
 ```toml
 [runners.claude]
@@ -294,11 +308,12 @@ timeout = 1800
 # If T001 is already started:
 atb run T001 --dry-run
 
-# Or create/resume the worktree first, render the prompt file, and print the resolved command:
+# Even with --start, this preview creates no worktree.
 atb run T001 --start --dry-run
+atb run T001 --preset antigravity --dry-run
 ```
 
-`--dry-run` writes the full handoff prompt to `.taskboard/agent-runs/` (gitignored) and prints the exact shell-quoted command without spawning any subprocess.
+The preview shows a proposed prompt path without creating files or starting an agent. The Antigravity preset also shows the Gemini handoff locally. Launching that preset sends the handoff to the provider via `agy`.
 
 ### 4. Execute headlessly and auto-verify scope + tests
 
@@ -313,6 +328,14 @@ atb run T001 --start --check
   ```bash
   atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang en --timeout 1800 --json
   ```
+
+From a second terminal, inspect the run and the latest log lines. Use the last command only to stop the active process group.
+
+```bash
+atb run T001 --status
+atb run T001 --tail
+atb run T001 --cancel
+```
 
 ### 5. Watch logs & outcomes in the Web Console
 

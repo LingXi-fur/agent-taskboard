@@ -40,13 +40,13 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from . import archive, budgets, checks, config, diffview, gitops, history, issues, lint, notes, pr, prompts, runner, scope, standup, stats
-from . import render, usage
+from . import archive, budgets, checks, config, diffview, gitops, history, issues, lint, notes, pr, prompts, render, runner, scope, standup, stats, storage, usage
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
 from .live import BoardFiles, ConcurrentReads, LiveSummaries, linked_activity
 from .paths import local_record
+from .storage import RevisionConflictError
 from .sheet import (
     STATUSES,
     TEMPLATE_BODY,
@@ -97,10 +97,22 @@ _ADAPTER_ENV_KEYS: tuple[str, ...] = (
 
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("Cross-Origin-Resource-Policy", "same-origin"),
-    ("Content-Security-Policy", "frame-ancestors 'none'"),
+    (
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; frame-ancestors 'none'",
+    ),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
 )
+
+_CUSTOM_TEST_DENIED_MSG = (
+    "custom test commands are not allowed over HTTP/MCP; "
+    "configure test in .taskboard/config.toml or a named [templates.<name>]"
+)
+
+_MAX_WORKTREE_STAT_PATHS = 64
 
 _GITHUB_ISSUE_URL_RE = re.compile(
     r"^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/[1-9][0-9]*(?:/?)$"
@@ -366,7 +378,7 @@ def _payload_run_log(
 ) -> dict:
     _cli()._load_task(repo_root, task_id)
     payload = runner.read_last_run_log(repo_root, task_id)
-    payload["running"] = bool(running)
+    payload["running"] = bool(running) or bool(payload.get("running"))
     return payload
 
 
@@ -690,6 +702,9 @@ def _clean_str_list(value: Any, field: str) -> list[str]:
 
 
 def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any]) -> tuple[int, dict]:
+    if "test" in data:
+        return 400, {"error": _CUSTOM_TEST_DENIED_MSG}
+
     cli = _cli()
     title = str(data.get("title") or "").strip()
     if not title:
@@ -717,7 +732,7 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
         body = normalize_body(tpl.body)
     else:
         body = TEMPLATE_BODY
-    test_cmd = str(data.get("test") or "").strip() or (tpl.test if tpl else "")
+    test_cmd = tpl.test if tpl else ""
 
     raw_issue = data.get("issue")
     issue_val: str | None = None
@@ -758,29 +773,35 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
             raise AtbError(f"dependency task {dep!r} not found")
 
     existing_ids = [s.id for s in cli._load_tasks(repo_root)]
-    task_id = next_id(tasks_dir, cfg.id_prefix)
     extra: dict[str, Any] = {}
     if issue_val is not None:
         extra["issue"] = issue_val
     if issue_url_val is not None:
         extra["issue_url"] = issue_url_val
 
-    sheet = Sheet(
-        id=task_id,
-        title=title,
-        agent=agent,
-        status="todo",
-        allow=allow,
-        deny=deny,
-        depends=depends,
-        test=test_cmd,
-        created=datetime.now(timezone.utc),
-        body=body,
-        extra=extra,
+    created_at = datetime.now(timezone.utc)
+
+    def _factory(task_id: str) -> Sheet:
+        candidate = Sheet(
+            id=task_id,
+            title=title,
+            agent=agent,
+            status="todo",
+            allow=allow,
+            deny=deny,
+            depends=depends,
+            test=test_cmd,
+            created=created_at,
+            body=body,
+            extra=dict(extra),
+        )
+        cli._dump_checked(candidate)
+        return candidate
+
+    sheet, _path = storage.create_task_sheet(
+        repo_root, _factory, prefix=cfg.id_prefix
     )
-    rendered = cli._dump_checked(sheet)
-    path = tasks_dir / f"{task_id}.md"
-    path.write_text(rendered, encoding="utf-8")
+    task_id = sheet.id
 
     lint_issues = lint.lint_sheet(
         sheet, repo_root, known_ids=set(existing_ids) | {task_id}, id_prefix=cfg.id_prefix
@@ -794,12 +815,54 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
     }
 
 
+def _load_task_with_revision(repo_root: Path, task_id: str) -> tuple[Sheet, Path, str]:
+    """Load a task sheet and its exact byte SHA-256 revision from one read."""
+    cli = _cli()
+    if not isinstance(task_id, str) or not cli._TASK_ID_RE.fullmatch(task_id):
+        raise AtbError("invalid task id")
+    board_dir = repo_root / ".taskboard"
+    tasks_dir = cli._tasks_dir(repo_root)
+    if board_dir.is_symlink() or tasks_dir.is_symlink():
+        raise AtbError(f"task {task_id!r} not found")
+    path = tasks_dir / f"{task_id}.md"
+    if path.is_symlink():
+        raise AtbError(f"task {task_id!r} not found")
+    try:
+        resolved_repo = repo_root.resolve()
+        resolved_root = tasks_dir.resolve()
+        resolved_path = path.resolve()
+    except OSError as exc:
+        raise SheetError(f"{path.name}: cannot read task sheet") from exc
+    if not resolved_root.is_relative_to(resolved_repo) or not resolved_path.is_relative_to(resolved_root):
+        raise AtbError(f"task {task_id!r} not found")
+    if not path.is_file():
+        raise AtbError(f"task {task_id!r} not found")
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError as exc:
+        raise AtbError(f"task {task_id!r} not found") from exc
+    except OSError as exc:
+        raise SheetError(f"{path.name}: cannot read task sheet") from exc
+    revision = hashlib.sha256(raw).hexdigest()
+    try:
+        sheet = parse(raw.decode("utf-8"))
+    except SheetError as exc:
+        raise SheetError(f"{path.name}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise SheetError(f"{path.name}: cannot read task sheet") from exc
+    if sheet.id != task_id:
+        raise SheetError(
+            f"{path.name}: task id mismatch: expected {task_id!r}, found {sheet.id!r}"
+        )
+    return sheet, path, revision
+
+
 def _action_start_task(
     repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
 ) -> tuple[int, dict]:
     cli = _cli()
     cli._require_commits(repo_root)
-    sheet = cli._load_task(repo_root, task_id)
+    sheet, sheet_path, expected_revision = _load_task_with_revision(repo_root, task_id)
     tasks_dir = cli._tasks_dir(repo_root)
 
     if sheet.status not in ("todo", "rework"):
@@ -822,19 +885,35 @@ def _action_start_task(
     )
     worktree = config.resolve_worktree_root(cfg) / sheet.id
 
+    created_worktree = False
     if sheet.status == "todo":
         if gitops.branch_exists(branch, cwd=repo_root):
             raise AtbError(f"branch {branch!r} already exists")
         if worktree.exists():
             raise AtbError(f"worktree path for {sheet.id} already exists")
         gitops.worktree_add(worktree, branch, base, cwd=repo_root)
+        created_worktree = True
     elif not worktree.exists():
         raise AtbError(f"worktree for {sheet.id} does not exist (cannot rework)")
 
     sheet.base = base
     sheet.branch = branch
     sheet.status = "doing"
-    (tasks_dir / f"{sheet.id}.md").write_text(dump(sheet), encoding="utf-8")
+    try:
+        storage.update_task_sheet(
+            sheet_path, sheet, expected_revision=expected_revision
+        )
+    except BaseException:
+        if created_worktree:
+            try:
+                gitops.worktree_remove(worktree, cwd=repo_root)
+            except GitError:
+                pass
+            try:
+                gitops.branch_delete(branch, cwd=repo_root)
+            except GitError:
+                pass
+        raise
     return 200, {
         "id": sheet.id,
         "status": sheet.status,
@@ -844,7 +923,12 @@ def _action_start_task(
 
 
 def _action_check_task(
-    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+    repo_root: Path,
+    cfg: config.Config,
+    task_id: str,
+    data: dict[str, Any],
+    *,
+    write_lock: threading.Lock | None = None,
 ) -> tuple[int, dict]:
     cli = _cli()
     cli._require_commits(repo_root)
@@ -876,7 +960,11 @@ def _action_check_task(
             test_result["home_files_more"] = max(0, len(home_files) - 20)
         else:
             test_result = cli._run_test(command, worktree, cfg.test_timeout)
-        cli._append_run(repo_root, sheet.id, command, test_result)
+        if write_lock is not None:
+            with write_lock:
+                cli._append_run(repo_root, sheet.id, command, test_result)
+        else:
+            cli._append_run(repo_root, sheet.id, command, test_result)
         if test_result["exit_code"] != 0 or test_result.get("home_writes"):
             ok = False
 
@@ -916,19 +1004,21 @@ def _action_review_task(
 ) -> tuple[int, dict]:
     cli = _cli()
     cli._require_commits(repo_root)
-    sheet = cli._load_task(repo_root, task_id)
+    sheet, sheet_path, expected_revision = _load_task_with_revision(repo_root, task_id)
     if not sheet.base or not sheet.branch:
         raise AtbError(f"task {task_id} is not started yet")
     if sheet.status in ("doing", "rework"):
-        cli._write_status(repo_root, sheet, "review")
+        sheet.status = "review"
+        storage.update_task_sheet(
+            sheet_path, sheet, expected_revision=expected_revision
+        )
     return 200, _payload_task(repo_root, cfg, task_id)
 
 
 def _action_rework_task(
     repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
 ) -> tuple[int, dict]:
-    cli = _cli()
-    sheet = cli._load_task(repo_root, task_id)
+    sheet, sheet_path, expected_revision = _load_task_with_revision(repo_root, task_id)
     if sheet.status not in ("doing", "review", "rework"):
         raise AtbError(
             f"task {task_id} has status {sheet.status!r}; "
@@ -940,8 +1030,8 @@ def _action_rework_task(
     timestamp = datetime.now(timezone.utc).isoformat()
     sheet.status = "rework"
     sheet.body = append_rework_note(sheet.body, note, timestamp)
-    (cli._tasks_dir(repo_root) / f"{sheet.id}.md").write_text(
-        dump(sheet), encoding="utf-8"
+    storage.update_task_sheet(
+        sheet_path, sheet, expected_revision=expected_revision
     )
     return 200, {"id": sheet.id, "status": "rework", "note": note}
 
@@ -951,7 +1041,7 @@ def _action_done_task(
 ) -> tuple[int, dict]:
     cli = _cli()
     cli._require_commits(repo_root)
-    sheet = cli._load_task(repo_root, task_id)
+    sheet, sheet_path, expected_revision = _load_task_with_revision(repo_root, task_id)
     merge = bool(data.get("merge", True))
     clean = bool(data.get("clean", False))
     force = bool(data.get("force", False))
@@ -976,7 +1066,10 @@ def _action_done_task(
                 "error": "task is not ready to finish",
                 "blockers": [{"code": "check_failed", "message": b} for b in blockers],
             }
-        cli._write_status(repo_root, sheet, "done")
+        sheet.status = "done"
+        storage.update_task_sheet(
+            sheet_path, sheet, expected_revision=expected_revision
+        )
         return 200, {"id": sheet.id, "status": "done", "merged": False, "cleaned": False}
 
     merge_blockers, merge_warnings = cli._done_readiness(sheet, cfg, repo_root)
@@ -1001,6 +1094,10 @@ def _action_done_task(
     if overlap:
         raise AtbError("merge would overwrite uncommitted files: " + ", ".join(overlap))
 
+    if storage.sheet_revision(sheet_path) != expected_revision:
+        raise RevisionConflictError(
+            f"revision conflict for task {sheet.id}. Reload and retry."
+        )
     message = cfg.merge_message.format(
         branch=sheet.branch, id=sheet.id, title=sheet.title
     )
@@ -1018,7 +1115,10 @@ def _action_done_task(
             gitops.branch_delete(sheet.branch, cwd=repo_root)
         cleaned = True
 
-    cli._write_status(repo_root, sheet, "done")
+    sheet.status = "done"
+    storage.update_task_sheet(
+        sheet_path, sheet, expected_revision=expected_revision
+    )
     return 200, {
         "id": sheet.id,
         "status": "done",
@@ -1051,12 +1151,21 @@ def _has_dep_cycle(graph: dict[str, list[str]], start: str) -> bool:
 def _action_edit_task(
     repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
 ) -> tuple[int, dict]:
+    if "test" in data:
+        return 400, {"error": _CUSTOM_TEST_DENIED_MSG}
+
     cli = _cli()
-    sheet = cli._load_task(repo_root, task_id)
+    sheet, sheet_path, loaded_revision = _load_task_with_revision(repo_root, task_id)
     if sheet.status in ("done", "dropped"):
         raise AtbError(f"cannot edit task {task_id} in status {sheet.status!r}")
 
-    tasks_dir = cli._tasks_dir(repo_root)
+    raw_expected = data.get("expected_revision")
+    if raw_expected is not None:
+        if not isinstance(raw_expected, str) or not raw_expected.strip():
+            raise AtbError("expected_revision must be a non-empty string")
+        expected_revision = raw_expected.strip()
+    else:
+        expected_revision = loaded_revision
     all_sheets = cli._load_tasks(repo_root)
     known_ids = {s.id for s in all_sheets}
 
@@ -1090,8 +1199,10 @@ def _action_edit_task(
         raw_body = str(data.get("body"))
         sheet.body = normalize_body(raw_body) if raw_body.strip() else TEMPLATE_BODY
 
-    rendered = cli._dump_checked(sheet)
-    (tasks_dir / f"{sheet.id}.md").write_text(rendered, encoding="utf-8")
+    cli._dump_checked(sheet)
+    storage.update_task_sheet(
+        sheet_path, sheet, expected_revision=expected_revision
+    )
     lint_issues = lint.lint_sheet(
         sheet, repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix
     )
@@ -1120,6 +1231,30 @@ def _action_sync_task(
     if mode not in ("rebase", "merge"):
         raise AtbError("mode must be 'rebase' or 'merge'")
     dry_run = bool(data.get("dry_run", False))
+
+    if not dry_run:
+        try:
+            checked_out = gitops.current_branch(cwd=worktree)
+        except GitError:
+            return 409, {
+                "error": (
+                    f"worktree for {task_id} is on a detached HEAD; "
+                    f"expected branch {sheet.branch!r}"
+                ),
+                "id": sheet.id,
+                "expected_branch": sheet.branch,
+                "current_branch": None,
+            }
+        if checked_out != sheet.branch:
+            return 409, {
+                "error": (
+                    f"worktree for {task_id} is on branch {checked_out!r}; "
+                    f"expected {sheet.branch!r}"
+                ),
+                "id": sheet.id,
+                "expected_branch": sheet.branch,
+                "current_branch": checked_out,
+            }
 
     ahead, behind = gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo_root)
     if behind == 0:
@@ -1216,7 +1351,7 @@ def _action_archive_apply(
                 or not archive._TASK_ID_RE.fullmatch(item)
             ):
                 raise AtbError("invalid task id")
-        ids = raw_ids or None
+        ids = list(raw_ids)
 
     raw_older = data.get("older_than_days")
     older_than_days: int | None
@@ -1242,6 +1377,15 @@ def _action_archive_apply(
         raise AtbError("keep_recent must be a non-negative integer")
     else:
         keep_recent = raw_keep
+
+    if ids is not None and len(ids) == 0:
+        return 200, {
+            "applied": True,
+            "moved": [],
+            "candidates": [],
+            "skipped": [],
+            "errors": [],
+        }
 
     sheets = _sheets(repo_root)
     result = archive.apply_archive(
@@ -1271,7 +1415,11 @@ def _action_archive_restore(
 
 
 def _action_batch_check(
-    repo_root: Path, cfg: config.Config, data: dict[str, Any]
+    repo_root: Path,
+    cfg: config.Config,
+    data: dict[str, Any],
+    *,
+    write_lock: threading.Lock | None = None,
 ) -> tuple[int, dict[str, Any]]:
     run_tests = bool(data.get("run_tests", False))
     strict = bool(data.get("strict", False))
@@ -1286,6 +1434,7 @@ def _action_batch_check(
                 cfg,
                 sheet.id,
                 {"run_tests": run_tests, "strict": strict},
+                write_lock=write_lock,
             )
             entry: dict[str, Any] = {
                 "id": sheet.id,
@@ -1415,59 +1564,37 @@ def _action_run_task(
             )
         }
 
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    worktree = config.resolve_worktree_root(cfg, repo_root) / sheet.id
 
     if dry_run:
-        started = bool(sheet.branch and sheet.base and worktree.is_dir())
-        if started and spec.protocol != "agy":
-            try:
-                preview = runner.run_agent(
-                    repo_root, cfg, sheet, lang=lang, dry_run=True
-                )
-            except ConfigError as exc:
-                return 400, {"error": str(exc)}
-            preview["worktree_exists"] = True
-            return 200, preview
-
-        # Preview safely without mutating git/worktrees or spawning any process.
-        branch_preview = sheet.branch or cli._render_branch(
-            cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
-        )
-        runs_dir = runner.agent_runs_dir(repo_root)
-        prompt_path = runs_dir / f"{sheet.id}-prompt.md"
-        log_path = runs_dir / f"{sheet.id}-agent.log"
         try:
-            rendered = runner.preview_command(
-                spec,
-                {
-                    "prompt_file": str(prompt_path),
-                    "worktree": str(worktree),
-                    "branch": branch_preview,
-                    "id": sheet.id,
-                    "title": sheet.title,
-                },
+            preview = runner.plan_run(
+                repo_root,
+                cfg,
+                sheet,
+                lang=lang,
+                worktree_override=worktree,
             )
         except ConfigError as exc:
             return 400, {"error": str(exc)}
-        preview = {
-            "id": sheet.id,
-            "agent": sheet.agent,
-            "dry_run": True,
-            "worktree": str(worktree),
-            "worktree_exists": started,
-            "prompt_file": str(prompt_path),
-            "command": rendered,
-            "timeout": spec.timeout,
-            "log_file": str(log_path),
-        }
-        if spec.protocol == "agy":
+        if spec.protocol == "agy" and "prompt_preview" not in preview:
             # A local preview never invokes agy or writes a new prompt file.
+            branch_preview = sheet.branch or cli._render_branch(
+                cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
+            )
             preview["prompt_preview"] = prompts.render_prompt(
-                sheet, str(worktree), branch_preview, sheet.test or cfg.test, lang=lang,
+                sheet,
+                str(worktree),
+                branch_preview,
+                sheet.test or cfg.test,
+                lang=lang,
             )
         return 200, preview
 
-    if server.is_run_active(repo_root, task_id):
+    if (
+        server.is_run_active(repo_root, task_id)
+        or runner.read_run_status(repo_root, task_id)["running"]
+    ):
         return 409, {"error": f"runner already active for {task_id}"}
 
     worktree_started = False
@@ -1483,7 +1610,7 @@ def _action_run_task(
                 "start the task first or pass start=true"
             )
         }
-    worktree = config.resolve_worktree_root(cfg) / sheet.id
+    worktree = config.resolve_worktree_root(cfg, repo_root) / sheet.id
     if not worktree.is_dir():
         return 400, {"error": f"worktree for {task_id} does not exist"}
 
@@ -1506,18 +1633,30 @@ def _action_run_task(
 
     key = server._run_key(repo_root, task_id)
     started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    cancel_event = threading.Event()
+
+    def _cancel_hook() -> dict[str, Any] | None:
+        cancel_event.set()
+        cancel_fn = getattr(runner, "cancel_run", None)
+        if callable(cancel_fn):
+            return cancel_fn(repo_root, task_id)
+        return None
 
     def _worker() -> None:
         try:
+            if cancel_event.is_set() or server._stop_event.is_set():
+                return
             runner.run_agent(
                 repo_root,
                 cfg,
                 sheet,
                 lang=lang,
                 dry_run=False,
+                cancel_event=cancel_event,
             )
         except Exception as exc:
-            _record_runner_error(repo_root, sheet, exc)
+            if not (isinstance(exc, AtbError) and "already active" in str(exc).lower()):
+                _record_runner_error(repo_root, sheet, exc)
         finally:
             with server._runner_lock:
                 server._active_runs.pop(key, None)
@@ -1528,13 +1667,18 @@ def _action_run_task(
         daemon=True,
     )
     with server._runner_lock:
-        if key in server._active_runs:
+        if (
+            key in server._active_runs
+            or runner.read_run_status(repo_root, task_id)["running"]
+        ):
             return 409, {"error": f"runner already active for {task_id}"}
         server._active_runs[key] = {
             "id": task_id,
             "agent": sheet.agent,
             "started_at": started_at,
             "thread": thread,
+            "cancel_event": cancel_event,
+            "cancel": _cancel_hook,
         }
     try:
         thread.start()
@@ -1551,6 +1695,89 @@ def _action_run_task(
         "running": True,
         "worktree_started": worktree_started,
     }
+
+
+def _action_cancel_run_task(
+    server: _ServeServer,
+    repo_root: Path,
+    task_id: str,
+) -> tuple[int, dict[str, Any]]:
+    """Cooperatively cancel an active agent runner for ``task_id`` if supported."""
+    cli = _cli()
+    if not cli._TASK_ID_RE.fullmatch(task_id):
+        return 400, {"error": "invalid task id"}
+    cli._load_task(repo_root, task_id)
+
+    key = server._run_key(repo_root, task_id)
+    local_entry: dict[str, Any] | None = None
+    with server._runner_lock:
+        raw_entry = server._active_runs.get(key)
+        if isinstance(raw_entry, dict):
+            local_entry = raw_entry
+
+    cancel_fn = getattr(runner, "cancel_run", None)
+    if not callable(cancel_fn):
+        if local_entry is None:
+            return 409, {"error": f"no active run for {task_id}"}
+        return 501, {"error": "runner cancellation is unavailable"}
+
+    local_cancel_event = (
+        local_entry.get("cancel_event") if isinstance(local_entry, dict) else None
+    )
+    if isinstance(local_cancel_event, threading.Event):
+        local_cancel_event.set()
+
+    try:
+        result = cancel_fn(repo_root, task_id)
+    except AtbError as exc:
+        msg = str(exc)
+        lower = msg.lower()
+        if "no active" in lower or "not running" in lower:
+            return 409, {"error": msg}
+        raise
+
+    if isinstance(result, bool):
+        if not result:
+            if isinstance(local_cancel_event, threading.Event):
+                thread = local_entry.get("thread") if isinstance(local_entry, dict) else None
+                if isinstance(thread, threading.Thread):
+                    thread.join(timeout=0.5)
+                return 200, {"id": task_id, "cancelled": True, "was_running": True, "pid": None}
+            return 409, {
+                "error": f"no active run for {task_id}",
+                "id": task_id,
+                "cancelled": False,
+            }
+        return 200, {"id": task_id, "cancelled": True}
+
+    if isinstance(result, dict):
+        if result.get("cancelled") is False or result.get("canceled") is False:
+            if (
+                result.get("was_running") is False
+                and isinstance(local_cancel_event, threading.Event)
+            ):
+                thread = local_entry.get("thread") if isinstance(local_entry, dict) else None
+                if isinstance(thread, threading.Thread):
+                    thread.join(timeout=0.5)
+                return 200, {
+                    "id": task_id,
+                    "cancelled": True,
+                    "was_running": True,
+                    "pid": None,
+                }
+            err_msg = str(
+                result.get("error")
+                or result.get("reason")
+                or f"no active run for {task_id}"
+            )
+            return 409, {"id": task_id, **result, "error": err_msg}
+        return 200, {"id": task_id, "cancelled": True, **result}
+
+    return 200, {"id": task_id, "cancelled": True}
+
+
+def _sanitize_issue_error(exc: Exception) -> str:
+    return issues.sanitize_issue_error(exc)
 
 
 def _action_preview_issue(
@@ -1588,7 +1815,7 @@ def _action_preview_issue(
     try:
         issue_data = issues.fetch_issue(ref, repo=issue_repo, cwd=repo_root)
     except (AtbError, ValueError) as exc:
-        return 400, {"error": str(exc)}
+        return 400, {"error": _sanitize_issue_error(exc)}
 
     raw_number = issue_data.get("number")
     number = (
@@ -1646,10 +1873,17 @@ def _action_preview_issue(
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
 
-def _state_checksum(repo_root: Path | None) -> str:
+def _state_checksum(
+    repo_root: Path | None,
+    *,
+    observe_bucket_seconds: float = _DEFAULT_SESSIONS_TTL,
+) -> str:
     """A cheap fingerprint of .taskboard/ plus the target's HEAD."""
     if repo_root is None:
-        return f"observe:{time.time_ns()}"
+        bucket = int(time.monotonic() // max(1.0, float(observe_bucket_seconds)))
+        env_sig = "|".join(f"{k}={v}" for k, v in _adapter_env_fingerprint())
+        raw = f"observe:{bucket}:{env_sig}"
+        return f"observe:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
     parts: list[str] = []
     try:
         parts.append(gitops.rev_parse("HEAD", cwd=repo_root))
@@ -1698,7 +1932,8 @@ def _other_worktree_count(repo_root: Path, cfg: config.Config, sheets: list[Shee
     """Count linked checkouts without a task directory. Never inspect their files."""
     try:
         root = config.resolve_worktree_root(cfg).resolve()
-        known = {root / s.id for s in sheets}
+        known = {checks.resolve_worktree(cfg, s).resolve() for s in sheets}
+        known.add(root)
         known.add(repo_root.resolve())
         return sum(
             1 for wt in gitops.worktree_list(cwd=repo_root)
@@ -1830,7 +2065,8 @@ class _ServeServer(ThreadingHTTPServer):
         self._conn_sem = threading.BoundedSemaphore(self.max_connections)
         self._sse_sem = threading.BoundedSemaphore(self.max_sse_connections)
         self._stop_event = threading.Event()
-        self._write_lock = threading.Lock()
+        self._repo_locks_guard = threading.Lock()
+        self._repo_locks: dict[str, threading.Lock] = {}
         self._runner_lock = threading.Lock()
         self._active_runs: dict[tuple[str, str], dict[str, Any]] = {}
         self._sessions_cache_lock = threading.Lock()
@@ -1860,6 +2096,15 @@ class _ServeServer(ThreadingHTTPServer):
     def _run_key(repo_root: Path, task_id: str) -> tuple[str, str]:
         return (str(repo_root.resolve()), task_id)
 
+    def repo_lock(self, repo_root: Path) -> threading.Lock:
+        key = str(repo_root.resolve())
+        with self._repo_locks_guard:
+            lock = self._repo_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._repo_locks[key] = lock
+            return lock
+
     def is_run_active(self, repo_root: Path, task_id: str) -> bool:
         key = self._run_key(repo_root, task_id)
         with self._runner_lock:
@@ -1870,10 +2115,40 @@ class _ServeServer(ThreadingHTTPServer):
         with self._runner_lock:
             return sorted(task for repo, task in self._active_runs if repo == root)
 
+    def _cancel_active_runs(self) -> None:
+        runner_lock = getattr(self, "_runner_lock", None)
+        active_runs = getattr(self, "_active_runs", None)
+        if runner_lock is None or active_runs is None:
+            return
+        with runner_lock:
+            entries = list(active_runs.items())
+        cancel_fn = getattr(runner, "cancel_run", None)
+        threads: list[threading.Thread] = []
+        for (repo_str, task_id), meta in entries:
+            cancel_event = meta.get("cancel_event") if isinstance(meta, dict) else None
+            if isinstance(cancel_event, threading.Event):
+                cancel_event.set()
+            cancel_hook = meta.get("cancel") if isinstance(meta, dict) else None
+            if callable(cancel_hook):
+                try:
+                    cancel_hook()
+                except Exception:
+                    pass
+            elif callable(cancel_fn):
+                try:
+                    cancel_fn(Path(repo_str), task_id)
+                except Exception:
+                    pass
+            thread = meta.get("thread") if isinstance(meta, dict) else None
+            if isinstance(thread, threading.Thread) and thread.is_alive():
+                threads.append(thread)
+        for thread in threads:
+            thread.join(timeout=2.0)
+
     def stream_checksum(self, repo_root: Path | None) -> str:
-        state = _state_checksum(repo_root)
         if repo_root is None:
-            return state
+            return _state_checksum(None, observe_bucket_seconds=self.sessions_ttl)
+        state = _state_checksum(repo_root)
         # Share the more expensive Git checks across tabs. Keep fast sheet
         # updates independent of this throttle and out of stats cache keys.
         with self._worktree_locks[repo_root]:
@@ -2077,6 +2352,7 @@ class _ServeServer(ThreadingHTTPServer):
         stop_event = getattr(self, "_stop_event", None)
         if stop_event is not None:
             stop_event.set()
+        self._cancel_active_runs()
         if hasattr(self, "socket"):
             super().server_close()
 
@@ -2570,76 +2846,99 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 status, payload = _action_preview_issue(self.server, repo_root, body)
                 self._send_json(payload, status=status)
                 return
-            with self.server._write_lock:
-                if path == "/api/v1/tasks":
+
+            if path == "/api/v1/batch/check":
+                status, payload = _action_batch_check(
+                    repo_root,
+                    cfg,
+                    body,
+                    write_lock=self.server.repo_lock(repo_root),
+                )
+                self._send_json(payload, status=status)
+                return
+
+            if path == "/api/v1/tasks":
+                with self.server.repo_lock(repo_root):
                     status, payload = _action_create_task(repo_root, cfg, body)
-                    self._send_json(payload, status=status)
-                    return
+                self._send_json(payload, status=status)
+                return
 
-                if path == "/api/v1/archive":
+            if path == "/api/v1/archive":
+                with self.server.repo_lock(repo_root):
                     status, payload = _action_archive_apply(repo_root, cfg, body)
-                    self._send_json(payload, status=status)
-                    return
+                self._send_json(payload, status=status)
+                return
 
-                if path == "/api/v1/archive/restore":
+            if path == "/api/v1/archive/restore":
+                with self.server.repo_lock(repo_root):
                     status, payload = _action_archive_restore(repo_root, body)
-                    self._send_json(payload, status=status)
-                    return
+                self._send_json(payload, status=status)
+                return
 
-                if path == "/api/v1/batch/check":
-                    status, payload = _action_batch_check(repo_root, cfg, body)
-                    self._send_json(payload, status=status)
-                    return
-
-                if path.startswith("/api/v1/tasks/"):
-                    rest = path[len("/api/v1/tasks/"):]
-                    action: str | None = None
-                    task_id = rest
-                    for suffix, act in (
-                        ("/start", "start"),
-                        ("/check", "check"),
-                        ("/note", "note"),
-                        ("/review", "review"),
-                        ("/rework", "rework"),
-                        ("/done", "done"),
-                        ("/edit", "edit"),
-                        ("/sync", "sync"),
-                        ("/run", "run"),
-                    ):
-                        if rest.endswith(suffix):
-                            task_id = rest[: -len(suffix)]
-                            action = act
-                            break
-                    if action is not None:
-                        if not _cli()._TASK_ID_RE.fullmatch(task_id):
-                            self._send_json({"error": "invalid task id"}, status=400)
-                            return
-                        if action == "start":
-                            status, payload = _action_start_task(repo_root, cfg, task_id, body)
-                        elif action == "check":
-                            status, payload = _action_check_task(repo_root, cfg, task_id, body)
-                        elif action == "note":
-                            status, payload = _action_add_note(repo_root, cfg, task_id, body)
-                        elif action == "review":
-                            status, payload = _action_review_task(repo_root, cfg, task_id)
-                        elif action == "rework":
-                            status, payload = _action_rework_task(repo_root, cfg, task_id, body)
-                        elif action == "done":
-                            status, payload = _action_done_task(repo_root, cfg, task_id, body)
-                        elif action == "edit":
-                            status, payload = _action_edit_task(repo_root, cfg, task_id, body)
-                        elif action == "sync":
-                            status, payload = _action_sync_task(repo_root, cfg, task_id, body)
-                        elif action == "run":
-                            status, payload = _action_run_task(
-                                self.server, repo_root, cfg, task_id, body
-                            )
-                        self._send_json(payload, status=status)
+            if path.startswith("/api/v1/tasks/"):
+                rest = path[len("/api/v1/tasks/"):]
+                action: str | None = None
+                task_id = rest
+                for suffix, act in (
+                    ("/run/cancel", "run_cancel"),
+                    ("/start", "start"),
+                    ("/check", "check"),
+                    ("/note", "note"),
+                    ("/review", "review"),
+                    ("/rework", "rework"),
+                    ("/done", "done"),
+                    ("/edit", "edit"),
+                    ("/sync", "sync"),
+                    ("/run", "run"),
+                ):
+                    if rest.endswith(suffix):
+                        task_id = rest[: -len(suffix)]
+                        action = act
+                        break
+                if action is not None:
+                    if not _cli()._TASK_ID_RE.fullmatch(task_id):
+                        self._send_json({"error": "invalid task id"}, status=400)
                         return
+                    if action == "check":
+                        status, payload = _action_check_task(
+                            repo_root,
+                            cfg,
+                            task_id,
+                            body,
+                            write_lock=self.server.repo_lock(repo_root),
+                        )
+                    elif action == "run_cancel":
+                        status, payload = _action_cancel_run_task(
+                            self.server, repo_root, task_id
+                        )
+                    else:
+                        with self.server.repo_lock(repo_root):
+                            if action == "start":
+                                status, payload = _action_start_task(repo_root, cfg, task_id, body)
+                            elif action == "note":
+                                status, payload = _action_add_note(repo_root, cfg, task_id, body)
+                            elif action == "review":
+                                status, payload = _action_review_task(repo_root, cfg, task_id)
+                            elif action == "rework":
+                                status, payload = _action_rework_task(repo_root, cfg, task_id, body)
+                            elif action == "done":
+                                status, payload = _action_done_task(repo_root, cfg, task_id, body)
+                            elif action == "edit":
+                                status, payload = _action_edit_task(repo_root, cfg, task_id, body)
+                            elif action == "sync":
+                                status, payload = _action_sync_task(repo_root, cfg, task_id, body)
+                            elif action == "run":
+                                status, payload = _action_run_task(
+                                    self.server, repo_root, cfg, task_id, body
+                                )
+                    self._send_json(payload, status=status)
+                    return
 
-                self._send_json({"error": "not found"}, status=404)
+            self._send_json({"error": "not found"}, status=404)
         except _PayloadTooLargeError as exc:
             self._send_json({"error": str(exc)}, status=413)
+        except RevisionConflictError as exc:
+            self._send_json({"error": str(exc)}, status=409)
         except CheckError as exc:
             msg = str(exc)
             if os.sep in msg or (os.altsep and os.altsep in msg):

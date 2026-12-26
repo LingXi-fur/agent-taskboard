@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,8 @@ from .sheet import Sheet, parse
 
 MIN_GIT_VERSION = (2, 38)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_FLAGS_WITH_ARG = frozenset({"-u", "--unset", "-C", "--chdir", "-P"})
+_MACOS_CODEX_FALLBACKS: tuple[Path, ...] = runner._MACOS_CODEX_FALLBACKS
 _RUNNERS_FIX_HINT = (
     "fix [runners.<agent>] entries in .taskboard/config.toml "
     "(run atb run --list-presets for examples)"
@@ -366,29 +369,71 @@ def _check_templates(cfg: config.Config | None) -> dict[str, Any]:
     )
 
 
+def _strip_outer_quotes(token: str, *, use_posix: bool) -> str:
+    if (
+        not use_posix
+        and len(token) >= 2
+        and token[0] == token[-1]
+        and token[0] in ('"', "'")
+    ):
+        return token[1:-1]
+    return token
+
+
 def _extract_runner_binary(command: str, *, posix: bool | None = None) -> str:
     """Return the first executable token from a runner command template.
 
-    Skips leading ``KEY=VAL`` env-var prefixes and strips surrounding quotes
-    on non-POSIX (Windows) splits. Raises ``ValueError`` when shell quoting is
-    unbalanced or no executable token is present.
+    Skips leading ``KEY=VAL`` env-var prefixes as well as ``env`` wrapper
+    invocations (e.g. ``env KEY=VAL claude ...`` or ``/usr/bin/env -u VAR cmd``)
+    and strips surrounding quotes on non-POSIX (Windows) splits. Raises
+    ``ValueError`` when shell quoting is unbalanced or no executable token is
+    present.
     """
     use_posix = (os.name != "nt") if posix is None else posix
     tokens = shlex.split(command, posix=use_posix)
-    for token in tokens:
-        if _ENV_ASSIGN_RE.match(token):
+    idx = 0
+    total = len(tokens)
+    while idx < total:
+        raw = tokens[idx]
+        if _ENV_ASSIGN_RE.match(raw):
+            idx += 1
             continue
-        if (
-            not use_posix
-            and len(token) >= 2
-            and token[0] == token[-1]
-            and token[0] in ('"', "'")
-        ):
-            token = token[1:-1]
+        token = _strip_outer_quotes(raw, use_posix=use_posix)
         if not token:
             raise ValueError("empty executable token")
+        base = os.path.basename(token.replace("\\", "/"))
+        if base == "env":
+            idx += 1
+            while idx < total:
+                flag = _strip_outer_quotes(tokens[idx], use_posix=use_posix)
+                if flag == "--":
+                    idx += 1
+                    break
+                if flag in _ENV_FLAGS_WITH_ARG:
+                    idx += 2
+                    continue
+                if flag.startswith("-") and len(flag) > 1:
+                    idx += 1
+                    continue
+                break
+            continue
         return token
     raise ValueError("no executable token found")
+
+
+def _find_runner_binary(
+    binary: str,
+    *,
+    platform: str | None = None,
+    codex_fallbacks: tuple[Path, ...] | None = None,
+) -> str | None:
+    """Resolve a runner executable via PATH, with macOS ChatGPT.app codex fallback."""
+    fallbacks = _MACOS_CODEX_FALLBACKS if codex_fallbacks is None else codex_fallbacks
+    return runner.find_runner_binary(
+        binary,
+        platform=platform,
+        codex_fallbacks=fallbacks,
+    )
 
 
 def _check_runners(cfg: config.Config | None) -> list[dict[str, Any]]:
@@ -415,8 +460,7 @@ def _check_runners(cfg: config.Config | None) -> list[dict[str, Any]]:
         except ValueError as exc:
             issues.append(f"runners.{agent}: malformed command ({exc})")
             continue
-        probe = os.path.expanduser(binary) if binary.startswith("~") else binary
-        if shutil.which(probe):
+        if _find_runner_binary(binary):
             ready.append(agent)
         else:
             missing.append((agent, binary))

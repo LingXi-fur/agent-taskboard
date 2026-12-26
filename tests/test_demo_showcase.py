@@ -187,7 +187,9 @@ class DemoShowcaseTests(unittest.TestCase):
         self.assertTrue(preview["worktree_exists"])
         self.assertIn("opencode", preview["command"])
         self.assertIn("T002-prompt.md", preview["command"])
-        self.assertTrue(Path(preview["prompt_file"]).is_file())
+        self.assertIsInstance(preview["prompt_file"], str)
+        self.assertTrue(preview["prompt_file"].strip())
+        self.assertFalse(Path(preview["prompt_file"]).exists())
 
         status, blocked = self._req(
             "POST",

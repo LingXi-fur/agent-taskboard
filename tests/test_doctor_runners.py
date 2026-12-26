@@ -252,6 +252,93 @@ class DoctorRunnersTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             doctor._extract_runner_binary('"" -c pass', posix=False)
 
+    def test_env_wrapper_command_extracts_wrapped_binary(self) -> None:
+        self.assertEqual(
+            doctor._extract_runner_binary(
+                "env CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 claude -p {prompt_file}",
+                posix=True,
+            ),
+            "claude",
+        )
+        self.assertEqual(
+            doctor._extract_runner_binary(
+                "/usr/bin/env -u CLAUDECODE -i FOO=bar codex exec -",
+                posix=True,
+            ),
+            "codex",
+        )
+        self.assertEqual(
+            doctor._extract_runner_binary(
+                "FOO=1 env -- BAR=2 gemini -p {prompt_file}",
+                posix=True,
+            ),
+            "gemini",
+        )
+        self.assertEqual(
+            doctor._extract_runner_binary(
+                'env FOO=1 "C:/Program Files/Python311/python.exe" -c pass',
+                posix=False,
+            ),
+            "C:/Program Files/Python311/python.exe",
+        )
+        with self.assertRaises(ValueError):
+            doctor._extract_runner_binary("env", posix=True)
+        with self.assertRaises(ValueError):
+            doctor._extract_runner_binary("env FOO=1 BAR=2", posix=True)
+
+        # End-to-end check: env wrapper pointing to a missing binary reports INFO (not OK for 'env')
+        missing_bin = "__atb_wrapped_missing_claude__"
+        cfg_missing = config.Config(
+            extra={"runners": {"claude": {"command": f"env FOO=1 {missing_bin} -p {{prompt_file}}"}}}
+        )
+        items_missing = doctor._check_runners(cfg_missing)
+        self.assertEqual(len(items_missing), 1)
+        self.assertEqual(items_missing[0]["status"], "INFO")
+        self.assertIn(missing_bin, items_missing[0]["message"])
+
+        # End-to-end check: env wrapper pointing to python reports OK
+        cfg_ok = config.Config(
+            extra={"runners": {"claude": {"command": f"env FOO=1 {_py_token()} -c pass"}}}
+        )
+        items_ok = doctor._check_runners(cfg_ok)
+        self.assertEqual(len(items_ok), 1)
+        self.assertEqual(items_ok[0]["status"], "OK")
+
+    def test_macos_chatgpt_app_bundled_codex_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_codex = Path(tmp) / "codex"
+            fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            if os.name != "nt":
+                fake_codex.chmod(0o755)
+
+            with (
+                mock.patch.object(doctor.shutil, "which", return_value=None),
+                mock.patch.object(doctor, "_MACOS_CODEX_FALLBACKS", (fake_codex,)),
+                mock.patch.object(doctor.sys, "platform", "darwin"),
+                mock.patch.object(doctor.os, "access", return_value=True),
+            ):
+                found = doctor._find_runner_binary("codex")
+                self.assertEqual(found, str(fake_codex))
+
+                cfg = config.Config(
+                    extra={"runners": {"codex": {"command": "codex exec - < {prompt_file}"}}}
+                )
+                items = doctor._check_runners(cfg)
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0]["status"], "OK")
+                self.assertIn("codex", items[0]["message"])
+
+                # Non-codex binary does NOT use the ChatGPT.app codex fallback
+                self.assertIsNone(doctor._find_runner_binary("claude"))
+
+            # Non-macOS platforms do NOT use the macOS ChatGPT.app fallback
+            with (
+                mock.patch.object(doctor.shutil, "which", return_value=None),
+                mock.patch.object(doctor, "_MACOS_CODEX_FALLBACKS", (fake_codex,)),
+                mock.patch.object(doctor.sys, "platform", "linux"),
+            ):
+                self.assertIsNone(doctor._find_runner_binary("codex"))
+
     def test_check_runners_is_strictly_read_only_never_executes_command(self) -> None:
         cfg = config.Config(
             extra={"runners": {"claude": {"command": f"{_py_token()} -c 'raise SystemExit(99)'"}}}

@@ -449,13 +449,23 @@ def _collect(
         assert "Traceback" not in out + err, f"{name}: traceback"
         results[name] = (code, json.loads(out))
 
-    # Run archive dry-run last so synthetic finished sheets do not alter any
+    # Run archive dry-run after workspace so synthetic finished sheets do not alter any
     # earlier command's scenario counts or shapes.
     _seed_archive_sheets(repo)
     code, out, err = _atb("archive", "--json")
     assert code == 0, f"archive: rc={code}, stderr={err}"
     assert "Traceback" not in out + err, "archive: traceback"
     results["archive"] = (code, json.loads(out))
+
+    external = base / "external checkout"
+    _git(repo, "worktree", "add", "-q", "-b", "codex/fix-login", str(external), "main")
+    (external / "src" / "login.py").write_text("login\n", encoding="utf-8")
+    code, out, err = _atb(
+        "adopt", str(external), "--agent", "codex", "--deny", "src/private/**",
+        "--depends", "T001", "--json",
+    )
+    assert code == 0, f"adopt: rc={code}, stderr={err}"
+    results["adopt"] = (code, json.loads(out))
 
     return results
 
@@ -528,6 +538,38 @@ class JsonContractTests(unittest.TestCase):
             base = Path(tmp)
             with _scenario(base) as repo:
                 results = _collect(repo, base)
+
+                # adopt (outside the configured worktree root)
+                adopted = results["adopt"][1]
+                self.assertTrue(adopted["adopted"])
+                self.assertFalse(adopted["dry_run"])
+                self.assertEqual(adopted["branch"], "codex/fix-login")
+                self.assertEqual(adopted["title"], "Fix login")
+                self.assertEqual(adopted["allow"], ["src/**"])
+                self.assertEqual(adopted["deny"], ["src/private/**"])
+                self.assertEqual(adopted["depends"], ["T001"])
+                self.assertEqual(adopted["uncommitted_files"], ["src/login.py"])
+                self.assertEqual(_norm_path(adopted["worktree"]), _norm_path(base / "external checkout"))
+                task_id = adopted["id"]
+                self.assertEqual(_norm_path(adopted["path"]), _norm_path(
+                    repo / ".taskboard" / "tasks" / f"{task_id}.md"
+                ))
+                rc, out, err = _atb("check", task_id, "--json")
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(json.loads(out)["uncommitted"], ["src/login.py"])
+
+                rc, out, err = _atb(
+                    "run", task_id, "--dry-run", "--cmd", "echo {worktree}", "--json"
+                )
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(json.loads(out)["worktree"], adopted["worktree"])
+                for flag, key in (("--status", "running"), ("--tail", "has_run"), ("--cancel", "cancelled")):
+                    with self.subTest(flag=flag):
+                        rc, out, err = _atb("run", task_id, flag, "--json")
+                        self.assertEqual(rc, 0, err)
+                        receipt = json.loads(out)
+                        self.assertEqual(receipt["id"], task_id)
+                        self.assertFalse(receipt[key])
 
                 # sync (--dry-run)
                 sync_payload = results["sync"][1]
@@ -624,6 +666,16 @@ class JsonContractTests(unittest.TestCase):
                     _norm_path(run_dry["prompt_file"]).parent,
                     _norm_path(repo / ".taskboard" / "agent-runs"),
                 )
+                rc, out, err = _atb(
+                    "run", "T001", "--start", "--dry-run", "--cmd", "echo {id}", "--json"
+                )
+                self.assertEqual(rc, 0, err)
+                preview = json.loads(out)
+                self.assertFalse(preview["started"])
+                self.assertFalse(preview["worktree_exists"])
+                self.assertFalse(Path(preview["worktree"]).exists())
+                self.assertFalse(Path(preview["prompt_file"]).parent.exists())
+                self.assertEqual(cli._load_task(repo, "T001").status, "todo")
 
                 # archive (strict dry-run, deterministic UTC timestamp, normalized paths)
                 archive_payload = results["archive"][1]

@@ -41,7 +41,7 @@ class PushTests(unittest.TestCase):
 
     def _setup(
         self, base: Path, *, remote: bool = True, set_upstream: bool = True,
-        push_after_done: bool = False,
+        push_after_done: bool | str | None = None,
     ) -> Path:
         repo = base / "repo"
         repo.mkdir()
@@ -65,15 +65,15 @@ class PushTests(unittest.TestCase):
 
         (repo / ".taskboard" / "tasks").mkdir(parents=True)
         config = 'worktree_root = "../wts"\n'
-        if push_after_done:
-            config += "push_after_done = true\n"
+        if push_after_done is not None:
+            config += f"push_after_done = {json.dumps(push_after_done)}\n"
         (repo / ".taskboard" / "config.toml").write_text(config, encoding="utf-8")
         return repo
 
     def _prepared_task(self, base: Path, repo: Path, tid: str = "T001") -> Path:
         sheet = sheet_mod.Sheet(
             id=tid, title="Task", agent="opencode", status="todo",
-            allow=["src/**"], test="python3 -c 'pass'",
+            allow=["src/**"], test=f'"{Path(sys.executable).as_posix()}" -c pass',
             body="\n## 验收\n\n- [ ] item\n",
         )
         (repo / ".taskboard" / "tasks" / f"{tid}.md").write_text(
@@ -175,14 +175,36 @@ class PushTests(unittest.TestCase):
             result = self._atb(repo, "done", "T001", "--push")
             self.assertEqual(result.returncode, 2, result.stdout)
 
-    def test_config_push_after_done(self):
+    def test_push_after_done_never_authorizes_push(self):
+        for value in (True, "false", False):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                repo = self._setup(base, push_after_done=value)
+                self._prepared_task(base, repo)
+                before = self._bare_main(base)
+
+                result = self._atb(repo, "done", "T001", "--merge")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(
+                    "warning: push_after_done in .taskboard/config.toml is deprecated "
+                    "and ignored; pass --push explicitly", result.stderr,
+                )
+                self.assertNotEqual(self._git(repo, "rev-parse", "main").strip(), before)
+                self.assertEqual(self._bare_main(base), before)
+
+    def test_push_requires_full_flag_even_with_deprecated_setting(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            repo = self._setup(base, push_after_done=True)
+            repo = self._setup(base, push_after_done="false")
             self._prepared_task(base, repo)
+            before = self._bare_main(base)
 
-            result = self._atb(repo, "done", "T001", "--merge")  # no --push
+            self.assertEqual(self._atb(repo, "done", "T001", "--merge", "--pu").returncode, 2)
+            self.assertEqual(self._bare_main(base), before)
+            result = self._atb(repo, "done", "T001", "--merge", "--push")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("deprecated and ignored", result.stderr)
+            self.assertNotEqual(self._bare_main(base), before)
             self.assertEqual(self._bare_main(base), self._git(repo, "rev-parse", "main").strip())
 
     def test_no_push_flag_overrides_config(self):
@@ -199,7 +221,7 @@ class PushTests(unittest.TestCase):
     def test_no_push_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            repo = self._setup(base)  # push_after_done defaults to false
+            repo = self._setup(base)
             self._prepared_task(base, repo)
             remote_before = self._bare_main(base)
 

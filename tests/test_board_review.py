@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_taskboard import sheet as sheet_mod
@@ -78,7 +79,7 @@ class BoardReviewTests(unittest.TestCase):
         runs_dir = tmp / ".taskboard" / "runs"
         runs_dir.mkdir(parents=True, exist_ok=True)
         record = {
-            "timestamp": "2026-11-11T00:00:00+00:00",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "exit_code": exit_code,
             "duration": 0.1,
             "command": "python3 -c 'pass'",

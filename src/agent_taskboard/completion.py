@@ -49,7 +49,7 @@ TASK_ID_STATUS_FILTERS: dict[str, tuple[str, bool]] = {
 
 _FILE_METAVARS = frozenset({"FILE", "@FILE|-"})
 _FILE_DESTS = frozenset({"out", "html", "body"})
-_DIR_METAVARS = frozenset({"DIR"})
+_DIR_METAVARS = frozenset({"DIR", "WORKTREE"})
 _DIR_DESTS = frozenset({"copy_to"})
 _TASK_ID_OPTION_DESTS = frozenset({"depends"})
 

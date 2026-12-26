@@ -88,11 +88,20 @@ class ReviewJsonTests(unittest.TestCase):
         return tid, wt
 
     def _write_test_run(self, repo: Path, tid: str, exit_code: int) -> None:
+        from datetime import datetime, timezone
+        from agent_taskboard import gitops
+
+        sheet = sheet_mod.parse(
+            (repo / ".taskboard" / "tasks" / f"{tid}.md").read_text(encoding="utf-8")
+        )
+        head_sha = gitops.rev_parse(sheet.branch, cwd=repo) if sheet.branch else ""
         runs = repo / ".taskboard" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         (runs / f"{tid}.jsonl").write_text(
             json.dumps({
-                "timestamp": "2026-11-18T08:00:00+00:00",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "head_sha": head_sha,
+                "dirty": False,
                 "exit_code": exit_code,
                 "duration": 1.5,
                 "output": "done\n",

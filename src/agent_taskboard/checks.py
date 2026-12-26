@@ -8,6 +8,9 @@ easy to reason about.
 
 from __future__ import annotations
 
+import re
+from datetime import datetime, timezone
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,10 @@ ACTIVE_STATUSES = ("doing", "review", "rework")
 
 
 def resolve_worktree(cfg: config.Config, sheet: Sheet) -> Path:
+    raw = sheet.extra.get("worktree")
+    if isinstance(raw, str) and raw:
+        path = Path(raw)
+        return path if path.is_absolute() else (cfg.repo_root / path).resolve()
     return config.resolve_worktree_root(cfg) / sheet.id
 
 
@@ -77,12 +84,84 @@ def last_test_record(repo_root: Path, task_id: str) -> dict | None:
     return last_json_object(path)
 
 
+def _failure_reason(record: dict) -> str | None:
+    if record.get("home_writes"):
+        return "tests wrote to isolated HOME"
+    if record.get("exit_code") != 0 or record.get("passed") is False:
+        return "last test run did not pass"
+    return None
+
+
 def last_test_result(repo_root: Path, task_id: str) -> str | None:
     """Return ``"ok"``, ``"fail"`` or ``None`` from the last run record."""
     record = last_test_record(repo_root, task_id)
     if record is None:
         return None
-    return "ok" if record.get("exit_code") == 0 else "fail"
+    return "fail" if _failure_reason(record) else "ok"
+
+
+def evaluate_test_evidence(
+    repo_root: Path, cfg: config.Config, sheet: Sheet, *,
+    current_head: str | None = None, uncommitted: list[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate the latest run against the task tip, never the coordinator's HEAD.
+
+    Current local edits are a separate readiness blocker. A run *made* with
+    local edits cannot certify a clean commit even after those edits disappear.
+    """
+    record = last_test_record(repo_root, sheet.id)
+    tested_head = record.get("head_sha") if record else None
+    if current_head is None and sheet.branch:
+        try:
+            current_head = gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=repo_root)
+        except gitops.GitError:
+            pass
+    commits_since = 0
+    state = "passed"
+    reason = None
+    if record is None:
+        state, reason = "missing", "no test run recorded"
+    elif failure := _failure_reason(record):
+        state, reason = "failed", failure
+    elif not current_head:
+        state, reason = "stale", "cannot verify the current task HEAD"
+    elif tested_head and tested_head != current_head:
+        state = "stale"
+        reason = "invalid tested HEAD"
+        if isinstance(tested_head, str) and re.fullmatch(r"[0-9a-f]{7,64}", tested_head):
+            reason = f"tests passed on {tested_head[:7]}, current HEAD is {current_head[:7]}"
+            try:
+                commits_since, _ = gitops.rev_list_count(tested_head, current_head, cwd=repo_root)
+            except gitops.GitError:
+                pass  # The old commit may no longer be reachable after a rebase.
+            else:
+                reason += f" ({commits_since} commit(s) since verification)"
+    elif record.get("dirty"):
+        state, reason = "stale", "tests ran with uncommitted changes"
+        if uncommitted:
+            reason += ", commit or discard local changes before retesting"
+    elif not tested_head:
+        try:
+            stamp = datetime.fromisoformat(record["timestamp"])
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            if gitops.commit_time(current_head, cwd=repo_root) > stamp.timestamp() + 2:
+                state = "stale"
+                reason = f"current HEAD {current_head[:7]} is newer than the last test run"
+        except (KeyError, TypeError, ValueError, OverflowError, OSError, gitops.GitError):
+            state, reason = "stale", "cannot verify the legacy test timestamp"
+    return {
+        "state": state, "passed": state == "passed", "stale": state == "stale",
+        "reason": reason, "next_step": None if state == "passed" else f"atb check {sheet.id} --test",
+        "tested_head": tested_head if isinstance(tested_head, str) else None,
+        "current_head": current_head, "commits_since": commits_since,
+        "home_writes": bool(record and record.get("home_writes")), "record": record,
+    }
+
+
+def test_status(evidence: dict[str, Any]) -> str | None:
+    """Compact result for the board and existing review/PR payloads."""
+    return {"passed": "ok", "failed": "fail", "stale": "stale", "missing": None}[evidence["state"]]
 
 
 def record_overlap(
@@ -97,10 +176,24 @@ def record_overlap(
         result["pending"].append({"a": a, "b": b, "files": sorted(pending)})
 
 
+def _pending_ancestors(local: set[str], other: set[str]) -> set[str]:
+    """File/directory collisions involving a local edit, at a slash boundary."""
+    collisions = set()
+    if not local or not other:
+        return collisions
+    for paths, candidates in ((local, other), (other, local)):
+        for path in paths:
+            while "/" in path:
+                path = path.rsplit("/", 1)[0]
+                if path in candidates:
+                    collisions.add(path)
+    return collisions
+
+
 def compute_conflicts(
     active_sheets: list[Sheet], cfg: config.Config, repo_root: Path,
     *, changes: dict[str, tuple[list[str], list[str]]] | None = None,
-    focus: str | None = None,
+    focus: str | None = None, branches: dict | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute conflict and overlap categories across active tasks.
 
@@ -121,12 +214,15 @@ def compute_conflicts(
         "errors": [],
     }
 
-    # A single-task review needs that task against every peer, never a
-    # merge between two peers. The whole-board path still checks every pair.
-    have_target: bool | None = None
     files_by_id: dict[str, set[str]] = {}
     dirty_by_id: dict[str, set[str]] = {}
-    sheets_by_id: dict[str, Sheet] = {}
+    tips: dict[str, str] = {}
+    # A caller supplying all path sets can compare refs directly. Board
+    # requests also supply the snapshot used for their diffs, so batch those
+    # pinned commits without a second for-each-ref.
+    if branches is None and (changes is None or any(s.id not in changes for s in active_sheets)):
+        branches = gitops.branch_snapshot(cfg.target, cwd=repo_root)
+    target_tip = (branches or {}).get(cfg.target, {}).get("tip")
     for sheet in active_sheets:
         if not sheet.base or not sheet.branch:
             result["errors"].append(
@@ -134,42 +230,58 @@ def compute_conflicts(
             )
             continue
         try:
+            if branches is not None and sheet.branch not in branches:
+                raise gitops.GitError(f"branch {sheet.branch!r} does not exist")
+            tip = branches[sheet.branch]["tip"] if branches is not None else f"refs/heads/{sheet.branch}"
             if changes is not None and sheet.id in changes:
                 committed, dirty = changes[sheet.id]
             else:
-                if have_target is None:
-                    have_target = bool(cfg.target and gitops.branch_exists(cfg.target, cwd=repo_root))
-                committed = gitops.changed_files(
-                    cfg.target if have_target else sheet.base, sheet.branch, cwd=repo_root,
-                )
+                committed = gitops.changed_files(target_tip or sheet.base, tip, cwd=repo_root)
                 dirty = task_uncommitted(sheet, cfg)
             dirty_by_id[sheet.id] = set(dirty)
             files_by_id[sheet.id] = set(committed) | dirty_by_id[sheet.id]
         except gitops.GitError as exc:
             result["errors"].append({"tasks": [sheet.id], "message": str(exc)})
             continue
-        sheets_by_id[sheet.id] = sheet
+        tips[sheet.id] = tip
 
-    ids = sorted(files_by_id)
-    if focus is None:
-        pairs = ((a, b) for i, a in enumerate(ids) for b in ids[i + 1:])
+    # As in scan, even disjoint paths can conflict (renames, file vs directory).
+    # Batch distinct tips; Git can only verify committed changes.
+    ids = sorted(tips)
+
+    def task_pairs():
+        if focus is None:
+            yield from combinations(ids, 2)
+        elif focus in tips:
+            for peer in ids:
+                if peer != focus:
+                    yield min(peer, focus), max(peer, focus)
+
+    probes = {(tips[a], tips[b]) for a, b in task_pairs() if tips[a] != tips[b]}
+    if branches is not None:
+        verdicts = gitops.merge_tree_pairs(sorted(probes), repo_root)
     else:
-        pairs = ((min(focus, b), max(focus, b)) for b in ids if b != focus and focus in files_by_id)
-    for a, b in pairs:
-        common = files_by_id[a] & files_by_id[b]
-        if not common:
+        verdicts = {}
+        for pair in sorted(probes):
+            try:
+                verdicts[pair] = gitops.merge_tree_conflicts(*pair, cwd=repo_root)
+            except gitops.GitError as exc:
+                verdicts[pair] = exc
+    for a, b in task_pairs():
+        conflicts = verdicts.get((tips[a], tips[b]), [])
+        if isinstance(conflicts, gitops.GitError):
+            result["errors"].append({"tasks": [a, b], "message": str(conflicts)})
             continue
-        try:
-            conflicts = gitops.merge_tree_conflicts(
-                sheets_by_id[a].branch, sheets_by_id[b].branch, cwd=repo_root
-            )
-        except gitops.GitError as exc:
-            result["errors"].append({"tasks": [a, b], "message": str(exc)})
-            continue
-        record_overlap(result, a, b, common, dirty_by_id[a] | dirty_by_id[b], conflicts)
+        local_a, local_b = dirty_by_id[a], dirty_by_id[b]
+        paths_a, paths_b = files_by_id[a], files_by_id[b]
+        if tips[a] == tips[b]:
+            paths_a, paths_b = local_a, local_b
+        pending = _pending_ancestors(local_a, paths_b) | _pending_ancestors(local_b, paths_a)
+        common = (paths_a & paths_b) | pending
+        record_overlap(result, a, b, common, local_a | local_b | pending, conflicts)
 
     try:
-        target_head = gitops.rev_parse(cfg.target, cwd=repo_root)
+        target_head = target_tip or gitops.rev_parse(cfg.target, cwd=repo_root)
     except gitops.GitError:
         target_head = None
     if target_head is not None:

@@ -60,7 +60,7 @@ atb check T001 --test
 ```
 
 - `atb diff T001 --stat` 按文件展示增删行统计，并逐文件标注 `[ok]`、`[OUTSIDE]`、`[DENIED]` 范围徽章（运行 `atb diff T001` 可查看终端彩色 unified diff）。
-- `atb check T001 --test` 对已提交与未提交变更执行 `allow`/`deny` 范围校验，在任务 worktree 内实跑测试并将命令、退出码与耗时记录到 `.taskboard/runs/`（可加 `--strict` 在存在未提交改动时报错，或加 `--isolate-home` 使用临时隔离 `HOME` 跑测）。
+- `atb check T001 --test` 对已提交与未提交变更执行 `allow`/`deny` 范围校验，在任务 worktree 内实跑测试并将任务提交（`head_sha`）、工作树状态、命令、退出码与耗时记录到 `.taskboard/runs/`（可加 `--strict` 在存在未提交改动时报错，或加 `--isolate-home` 使用临时隔离 `HOME` 跑测）。
 
 ### 5. 一键生成带证据的 PR 描述（自动附加 `Closes #42`）
 
@@ -112,6 +112,12 @@ atb dispatch --lang zh --copy
 
 每个任务都会获得专属分支与独立 worktree 目录（`../<repo>-tasks/T001`、`T002`、`T003`），3 个 Agent 可同时改代码、构建与跑测试，互不干扰。
 
+若已有独立分支的工作树，可跳过该任务的创建与启动。先预览建议范围，再去掉 `--dry-run` 登记为进行中。
+
+```bash
+atb adopt ../api-fix --agent codex --dry-run
+```
+
 ### 3. 实时监控全部 Agent（终端 TUI 或液态玻璃 Web 控制台）
 
 按你的工作习惯任选其一，或左右分屏同时开启：
@@ -154,6 +160,7 @@ atb sync --all --dry-run
 当 `T001` 率先合并回主分支、导致 `T002`/`T003` 落后于基线时，一键安全同步其余分支（若某条分支发生冲突会自动撤回原提交，不波及健康分支）：
 
 ```bash
+atb review T001 --lang zh
 atb done T001 --merge --clean
 atb sync --all --rebase
 ```
@@ -175,13 +182,17 @@ atb prompt T002 --lang zh --copy
 
 ```bash
 # 打印所有内置客户端配置（claude, cursor, codex, antigravity, opencode）
-atb mcp --print-config all
+atb mcp --print-config all --read-only
 atb mcp --demo --print-config codex
 atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 
 # 或仅生成单个客户端并绑定具体仓库路径（可选 --read-only）
 atb mcp --print-config claude --repo /path/to/your-repo
 atb mcp --print-config cursor --repo /path/to/your-repo --read-only
+
+# OpenCode 2 / OpenCode 1
+atb mcp-config --format v2 --repo /path/to/your-repo --read-only
+atb mcp-config --format v1 --repo /path/to/your-repo --read-only
 ```
 
 ### 2. 将片段放入对应客户端配置
@@ -239,12 +250,15 @@ atb mcp --repo /path/to/your-repo --read-only
 | 运行模式 | 暴露能力清单 |
 |---|---|
 | `--demo` 或 `--scan-only` | `atb_scan`、`atb_handoff` 和统计资源 `atb://scan`。未初始化看板时自动限制为扫描模式。 |
-| 看板加 `--read-only` | 15 个只读工具，包括 `atb_scan`、`atb_handoff`、`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`。固定资源为 `atb://scan`、`atb://status`、`atb://conflicts`、`atb://stats` 和 `atb://standup`，另有 `atb://tasks/<ID>`。 |
-| **看板默认模式（读 + 写）** | 上述 15 个只读工具 + **8 个写工具**（共 **23 个工具**）：`atb_new`（支持 `template` 与 `from_issue`）、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）、`atb_archive_apply`。本地合并（`done --merge`）与 `git push` **永不**通过 MCP 暴露。 |
+| 看板加 `--read-only` | 15 个只读工具，包括 `atb_scan`、`atb_handoff`、`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`。 |
+| **看板默认模式（读 + 写）** | 上述 15 个只读工具 + **9 个写工具**（共 **24 个工具**）：`atb_new`（支持 `template` 与 `from_issue`）、`atb_edit`、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）、`atb_archive_apply`。本地合并（`done --merge`）与 `git push` **永不**通过 MCP 暴露。 |
+
+两种看板模式均提供 5 个固定资源，包括 `atb://scan`、`atb://status`、`atb://conflicts`、`atb://stats` 和 `atb://standup`，另有 `atb://tasks/<ID>`。
+用 `atb_edit` 修改未完成任务的范围。`atb_new` 和 `atb_edit` 都拒绝 `test` 字段，请在本地配置测试命令。
 
 ### 4. 即拷即用的 MCP Agent 提示词
 
-如果客户端支持 MCP 提示词，选择 `atb_review_file`，设置 `file=src/cart.ts` 和 `lang=zh`。也可直接使用下面的请求。
+如果客户端支持 MCP 提示词，选择 `atb_review_file`，设置 `file=src/cart.ts`，中文用 `lang=zh`，英文用 `lang=en`。也可直接使用下面的请求。
 
 > 动手修改 `src/cart.ts` 前，请用 `atb_scan` 检查这个文件并设置 `details=true`。先看 `edits`，即使我还没动手也能知道哪些工作树已改过它。若 `findings` 有重叠，把该条的 `file` 和 `id` 分别传给 `atb_handoff` 的 `file` 和 `finding`，加 `lang=zh`。显示共同复核草稿，保留两边改动，不要发送。若编号过期，重新扫描。
 
@@ -273,7 +287,7 @@ atb run --list-presets
 
 ### 2. 在 `.taskboard/config.toml` 中仅启用你信任的 Runner
 
-将需要的 `[runners.<agent>]` 配置段粘贴进 `.taskboard/config.toml`。`atb` 支持 5 个占位符（`{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}`），并在拼装命令时自动完成 shell 安全转义：
+将所需配置写入本地配置文件。占位符 `{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}` 由 atb 转义，请勿给占位符再加引号。
 
 ```toml
 [runners.claude]
@@ -295,11 +309,12 @@ timeout = 1800
 # 若 T001 已经启动 worktree：
 atb run T001 --dry-run
 
-# 或先确保创建/复用 worktree、生成提示词文件，再打印解析后的真实命令：
+# 即使加了 --start，预演也不会创建工作树。
 atb run T001 --start --dry-run
+atb run T001 --preset antigravity --dry-run --lang zh
 ```
 
-`--dry-run` 会把完整交接提示词写入 `.taskboard/agent-runs/`（默认 gitignore）并打印经过安全转义的最终命令，不会拉起任何子进程。
+Antigravity 预设会在本地预览给 Gemini 的交接内容，实际启动后才通过 `agy` 发送给模型提供方。预演只读。显示的提示词路径仅供预览，不会写入文件、改变任务状态或启动 Agent。
 
 ### 4. 无头执行并自动跑范围检查与测试
 
@@ -315,6 +330,14 @@ atb run T001 --start --check
   atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang zh --timeout 1800 --json
   ```
 
+在另一个终端查看运行状态和最近日志。仅在需要停止任务进程组时执行最后一行。
+
+```bash
+atb run T001 --status
+atb run T001 --tail
+atb run T001 --cancel
+```
+
 ### 5. 在 Web 控制台抽屉内安全预演 / 启动并查看日志
 
 启动本地 Web 控制台，将无头运行日志与内联 Diff、范围徽章放在同一抽屉中对照查看：
@@ -325,7 +348,7 @@ atb serve --open
 
 点开任务 `T001` 的详情抽屉：
 
-- **抽屉内安全预演与启动**：可先执行预演（`dry_run: true`）确认当前任务对应的 `[runners.<agent>]` 已就绪，再一键后台启动（`POST /api/v1/tasks/T001/run` 仅允许调用 `.taskboard/config.toml` 中预先配置的 Runner，严格拒绝任何 HTTP 自定义命令覆盖）。运行期间抽屉会显示脉冲式「运行中…」状态胶囊，并每 2.5 秒轮询 `GET /api/v1/tasks/T001/run-log` 直至任务完成。
+- **抽屉内安全预演与启动**：可先执行预演（`dry_run: true`）确认当前任务对应的 `[runners.<agent>]` 已就绪，再一键后台启动（`POST /api/v1/tasks/T001/run` 仅允许调用服务端启用的 Runner，严格拒绝任何 HTTP 自定义命令覆盖）。运行期间抽屉会显示脉冲式「运行中…」状态胶囊，并每 2.5 秒轮询 `GET /api/v1/tasks/T001/run-log` 直至任务完成。
 - **展开最近一次 Agent 运行日志**：直接查看退出码、运行耗时与捕获的日志尾部。出于安全考虑，`GET /api/v1/runners` 绝不暴露原始命令字符串或密钥。随时运行 `atb doctor` 即可确认 `.taskboard/agent-runs/` 已被 `.gitignore` 正确忽略。
 
 ---

@@ -18,9 +18,11 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,11 +30,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_taskboard import cli, errors, serve, sheet as sheet_mod
+from agent_taskboard import cli, config, errors, serve, sheet as sheet_mod, workspace
 
 EXPECTED_SECURITY_HEADERS = {
     "Cross-Origin-Resource-Policy": "same-origin",
-    "Content-Security-Policy": "frame-ancestors 'none'",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; frame-ancestors 'none'"
+    ),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
 }
@@ -755,6 +761,572 @@ class ServeSecurityTests(unittest.TestCase):
         self.assertEqual(parsed.host, "127.0.0.1")
         self.assertIsNone(serve.nonlocal_host_warning("127.0.0.1"))
         self.assertIsNotNone(serve.nonlocal_host_warning("0.0.0.0"))
+
+    # ------------------------------------------------------------------ #
+    # Iteration 11 Track B: P0.2 test command blocking, per-repo locks,
+    # non-blocking checks, SSE observe churn & worktree fingerprint,
+    # archive ids=[], sync branch mismatch
+    # ------------------------------------------------------------------ #
+
+    def _make_interactive_repo(self, root: Path, name: str, *, extra_config: str = "") -> Path:
+        repo = root / name
+        repo.mkdir(parents=True)
+        env = os.environ.copy()
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_CONFIG_SYSTEM"] = os.devnull
+        env["GIT_CONFIG_GLOBAL"] = os.devnull
+        env["HOME"] = str(root)
+
+        def git(*args: str, cwd: Path = repo) -> None:
+            subprocess.run(
+                ["git", *args],
+                cwd=str(cwd),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+        git("init", "-q", "-b", "main")
+        git("config", "user.name", "tester")
+        git("config", "user.email", "tester@example.com")
+        (repo / "src").mkdir()
+        (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+        (repo / ".taskboard" / "tasks").mkdir(parents=True)
+        py_cmd = f'"{Path(sys.executable).as_posix()}" -c pass'
+        (repo / ".taskboard" / "config.toml").write_text(
+            'target = "main"\n'
+            'worktree_root = "../{repo}-wts"\n'
+            f"test = {json.dumps(py_cmd)}\n"
+            + extra_config,
+            encoding="utf-8",
+        )
+        git("add", "-A")
+        git("commit", "-qm", "init")
+        return repo
+
+    def _json_req(
+        self,
+        port: int,
+        method: str,
+        path: str,
+        *,
+        body: dict | None = None,
+        token: str | None = None,
+    ) -> tuple[int, dict | str]:
+        headers: dict[str, str] = {}
+        raw: bytes | None = None
+        if body is not None:
+            raw = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if token is not None:
+            headers["X-ATB-Token"] = token
+        status, _, text = self._raw_request(
+            method, path, port=port, headers=headers, body=raw
+        )
+        try:
+            return status, json.loads(text)
+        except json.JSONDecodeError:
+            return status, text
+
+    def _get_csrf(self, port: int) -> str:
+        status, html = self._json_req(port, "GET", "/")
+        self.assertEqual(status, 200)
+        match = re.search(r'<meta name="atb-token" content="([0-9a-f]+)">', str(html))
+        self.assertIsNotNone(match)
+        assert match is not None
+        return match.group(1)
+
+    def test_p02_http_create_and_edit_reject_custom_test_but_allow_template_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tpl_test = f'"{Path(sys.executable).as_posix()}" -c "print(42)"'
+            extra_cfg = (
+                "\n[templates.pycheck]\n"
+                'agent = "claude"\n'
+                'allow = ["src/**"]\n'
+                f"test = {json.dumps(tpl_test)}\n"
+            )
+            repo = self._make_interactive_repo(root, "tpl-repo", extra_config=extra_cfg)
+            server = serve.build_server(
+                repo, host="127.0.0.1", port=0, poll=0.5, read_only=False
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            expected_err = (
+                "custom test commands are not allowed over HTTP/MCP; "
+                "configure test in .taskboard/config.toml or a named [templates.<name>]"
+            )
+            try:
+                token = self._get_csrf(port)
+
+                # Reject free-form test overrides on POST /api/v1/tasks
+                for bad_body in (
+                    {"title": "RCE attempt", "agent": "claude", "test": "echo pwned"},
+                    {"title": "Empty test key", "agent": "claude", "test": ""},
+                    {"title": "Null test key", "agent": "claude", "test": None},
+                    {
+                        "title": "Template plus override",
+                        "template": "pycheck",
+                        "test": "echo pwned",
+                    },
+                ):
+                    status, payload = self._json_req(
+                        port, "POST", "/api/v1/tasks", body=bad_body, token=token
+                    )
+                    self.assertEqual(status, 400, f"{bad_body}: {payload}")
+                    self.assertEqual(payload["error"], expected_err)
+                self.assertEqual(list((repo / ".taskboard" / "tasks").glob("*.md")), [])
+
+                # Named template still resolves trusted test command from config.toml
+                status, created = self._json_req(
+                    port,
+                    "POST",
+                    "/api/v1/tasks",
+                    body={"title": "Trusted template task", "template": "pycheck"},
+                    token=token,
+                )
+                self.assertEqual(status, 201, created)
+                task_id = created["task"]["id"]
+                self.assertEqual(created["task"]["test"], tpl_test)
+
+                # Reject test override on POST /api/v1/tasks/{id}/edit
+                for bad_edit in (
+                    {"test": "echo pwned"},
+                    {"title": "Renamed", "test": ""},
+                    {"test": None},
+                ):
+                    status, payload = self._json_req(
+                        port,
+                        "POST",
+                        f"/api/v1/tasks/{task_id}/edit",
+                        body=bad_edit,
+                        token=token,
+                    )
+                    self.assertEqual(status, 400, f"{bad_edit}: {payload}")
+                    self.assertEqual(payload["error"], expected_err)
+
+                # Verify persisted sheet was not altered
+                sheet = sheet_mod.parse(
+                    (repo / ".taskboard" / "tasks" / f"{task_id}.md").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertEqual(sheet.title, "Trusted template task")
+                self.assertEqual(sheet.test, tpl_test)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_p1_per_repo_lock_and_nonblocking_check_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            started_flag = root / "test-started.flag"
+            release_flag = root / "test-release.flag"
+            slow_script = root / "slow_test.py"
+            slow_script.write_text(
+                "import time\n"
+                "from pathlib import Path\n"
+                f"Path({started_flag.as_posix()!r}).write_text('go', encoding='utf-8')\n"
+                f"release = Path({release_flag.as_posix()!r})\n"
+                "deadline = time.monotonic() + 10.0\n"
+                "while not release.exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n",
+                encoding="utf-8",
+            )
+            py_exe = Path(sys.executable).as_posix()
+            slow_cmd = f'"{py_exe}" "{slow_script.as_posix()}"'
+            repo_a = self._make_interactive_repo(root, "repo-a")
+            (repo_a / ".taskboard" / "config.toml").write_text(
+                'target = "main"\n'
+                'worktree_root = "../repo-a-wts"\n'
+                f"test = {json.dumps(slow_cmd)}\n",
+                encoding="utf-8",
+            )
+            repo_b = self._make_interactive_repo(root, "repo-b")
+            ws_file = root / "workspace.toml"
+            ws_file.write_text(
+                f'[[repos]]\nname = "alpha"\npath = {json.dumps(str(repo_a))}\n\n'
+                f'[[repos]]\nname = "beta"\npath = {json.dumps(str(repo_b))}\n',
+                encoding="utf-8",
+            )
+            repos = workspace.load_workspace(ws_file)
+            server = serve.build_server(
+                None,
+                host="127.0.0.1",
+                port=0,
+                poll=0.5,
+                read_only=False,
+                workspace=repos,
+            )
+            self.assertIs(server.repo_lock(repo_a), server.repo_lock(repo_a))
+            self.assertIsNot(server.repo_lock(repo_a), server.repo_lock(repo_b))
+
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                token = self._get_csrf(port)
+                status, created = self._json_req(
+                    port,
+                    "POST",
+                    "/api/v1/tasks?repo=alpha",
+                    body={"title": "Slow test task", "agent": "claude", "allow": ["src/**"]},
+                    token=token,
+                )
+                self.assertEqual(status, 201, created)
+                status, started = self._json_req(
+                    port, "POST", "/api/v1/tasks/T001/start?repo=alpha", body={}, token=token
+                )
+                self.assertEqual(status, 200, started)
+
+                check_outcome: list[tuple[int, dict | str]] = []
+
+                def _run_slow_check() -> None:
+                    check_outcome.append(
+                        self._json_req(
+                            port,
+                            "POST",
+                            "/api/v1/tasks/T001/check?repo=alpha",
+                            body={"run_tests": True},
+                            token=token,
+                        )
+                    )
+
+                check_thread = threading.Thread(target=_run_slow_check, daemon=True)
+                check_thread.start()
+
+                deadline = time.monotonic() + 8.0
+                while not started_flag.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(started_flag.exists(), "slow test did not start")
+
+                # While repo A's test subprocess is blocked, writes to repo B AND repo A succeed immediately!
+                t0 = time.monotonic()
+                status_b, created_b = self._json_req(
+                    port,
+                    "POST",
+                    "/api/v1/tasks?repo=beta",
+                    body={"title": "Unblocked repo B task", "agent": "codex"},
+                    token=token,
+                )
+                status_note, noted_a = self._json_req(
+                    port,
+                    "POST",
+                    "/api/v1/tasks/T001/note?repo=alpha",
+                    body={"text": "Note while tests run"},
+                    token=token,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertEqual(status_b, 201, created_b)
+                self.assertEqual(status_note, 201, noted_a)
+                self.assertLess(elapsed, 3.0)
+                self.assertTrue(check_thread.is_alive())
+
+                release_flag.write_text("done", encoding="utf-8")
+                check_thread.join(timeout=8.0)
+                self.assertFalse(check_thread.is_alive())
+                self.assertEqual(len(check_outcome), 1)
+                c_status, c_payload = check_outcome[0]
+                self.assertEqual(c_status, 200, c_payload)
+                self.assertTrue(c_payload["ok"])
+                self.assertEqual(c_payload["test"]["exit_code"], 0)
+            finally:
+                release_flag.write_text("cleanup", encoding="utf-8")
+                server.shutdown()
+                server.server_close()
+
+    def test_p1_observe_sse_no_churn_and_worktree_checksum_dirty_reedits(self):
+        # 1. _state_checksum(None) must NOT churn on every call like time.time_ns()
+        with mock.patch.object(serve.time, "monotonic", return_value=100.0):
+            s1 = serve._state_checksum(None, observe_bucket_seconds=15.0)
+            s2 = serve._state_checksum(None, observe_bucket_seconds=15.0)
+        self.assertEqual(s1, s2)
+        with mock.patch.object(serve.time, "monotonic", return_value=120.0):
+            s3 = serve._state_checksum(None, observe_bucket_seconds=15.0)
+        self.assertNotEqual(s1, s3)
+
+        # Live observe SSE stream emits initial refresh and does not spam within sessions_ttl
+        obs_server = serve.build_server(
+            None,
+            host="127.0.0.1",
+            port=0,
+            poll=0.05,
+            observe=True,
+            sessions_ttl=60.0,
+        )
+        obs_port = obs_server.server_address[1]
+        obs_thread = threading.Thread(target=obs_server.serve_forever, daemon=True)
+        obs_thread.start()
+        with socket.create_connection(("127.0.0.1", obs_port), timeout=2.0) as sock:
+            try:
+                sock.sendall(
+                    f"GET /api/v1/stream HTTP/1.1\r\nHost: 127.0.0.1:{obs_port}\r\n\r\n".encode("ascii")
+                )
+                buf = b""
+                while b"event: refresh" not in buf or not buf.endswith(b"\n\n"):
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        self.fail("SSE closed before initial refresh")
+                    buf += chunk
+                self.assertIn(b"event: refresh", buf)
+                # Over several poll ticks (0.25s >> 0.05s poll), no second refresh should arrive
+                sock.settimeout(0.25)
+                with self.assertRaises((TimeoutError, socket.timeout)):
+                    extra = sock.recv(4096)
+                    if extra:
+                        self.fail(f"unexpected extra SSE churn: {extra!r}")
+            finally:
+                obs_server.shutdown()
+                obs_server.server_close()
+
+        # 2. _worktree_checksum detects repeated edits to an already-dirty file
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._make_interactive_repo(root, "wt-fp-repo")
+            cfg = config.load_config(repo)
+            serve._action_create_task(
+                repo, cfg, {"title": "Dirty edits", "agent": "claude", "allow": ["src/**"]}
+            )
+            serve._action_start_task(repo, cfg, "T001", {})
+            wt = root / "wt-fp-repo-wts" / "T001"
+            tracked = wt / "src" / "app.py"
+            tracked.write_text("x = 2\n", encoding="utf-8")
+            fp1 = serve._worktree_checksum(repo, cfg)
+            # Edit the same already-dirty tracked file again (new size & bumped mtime)
+            tracked.write_text("x = 22222222\n", encoding="utf-8")
+            fp2 = serve._worktree_checksum(repo, cfg)
+            self.assertNotEqual(fp1, fp2)
+
+            # Also verify repeated edits to an already-dirty untracked file
+            untracked = wt / "scratch.txt"
+            untracked.write_text("a\n", encoding="utf-8")
+            fp3 = serve._worktree_checksum(repo, cfg)
+            untracked.write_text("abcdefghij\n", encoding="utf-8")
+            fp4 = serve._worktree_checksum(repo, cfg)
+            self.assertNotEqual(fp3, fp4)
+
+    def test_p1_archive_empty_ids_and_sync_branch_mismatch_409(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._make_interactive_repo(root, "edge-repo")
+            # Add an eligible done task sheet
+            (repo / ".taskboard" / "tasks" / "T001.md").write_text(
+                sheet_mod.dump(
+                    sheet_mod.Sheet(
+                        id="T001", title="Finished task", agent="claude", status="done"
+                    )
+                ),
+                encoding="utf-8",
+            )
+            server = serve.build_server(
+                repo, host="127.0.0.1", port=0, poll=0.5, read_only=False
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                token = self._get_csrf(port)
+
+                # Explicit empty ids=[] must archive NOTHING (not all eligible tasks)
+                status, res = self._json_req(
+                    port, "POST", "/api/v1/archive", body={"ids": []}, token=token
+                )
+                self.assertEqual(status, 200, res)
+                self.assertEqual(
+                    res,
+                    {
+                        "applied": True,
+                        "moved": [],
+                        "candidates": [],
+                        "skipped": [],
+                        "errors": [],
+                    },
+                )
+                self.assertTrue((repo / ".taskboard" / "tasks" / "T001.md").is_file())
+                self.assertFalse((repo / ".taskboard" / "archive" / "T001.md").exists())
+
+                # Create and start T002, then switch worktree to wrong branch / detached HEAD
+                status, created = self._json_req(
+                    port,
+                    "POST",
+                    "/api/v1/tasks",
+                    body={"title": "Sync branch guard", "agent": "codex", "allow": ["src/**"]},
+                    token=token,
+                )
+                self.assertEqual(status, 201, created)
+                tid = created["task"]["id"]
+                status, started = self._json_req(
+                    port, "POST", f"/api/v1/tasks/{tid}/start", body={}, token=token
+                )
+                self.assertEqual(status, 200, started)
+
+                wt = root / "edge-repo-wts" / tid
+                env = os.environ.copy()
+                env["GIT_CONFIG_NOSYSTEM"] = "1"
+                env["GIT_CONFIG_SYSTEM"] = os.devnull
+                env["GIT_CONFIG_GLOBAL"] = os.devnull
+                env["HOME"] = str(root)
+                subprocess.run(
+                    ["git", "checkout", "-q", "-b", "wrong/branch"],
+                    cwd=str(wt),
+                    env=env,
+                    check=True,
+                )
+                status, mismatch = self._json_req(
+                    port,
+                    "POST",
+                    f"/api/v1/tasks/{tid}/sync",
+                    body={"mode": "rebase", "dry_run": False},
+                    token=token,
+                )
+                self.assertEqual(status, 409, mismatch)
+                self.assertIn("wrong/branch", mismatch["error"])
+
+                # Detached HEAD also rejected with 409
+                subprocess.run(
+                    ["git", "checkout", "-q", "--detach"],
+                    cwd=str(wt),
+                    env=env,
+                    check=True,
+                )
+                status, detached = self._json_req(
+                    port,
+                    "POST",
+                    f"/api/v1/tasks/{tid}/sync",
+                    body={"mode": "merge", "dry_run": False},
+                    token=token,
+                )
+                self.assertEqual(status, 409, detached)
+                self.assertIn("detached", detached["error"].lower())
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_storage_revision_conflict_409_and_issue_preview_sanitizes_gh_stderr(self):
+        from agent_taskboard import issues
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._make_interactive_repo(root, "storage-sec-repo")
+            server = serve.build_server(
+                repo, host="127.0.0.1", port=0, poll=0.5, read_only=False
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                token = self._get_csrf(port)
+
+                status, created = self._json_req(
+                    port,
+                    "POST",
+                    "/api/v1/tasks",
+                    body={"title": "Storage task", "agent": "claude", "allow": ["src/**"]},
+                    token=token,
+                )
+                self.assertEqual(status, 201, created)
+                tid = created["task"]["id"]
+
+                # Stale expected_revision on /edit returns 409 Conflict via storage.update_task_sheet
+                status, conflict = self._json_req(
+                    port,
+                    "POST",
+                    f"/api/v1/tasks/{tid}/edit",
+                    body={"title": "Stale edit", "expected_revision": "0" * 64},
+                    token=token,
+                )
+                self.assertEqual(status, 409, conflict)
+                self.assertIn("revision conflict", conflict["error"].lower())
+
+                # Raw gh CLI diagnostic stderr is sanitized on POST /api/v1/issues/preview
+                with mock.patch.object(
+                    issues,
+                    "run_gh",
+                    return_value=(1, "", "fatal: private internal /etc/secret/path diagnostic"),
+                ):
+                    status, err = self._json_req(
+                        port,
+                        "POST",
+                        "/api/v1/issues/preview",
+                        body={"ref": "acme/demo#42"},
+                        token=token,
+                    )
+                self.assertEqual(status, 400, err)
+                self.assertEqual(err["error"], "failed to fetch GitHub issue via gh CLI")
+                self.assertNotIn("/etc/secret/path", err["error"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_single_read_revision_prevents_toctou_stale_overwrite(self):
+        """Intervening edits right after reading a task sheet must trigger RevisionConflictError."""
+        from agent_taskboard import config, storage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._make_interactive_repo(root, "toctou-repo")
+            cfg = config.load_config(repo)
+            status, created = serve._action_create_task(
+                repo, cfg, {"title": "Initial", "agent": "claude", "allow": ["src/**"]}
+            )
+            self.assertEqual(status, 201, created)
+            tid = created["task"]["id"]
+            sheet_path = repo / ".taskboard" / "tasks" / f"{tid}.md"
+
+            orig_loader = serve._load_task_with_revision
+
+            def _interleaved_loader(repo_root: Path, task_id: str):
+                sheet, path, rev = orig_loader(repo_root, task_id)
+                # Simulate a concurrent writer updating the file immediately after our read!
+                concurrent = serve.parse(path.read_text(encoding="utf-8"))
+                concurrent.title = "Concurrent Winner"
+                storage.update_task_sheet(path, concurrent, expected_revision=rev)
+                return sheet, path, rev
+
+            with mock.patch.object(
+                serve, "_load_task_with_revision", side_effect=_interleaved_loader
+            ):
+                with self.assertRaises(storage.RevisionConflictError):
+                    serve._action_edit_task(repo, cfg, tid, {"title": "Stale Overwrite"})
+
+            # Verify the concurrent writer's edit was preserved intact.
+            final = serve.parse(sheet_path.read_text(encoding="utf-8"))
+            self.assertEqual(final.title, "Concurrent Winner")
+
+    def test_done_merge_does_not_overwrite_concurrent_rework_after_precheck(self):
+        """A concurrent rework right after the merge precheck must raise RevisionConflictError."""
+        from agent_taskboard import config, gitops, storage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = self._make_interactive_repo(root, "done-race-repo")
+            cfg = config.load_config(repo)
+            status, created = serve._action_create_task(
+                repo, cfg, {"title": "Merge race", "agent": "claude", "allow": ["src/**"]}
+            )
+            self.assertEqual(status, 201, created)
+            tid = created["task"]["id"]
+            serve._action_start_task(repo, cfg, tid, {})
+            serve._action_review_task(repo, cfg, tid)
+            sheet_path = repo / ".taskboard" / "tasks" / f"{tid}.md"
+
+            def _merge_and_interleave(branch: str, message: str, *, cwd: Path):
+                # Simulate a concurrent rework arriving after precheck passed!
+                serve._action_rework_task(repo, cfg, tid, {"note": "needs fix"})
+                return subprocess.CompletedProcess(args=["git", "merge"], returncode=0)
+
+            with (
+                mock.patch.object(serve._cli(), "_done_readiness", return_value=([], [])),
+                mock.patch.object(gitops, "merge_no_ff", side_effect=_merge_and_interleave),
+            ):
+                with self.assertRaises(storage.RevisionConflictError):
+                    serve._action_done_task(repo, cfg, tid, {"merge": True})
+
+            # Concurrent rework status must NOT be overwritten with 'done'.
+            final = serve.parse(sheet_path.read_text(encoding="utf-8"))
+            self.assertEqual(final.status, "rework")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,10 @@ USAGE_KEYS = ("input", "output", "cache_read", "cache_write", "total")
 #: (which commonly reach 100-400 MiB uncompressed in Claude Code and Codex).
 USAGE_SCAN_LIMIT = 2 * 1024 * 1024 * 1024
 
+#: Maximum bytes buffered for a single JSONL line during streaming scans.
+#: Giant newline-free lines beyond this cap are discarded in O(1) memory.
+MAX_LINE_BYTES = 1024 * 1024
+
 
 def usage_bucket() -> tuple[dict[str, int], set[str]]:
     """Return ``(totals, present_keys)`` for accumulating usage."""
@@ -333,20 +337,44 @@ def _head_zstd(path: Path, limit: int) -> str:
     return chunk.decode("utf-8", errors="replace")
 
 
-def _tail_zstd(path: Path, limit: int) -> str:
+def _append_rolling(window: bytearray, chunk: bytes, limit: int) -> None:
+    if limit <= 0 or not chunk:
+        return
+    if len(chunk) >= limit:
+        window[:] = chunk[-limit:]
+    else:
+        overflow = len(window) + len(chunk) - limit
+        if overflow > 0:
+            del window[:overflow]
+        window.extend(chunk)
+
+
+def _tail_zstd(
+    path: Path, limit: int, *, max_bytes: int = USAGE_SCAN_LIMIT
+) -> str:
+    cap = max(0, int(max_bytes))
     proc = _stream_decompressed(path)
-    window = b""
+    window = bytearray()
+    consumed = 0
+    stopped_early = False
     try:
         assert proc.stdout is not None
-        while True:
-            chunk = proc.stdout.read(64 * 1024)
+        while consumed < cap:
+            chunk = proc.stdout.read(min(64 * 1024, cap - consumed))
             if not chunk:
                 break
-            window = (window + chunk)[-limit:]
+            consumed += len(chunk)
+            _append_rolling(window, chunk, limit)
+        else:
+            stopped_early = True
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
-        proc.wait()
+        if stopped_early:
+            proc.kill()
+        returncode = proc.wait()
+    if stopped_early or returncode != 0:
+        return ""
     return window.decode("utf-8", errors="replace")
 
 
@@ -364,8 +392,8 @@ def read_head(path: Path, limit: int = HEAD_BYTES) -> str:
 def read_tail(path: Path, limit: int = TAIL_BYTES) -> str:
     """Read the last ``limit`` bytes; handles plain and zstd-compressed files.
 
-    Decompression streams the whole file through a pipe but keeps only the
-    rolling ``limit`` window in memory.
+    Decompression streams the file through a pipe with a hard byte cap and
+    keeps only the rolling ``limit`` window in memory.
     """
     if path.suffix == ".zst":
         return _tail_zstd(path, limit)
@@ -378,88 +406,171 @@ def scan_zstd(
     head_limit: int = HEAD_BYTES,
     tail_limit: int = TAIL_BYTES,
     line_limit: int = USAGE_SCAN_LIMIT,
+    max_bytes: int | None = None,
+    max_line_bytes: int = MAX_LINE_BYTES,
     on_raw_line: Callable[[bytes], None] | None = None,
 ) -> tuple[str, str]:
     """Decompress a ``.zst`` file once, returning ``(head, tail)`` and feeding lines.
 
-    Streams ``zstd -dc`` a single time with bounded memory: captures the first
-    ``head_limit`` bytes, keeps a rolling ``tail_limit`` window to EOF, and
-    calls ``on_raw_line`` for every newline-delimited raw line within the first
-    ``line_limit`` decompressed bytes.
+    Streams ``zstd -dc`` a single time with bounded memory and a hard
+    decompressed byte ceiling (``max_bytes``, defaulting to
+    :data:`USAGE_SCAN_LIMIT`). Captures the first ``head_limit`` bytes, keeps a
+    rolling ``tail_limit`` window, and calls ``on_raw_line`` for every
+    newline-delimited raw line (up to ``max_line_bytes`` bytes each) within the
+    first ``line_limit`` decompressed bytes. Stops reading and kills ``zstd``
+    early once the byte cap is reached (or once ``head_limit`` and
+    ``line_limit`` are satisfied when ``tail_limit <= 0``). When stopped early
+    before EOF, ``tail`` is returned as ``""`` so callers never mistake a
+    truncated prefix for the final transcript tail.
     """
+    byte_cap = (
+        max(0, int(max_bytes))
+        if max_bytes is not None
+        else max(USAGE_SCAN_LIMIT, head_limit, tail_limit, line_limit)
+    )
+    line_cap = max(1, int(max_line_bytes))
     proc = _stream_decompressed(path)
     head_parts: list[bytes] = []
     head_len = 0
-    window = b""
+    window = bytearray()
+    total_consumed = 0
     line_consumed = 0
-    line_buffer = b""
+    line_buffer = bytearray()
+    discarding_line = False
     succeeded = False
+    stopped_early = False
     try:
         assert proc.stdout is not None
-        while True:
-            chunk = proc.stdout.read(65536)
+        while total_consumed < byte_cap:
+            if (
+                tail_limit <= 0
+                and head_len >= head_limit
+                and (on_raw_line is None or line_consumed >= line_limit)
+            ):
+                stopped_early = True
+                break
+            chunk = proc.stdout.read(min(65536, byte_cap - total_consumed))
             if not chunk:
                 break
+            total_consumed += len(chunk)
             if head_len < head_limit:
                 take = chunk[: head_limit - head_len]
                 head_parts.append(take)
                 head_len += len(take)
             if on_raw_line is not None and line_consumed < line_limit:
-                line_consumed += len(chunk)
-                line_buffer += chunk
-                if b"\n" in line_buffer:
-                    lines = line_buffer.split(b"\n")
-                    line_buffer = lines.pop()
-                    for line in lines:
-                        on_raw_line(line)
-                if line_consumed >= line_limit and line_buffer:
-                    on_raw_line(line_buffer)
-                    line_buffer = b""
+                line_chunk = chunk[: line_limit - line_consumed]
+                line_consumed += len(line_chunk)
+                pos = 0
+                chunk_len = len(line_chunk)
+                while pos < chunk_len:
+                    nl = line_chunk.find(b"\n", pos)
+                    if nl == -1:
+                        segment = line_chunk[pos:]
+                        if not discarding_line:
+                            if len(line_buffer) + len(segment) > line_cap:
+                                line_buffer.clear()
+                                discarding_line = True
+                            else:
+                                line_buffer.extend(segment)
+                        break
+                    segment = line_chunk[pos:nl]
+                    if discarding_line:
+                        discarding_line = False
+                    elif len(line_buffer) + len(segment) > line_cap:
+                        line_buffer.clear()
+                    else:
+                        line_buffer.extend(segment)
+                        on_raw_line(bytes(line_buffer))
+                        line_buffer.clear()
+                    pos = nl + 1
+                if line_consumed >= line_limit:
+                    if line_buffer and not discarding_line:
+                        on_raw_line(bytes(line_buffer))
+                    line_buffer.clear()
+                    discarding_line = False
             if tail_limit > 0:
-                if len(chunk) >= tail_limit:
-                    window = chunk[-tail_limit:]
-                else:
-                    window = (window + chunk)[-tail_limit:]
-        if on_raw_line is not None and line_buffer:
-            on_raw_line(line_buffer)
+                _append_rolling(window, chunk, tail_limit)
+        else:
+            stopped_early = True
+        if on_raw_line is not None and line_buffer and not discarding_line:
+            on_raw_line(bytes(line_buffer))
         succeeded = True
     finally:
         if proc.stdout is not None:
             proc.stdout.close()
-        if not succeeded:
+        if not succeeded or stopped_early:
             proc.kill()
-        proc.wait()
+        returncode = proc.wait()
+    if not stopped_early and returncode != 0:
+        return "", ""
     head = b"".join(head_parts).decode("utf-8", errors="replace")
-    tail = window.decode("utf-8", errors="replace")
+    tail = "" if stopped_early else window.decode("utf-8", errors="replace")
     return head, tail
 
 
+def sqlite_mtime(path: Path) -> datetime:
+    """Return newest UTC mtime across a SQLite DB and its ``-wal``/``-shm`` sidecars."""
+    latest = path.stat().st_mtime
+    for suffix in ("-wal", "-shm"):
+        sidecar = path.with_name(path.name + suffix)
+        try:
+            side_mtime = sidecar.stat().st_mtime
+        except OSError:
+            continue
+        if side_mtime > latest:
+            latest = side_mtime
+    return datetime.fromtimestamp(latest, tz=timezone.utc)
+
+
 def iter_lines_bounded(
-    path: Path, limit: int = USAGE_SCAN_LIMIT
+    path: Path,
+    limit: int = USAGE_SCAN_LIMIT,
+    *,
+    max_line_bytes: int = MAX_LINE_BYTES,
 ) -> Iterator[str]:
     """Yield decoded lines from a plain/zstd store, bounded and streaming.
 
-    Only ``limit`` bytes are consumed; lines are decoded one at a time so a
-    huge transcript never lands in memory at once.
+    Only ``limit`` bytes are consumed; lines longer than ``max_line_bytes``
+    are discarded in O(1) memory so a huge newline-free transcript never
+    causes quadratic concatenation or excessive memory growth.
     """
+    line_cap = max(1, int(max_line_bytes))
     if path.suffix == ".zst":
         proc = _stream_decompressed(path)
         try:
             assert proc.stdout is not None
             consumed = 0
-            buffer = b""
+            buffer = bytearray()
+            discarding = False
             while consumed < limit:
-                chunk = proc.stdout.read(65536)
+                chunk = proc.stdout.read(min(65536, limit - consumed))
                 if not chunk:
                     break
                 consumed += len(chunk)
-                buffer += chunk
-                if b"\n" in buffer:
-                    lines = buffer.split(b"\n")
-                    buffer = lines.pop()
-                    for line in lines:
-                        yield line.decode("utf-8", errors="replace")
-            if buffer:
+                pos = 0
+                chunk_len = len(chunk)
+                while pos < chunk_len:
+                    nl = chunk.find(b"\n", pos)
+                    if nl == -1:
+                        segment = chunk[pos:]
+                        if not discarding:
+                            if len(buffer) + len(segment) > line_cap:
+                                buffer.clear()
+                                discarding = True
+                            else:
+                                buffer.extend(segment)
+                        break
+                    segment = chunk[pos:nl]
+                    if discarding:
+                        discarding = False
+                    elif len(buffer) + len(segment) > line_cap:
+                        buffer.clear()
+                    else:
+                        buffer.extend(segment)
+                        yield buffer.decode("utf-8", errors="replace")
+                        buffer.clear()
+                    pos = nl + 1
+            if buffer and not discarding:
                 yield buffer.decode("utf-8", errors="replace")
         finally:
             if proc.stdout is not None:
@@ -470,10 +581,23 @@ def iter_lines_bounded(
     consumed = 0
     try:
         with path.open("rb") as handle:
-            for raw in handle:
+            discarding = False
+            while consumed < limit:
+                raw = handle.readline(line_cap + 1)
+                if not raw:
+                    break
                 consumed += len(raw)
                 if consumed > limit:
                     break
+                ends_nl = raw.endswith(b"\n")
+                if discarding:
+                    if ends_nl:
+                        discarding = False
+                    continue
+                if len(raw) > line_cap:
+                    if not ends_nl:
+                        discarding = True
+                    continue
                 yield raw.decode("utf-8", errors="replace")
     except OSError:
         return

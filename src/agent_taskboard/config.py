@@ -266,6 +266,14 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
     return Path(proc.stdout.removesuffix("\n")).resolve()
 
 
+def find_board_root() -> Path:
+    """Use the main board when a linked checkout predates its configuration."""
+    root = find_repo_root()
+    if (root / ".taskboard" / "config.toml").exists():
+        return root
+    return gitops.main_worktree_root(root)
+
+
 @dataclass
 class Config:
     """Loaded repository configuration.

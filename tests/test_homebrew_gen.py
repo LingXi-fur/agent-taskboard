@@ -46,7 +46,8 @@ class HomebrewFormulaGenTests(unittest.TestCase):
         self.assertIn(f'url "{SAMPLE_URL}"', formula)
         self.assertIn(f'sha256 "{SAMPLE_SHA.lower()}"', formula)
         self.assertIn(f'license "{self.pyproject["license"]}"', formula)
-        self.assertIn(f'version "{self.pyproject["version"]}"', formula)
+        # Standard PyPI sdist URL already encodes the exact version; brew audit --strict forbids redundant version stanzas.
+        self.assertNotIn(f'version "{self.pyproject["version"]}"', formula)
         self.assertIn('depends_on "python@3.13"', formula)
         self.assertIn('depends_on "git"', formula)
         self.assertIn("def install", formula)
@@ -117,7 +118,7 @@ class HomebrewFormulaGenTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("class AgentTaskboard < Formula", proc.stdout)
         self.assertIn(f'sha256 "{SAMPLE_SHA.lower()}"', proc.stdout)
-        self.assertIn(f'version "{self.pyproject["version"]}"', proc.stdout)
+        self.assertNotIn(f'version "{self.pyproject["version"]}"', proc.stdout)
 
         with tempfile.TemporaryDirectory() as tmp:
             out_file = Path(tmp) / "Formula" / "agent-taskboard.rb"

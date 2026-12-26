@@ -93,23 +93,27 @@ class CodexAdapter:
         now = utcnow()
         seen_inodes: set[tuple[int, int]] = set()
         for store in stores:
-            for path in sorted(store.rglob("rollout-*.jsonl*")):
+            try:
+                paths = sorted(store.rglob("rollout-*.jsonl*"))
+            except OSError:
+                continue
+            for path in paths:
                 try:
                     st = path.stat()
                     key = (st.st_dev, st.st_ino)
                     if key in seen_inodes:
                         continue
                     seen_inodes.add(key)
-                except OSError as exc:
-                    raise AdapterError(f"cannot read {path.name}: {exc}") from exc
+                except OSError:
+                    continue
                 if cache is not None:
                     cache.mark_seen(NAME, path)
                 try:
                     session = self._session_from_file(path, since, now, cache=cache)
                 except AdapterError:
                     raise
-                except OSError as exc:
-                    raise AdapterError(f"cannot read {path.name}: {exc}") from exc
+                except OSError:
+                    continue
                 if session is not None:
                     yield session
 
@@ -126,9 +130,13 @@ class CodexAdapter:
                 return obj.get("payload") or {}
         meta: dict = {}
         for key in ("session_id", "timestamp", "cwd", "originator", "model"):
-            match = re.search(r'"%s"\s*:\s*"([^"\\]*)"' % key, head)
+            match = re.search(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % key, head)
             if match is not None:
-                meta[key] = match.group(1)
+                raw_val = match.group(1)
+                try:
+                    meta[key] = json.loads(f'"{raw_val}"')
+                except json.JSONDecodeError:
+                    meta[key] = raw_val
         return meta
 
     @staticmethod
@@ -278,6 +286,7 @@ class CodexAdapter:
             meta = record.meta
             usage = dict(record.usage) if record.usage is not None else None
         else:
+            incomplete_zst = False
             if path.suffix == ".zst":
                 zst_events: list[tuple[str, SessionEvent]] = []
                 zst_seen_turns: set[str] = set()
@@ -305,6 +314,9 @@ class CodexAdapter:
                     line_limit=USAGE_SCAN_LIMIT,
                     on_raw_line=_on_raw_line,
                 )
+                incomplete_zst = not tail
+                if incomplete_zst:
+                    return None
                 eager_events = self._finalize_events(zst_events)
             else:
                 head = read_head(path, limit=256 * 1024)
@@ -405,7 +417,7 @@ class CodexAdapter:
                 "last_message_role": last_role if last_role == "assistant" else ("user" if last_role == "user" else ""),
                 "extra": {"originator": originator} if originator else {},
             }
-            if cache is not None:
+            if cache is not None and not incomplete_zst:
                 record = cache.put(
                     NAME,
                     path,

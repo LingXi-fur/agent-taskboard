@@ -2649,6 +2649,14 @@ button:focus-visible,
   color: var(--accent);
 }
 
+.preset-chip.is-selected {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.22);
+}
+
 .form-error {
   margin: 0;
   font-size: 13px;
@@ -5273,6 +5281,127 @@ kbd,
   max-width: 100%;
 }
 
+.ctrl-btn-cancel-run {
+  background: rgba(255, 110, 64, 0.16);
+  color: var(--status-error);
+  border-color: rgba(255, 120, 74, 0.40);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.22), 0 4px 14px rgba(255, 69, 58, 0.16);
+  font-weight: 600;
+}
+
+.ctrl-btn-cancel-run svg {
+  color: var(--status-error);
+}
+
+.ctrl-btn-cancel-run:hover:not(:disabled) {
+  background: rgba(255, 86, 64, 0.26);
+  border-color: rgba(255, 120, 74, 0.58);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.30), 0 6px 18px rgba(255, 69, 58, 0.24);
+  transform: translateY(-1px);
+}
+
+:root[data-theme="light"] .ctrl-btn-cancel-run {
+  background: rgba(201, 18, 36, 0.10);
+  border-color: rgba(201, 18, 36, 0.34);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.72), 0 4px 12px rgba(201, 18, 36, 0.10);
+}
+
+:root[data-theme="light"] .ctrl-btn-cancel-run:hover:not(:disabled) {
+  background: rgba(201, 18, 36, 0.17);
+  border-color: rgba(201, 18, 36, 0.48);
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"] .ctrl-btn-cancel-run {
+    background: rgba(201, 18, 36, 0.10);
+    border-color: rgba(201, 18, 36, 0.34);
+    box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.72), 0 4px 12px rgba(201, 18, 36, 0.10);
+  }
+
+  :root[data-theme="auto"] .ctrl-btn-cancel-run:hover:not(:disabled) {
+    background: rgba(201, 18, 36, 0.17);
+    border-color: rgba(201, 18, 36, 0.48);
+  }
+}
+
+/* Evidence blockers next-step click-to-copy pills */
+.evidence-next-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.next-step-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.next-step-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.next-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 6px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-outline);
+  background: var(--glass-pill);
+  box-shadow: var(--glass-rim);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 180ms ease,
+    transform var(--spring-press-duration) var(--spring-press-ease);
+}
+
+.next-step-pill:hover {
+  background: var(--glass-pill-hover);
+  border-color: var(--accent);
+  box-shadow: var(--glass-rim-hover);
+}
+
+.next-step-pill:active {
+  transform: scale(0.98);
+}
+
+.next-step-cmd {
+  color: var(--accent);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.next-step-copy-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  transition: color 140ms ease;
+}
+
+.next-step-pill:hover .next-step-copy-icon,
+.next-step-pill:focus-visible .next-step-copy-icon {
+  color: var(--accent);
+}
+
 .runner-ready-hint {
   font-size: 12px;
   font-weight: 500;
@@ -5943,6 +6072,8 @@ kbd,
 [data-theme="contrast"] .run-preview-box,
 [data-theme="contrast"] .run-preview-cmd,
 [data-theme="contrast"] .runner-live-pill,
+[data-theme="contrast"] .next-step-pill,
+[data-theme="contrast"] .ctrl-btn-cancel-run,
 [data-theme="contrast"] .detail-meta-link,
 [data-theme="contrast"] .issue-import-bar,
 [data-theme="contrast"] .issue-linked-pill,
@@ -5951,6 +6082,13 @@ kbd,
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   border: 1.5px solid #000000;
+  box-shadow: none;
+}
+
+[data-theme="contrast"] .preset-chip.is-selected {
+  background: var(--accent);
+  border-color: #000000;
+  color: var(--text-on-accent);
   box-shadow: none;
 }
 

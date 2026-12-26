@@ -9,18 +9,23 @@ const state = {
   overview: null,
   workspace: null,
   activeRepo: null,
+  fetchGen: 0,
+  templatesGen: 0,
   readOnly: true,
   demo: false,
   actionToken: "",
   sessions: null,
   sessionsLoading: false,
+  sessionsToken: null,
   stats: null,
   templates: [],
+  selectedTemplateName: null,
   events: [],
   eventsRange: null,
   selected: null,
   focusedTaskId: null,
   detail: null,
+  detailRepo: null,
   detailRequest: 0,
   createIssue: null,
   createIssueAutoTitle: null,
@@ -37,7 +42,8 @@ const state = {
   runLogData: null,
   runLogFetchToken: null,
   runPreview: null,
-  runBusy: null, // "preview" | "run" | null
+  runToken: null,
+  runBusy: null, // "preview" | "run" | "cancel" | null
   runPollTimer: null,
   runPollTaskId: null,
   runPollToken: null,
@@ -127,9 +133,25 @@ function t(path, params) {
   return params ? fmt(node, params) : node;
 }
 
-function apiUrl(base, extraParams) {
+function activeRepoKey() {
+  return state.activeRepo || "";
+}
+
+function isStaleFetch(gen, repo, checkGen) {
+  if (repo !== activeRepoKey()) return true;
+  if (checkGen && gen !== state.fetchGen) return true;
+  return false;
+}
+
+function diffCacheKey(taskId, filePath, repoOverride) {
+  const repo = repoOverride !== undefined ? repoOverride : state.activeRepo;
+  return `${repo || "__default__"}:${taskId}:${filePath}`;
+}
+
+function apiUrl(base, extraParams, repoOverride) {
   const params = new URLSearchParams(extraParams || {});
-  if (state.activeRepo) params.set("repo", state.activeRepo);
+  const repo = repoOverride !== undefined ? repoOverride : state.activeRepo;
+  if (repo) params.set("repo", repo);
   const qs = params.toString();
   return qs ? `${base}?${qs}` : base;
 }
@@ -212,6 +234,7 @@ function svgIcon(name, size) {
     link: `<path d="M6.8 9.2 9.2 6.8"/><path d="M9.6 10.2 8.2 11.6a2.6 2.6 0 0 1-3.7-3.7l1.4-1.4"/><path d="M6.4 5.8 7.8 4.4a2.6 2.6 0 0 1 3.7 3.7l-1.4 1.4"/>`,
     plus: `<path d="M8 3.2v9.6M3.2 8h9.6"/>`,
     play: `<path d="M5 3.6 12.6 8 5 12.4V3.6Z" fill="currentColor" stroke="none"/>`,
+    stop: `<rect x="4.2" y="4.2" width="7.6" height="7.6" rx="1.5" fill="currentColor" stroke="none"/>`,
     eye: `<path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z"/><circle cx="8" cy="8" r="1.8"/>`,
     issue: `<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none"/>`,
     board: `<rect x="2.4" y="2.8" width="4.8" height="4.8" rx="1.1"/><rect x="8.8" y="2.8" width="4.8" height="4.8" rx="1.1"/><rect x="2.4" y="9" width="4.8" height="4.2" rx="1.1"/><path d="M9.2 11.1h4.2"/>`,
@@ -602,7 +625,16 @@ function refreshPanel(load, minInterval = 0) {
       do {
         job.again = false;
         state.panelTimes.set(load, Date.now());
-        await load(panels, job.controller.signal);
+        const gen = state.fetchGen;
+        await load(gen, activeRepoKey(), job.controller.signal);
+        // A newer board read can invalidate the first sample before it
+        // arrives. Don't leave an empty panel throttled for a full minute.
+        const missing = (load === fetchSessionsAsync && !state.sessions) ||
+          (load === fetchStatsAsync && !state.stats);
+        if (missing && panels === state.panels && gen !== state.fetchGen && !job.retried) {
+          job.retried = true;
+          job.again = true;
+        }
       } while (job.again && panels === state.panels);
     } finally {
       panels.delete(load);
@@ -611,33 +643,40 @@ function refreshPanel(load, minInterval = 0) {
   return job.promise;
 }
 
-async function fetchSessionsAsync(panels = state.panels, signal) {
+async function fetchSessionsAsync(gen = state.fetchGen, repo = activeRepoKey(), signal) {
   if (state.suspended || (state.lowResource && !state.observe)) return;
-  const task = state.detail?.id;
-  const linked = () => (state.sessions?.sessions || []).filter(item => item.task === task);
-  const before = task && JSON.stringify(linked());
+  const token = Symbol("sessions");
+  state.sessionsToken = token;
   state.sessionsLoading = true;
   renderSessionsLoading();
   try {
-    const data = await fetchJSON(apiUrl("/api/v1/sessions"), signal);
-    if (panels !== state.panels) return;
+    const data = await fetchJSON(apiUrl("/api/v1/sessions", null, repo), signal);
+    if (state.sessionsToken !== token || isStaleFetch(gen, repo, true)) return;
     state.sessions = data;
-  } catch (error) {
-    if (panels === state.panels && state.observe) throw error;
-  } finally {
-    if (panels !== state.panels) return;
-    state.sessionsLoading = false;
-    renderSessionsLoading();
-    if (state.observe) {
-      renderObserveLanes();
-      const sessions = (state.sessions && state.sessions.sessions) || [];
-      $("status-line").textContent = fmt(t("statusLineObserve"), {
-        tasks: sessions.length,
-        time: new Date().toLocaleTimeString(),
-      }) + " · " + t("keyboardHint");
+    // Sessions finish independently. Update just this section, without a
+    // second detail GET or replacing a note or sheet being edited.
+    const linked = $("detail").querySelector(".detail-sessions");
+    if (linked && state.detail && state.detailRepo === repo && !state.observe) {
+      const row = state.tasks.find(item => item.id === state.detail.id) || {};
+      linked.innerHTML = renderDetailSessions(state.detail, row);
     }
-    renderSessions();
-    if (task && state.detail?.id === task && before !== JSON.stringify(linked())) refreshOpenDetail();
+  } catch (error) {
+    if (state.sessionsToken === token && !isStaleFetch(gen, repo, true) && state.observe) throw error;
+  } finally {
+    if (state.sessionsToken === token) {
+      state.sessionsToken = null;
+      state.sessionsLoading = false;
+      renderSessionsLoading();
+      if (state.observe) {
+        renderObserveLanes();
+        const sessions = state.sessions?.sessions || [];
+        $("status-line").textContent = fmt(t("statusLineObserve"), {
+          tasks: sessions.length,
+          time: new Date().toLocaleTimeString(),
+        }) + " · " + t("keyboardHint");
+      }
+      renderSessions();
+    }
   }
 }
 
@@ -650,15 +689,15 @@ function renderSessionsLoading() {
   }
 }
 
-async function fetchEventsAsync(panels = state.panels, signal) {
-  if (state.observe) return;
+async function fetchEventsAsync(gen = state.fetchGen, repo = activeRepoKey(), signal) {
+  if (state.observe || state.suspended) return;
   try {
-    let events = await fetchJSON(apiUrl("/api/v1/events", { day: localDate() }), signal);
-    if (panels !== state.panels) return;
+    let events = await fetchJSON(apiUrl("/api/v1/events", { day: localDate() }, repo), signal);
+    if (isStaleFetch(gen, repo, true)) return;
     if (!events.events.length) {
-      events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }), signal);
+      events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }, repo), signal);
     }
-    if (panels !== state.panels) return;
+    if (isStaleFetch(gen, repo, true)) return;
     state.events = events.events || [];
     state.eventsRange = events.range || null;
     renderSwimlanes();
@@ -667,11 +706,11 @@ async function fetchEventsAsync(panels = state.panels, signal) {
   }
 }
 
-async function fetchStatsAsync(panels = state.panels, signal) {
-  if (state.observe) return;
+async function fetchStatsAsync(gen = state.fetchGen, repo = activeRepoKey(), signal) {
+  if (state.observe || state.suspended) return;
   try {
-    const stats = await fetchJSON(apiUrl("/api/v1/stats"), signal);
-    if (panels !== state.panels) return;
+    const stats = await fetchJSON(apiUrl("/api/v1/stats", null, repo), signal);
+    if (isStaleFetch(gen, repo, true)) return;
     state.stats = stats;
     renderStats();
   } catch (error) {
@@ -679,30 +718,36 @@ async function fetchStatsAsync(panels = state.panels, signal) {
   }
 }
 
-async function fetchTemplatesAsync(panels = state.panels, signal) {
-  if (state.observe) return;
+async function fetchTemplatesAsync(gen = state.fetchGen, repo = activeRepoKey(), signal) {
+  if (state.observe || state.suspended) return;
   try {
-    const payload = await fetchJSON(apiUrl("/api/v1/templates"), signal);
-    if (panels !== state.panels) return;
+    const payload = await fetchJSON(apiUrl("/api/v1/templates", null, repo), signal);
+    if (signal?.aborted || isStaleFetch(gen, repo, false) || state.observe || gen < state.templatesGen) return;
+    state.templatesGen = gen;
     state.templates = (payload && Array.isArray(payload.templates)) ? payload.templates : [];
+    if (state.selectedTemplateName && !state.templates.some((tpl) => tpl.name === state.selectedTemplateName)) {
+      state.selectedTemplateName = null;
+    }
     renderTemplatePresets();
   } catch (error) {
-    if (panels !== state.panels) return;
+    if (signal?.aborted || isStaleFetch(gen, repo, false) || state.observe || gen < state.templatesGen) return;
+    state.templatesGen = gen;
     state.templates = [];
+    state.selectedTemplateName = null;
     renderTemplatePresets();
   }
 }
 
-async function fetchRunnersAsync() {
-  if (state.observe) return;
+async function fetchRunnersAsync(gen = state.fetchGen, repo = activeRepoKey()) {
+  if (state.observe || state.suspended) return;
   const panels = state.panels;
-  const repoKey = state.activeRepo || "__default__";
+  const repoKey = repo || "__default__";
   if (state.runners && state.runnersRepo === repoKey) return;
   if (state.runnersLoading === repoKey) return;
   state.runnersLoading = repoKey;
   try {
-    const payload = await fetchJSON(apiUrl("/api/v1/runners"));
-    if (panels !== state.panels || (state.activeRepo || "__default__") !== repoKey || state.observe) return;
+    const payload = await fetchJSON(apiUrl("/api/v1/runners", null, repo));
+    if (panels !== state.panels || isStaleFetch(gen, repo, false) || state.observe) return;
     state.runners = payload && typeof payload === "object"
       ? {
           configured: Array.isArray(payload.configured) ? payload.configured : [],
@@ -732,16 +777,27 @@ function renderTemplatePresets() {
   }
   field.hidden = false;
   for (const tpl of state.templates) {
+    const isSelected = state.selectedTemplateName === tpl.name;
     const chip = document.createElement("button");
     chip.type = "button";
-    chip.className = "preset-chip";
+    chip.className = "preset-chip" + (isSelected ? " is-selected" : "");
+    chip.setAttribute("aria-pressed", String(isSelected));
+    chip.dataset.templateName = tpl.name;
     chip.textContent = tpl.name;
     chip.title = tpl.agent ? `${tpl.name} (${tpl.agent})` : tpl.name;
     chip.addEventListener("click", () => {
+      if (state.selectedTemplateName === tpl.name) {
+        state.selectedTemplateName = null;
+        renderTemplatePresets();
+        showToast(fmt(t("create.templateCleared"), { name: tpl.name }), "ok");
+        return;
+      }
+      state.selectedTemplateName = tpl.name;
       if (tpl.agent) $("inp-agent").value = tpl.agent;
       if (Array.isArray(tpl.allow)) $("inp-allow").value = tpl.allow.join("\n");
       if (Array.isArray(tpl.deny)) $("inp-deny").value = tpl.deny.join("\n");
       if (tpl.body) $("inp-body").value = tpl.body;
+      renderTemplatePresets();
       showToast(fmt(t("create.templateApplied"), { name: tpl.name }), "ok");
       $("inp-title").focus();
     });
@@ -755,6 +811,8 @@ function cancelDetailRefresh() {
 }
 
 function resetReads() {
+  state.fetchGen += 1;
+  state.sessionsToken = null;
   cancelDetailRefresh();
   clearTimeout(state.syncRetry);
   clearTimeout(state.reconcileTimer);
@@ -765,6 +823,7 @@ function resetReads() {
   state.panelTimes.clear();
   state.runnersLoading = false;
   state.sessionsLoading = false;
+  renderSessionsLoading();
 }
 
 function activityMode() {
@@ -819,30 +878,38 @@ function showProgress() {
 }
 
 async function readBoard(batch, signal) {
+  const gen = ++state.fetchGen;
+  let repo = activeRepoKey();
   const [ws, overview] = await Promise.all([
-    fetchJSON(apiUrl("/api/v1/workspace"), signal),
-    fetchJSON(apiUrl("/api/v1/overview", state.lowResource ? { activity: "paused" } : {}), signal),
+    fetchJSON(apiUrl("/api/v1/workspace", null, repo), signal),
+    fetchJSON(apiUrl("/api/v1/overview", state.lowResource ? { activity: "paused" } : null, repo), signal),
   ]);
-  if (state.syncBatch !== batch) return;
+  if (state.syncBatch !== batch || isStaleFetch(gen, repo, true)) return;
   const observe = overview.mode === "observe";
   state.workspace = ws;
   state.readOnly = Boolean(ws.read_only);
   state.demo = Boolean(ws.demo);
-  if (ws.enabled && ws.active && !state.activeRepo) state.activeRepo = ws.active;
+  if (ws.enabled && ws.active && !state.activeRepo) {
+    state.activeRepo = ws.active;
+    repo = activeRepoKey();
+    // Bind the initially implicit workspace stream to the resolved repo.
+    if (liveEnabled) startStream();
+  }
   state.observe = observe;
   if (!state.overview) {
     state.overview = overview;
     showProgress();
   }
   const progress = state.progress;
-  const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: activityMode() }), signal);
-  if (state.syncBatch !== batch) return;
+  const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: activityMode() }, repo), signal);
+  if (state.syncBatch !== batch || isStaleFetch(gen, repo, true)) return;
   // A sheet or note received while Git was checking the old snapshot wins.
   // Keep it visible until a complete read catches up.
   if (progress !== state.progress) {
     batch.again = true;
     return;
   }
+  state.diffCache = {};
   state.tasks = tasks?.tasks || [];
   state.conflicts = tasks?.conflicts || { conflicts: [], mergeable: [], drift: [] };
   state.overview = observe ? overview : {
@@ -850,18 +917,24 @@ async function readBoard(batch, signal) {
     activityState: tasks.activity_state, otherWorktrees: tasks.other_worktrees,
   };
   if (observe) {
+    state.events = [];
+    state.eventsRange = null;
+    state.runners = state.runnersRepo = null;
+    state.runnersLoading = false;
     stopRunLogPolling();
     renderAll();
-    await fetchSessionsAsync(state.panels, signal);
+    await fetchSessionsAsync(gen, repo, signal);
   } else {
     state.lastSync = new Date();
     renderAll();
+    // A queued board read will sample these panels from the newer snapshot.
+    if (batch.again) return;
     refreshOpenDetail();
     if (state.timelineVisible) refreshPanel(fetchEventsAsync);
     // A file save need not reread every session, template or history panel.
     refreshPanel(fetchStatsAsync, 15000);
     refreshPanel(fetchTemplatesAsync, 60000);
-    fetchRunnersAsync();
+    fetchRunnersAsync(gen, repo);
     refreshPanel(fetchSessionsAsync, 60000);
   }
 }
@@ -962,18 +1035,20 @@ function startStream() {
   clearTimeout(state.reconnectTimer);
   if (state.stream) state.stream.close();
   setLiveState("reconnecting");
-  const source = new EventSource(apiUrl("/api/v1/stream", { progress: "1" }));
+  const repo = activeRepoKey();
+  const source = new EventSource(apiUrl("/api/v1/stream", { progress: "1" }, repo));
+  const current = () => state.stream === source && repo === activeRepoKey();
   state.stream = source;
   let firstRefresh = true;
   source.addEventListener("progress", (event) => {
-    if (state.stream !== source) return;
+    if (!current()) return;
     const data = JSON.parse(event.data);
     if (!Array.isArray(data.tasks)) return;
     state.progress = data.tasks;
     showProgress();
   });
   source.addEventListener("refresh", () => {
-    if (state.stream !== source) return;
+    if (!current()) return;
     const initial = firstRefresh;
     firstRefresh = false;
     // The initial progress event already invalidates a read in flight.
@@ -981,13 +1056,13 @@ function startStream() {
     fetchAll().catch(showError);
   });
   source.onerror = () => {
-    if (state.stream !== source) return;
+    if (!current()) return;
     setLiveState("reconnecting");
     // EventSource reconnects after a transient disconnect. Some HTTP errors
     // permanently close it, so provide a fresh connection in that case.
     if (source.readyState === EventSource.CLOSED) {
       state.reconnectTimer = setTimeout(() => {
-        if (state.stream === source) startStream();
+        if (current()) startStream();
       }, 5000);
     }
   };
@@ -997,9 +1072,6 @@ function switchRepo(repoName, options) {
   const openTaskId = options && options.openTaskId ? String(options.openTaskId) : null;
   const triggerEl = (options && options.triggerEl) || null;
   resetReads();
-  state.sessions = state.stats = state.eventsRange = null;
-  state.events = [];
-  state.templates = [];
   state.lastSync = null;
   state.progress = state.overview = null;
   state.tasks = [];
@@ -1010,12 +1082,23 @@ function switchRepo(repoName, options) {
   state.searchQuery = "";
   state.focusedTaskId = null;
   state.conflicts = { conflicts: [], mergeable: [], drift: [] };
+  state.diffCache = {};
+  state.diffOpenFiles = new Set();
+  state.detailRepo = null;
+  state.sessions = null;
+  state.events = [];
+  state.eventsRange = null;
+  state.stats = null;
+  state.templates = [];
+  state.templatesGen = 0;
+  state.selectedTemplateName = null;
   state.runners = null;
   state.runnersRepo = null;
   state.runnersLoading = false;
   state.runLogData = null;
   state.runLogFetchToken = null;
   state.runPreview = null;
+  state.runToken = null;
   state.runBusy = null;
   stopRunLogPolling();
   $("task-search").value = "";
@@ -1039,8 +1122,9 @@ function switchRepo(repoName, options) {
   $("status-line").textContent = t("live.syncing");
   const reqToken = Symbol("switch-repo");
   state.repoSwitchToken = reqToken;
+  const targetRepo = activeRepoKey();
   const promise = fetchAll().then(() => {
-    if (openTaskId && state.repoSwitchToken === reqToken && !state.observe) {
+    if (openTaskId && state.repoSwitchToken === reqToken && targetRepo === activeRepoKey() && !state.observe) {
       openDetail(openTaskId, triggerEl);
     }
   }).catch(showError);
@@ -1766,17 +1850,21 @@ function invalidTransitionMessage(dragged, targetStatus) {
 
 async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
   if (state.actionBusy) return;
+  const repo = activeRepoKey();
   state.actionBusy = true;
   syncKanbanDraggable();
   try {
-    const result = await requestFn();
+    const result = await requestFn(repo);
+    if (repo !== activeRepoKey()) return;
     await fetchAll();
+    if (repo !== activeRepoKey()) return;
     if (state.detail && !$("detail-sec").hidden && state.detail.id === taskId) {
       await renderDetail(state.detail.id, { preserveFocus: true });
     }
     const msg = labelFn(result);
     showToast(msg, "ok");
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     showToast(msg, "error");
   } finally {
@@ -1801,7 +1889,7 @@ function handleKanbanDrop(dragged, targetStatus) {
     runKanbanDirectTransition(
       id,
       (res) => fmt(t("actions.startedOk"), { branch: (res && res.branch) || "" }),
-      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`), {}),
+      (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`, null, repo), {}),
     );
     return;
   }
@@ -1809,7 +1897,7 @@ function handleKanbanDrop(dragged, targetStatus) {
     runKanbanDirectTransition(
       id,
       () => fmt(t("actions.reviewOk"), { id }),
-      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`), {}),
+      (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`, null, repo), {}),
     );
     return;
   }
@@ -2355,6 +2443,7 @@ function openDetail(id, triggerEl) {
     state.runLogData = null;
     state.runLogFetchToken = null;
     state.runPreview = null;
+    state.runToken = null;
     state.runBusy = null;
   }
   state.lastFocus = triggerEl || document.activeElement;
@@ -2419,42 +2508,40 @@ function stopRunLogPolling() {
   state.runPollToken = null;
 }
 
-function startRunLogPolling(taskId) {
+function startRunLogPolling(taskId, repoOverride) {
   if (!taskId || state.observe || state.suspended) return;
   if (state.runPollTaskId === taskId && state.runPollTimer) return;
   stopRunLogPolling();
+  const repo = repoOverride !== undefined
+    ? repoOverride
+    : (state.detailRepo != null ? state.detailRepo : activeRepoKey());
   const token = Symbol("run-poll");
   state.runPollTaskId = taskId;
   state.runPollToken = token;
   let consecutiveErrors = 0;
 
   const scheduleNext = () => {
-    if (state.runPollToken !== token) return;
+    if (state.runPollToken !== token || repo !== activeRepoKey()) return;
     state.runPollTimer = setTimeout(pollOnce, RUN_POLL_INTERVAL_MS);
   };
 
-  const pollOnce = async () => {
-    state.runPollTimer = null;
-    if (
-      state.runPollToken !== token
-      || state.observe
-      || $("detail-sec").hidden
-      || !state.detail
-      || state.detail.id !== taskId
-    ) {
+  // A callback from a previous drawer must never stop a newer poll.
+  const stillPolling = () => {
+    if (state.runPollToken !== token) return false;
+    if (repo !== activeRepoKey() || state.suspended || state.observe ||
+        $("detail-sec").hidden || state.detail?.id !== taskId) {
       stopRunLogPolling();
-      return;
+      return false;
     }
+    return true;
+  };
+
+  const pollOnce = async () => {
+    if (!stillPolling()) return;
+    state.runPollTimer = null;
     try {
-      const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`));
-      if (
-        state.runPollToken !== token
-        || $("detail-sec").hidden
-        || !state.detail
-        || state.detail.id !== taskId
-      ) {
-        return;
-      }
+      const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`, null, repo));
+      if (!stillPolling()) return;
       consecutiveErrors = 0;
       const wasRunning = Boolean(
         state.runLogData && state.runLogData.taskId === taskId && state.runLogData.running
@@ -2471,8 +2558,15 @@ function startRunLogPolling(taskId) {
       stopRunLogPolling();
       renderAgentRunSection(state.detail);
       if (wasRunning) {
+        const wasCancelled = Boolean(
+          (payload && payload.cancelled)
+          || (payload && payload.status === "cancelled")
+          || (payload && payload.last_run && payload.last_run.cancelled)
+        );
         const exitCode = extractRunExitCode(payload, state.detail);
-        if (exitCode === 0) {
+        if (wasCancelled) {
+          showToast(fmt(t("runner.cancelledOk"), { id: taskId }), "warn");
+        } else if (exitCode === 0) {
           showToast(fmt(t("runner.finishedOk"), { id: taskId }), "ok");
         } else if (exitCode != null) {
           showToast(fmt(t("runner.finishedFail"), { id: taskId, code: exitCode }), "warn");
@@ -2482,15 +2576,7 @@ function startRunLogPolling(taskId) {
         fetchAll().catch(() => {});
       }
     } catch (error) {
-      if (
-        state.runPollToken !== token
-        || $("detail-sec").hidden
-        || !state.detail
-        || state.detail.id !== taskId
-      ) {
-        stopRunLogPolling();
-        return;
-      }
+      if (!stillPolling()) return;
       consecutiveErrors += 1;
       if (consecutiveErrors < 5) {
         scheduleNext();
@@ -2506,12 +2592,16 @@ function startRunLogPolling(taskId) {
 async function fetchRunLogForDetail(taskId, options) {
   if (!taskId || state.observe) return null;
   const expandOnDone = Boolean(options && options.expandOnDone);
+  const repo = options && options.repo !== undefined
+    ? options.repo
+    : (state.detailRepo != null ? state.detailRepo : activeRepoKey());
   const token = Symbol("run-log-fetch");
   state.runLogFetchToken = token;
   try {
-    const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`));
+    const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`, null, repo));
     if (
       state.runLogFetchToken !== token
+      || repo !== activeRepoKey()
       || $("detail-sec").hidden
       || !state.detail
       || state.detail.id !== taskId
@@ -2526,7 +2616,7 @@ async function fetchRunLogForDetail(taskId, options) {
     if (expandOnDone) state.runLogExpanded = true;
     renderAgentRunSection(state.detail);
     if (payload && payload.running) {
-      startRunLogPolling(taskId);
+      startRunLogPolling(taskId, repo);
     } else if (state.runPollTaskId === taskId) {
       stopRunLogPolling();
     }
@@ -2535,6 +2625,7 @@ async function fetchRunLogForDetail(taskId, options) {
     if (
       expandOnDone
       && state.runLogFetchToken === token
+      && repo === activeRepoKey()
       && state.detail
       && state.detail.id === taskId
     ) {
@@ -2546,18 +2637,32 @@ async function fetchRunLogForDetail(taskId, options) {
   }
 }
 
+// Runner writes outlive suspension of panel reads, but belong to one drawer.
+function beginRunnerAction(action, detail, repo) {
+  const token = Symbol(action);
+  state.runToken = token;
+  state.runBusy = action;
+  renderAgentRunSection(detail);
+  return () => state.runToken === token && repo === activeRepoKey();
+}
+
+function finishRunnerAction() {
+  state.runToken = null;
+  state.runBusy = null;
+  if (state.detail && !$("detail-sec").hidden) renderAgentRunSection(state.detail);
+}
+
 async function previewTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
-  const panels = state.panels;
   const taskId = detail.id;
-  state.runBusy = "preview";
-  renderAgentRunSection(detail);
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
+  const currentRun = beginRunnerAction("preview", detail, repo);
   try {
     const res = await postJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`, null, repo),
       { dry_run: true, lang: state.lang || "en" },
     );
-    if (panels !== state.panels || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    if (!currentRun() || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
     state.runPreview = {
       taskId,
       command: String((res && res.command) || ""),
@@ -2566,40 +2671,35 @@ async function previewTaskRunner(detail) {
       agent: String((res && res.agent) || detail.agent || ""),
     };
   } catch (error) {
-    if (panels !== state.panels) return;
+    if (!currentRun()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     setActionStatus(msg, true);
     showToast(msg, "error");
   } finally {
-    if (panels !== state.panels) return;
-    if (state.runBusy === "preview") state.runBusy = null;
-    if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
-      renderAgentRunSection(state.detail);
-    }
+    if (currentRun()) finishRunnerAction();
   }
 }
 
 async function startTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
-  const panels = state.panels;
   const taskId = detail.id;
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
   const shouldStart = detail.status === "todo" || detail.status === "rework";
-  state.runBusy = "run";
-  renderAgentRunSection(detail);
+  const currentRun = beginRunnerAction("run", detail, repo);
   try {
     const res = await postJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`, null, repo),
       { dry_run: false, start: shouldStart, lang: state.lang || "en" },
     );
-    if (panels !== state.panels || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    if (!currentRun() || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
     const agentName = (res && res.agent) || detail.agent || "";
     const msg = fmt(t("runner.startedOk"), { id: taskId, agent: agentName });
     setActionStatus(msg, false);
     showToast(msg, "ok");
 
     if (res && res.running === false) {
-      await fetchRunLogForDetail(taskId);
-      fetchAll().catch(() => {});
+      await fetchRunLogForDetail(taskId, { repo });
+      if (currentRun()) fetchAll().catch(() => {});
       return;
     }
 
@@ -2614,28 +2714,78 @@ async function startTaskRunner(detail) {
     state.runLogText = "";
     state.runLogExpanded = true;
     renderAgentRunSection(state.detail);
-    startRunLogPolling(taskId);
+    startRunLogPolling(taskId, repo);
     if (shouldStart) {
       fetchAll().catch(() => {});
     }
   } catch (error) {
-    if (panels !== state.panels) return;
+    if (!currentRun()) return;
     if (error && error.status === 409) {
       const msg = error.message || fmt(t("runner.alreadyRunning"), { id: taskId });
       setActionStatus(msg, false);
       showToast(msg, "warn");
-      fetchRunLogForDetail(taskId);
+      fetchRunLogForDetail(taskId, { repo });
     } else {
       const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
       setActionStatus(msg, true);
       showToast(msg, "error");
     }
   } finally {
-    if (panels !== state.panels) return;
-    if (state.runBusy === "run") state.runBusy = null;
+    if (currentRun()) finishRunnerAction();
+  }
+}
+
+async function cancelTaskRunner(detail) {
+  if (!detail || !canWriteTasks() || state.runBusy) return;
+  const taskId = detail.id;
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
+  const currentRun = beginRunnerAction("cancel", detail, repo);
+  try {
+    const res = await postJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run/cancel`, null, repo),
+      {},
+    );
+    if (!currentRun()) return;
+    const cancelled = !(res && (res.cancelled === false || res.canceled === false));
+    const msg = cancelled
+      ? fmt(t("runner.cancelledOk"), { id: taskId })
+      : fmt(t("runner.cancelNotRunning"), { id: taskId });
+    setActionStatus(msg, false);
+    showToast(msg, cancelled ? "warn" : "ok");
+    if (state.runPollTaskId === taskId) {
+      stopRunLogPolling();
+    }
+    if (state.runLogData && state.runLogData.taskId === taskId) {
+      state.runLogData = {
+        ...state.runLogData,
+        running: Boolean(res && res.running === true),
+        cancelled,
+        status: (res && res.status) || (cancelled ? "cancelled" : state.runLogData.status),
+      };
+    }
     if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
       renderAgentRunSection(state.detail);
+      await fetchRunLogForDetail(taskId, { repo });
     }
+    if (currentRun()) {
+      fetchAll().catch(() => {});
+    }
+  } catch (error) {
+    if (!currentRun()) return;
+    if (error && (error.status === 409 || error.status === 404)) {
+      const msg = error.message || fmt(t("runner.cancelNotRunning"), { id: taskId });
+      setActionStatus(msg, false);
+      showToast(msg, "warn");
+      if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
+        await fetchRunLogForDetail(taskId, { repo });
+      }
+    } else {
+      const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+      setActionStatus(msg, true);
+      showToast(msg, "error");
+    }
+  } finally {
+    if (currentRun()) finishRunnerAction();
   }
 }
 
@@ -2648,6 +2798,7 @@ function renderAgentRunSection(detail) {
   const canUseRunner = Boolean(isRunnableStatus && runnerSpec && canWriteTasks());
   const runLog = state.runLogData && state.runLogData.taskId === detail.id ? state.runLogData : null;
   const isRunning = Boolean(runLog && runLog.running);
+  const canCancelRun = Boolean(isRunning && canWriteTasks());
   const preview = state.runPreview && state.runPreview.taskId === detail.id ? state.runPreview : null;
   const hasRunRecord = Boolean(
     detail.last_agent_run
@@ -2717,6 +2868,15 @@ function renderAgentRunSection(detail) {
       `</button>`
     );
   }
+  if (canCancelRun) {
+    const cancelBusy = state.runBusy === "cancel";
+    const disableCancel = Boolean(state.runBusy);
+    controlParts.push(
+      `<button id="runner-cancel-btn" class="ctrl-btn ctrl-btn-compact ctrl-btn-cancel-run" type="button"${disableCancel ? " disabled" : ""}>` +
+        `${svgIcon("stop", 13)}<span>${escapeHTML(cancelBusy ? t("runner.cancelling") : t("runner.cancelRun"))}</span>` +
+      `</button>`
+    );
+  }
   if (hasRunRecord || isRunning || (state.runLogText != null && state.runLogText.length > 0)) {
     controlParts.push(
       `<button id="run-log-toggle" class="text-action" type="button">${escapeHTML(state.runLogExpanded ? t("detailSections.agentRunHide") : t("detailSections.agentRunExpand"))}</button>`
@@ -2776,6 +2936,10 @@ function renderAgentRunSection(detail) {
   if (startBtn) {
     startBtn.addEventListener("click", () => startTaskRunner(detail));
   }
+  const cancelBtn = $("runner-cancel-btn");
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", () => cancelTaskRunner(detail));
+  }
   const copyCmdBtn = $("runner-preview-copy");
   if (copyCmdBtn && preview) {
     copyCmdBtn.addEventListener("click", async () => {
@@ -2826,16 +2990,18 @@ function setActionStatus(message, isError) {
 async function runTaskAction(labelFn, requestFn, applyResult) {
   if (state.actionBusy) return;
   const taskId = state.detail?.id;
-  const panels = state.panels;
-  const stillOpen = () => panels === state.panels && state.detail?.id === taskId && state.selected === taskId;
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
+  const switchToken = state.repoSwitchToken;
+  const sameRepo = () => switchToken === state.repoSwitchToken && repo === activeRepoKey();
+  const stillOpen = () => sameRepo() && state.detail?.id === taskId && state.selected === taskId;
   state.actionBusy = true;
   syncKanbanDraggable();
   setActionStatus(t("actions.working"), false);
   renderDetailActions(state.detail);
   try {
-    const result = await requestFn();
+    const result = await requestFn(repo);
     // A confirmed write stays successful even when the next Git read fails.
-    if (panels !== state.panels) return;
+    if (!sameRepo()) return;
     const msg = labelFn(result);
     if (stillOpen()) setActionStatus(msg, false);
     showToast(msg, "ok");
@@ -2845,11 +3011,11 @@ async function runTaskAction(labelFn, requestFn, applyResult) {
       return;
     }
     await fetchAll().catch(showError);
-    if (taskId && stillOpen() && !state.editOpen) {
+    if (taskId && stillOpen() && !state.editOpen && !state.suspended) {
       await renderDetail(taskId, { preserveFocus: true });
     }
   } catch (error) {
-    if (panels !== state.panels) return;
+    if (!sameRepo()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     if (stillOpen()) setActionStatus(msg, true);
     showToast(msg, "error");
@@ -2895,7 +3061,7 @@ function renderDetailActions(detail) {
       "ctrl-btn-accent",
       () => runTaskAction(
         (res) => fmt(t("actions.startedOk"), { branch: res.branch || "" }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`), {}),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`, null, repo), {}),
       ),
     ));
   }
@@ -2908,7 +3074,7 @@ function renderDetailActions(detail) {
         (res) => res.ok
           ? fmt(t("actions.checkOk"), { files: res.changed_files || 0 })
           : fmt(t("actions.checkFail"), { code: (res.test && res.test.exit_code != null) ? res.test.exit_code : 1 }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/check`), { run_tests: true }),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/check`, null, repo), { run_tests: true }),
       ),
     ));
 
@@ -2920,7 +3086,7 @@ function renderDetailActions(detail) {
           (res) => res.up_to_date
             ? t("actions.syncUpToDate")
             : fmt(t("actions.syncOk"), { behind: res.behind || 0, branch: res.branch || "" }),
-          () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`), { mode: "rebase", dry_run: false }),
+          (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`, null, repo), { mode: "rebase", dry_run: false }),
         ),
       ));
       box.append(makeBtn(
@@ -2928,15 +3094,17 @@ function renderDetailActions(detail) {
         "",
         async () => {
           if (state.actionBusy) return;
+          const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
           state.actionBusy = true;
           syncKanbanDraggable();
           setActionStatus(t("actions.working"), false);
           renderDetailActions(state.detail);
           try {
             const res = await postJSON(
-              apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`),
+              apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`, null, repo),
               { mode: "rebase", dry_run: true },
             );
+            if (repo !== activeRepoKey()) return;
             const msg = res.up_to_date
               ? t("actions.syncUpToDate")
               : (res.clean
@@ -2945,6 +3113,7 @@ function renderDetailActions(detail) {
             setActionStatus(msg, !res.clean);
             showToast(msg, res.clean ? "ok" : "error");
           } catch (error) {
+            if (repo !== activeRepoKey()) return;
             const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
             setActionStatus(msg, true);
             showToast(msg, "error");
@@ -2964,7 +3133,7 @@ function renderDetailActions(detail) {
       "",
       () => runTaskAction(
         () => fmt(t("actions.reviewOk"), { id }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`), {}),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`, null, repo), {}),
       ),
     ));
   }
@@ -2976,7 +3145,7 @@ function renderDetailActions(detail) {
       "ctrl-btn-success",
       () => runTaskAction(
         () => fmt(t("actions.doneOk"), { id }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`), { merge: true, clean: false }),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`, null, repo), { merge: true, clean: false }),
       ),
       blocked,
     ));
@@ -2985,7 +3154,7 @@ function renderDetailActions(detail) {
       "",
       () => runTaskAction(
         () => fmt(t("actions.doneOk"), { id }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`), { merge: true, clean: true }),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`, null, repo), { merge: true, clean: true }),
       ),
       blocked,
     ));
@@ -3138,9 +3307,80 @@ function renderDiffPayloadHTML(payload) {
   return parts.join("");
 }
 
-async function loadFileDiff(taskId, filePath, viewerEl) {
-  const key = `${taskId}:${filePath}`;
+function collectEvidenceNextSteps(detail) {
+  if (!detail || typeof detail !== "object") return [];
+  const seen = new Set();
+  const steps = [];
+  const addStep = (rawCmd, code) => {
+    const cmd = typeof rawCmd === "string" ? rawCmd.trim() : "";
+    if (!cmd || seen.has(cmd)) return;
+    seen.add(cmd);
+    steps.push({ command: cmd, code: code ? String(code) : "" });
+  };
+  const blockers = Array.isArray(detail.blockers) ? detail.blockers : [];
+  for (const item of blockers) {
+    if (item && typeof item === "object") {
+      addStep(item.next_step, item.code);
+    }
+  }
+  if (detail.test_evidence && typeof detail.test_evidence === "object") {
+    addStep(detail.test_evidence.next_step, detail.test_evidence.status || "test");
+  }
+  if (detail.test && typeof detail.test === "object") {
+    addStep(detail.test.next_step, "test");
+  }
+  return steps;
+}
+
+function renderEvidenceNextStepsHTML(nextSteps, containerId) {
+  if (!Array.isArray(nextSteps) || !nextSteps.length) return "";
+  const idAttr = containerId ? ` id="${escapeHTML(containerId)}"` : "";
+  return (
+    `<div${idAttr} class="evidence-next-steps">` +
+      `<span class="next-step-label">${escapeHTML(t("detailSections.nextStepLabel"))}</span>` +
+      `<div class="next-step-list">` +
+        nextSteps.map((step) => {
+          const tip = fmt(t("detailSections.nextStepCopyTooltip"), { command: step.command });
+          return (
+            `<button type="button" class="next-step-pill num" data-copy-next-step="${escapeHTML(step.command)}" title="${escapeHTML(tip)}" aria-label="${escapeHTML(tip)}">` +
+              `<span class="next-step-cmd">${escapeHTML(step.command)}</span>` +
+              `<span class="next-step-copy-icon" aria-hidden="true">${svgIcon("copy", 12)}</span>` +
+            `</button>`
+          );
+        }).join("") +
+      `</div>` +
+    `</div>`
+  );
+}
+
+function wireNextStepCopyButtons(root, onStatus) {
+  if (!root) return;
+  root.querySelectorAll("[data-copy-next-step]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const command = btn.dataset.copyNextStep || "";
+      if (!command) return;
+      try {
+        await copyTextToClipboard(command);
+        const msg = fmt(t("detailSections.nextStepCopied"), { command });
+        if (typeof onStatus === "function") onStatus(msg, false);
+        showToast(msg, "ok");
+      } catch (error) {
+        const msg = fmt(t("copyFailed"), { error: error.message || error });
+        if (typeof onStatus === "function") onStatus(msg, true);
+        showToast(msg, "error");
+      }
+    });
+  });
+}
+
+async function loadFileDiff(taskId, filePath, viewerEl, repoOverride) {
+  const repo = repoOverride !== undefined
+    ? repoOverride
+    : (state.detailRepo != null ? state.detailRepo : activeRepoKey());
+  const gen = state.fetchGen;
+  const detailReq = state.detailRequest;
   const cache = state.diffCache;
+  const key = diffCacheKey(taskId, filePath, repo);
   if (state.diffCache[key]) {
     applyDiffScopeDecoration(viewerEl, state.diffCache[key]);
     viewerEl.innerHTML = renderDiffPayloadHTML(state.diffCache[key]);
@@ -3149,15 +3389,67 @@ async function loadFileDiff(taskId, filePath, viewerEl) {
   viewerEl.innerHTML = `<div class="diff-viewer-note">${escapeHTML(t("detailSections.diffLoading"))}</div>`;
   try {
     const payload = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`, { file: filePath })
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`, { file: filePath }, repo)
     );
-    if (state.diffCache !== cache) return;
-    cache[key] = payload;
+    if (
+      repo !== activeRepoKey()
+      || detailReq !== state.detailRequest
+      || !viewerEl.isConnected
+    ) {
+      return;
+    }
+    if (cache === state.diffCache && gen === state.fetchGen) {
+      cache[key] = payload;
+    }
     applyDiffScopeDecoration(viewerEl, payload);
     viewerEl.innerHTML = renderDiffPayloadHTML(payload);
   } catch (error) {
+    if (
+      repo !== activeRepoKey()
+      || detailReq !== state.detailRequest
+      || !viewerEl.isConnected
+    ) {
+      return;
+    }
     viewerEl.innerHTML = `<div class="diff-viewer-note error">${escapeHTML(error.message || String(error))}</div>`;
   }
+}
+
+function renderDetailSessions(detail, row) {
+  const allSessions = (state.sessions && state.sessions.sessions) || [];
+  const taskSessions = allSessions.filter((item) => item.task === detail.id);
+  const actPoints = [];
+  if (row.file_activity_at) {
+    actPoints.push(`${t("detailSections.fileActivity")}: ${localDateTime(row.file_activity_at)}`);
+  }
+  if (row.session_activity_at) {
+    actPoints.push(`${t("detailSections.sessionActivity")}: ${localDateTime(row.session_activity_at)}`);
+  }
+  let sessionsInner = "";
+  if (actPoints.length) {
+    sessionsInner += `<div class="detail-activity-strip num">${actPoints.map(escapeHTML).join(" · ")}</div>`;
+  }
+  if (taskSessions.length) {
+    sessionsInner += taskSessions.map((sess) => {
+      const msg = sess.last_message
+        ? `<p class="detail-session-msg">${escapeHTML(sess.last_message)}</p>`
+        : "";
+      return (
+        `<div class="detail-session-card">` +
+          `<div class="detail-session-top">` +
+            `<span class="session-adapter">${escapeHTML(sess.adapter)}</span>` +
+            `<span class="session-state state-${escapeHTML(sess.state)}">${svgIcon(sess.state, 12)}<span>${escapeHTML(t(`states.${sess.state}`))}</span></span>` +
+            `<span class="muted">${escapeHTML(sess.model || "—")}</span>` +
+            `<span class="muted num">${escapeHTML(localTime(sess.last_active_at))}</span>` +
+          `</div>` +
+          msg +
+        `</div>`
+      );
+    }).join("");
+  } else {
+    sessionsInner += `<p class="muted">${escapeHTML(t(state.lowResource ? "live.saverDetail" : "detailSections.sessionsEmpty"))}</p>`;
+  }
+  return sessionsInner;
 }
 
 function renderNoteHistory(detail) {
@@ -3197,18 +3489,20 @@ function refreshOpenDetail() {
 
 async function renderDetail(id, options) {
   const sameTask = state.detail?.id === id;
+  const repo = activeRepoKey();
   const request = ++state.detailRequest;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
     const data = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: activityMode() }), options?.signal,
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: activityMode() }, repo), options?.signal,
     );
-    if (request !== state.detailRequest || options?.signal?.aborted) return;
+    if (request !== state.detailRequest || repo !== activeRepoKey() || options?.signal?.aborted) return;
     if (options?.background && (state.actionBusy || hasDetailDraft())) return;
     state.diffCache = {};
     state.detail = data;
+    state.detailRepo = repo;
   } catch (error) {
-    if (request === state.detailRequest && !options?.signal?.aborted) {
+    if (request === state.detailRequest && repo === activeRepoKey() && !options?.signal?.aborted) {
       showError(error);
       if (!state.detail && !$("detail-sec").hidden) {
         const retry = document.createElement("button");
@@ -3360,7 +3654,10 @@ async function renderDetail(id, options) {
     scopeCount ? fmt(t("chips.scopeBad"), { count: scopeCount }) : t("chips.scopeOk"),
   ]);
   const test = detail.test || {};
-  if (test.result === "ok") {
+  const testStale = test.result === "stale" || test.stale === true || Boolean(detail.test_evidence && detail.test_evidence.stale);
+  if (testStale) {
+    chips.push(["test", "warn", t("chips.testStale")]);
+  } else if (test.result === "ok") {
     chips.push(["test", "ok", t("chips.testOk")]);
   } else if (test.last_run && test.last_run.exit_code != null) {
     chips.push(["test", "bad", fmt(t("chips.testBad"), { code: test.last_run.exit_code })]);
@@ -3416,6 +3713,8 @@ async function renderDetail(id, options) {
   if (warnings.length) {
     chips.push(["warnings", "warn", warnings.map((item) => item.message).join("; ")]);
   }
+  const nextSteps = collectEvidenceNextSteps(detail);
+  const nextStepsHtml = renderEvidenceNextStepsHTML(nextSteps, "detail-next-steps");
   sections.push(
     `<div class="detail-section">` +
       `<h3 class="detail-section-title">${escapeHTML(t("evidence"))}</h3>` +
@@ -3424,6 +3723,7 @@ async function renderDetail(id, options) {
           `<span class="chip ${cls}"><span class="chip-dot" aria-hidden="true"></span><b>${escapeHTML(t(`chips.${key}`))}</b><span class="num">${escapeHTML(text)}</span></span>`
         ).join("") +
       `</div>` +
+      nextStepsHtml +
     `</div>`
   );
 
@@ -3453,7 +3753,7 @@ async function renderDetail(id, options) {
             const ins = f.insertions != null ? `<span class="diff-ins num">+${f.insertions}</span>` : "";
             const del = f.deletions != null ? `<span class="diff-del num">−${f.deletions}</span>` : "";
             const isOpen = state.diffOpenFiles.has(f.path);
-            const cachedScope = worstDiffScope(state.diffCache[`${detail.id}:${f.path}`]);
+            const cachedScope = worstDiffScope(state.diffCache[diffCacheKey(detail.id, f.path, repo)]);
             const fileScope = cachedScope
               || (deniedSet.has(f.path) ? "denied" : (outsideSet.has(f.path) ? "outside" : "ok"));
             const scopeCls = fileScope === "denied"
@@ -3582,43 +3882,10 @@ async function renderDetail(id, options) {
   );
 
   // Linked session activity
-  const allSessions = (state.sessions && state.sessions.sessions) || [];
-  const taskSessions = allSessions.filter((item) => item.task === detail.id);
-  const actPoints = [];
-  if (row.file_activity_at) {
-    actPoints.push(`${t("detailSections.fileActivity")}: ${localDateTime(row.file_activity_at)}`);
-  }
-  if (row.session_activity_at) {
-    actPoints.push(`${t("detailSections.sessionActivity")}: ${localDateTime(row.session_activity_at)}`);
-  }
-  let sessionsInner = "";
-  if (actPoints.length) {
-    sessionsInner += `<div class="detail-activity-strip num">${actPoints.map(escapeHTML).join(" · ")}</div>`;
-  }
-  if (taskSessions.length) {
-    sessionsInner += taskSessions.map((sess) => {
-      const msg = sess.last_message
-        ? `<p class="detail-session-msg">${escapeHTML(sess.last_message)}</p>`
-        : "";
-      return (
-        `<div class="detail-session-card">` +
-          `<div class="detail-session-top">` +
-            `<span class="session-adapter">${escapeHTML(sess.adapter)}</span>` +
-            `<span class="session-state state-${escapeHTML(sess.state)}">${svgIcon(sess.state, 12)}<span>${escapeHTML(t(`states.${sess.state}`))}</span></span>` +
-            `<span class="muted">${escapeHTML(sess.model || "—")}</span>` +
-            `<span class="muted num">${escapeHTML(localTime(sess.last_active_at))}</span>` +
-          `</div>` +
-          msg +
-        `</div>`
-      );
-    }).join("");
-  } else {
-    sessionsInner += `<p class="muted">${escapeHTML(t(state.lowResource ? "live.saverDetail" : "detailSections.sessionsEmpty"))}</p>`;
-  }
   sections.push(
     `<div class="detail-section">` +
       `<h3 class="detail-section-title">${escapeHTML(t("detailSections.sessions"))}</h3>` +
-      `<div class="detail-sessions">${sessionsInner}</div>` +
+      `<div class="detail-sessions">${renderDetailSessions(detail, row)}</div>` +
     `</div>`
   );
 
@@ -3691,11 +3958,16 @@ async function renderDetail(id, options) {
     });
   }
 
+  // Wire click-to-copy evidence next-step pills
+  wireNextStepCopyButtons($("detail"), setActionStatus);
+
   // Wire inline edit form
   const editForm = $("detail-edit-form");
   if (editForm) {
     editForm.addEventListener("submit", (event) => {
       event.preventDefault();
+      const fields = Array.from(editForm.querySelectorAll("input, textarea"));
+      const submitted = fields.map(field => field.value);
       const title = ($("edit-title").value || "").trim();
       const agent = ($("edit-agent").value || "").trim();
       const allow = ($("edit-allow").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -3704,11 +3976,14 @@ async function renderDetail(id, options) {
       const body = $("edit-body").value || "";
       runTaskAction(
         () => fmt(t("actions.editOk"), { id: detail.id }),
-        async () => {
-          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`), {
+        async (actionRepo) => {
+          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`, null, actionRepo), {
             title, agent, allow, deny, depends, body,
           });
-          if (editForm.isConnected) state.editOpen = false;
+          if (actionRepo === activeRepoKey() && editForm.isConnected &&
+              fields.every((field, i) => field.value === submitted[i])) {
+            cancelSheetEdit();
+          }
           return result;
         },
       );
@@ -3723,7 +3998,7 @@ async function renderDetail(id, options) {
     const viewer = item.querySelector(".diff-viewer");
     if (!btn || !viewer || !filePath) return;
     if (state.diffOpenFiles.has(filePath)) {
-      loadFileDiff(detail.id, filePath, viewer);
+      loadFileDiff(detail.id, filePath, viewer, repo);
     }
     btn.addEventListener("click", () => {
       const opening = !item.classList.contains("is-open");
@@ -3732,7 +4007,7 @@ async function renderDetail(id, options) {
       viewer.hidden = !opening;
       if (opening) {
         state.diffOpenFiles.add(filePath);
-        loadFileDiff(detail.id, filePath, viewer);
+        loadFileDiff(detail.id, filePath, viewer, repo);
       } else {
         state.diffOpenFiles.delete(filePath);
       }
@@ -3759,7 +4034,7 @@ async function renderDetail(id, options) {
         if (viewer) viewer.hidden = !shouldOpen;
         if (shouldOpen) {
           state.diffOpenFiles.add(filePath);
-          if (viewer) loadFileDiff(detail.id, filePath, viewer);
+          if (viewer) loadFileDiff(detail.id, filePath, viewer, repo);
         } else {
           state.diffOpenFiles.delete(filePath);
         }
@@ -3779,14 +4054,14 @@ async function renderDetail(id, options) {
   // Wire agent run controls, live status & log output
   renderAgentRunSection(detail);
   if (!state.runners && !state.observe) {
-    fetchRunnersAsync();
+    fetchRunnersAsync(state.fetchGen, repo);
   }
   const shouldFetchRunLog = (
     (!state.runLogData || state.runLogData.taskId !== detail.id)
     && (["todo", "doing", "review", "rework"].includes(detail.status) || Boolean(detail.last_agent_run))
   );
   if (shouldFetchRunLog) {
-    fetchRunLogForDetail(detail.id);
+    fetchRunLogForDetail(detail.id, { repo });
   }
 
   const noteForm = $("detail-note-form");
@@ -3799,7 +4074,7 @@ async function renderDetail(id, options) {
       const draft = input.value;
       runTaskAction(
         () => t("actions.noteOk"),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text }),
+        (actionRepo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`, null, actionRepo), { text }),
         ({ note }) => {
           // Use the stored entry immediately. Keep any new draft typed in flight.
           if (!input.isConnected) return;
@@ -3819,14 +4094,17 @@ async function renderDetail(id, options) {
 async function copyHandoff() {
   const id = state.detail && state.detail.id;
   if (!id) return;
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
   try {
     const payload = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/prompt`, { lang: state.lang || "en" })
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/prompt`, { lang: state.lang || "en" }, repo)
     );
+    if (repo !== activeRepoKey()) return;
     await copyTextToClipboard(payload.text || "");
     setActionStatus(t("copied"), false);
     showToast(t("copied"), "ok");
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     const msg = fmt(t("copyFailed"), { error: error.message || error });
     setActionStatus(msg, true);
     showToast(msg, "error");
@@ -4031,16 +4309,17 @@ async function fetchPrPreview(taskId, lang) {
     if (ghBox) ghBox.hidden = true;
   }
 
+  const repo = activeRepoKey();
   try {
     const payload = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/pr`, { lang: chosenLang })
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/pr`, { lang: chosenLang }, repo)
     );
-    if (state.prToken !== token || $("pr-modal").hidden) return;
+    if (state.prToken !== token || repo !== activeRepoKey() || $("pr-modal").hidden) return;
     state.prData = payload;
     state.prLoading = false;
     renderPrModalPayload(payload);
   } catch (error) {
-    if (state.prToken !== token || $("pr-modal").hidden) return;
+    if (state.prToken !== token || repo !== activeRepoKey() || $("pr-modal").hidden) return;
     state.prData = null;
     state.prLoading = false;
     const metaStrip = $("pr-meta-strip");
@@ -4177,6 +4456,7 @@ function closeDetail() {
   state.runLogData = null;
   state.runLogFetchToken = null;
   state.runPreview = null;
+  state.runToken = null;
   state.runBusy = null;
   state.runLogExpanded = false;
   state.runLogText = null;
@@ -4187,6 +4467,7 @@ function closeDetail() {
   syncBodyScrollLock();
   $("detail").textContent = "";
   state.detail = null;
+  state.detailRepo = null;
 
   let target = state.lastFocus;
   if (!target || !document.contains(target)) {
@@ -4268,6 +4549,7 @@ async function importIssuePreview() {
     return;
   }
 
+  const repo = activeRepoKey();
   const token = Symbol("issue-import");
   state.createIssueToken = token;
   state.createIssueBusy = true;
@@ -4275,10 +4557,10 @@ async function importIssuePreview() {
 
   try {
     const payload = await postJSON(
-      apiUrl("/api/v1/issues/preview"),
+      apiUrl("/api/v1/issues/preview", null, repo),
       { ref, lang: state.lang || "en" },
     );
-    if (state.createIssueToken !== token || $("create-modal").hidden) return;
+    if (state.createIssueToken !== token || repo !== activeRepoKey() || $("create-modal").hidden) return;
 
     const suggestedTitle = String(
       (payload && (payload.suggested_title || payload.title)) || ""
@@ -4317,7 +4599,7 @@ async function importIssuePreview() {
       titleInput.focus();
     }
   } catch (error) {
-    if (state.createIssueToken !== token || $("create-modal").hidden) return;
+    if (state.createIssueToken !== token || repo !== activeRepoKey() || $("create-modal").hidden) return;
     errEl.textContent = (error && error.message) ? error.message : String(error);
     errEl.hidden = false;
   } finally {
@@ -4335,6 +4617,8 @@ function openCreateModal() {
   closePrModal({ skipFocus: true });
   $("create-form").reset();
   resetCreateIssueState();
+  state.selectedTemplateName = null;
+  renderTemplatePresets();
   const issueField = $("issue-import-field");
   if (issueField) {
     issueField.hidden = Boolean(state.demo || state.readOnly || state.observe);
@@ -4350,6 +4634,8 @@ function closeCreateModal() {
   if (modal.hidden) return;
   modal.hidden = true;
   resetCreateIssueState();
+  state.selectedTemplateName = null;
+  renderTemplatePresets();
   syncBodyScrollLock();
   $("new-task-btn").focus();
 }
@@ -4358,6 +4644,7 @@ async function submitCreateForm(event) {
   event.preventDefault();
   const errEl = $("create-error");
   errEl.hidden = true;
+  const repo = activeRepoKey();
   const title = $("inp-title").value.trim();
   const agent = $("inp-agent").value.trim();
   const allow = $("inp-allow").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -4366,6 +4653,9 @@ async function submitCreateForm(event) {
   const body = $("inp-body").value;
 
   const payload = { title, agent, allow, deny, depends, body };
+  if (state.selectedTemplateName) {
+    payload.template = state.selectedTemplateName;
+  }
   if (state.createIssue) {
     if (state.createIssue.issue) payload.issue = state.createIssue.issue;
     if (state.createIssue.issue_url) payload.issue_url = state.createIssue.issue_url;
@@ -4374,9 +4664,11 @@ async function submitCreateForm(event) {
   const submitBtn = $("create-submit");
   submitBtn.disabled = true;
   try {
-    const res = await postJSON(apiUrl("/api/v1/tasks"), payload);
+    const res = await postJSON(apiUrl("/api/v1/tasks", null, repo), payload);
+    if (repo !== activeRepoKey()) return;
     closeCreateModal();
     await fetchAll();
+    if (repo !== activeRepoKey()) return;
     if (res.task && res.task.id) {
       openDetail(res.task.id, $("new-task-btn"));
       const msg = fmt(t("create.createdOk"), { id: res.task.id });
@@ -4384,6 +4676,7 @@ async function submitCreateForm(event) {
       showToast(msg, "ok");
     }
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     errEl.textContent = error.message || String(error);
     errEl.hidden = false;
   } finally {
@@ -4918,16 +5211,17 @@ async function fetchStandup(since) {
   }
   renderStandupKpis(state.standupData ? state.standupData.summary : null);
 
+  const repo = activeRepoKey();
   try {
     const payload = await fetchJSON(
-      apiUrl("/api/v1/standup", { since: chosen, lang: state.lang || "en" })
+      apiUrl("/api/v1/standup", { since: chosen, lang: state.lang || "en" }, repo)
     );
-    if (state.standupToken !== token || $("standup-modal").hidden) return;
+    if (state.standupToken !== token || repo !== activeRepoKey() || $("standup-modal").hidden) return;
     state.standupData = payload;
     state.standupLoading = false;
     renderStandupPayload(payload);
   } catch (error) {
-    if (state.standupToken !== token || $("standup-modal").hidden) return;
+    if (state.standupToken !== token || repo !== activeRepoKey() || $("standup-modal").hidden) return;
     state.standupData = null;
     state.standupLoading = false;
     renderStandupKpis(null);
@@ -5031,20 +5325,21 @@ function renderBatchButtons() {
 
 async function runBatchCheck() {
   if (state.observe || state.readOnly || !state.actionToken || state.batchBusy) return;
+  const repo = activeRepoKey();
   state.batchBusy = "check";
   renderBatchButtons();
   try {
-    const res = await postJSON(apiUrl("/api/v1/batch/check"), {});
+    const res = await postJSON(apiUrl("/api/v1/batch/check", null, repo), {});
+    if (repo !== activeRepoKey()) return;
     await fetchAll();
-    if (state.detail && !$("detail-sec").hidden) {
-      await renderDetail(state.detail.id, { preserveFocus: true });
-    }
+    if (repo !== activeRepoKey()) return;
     const total = Number((res && res.total) || 0);
     const ok = Number((res && res.ok) || 0);
     const failed = Number((res && res.failed) || 0);
     const msg = fmt(t("batch.checkSummary"), { total, ok, failed });
     showToast(msg, failed > 0 ? "warn" : "ok");
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     showToast(fmt(t("actions.actionFailed"), { error: error.message || error }), "error");
   } finally {
     state.batchBusy = false;
@@ -5055,10 +5350,12 @@ async function runBatchCheck() {
 
 async function runBatchSyncPreview() {
   if (state.observe || state.batchBusy) return;
+  const repo = activeRepoKey();
   state.batchBusy = "sync";
   renderBatchButtons();
   try {
-    const res = await fetchJSON(apiUrl("/api/v1/batch/sync-preview"));
+    const res = await fetchJSON(apiUrl("/api/v1/batch/sync-preview", null, repo));
+    if (repo !== activeRepoKey()) return;
     const target = (res && res.target) || (state.overview && state.overview.target) || "main";
     const clean = Number((res && res.clean) || 0);
     const upToDate = Number((res && res.up_to_date) || 0);
@@ -5066,6 +5363,7 @@ async function runBatchSyncPreview() {
     const msg = fmt(t("batch.syncPreviewSummary"), { target, clean, upToDate, conflicts });
     showToast(msg, conflicts > 0 ? "warn" : "ok");
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     showToast(fmt(t("actions.actionFailed"), { error: error.message || error }), "error");
   } finally {
     state.batchBusy = false;
@@ -5148,6 +5446,9 @@ function renderArchivePayload(payload) {
   box.textContent = "";
 
   const candidates = (payload && Array.isArray(payload.candidates)) ? payload.candidates : [];
+  const candidateIds = candidates
+    .map((item) => (item && item.id ? String(item.id).trim() : ""))
+    .filter(Boolean);
   const skipped = (payload && Array.isArray(payload.skipped)) ? payload.skipped : [];
   const archived = (payload && Array.isArray(payload.archived)) ? payload.archived : [];
   const candidateCount = (payload && payload.candidate_count != null)
@@ -5225,10 +5526,10 @@ function renderArchivePayload(payload) {
   const writable = canMutateArchive();
   if (applyBtn) {
     applyBtn.hidden = !writable;
-    applyBtn.disabled = !writable || candidateCount === 0 || Boolean(state.archiveBusy) || Boolean(state.archiveLoading);
+    applyBtn.disabled = !writable || candidateIds.length === 0 || Boolean(state.archiveBusy) || Boolean(state.archiveLoading);
     applyBtn.textContent = state.archiveBusy === "apply"
       ? t("actions.working")
-      : fmt(t("archive.applyButton"), { count: candidateCount });
+      : fmt(t("archive.applyButton"), { count: candidateIds.length });
   }
   if (refreshBtn) {
     refreshBtn.disabled = Boolean(state.archiveLoading || state.archiveBusy);
@@ -5241,6 +5542,7 @@ async function fetchArchive(options) {
     return;
   }
   const quiet = Boolean(options && options.quiet);
+  const repo = activeRepoKey();
   const token = Symbol("archive");
   state.archiveToken = token;
   state.archiveLoading = true;
@@ -5262,13 +5564,13 @@ async function fetchArchive(options) {
   }
 
   try {
-    const payload = await fetchJSON(apiUrl("/api/v1/archive"));
-    if (state.archiveToken !== token || $("archive-modal").hidden) return;
+    const payload = await fetchJSON(apiUrl("/api/v1/archive", null, repo));
+    if (state.archiveToken !== token || repo !== activeRepoKey() || $("archive-modal").hidden) return;
     state.archiveData = payload;
     state.archiveLoading = false;
     renderArchivePayload(payload);
   } catch (error) {
-    if (state.archiveToken !== token || $("archive-modal").hidden) return;
+    if (state.archiveToken !== token || repo !== activeRepoKey() || $("archive-modal").hidden) return;
     state.archiveLoading = false;
     if (errEl) {
       errEl.textContent = fmt(t("archive.loadFailed"), { error: error.message || error });
@@ -5290,14 +5592,19 @@ async function applyArchiveEligible() {
   const candidates = (state.archiveData && Array.isArray(state.archiveData.candidates))
     ? state.archiveData.candidates
     : [];
-  if (!candidates.length) return;
+  const candidateIds = candidates
+    .map((item) => (item && item.id ? String(item.id).trim() : ""))
+    .filter(Boolean);
+  if (!candidateIds.length) return;
 
+  const repo = activeRepoKey();
   state.archiveBusy = "apply";
   if (state.archiveData) renderArchivePayload(state.archiveData);
   setArchiveStatus(t("actions.working"), false);
 
   try {
-    const res = await postJSON(apiUrl("/api/v1/archive"), {});
+    const res = await postJSON(apiUrl("/api/v1/archive", null, repo), { ids: candidateIds });
+    if (repo !== activeRepoKey()) return;
     const moved = Array.isArray(res && res.moved) ? res.moved.length : 0;
     const errors = Array.isArray(res && res.errors) ? res.errors.length : 0;
     let msg;
@@ -5315,33 +5622,48 @@ async function applyArchiveEligible() {
     state.archiveBusy = false;
     await Promise.all([fetchArchive({ quiet: true }), fetchAll()]);
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     setArchiveStatus(msg, true);
     showToast(msg, "error");
     state.archiveBusy = false;
     if (state.archiveData) renderArchivePayload(state.archiveData);
+  } finally {
+    if (state.archiveBusy === "apply") {
+      state.archiveBusy = false;
+      if (repo === activeRepoKey() && state.archiveData) renderArchivePayload(state.archiveData);
+    }
   }
 }
 
 async function restoreArchivedTask(taskId) {
   if (!canMutateArchive() || state.archiveBusy || state.archiveLoading || !taskId) return;
-  state.archiveBusy = `restore:${taskId}`;
+  const repo = activeRepoKey();
+  const busyTag = `restore:${taskId}`;
+  state.archiveBusy = busyTag;
   if (state.archiveData) renderArchivePayload(state.archiveData);
   setArchiveStatus(t("actions.working"), false);
 
   try {
-    await postJSON(apiUrl("/api/v1/archive/restore"), { id: taskId });
+    await postJSON(apiUrl("/api/v1/archive/restore", null, repo), { id: taskId });
+    if (repo !== activeRepoKey()) return;
     const msg = fmt(t("archive.restoredOk"), { id: taskId });
     setArchiveStatus(msg, false);
     showToast(msg, "ok");
     state.archiveBusy = false;
     await Promise.all([fetchArchive({ quiet: true }), fetchAll()]);
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     setArchiveStatus(msg, true);
     showToast(msg, "error");
     state.archiveBusy = false;
     if (state.archiveData) renderArchivePayload(state.archiveData);
+  } finally {
+    if (state.archiveBusy === busyTag) {
+      state.archiveBusy = false;
+      if (repo === activeRepoKey() && state.archiveData) renderArchivePayload(state.archiveData);
+    }
   }
 }
 
@@ -5420,6 +5742,7 @@ function openDndReworkModal(task) {
   const modal = $("dnd-modal");
   const body = $("dnd-body");
   if (!modal || !body) return;
+  const repo = activeRepoKey();
   state.dndReturnFocus = document.activeElement;
   state.dndReturnTaskId = task.id;
   state.dndModal = { kind: "rework", taskId: task.id, submitting: false };
@@ -5468,14 +5791,17 @@ function openDndReworkModal(task) {
     cancelBtn.disabled = true;
     submitBtn.textContent = t("actions.working");
     try {
-      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/rework`), { note });
+      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/rework`, null, repo), { note });
+      if (repo !== activeRepoKey()) return;
       closeDndModal(true);
       await fetchAll();
+      if (repo !== activeRepoKey()) return;
       if (state.detail && !$("detail-sec").hidden && state.detail.id === task.id) {
         await renderDetail(state.detail.id, { preserveFocus: true });
       }
       showToast(fmt(t("actions.reworkOk"), { id: task.id }), "ok");
     } catch (error) {
+      if (repo !== activeRepoKey()) return;
       const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
       errEl.textContent = msg;
       errEl.hidden = false;
@@ -5498,6 +5824,7 @@ async function openDndDoneModal(task) {
   const modal = $("dnd-modal");
   const body = $("dnd-body");
   if (!modal || !body) return;
+  const repo = activeRepoKey();
   const token = Symbol("dnd-done");
   state.dndReturnFocus = document.activeElement;
   state.dndReturnTaskId = task.id;
@@ -5522,9 +5849,9 @@ async function openDndDoneModal(task) {
 
   let detail;
   try {
-    detail = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}`));
+    detail = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}`, null, repo));
   } catch (error) {
-    if (state.dndModalToken !== token || modal.hidden) return;
+    if (state.dndModalToken !== token || repo !== activeRepoKey() || modal.hidden) return;
     body.innerHTML =
       `<p class="dnd-task-summary">${escapeHTML(task.title || task.id)}</p>` +
       `<p class="form-error">${escapeHTML(fmt(t("actions.actionFailed"), { error: error.message || error }))}</p>` +
@@ -5539,7 +5866,7 @@ async function openDndDoneModal(task) {
     return;
   }
 
-  if (state.dndModalToken !== token || modal.hidden) return;
+  if (state.dndModalToken !== token || repo !== activeRepoKey() || modal.hidden) return;
 
   const targetBranch = (state.overview && state.overview.target) || "main";
   const branchText = detail.branch || t("taskMeta.noBranch");
@@ -5564,6 +5891,8 @@ async function openDndDoneModal(task) {
       `</ul>`
     : "";
 
+  const nextStepsHtml = renderEvidenceNextStepsHTML(collectEvidenceNextSteps(detail), "");
+
   const warningsHtml = warnings.length
     ? `<p class="dnd-list-title">${escapeHTML(t("chips.warnings"))}</p>` +
       `<ul class="dnd-warnings">` +
@@ -5577,6 +5906,7 @@ async function openDndDoneModal(task) {
     `<div class="dnd-readiness-box ${blocked ? "is-blocked" : "is-ready"}">` +
       `<div class="dnd-readiness-head">${readyPillHtml}<span class="dnd-readiness-copy">${escapeHTML(summaryCopy)}</span></div>` +
       blockersHtml +
+      nextStepsHtml +
       warningsHtml +
     `</div>` +
     `<div class="dnd-local-note">${svgIcon("branch", 14)}<span>${escapeHTML(fmt(t("dnd.localMergeReminder"), { target: targetBranch }))}</span></div>` +
@@ -5586,6 +5916,8 @@ async function openDndDoneModal(task) {
       `<button id="dnd-merge-clean" class="ctrl-btn" type="button"${blocked ? " disabled" : ""}>${escapeHTML(t("actions.mergeDoneClean"))}</button>` +
       `<button id="dnd-merge-done" class="ctrl-btn ctrl-btn-success" type="button"${blocked ? " disabled" : ""}>${escapeHTML(t("actions.mergeDone"))}</button>` +
     `</div>`;
+
+  wireNextStepCopyButtons(body);
 
   const cancelBtn = $("dnd-cancel");
   const mergeDoneBtn = $("dnd-merge-done");
@@ -5605,17 +5937,20 @@ async function openDndDoneModal(task) {
     const prevLabel = activeBtn.textContent;
     activeBtn.textContent = t("actions.working");
     try {
-      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/done`), {
+      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/done`, null, repo), {
         merge: true,
         clean: Boolean(clean),
       });
+      if (repo !== activeRepoKey()) return;
       closeDndModal(true);
       await fetchAll();
+      if (repo !== activeRepoKey()) return;
       if (state.detail && !$("detail-sec").hidden && state.detail.id === task.id) {
         await renderDetail(state.detail.id, { preserveFocus: true });
       }
       showToast(fmt(t("actions.doneOk"), { id: task.id }), "ok");
     } catch (error) {
+      if (repo !== activeRepoKey()) return;
       const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
       errEl.textContent = msg;
       errEl.hidden = false;
@@ -5741,7 +6076,7 @@ function renderObserveLanes() {
     head.className = "lane-head";
     head.innerHTML =
       `<span class="lane-agent">${escapeHTML(adapter)}</span>` +
-      `<span class="muted num">${fmt(t("laneEvents"), { count: items.length })}</span>`;
+      `<span class="muted num">${escapeHTML(fmt(t("laneEvents"), { count: items.length }))}</span>`;
     lane.append(head);
     for (const item of items) {
       const row = document.createElement("div");
@@ -5822,7 +6157,7 @@ function renderSwimlanes() {
     head.className = "lane-head";
     head.innerHTML =
       `<span class="lane-agent">${escapeHTML(agent)}</span>` +
-      `<span class="muted num">${fmt(t("laneEvents"), { count: agentEvents.length })}</span>`;
+      `<span class="muted num">${escapeHTML(fmt(t("laneEvents"), { count: agentEvents.length }))}</span>`;
     lane.append(head);
 
     const byTask = new Map();
@@ -6542,9 +6877,9 @@ async function main() {
     if (!id || !note) return;
     runTaskAction(
       () => fmt(t("actions.reworkOk"), { id }),
-      async () => {
-        const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`), { note });
-        if (state.detail?.id === id && $("rework-note-input").value.trim() === note) {
+      async (repo) => {
+        const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`, null, repo), { note });
+        if (repo === activeRepoKey() && state.detail?.id === id && $("rework-note-input").value.trim() === note) {
           $("rework-box").hidden = true;
           $("rework-note-input").value = "";
         }
