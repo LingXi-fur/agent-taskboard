@@ -106,7 +106,7 @@ atb pr T001 --lang zh --copy
 | 查看近期任务 | 按 `⌘K` 或 `Ctrl+K`，输入 `> 表格`，选择“近 7 天”，点击列头排序。 |
 | 移动任务 | 手机上左右滑动切换状态列。点卡片的移动按钮，或按 `Alt+↓` 查看可选操作。 |
 
-[查看快捷键、本地 Markdown 导入和筛选撤销](docs/console-interactions.md#中文操作说明)
+[查看快捷键、本地 Markdown 导入和筛选撤销](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/console-interactions.md#中文操作说明)
 
 在任意初始化过的仓库中运行（或在任意目录用 `--observe` 观察本机 Agent 会话）：
 

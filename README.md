@@ -106,7 +106,7 @@ When the completed count stays still, choose **Latest note** beside the count to
 | Inspect history | Press `Ctrl+K` or `⌘K`, enter `> table` and choose **Last 7 days**. Click a header to sort. |
 | Move a task | Swipe between columns on a phone. Use the card's move button or `Alt+↓` to see valid actions. |
 
-[View shortcuts, local Markdown import and filter undo](docs/console-interactions.md)
+[View shortcuts, local Markdown import and filter undo](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/console-interactions.md)
 
 Start the interactive console in any initialized repository (or in `--observe` mode anywhere to monitor local agent sessions without `.taskboard/`):
 

@@ -155,7 +155,7 @@ jobs:
           git config --global user.email "ci@example.com"
           node --check src/agent_taskboard/web/app.js
           node --check src/agent_taskboard/web/interactions.js
-          TZ=UTC PYTHONPATH=src:tests python -m unittest test_web_locales test_web_theme -v
+          TZ=UTC PYTHONPATH=src:tests python -m unittest test_web_locales test_web_theme test_packaging -v
 
       - name: Install Playwright and system browser dependencies
         timeout-minutes: 10
