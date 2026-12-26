@@ -54,6 +54,7 @@ Press Ctrl-C in the terminal to stop the demo.
 </details>
 
 - **Web Console** — Press `r` for **Worktree Radar & Handoff Studio**. Inspect overlapping lines, copy a revalidated handoff or preview an unmanaged worktree before **One-Click Adopt**.
+- **Health & MCP Setup Studio** (`d`) — Check repository health and eight session adapters, then copy your MCP client configuration.
 - **Resource saver** — In an initialized repo, `atb serve --low-resource --open` pauses automatic session and analytics reads. Tasks, notes and Git conflicts stay live across tabs. Toggle it per tab. Press `?` for shortcuts.
 
 ## How it works
@@ -149,6 +150,8 @@ atb new --from-issue 42 --agent claude --allow "src/api/**"
 
 Use `atb init --hooks` to opt into commit scope checks and a task-worktree push guard.
 Review existing hooks first.
+
+For PR checks, copy [`examples/github-action-atb-ci.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/github-action-atb-ci.yml) into `.github/workflows/`. The guard checks repository health, task sheets, scope and review readiness.
 
 ### Run an agent from the terminal
 

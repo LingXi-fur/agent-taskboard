@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -66,8 +67,21 @@ def _check_git_version() -> dict[str, Any]:
 
 
 def _check_config(repo_root: Path) -> tuple[dict[str, Any], config.Config | None]:
-    config_path = repo_root / ".taskboard" / "config.toml"
-    if not config_path.exists():
+    board_dir = repo_root / ".taskboard"
+    config_path = board_dir / "config.toml"
+    if board_dir.is_symlink() or config_path.is_symlink():
+        return (
+            _check_entry(
+                "config",
+                "FAIL",
+                ".taskboard/config.toml is a symlink; refusing to read",
+                "replace symlink with a regular file inside .taskboard/",
+            ),
+            None,
+        )
+    try:
+        cfg_stat = config_path.lstat()
+    except FileNotFoundError:
         return (
             _check_entry(
                 "config",
@@ -77,9 +91,52 @@ def _check_config(repo_root: Path) -> tuple[dict[str, Any], config.Config | None
             ),
             None,
         )
+    except OSError as exc:
+        return (
+            _check_entry(
+                "config",
+                "FAIL",
+                f"cannot inspect .taskboard/config.toml: {exc}",
+                "fix .taskboard/config.toml permissions",
+            ),
+            None,
+        )
+    if not stat.S_ISREG(cfg_stat.st_mode):
+        return (
+            _check_entry(
+                "config",
+                "FAIL",
+                ".taskboard/config.toml is not a regular file",
+                "replace with a regular TOML file",
+            ),
+            None,
+        )
+    try:
+        resolved_repo = repo_root.resolve()
+        resolved_cfg = config_path.resolve()
+    except OSError as exc:
+        return (
+            _check_entry(
+                "config",
+                "FAIL",
+                f"cannot resolve .taskboard/config.toml: {exc}",
+                "fix .taskboard/config.toml",
+            ),
+            None,
+        )
+    if not resolved_cfg.is_relative_to(resolved_repo):
+        return (
+            _check_entry(
+                "config",
+                "FAIL",
+                ".taskboard/config.toml resolves outside repository",
+                "replace with a regular file inside .taskboard/",
+            ),
+            None,
+        )
     try:
         cfg = config.load_config(repo_root)
-    except AtbError as exc:
+    except (AtbError, UnicodeDecodeError, OSError) as exc:
         return (
             _check_entry(
                 "config",
@@ -118,7 +175,18 @@ def _check_config(repo_root: Path) -> tuple[dict[str, Any], config.Config | None
 
 
 def _check_sheets(repo_root: Path) -> tuple[dict[str, Any], list[Sheet]]:
-    tasks_dir = repo_root / ".taskboard" / "tasks"
+    board_dir = repo_root / ".taskboard"
+    tasks_dir = board_dir / "tasks"
+    if board_dir.is_symlink() or tasks_dir.is_symlink():
+        return (
+            _check_entry(
+                "sheets",
+                "FAIL",
+                "refusing to read symlinked .taskboard/tasks directory",
+                "replace symlinked taskboard directories with regular directories",
+            ),
+            [],
+        )
     if not tasks_dir.is_dir():
         return (
             _check_entry(
@@ -128,11 +196,48 @@ def _check_sheets(repo_root: Path) -> tuple[dict[str, Any], list[Sheet]]:
             ),
             [],
         )
+    try:
+        resolved_repo = repo_root.resolve()
+        resolved_tasks = tasks_dir.resolve()
+    except OSError as exc:
+        return (
+            _check_entry(
+                "sheets",
+                "FAIL",
+                f"cannot resolve .taskboard/tasks: {exc}",
+                "fix .taskboard/tasks directory",
+            ),
+            [],
+        )
+    if not resolved_tasks.is_relative_to(resolved_repo):
+        return (
+            _check_entry(
+                "sheets",
+                "FAIL",
+                ".taskboard/tasks resolves outside repository",
+                "keep task sheets inside the repository",
+            ),
+            [],
+        )
 
     valid_sheets: list[Sheet] = []
     problems: list[str] = []
     for path in sorted(tasks_dir.glob("*.md")):
+        if path.is_symlink():
+            problems.append(f"{path.name} refused (symlink)")
+            continue
         try:
+            st = path.lstat()
+        except OSError as exc:
+            problems.append(f"{path.name} cannot be inspected ({exc})")
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            problems.append(f"{path.name} refused (not a regular file)")
+            continue
+        try:
+            if not path.resolve().is_relative_to(resolved_tasks):
+                problems.append(f"{path.name} refused (outside .taskboard/tasks)")
+                continue
             text = path.read_text(encoding="utf-8")
             sheet = parse(text)
         except (AtbError, UnicodeDecodeError, OSError) as exc:
@@ -203,13 +308,13 @@ def _check_active_tasks(
             actual_branch = gitops.current_branch(cwd=wt)
         except gitops.GitError as exc:
             problems.append(f"{sheet.id} worktree error: {exc}")
-            hints.append(f"git -C {str(wt)!r} switch {sheet.branch}")
+            hints.append(f"git -C {shlex.quote(str(wt))} switch {shlex.quote(sheet.branch)}")
             continue
         if actual_branch != sheet.branch:
             problems.append(
                 f"{sheet.id} worktree is on {actual_branch!r} instead of {sheet.branch!r}"
             )
-            hints.append(f"git -C {str(wt)!r} switch {sheet.branch}")
+            hints.append(f"git -C {shlex.quote(str(wt))} switch {shlex.quote(sheet.branch)}")
 
     if problems:
         dedup_hints = list(dict.fromkeys(hints))
@@ -304,7 +409,7 @@ def _check_upstream(cfg: config.Config | None, repo_root: Path) -> dict[str, Any
             "upstream",
             "INFO",
             f"target branch {cfg.target!r} has no upstream (push is optional)",
-            f"git branch --set-upstream-to=origin/{cfg.target} {cfg.target}",
+            f"git branch --set-upstream-to={shlex.quote(f'origin/{cfg.target}')} {shlex.quote(cfg.target)}",
         )
     if info["ahead"] and info["ahead"] > 0:
         return _check_entry(

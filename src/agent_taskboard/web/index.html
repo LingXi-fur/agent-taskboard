@@ -49,6 +49,12 @@
           </svg>
           <span></span>
         </button>
+        <button id="doctor-btn" class="ctrl-btn" type="button" aria-haspopup="dialog" aria-controls="doctor-modal" aria-keyshortcuts="d" hidden>
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 10h4l2-6 4 12 2-6h4"/>
+          </svg>
+          <span></span>
+        </button>
         <button id="new-task-btn" class="ctrl-btn ctrl-btn-accent" type="button" hidden></button>
         <button id="theme-toggle" class="ctrl-btn" type="button"></button>
         <button id="lang-toggle" class="ctrl-btn" type="button"></button>
@@ -450,6 +456,67 @@
           <p id="radar-readonly" class="card-sub" hidden></p>
           <div id="radar-worktrees" class="radar-list"></div>
         </section>
+      </div>
+    </div>
+  </section>
+
+  <section id="doctor-modal" class="modal-overlay standup-overlay" role="dialog" aria-modal="true" aria-labelledby="doctor-heading" aria-describedby="doctor-sub" hidden>
+    <div id="doctor-backdrop" class="detail-backdrop"></div>
+    <div class="modal-card standup-card radar-card doctor-card" tabindex="-1">
+      <div class="detail-head">
+        <div class="standup-head-copy">
+          <h2 id="doctor-heading" class="detail-title"></h2>
+          <p id="doctor-sub" class="card-sub"></p>
+        </div>
+        <button id="doctor-refresh-btn" class="ctrl-btn ctrl-btn-compact" type="button"></button>
+        <button id="doctor-close" class="icon-btn" type="button">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div id="doctor-tabs" class="segmented" role="tablist" aria-labelledby="doctor-heading">
+        <button id="doctor-tab-health" class="seg-btn" type="button" role="tab" aria-selected="true" aria-controls="doctor-panel-health"></button>
+        <button id="doctor-tab-mcp" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="doctor-panel-mcp" tabindex="-1"></button>
+      </div>
+      <div id="doctor-panel-health" class="modal-body standup-body" role="tabpanel" aria-labelledby="doctor-tab-health" tabindex="0">
+        <div id="doctor-kpis" class="standup-kpi-grid" aria-live="polite"></div>
+        <p id="doctor-error" class="form-error radar-note" role="alert" hidden></p>
+        <section aria-labelledby="doctor-checks-heading">
+          <div class="standup-controls">
+            <h3 id="doctor-checks-heading" class="card-title"></h3>
+            <span id="doctor-status" class="radar-meta num" role="status"></span>
+          </div>
+          <div id="doctor-checks" class="radar-list"></div>
+        </section>
+        <section aria-labelledby="doctor-adapters-heading">
+          <h3 id="doctor-adapters-heading" class="card-title"></h3>
+          <div id="doctor-adapters" class="radar-list"></div>
+        </section>
+      </div>
+      <div id="doctor-panel-mcp" class="modal-body standup-body" role="tabpanel" aria-labelledby="doctor-tab-mcp" hidden>
+        <section aria-labelledby="mcp-client-heading">
+          <h3 id="mcp-client-heading" class="card-title"></h3>
+          <div id="mcp-client-pills" class="radar-line" role="group" aria-labelledby="mcp-client-heading"></div>
+        </section>
+        <div id="mcp-mode-controls" class="radar-line" role="group">
+          <label class="radar-pill mcp-switch">
+            <input id="mcp-opt-readonly" type="checkbox" role="switch">
+            <span id="mcp-readonly-label"></span>
+          </label>
+          <label class="radar-pill mcp-switch">
+            <input id="mcp-opt-scanonly" type="checkbox" role="switch">
+            <span id="mcp-scanonly-label"></span>
+          </label>
+          <span id="mcp-counts" class="radar-pill num" role="status"></span>
+        </div>
+        <p id="mcp-demo-note" class="card-sub" hidden></p>
+        <p id="mcp-error" class="form-error radar-note" role="alert" hidden></p>
+        <pre id="mcp-snippet-pre" class="radar-handoff-pre" tabindex="0"></pre>
+        <div class="modal-foot radar-line">
+          <span id="mcp-copy-status" class="radar-feedback" role="status"></span>
+          <button id="mcp-copy-btn" class="ctrl-btn ctrl-btn-accent" type="button" disabled></button>
+        </div>
       </div>
     </div>
   </section>

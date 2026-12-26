@@ -651,6 +651,23 @@ def run_console(browser: Any, port: int, root: Path, repo: Path | None = None) -
     page.keyboard.press("Escape")
     expect(page.locator("#radar-modal")).to_be_hidden(timeout=_UI_TIMEOUT_MS)
 
+    # Iteration 14: Health & MCP Setup Studio opened via 'd'.
+    page.keyboard.press("d")
+    expect(page.locator("#doctor-modal")).to_be_visible(timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#doctor-kpis .standup-kpi")).to_have_count(4, timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#doctor-error")).to_be_hidden(timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#doctor-adapters .radar-row")).to_have_count(8, timeout=_UI_TIMEOUT_MS)
+    page.locator("#doctor-tab-mcp").click()
+    expect(page.locator("#doctor-tab-mcp")).to_have_attribute("aria-selected", "true", timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#doctor-panel-mcp")).to_be_visible(timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#mcp-snippet-pre")).to_contain_text("claude mcp add", timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#mcp-copy-btn")).to_be_enabled(timeout=_UI_TIMEOUT_MS)
+    page.locator("#mcp-client-pills button", has_text="Codex").click()
+    expect(page.locator("#mcp-snippet-pre")).to_contain_text("[mcp_servers.agent-taskboard]", timeout=_UI_TIMEOUT_MS)
+    expect(page.locator("#mcp-error")).to_be_hidden(timeout=_UI_TIMEOUT_MS)
+    page.keyboard.press("Escape")
+    expect(page.locator("#doctor-modal")).to_be_hidden(timeout=_UI_TIMEOUT_MS)
+
     # Mobile 390px: 0px horizontal overflow in both board and list views.
     page.set_viewport_size({"width": 390, "height": 844})
     page.locator("#lang-toggle").click()

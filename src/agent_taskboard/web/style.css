@@ -1,7 +1,7 @@
 /* atb console — Apple HIG dark-first Bento design aligned with tokens spec.md.
    Dark default (#000000 / #1C1C1E / #2C2C2E), soft light (#E8E8ED / #F6F6F8 / #E2E2E8,
    zero large-area #FFFFFF), 3-state theme cycle (dark / light / auto), single system blue
-   accent + monochrome shapes for statuses, zero monospace fonts, zero gradients, offline. */
+   accent + monochrome shapes for statuses, system fonts, zero gradients, offline. */
 
 :root {
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
@@ -6056,8 +6056,8 @@ kbd,
 .radar-card .modal-body > * { flex: none; }
 .radar-card .card-title { font-size: 16px; }
 #radar-status:empty { display: none; }
-#radar-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-#radar-kpis .standup-kpi-label { white-space: normal; }
+#radar-kpis, #doctor-kpis { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+#radar-kpis .standup-kpi-label, #doctor-kpis .standup-kpi-label { white-space: normal; }
 
 .radar-card .is-accent { --tone: var(--accent); }
 .radar-card .is-ok { --tone: var(--status-success); }
@@ -6109,7 +6109,7 @@ kbd,
 .radar-feedback { flex: 1 1 150px; }
 .radar-feedback.form-error { color: var(--status-error); }
 .radar-warning { color: var(--status-warning); }
-#radar-error {
+#radar-error, #doctor-error, #mcp-error {
   border-color: var(--status-error);
   white-space: pre-wrap;
 }
@@ -6134,6 +6134,7 @@ kbd,
   letter-spacing: 0.04em;
 }
 .radar-severity,
+#doctor-kpis .standup-kpi,
 #radar-kpis .standup-kpi {
   background: color-mix(in srgb, var(--tone, var(--text-secondary)) 9%, var(--glass-tray));
 }
@@ -6168,11 +6169,130 @@ button.radar-pill:hover { background: var(--glass-pill-hover); }
 .radar-scope { gap: 5px; }
 .radar-scope code { white-space: pre-wrap; }
 
+/* Health & MCP Setup */
+.topbar-inner:has(#doctor-btn:not([hidden])) .brand-line {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.topbar-inner:has(#doctor-btn:not([hidden])) :is(.workspace-select, #repo-badge) {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.doctor-card {
+  min-width: 0;
+  height: 740px;
+  max-height: 90dvh;
+}
+.doctor-card .modal-body { flex: 1; min-width: 0; outline-offset: -4px; }
+#doctor-tabs {
+  align-self: center;
+  flex: none;
+  max-width: calc(100% - 24px);
+  margin-top: 14px;
+}
+#doctor-tabs .seg-btn {
+  min-width: 0;
+  min-height: 32px;
+  height: auto;
+  padding: 5px 16px;
+  border: 1px solid transparent;
+}
+#doctor-tabs [aria-selected="true"] {
+  background: var(--glass-pill-hover);
+  border-color: var(--glass-outline-hover);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--glass-rim-hover);
+}
+.doctor-message { color: var(--text-secondary); line-height: 1.5; }
+#doctor-checks .doctor-message { flex: 1 1 240px; }
+#doctor-adapters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#doctor-adapters .radar-row { align-content: start; gap: 5px; }
+#doctor-adapters .radar-severity {
+  margin-inline-start: auto;
+  gap: 6px;
+}
+#doctor-adapters .radar-severity::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 12%, transparent);
+}
+/* Restore the browser's fixed-width type for commands and configuration. */
+.doctor-hint code, #mcp-snippet-pre {
+  font-family: revert;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.doctor-hint code {
+  display: block;
+  padding: 6px 10px;
+  border-radius: 10px;
+}
+.doctor-hint .radar-feedback:empty, #mcp-counts:empty { display: none; }
+#mcp-client-pills { margin-top: 10px; }
+#mcp-client-pills button { padding: 6px 12px; min-height: 34px; }
+.mcp-switch {
+  min-height: 34px;
+  gap: 7px;
+  cursor: pointer;
+}
+.mcp-switch input {
+  appearance: none;
+  margin: 0;
+  width: 30px;
+  height: 18px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--text-secondary);
+  cursor: inherit;
+  transition: background-color 160ms ease;
+}
+.mcp-switch input::before {
+  content: "";
+  display: block;
+  width: 14px;
+  height: 14px;
+  background: var(--bg-surface);
+  border-radius: 50%;
+  transition: transform 160ms ease;
+}
+.mcp-switch input:checked { background: var(--accent); }
+.mcp-switch input:checked::before {
+  background: var(--text-on-accent);
+  transform: translateX(12px);
+}
+.mcp-switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.mcp-switch:has(:disabled) { cursor: default; color: var(--text-secondary); }
+#mcp-counts {
+  margin-inline-start: auto;
+  padding: 6px 10px;
+  background: var(--accent-tint);
+}
+#mcp-snippet-pre {
+  flex: 1 0 144px;
+  min-width: 0;
+  max-height: none;
+  tab-size: 2;
+}
+#mcp-copy-status { flex: 1 1 130px; }
+#mcp-copy-btn { margin-inline-start: auto; }
+
 @media (max-width: 960px) {
   .topbar-controls { flex-shrink: 1; flex-wrap: wrap; }
 }
 @media (max-width: 560px) {
-  #radar-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #radar-kpis, #doctor-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #doctor-adapters { grid-template-columns: minmax(0, 1fr); }
+  #doctor-tabs { width: calc(100% - 24px); margin-top: 12px; }
+  #doctor-tabs .seg-btn { flex: 1 1 auto; padding-inline: 8px; }
+  #mcp-counts { margin-inline-start: 0; }
+  .doctor-card { max-height: calc(100dvh - 24px); }
   .radar-card .detail-head { gap: 8px; padding: 14px; }
   .radar-card .detail-title { font-size: 17px; }
   .radar-card .detail-head .card-sub { font-size: 12px; }
@@ -6181,7 +6301,7 @@ button.radar-pill:hover { background: var(--glass-pill-hover); }
   .radar-panel .form-two-col { grid-template-columns: minmax(0, 1fr); }
   .radar-panel .form-input { font-size: 16px; }
   .radar-path, .radar-feedback { flex-basis: 100%; }
-  #radar-btn svg { display: none; }
+  #radar-btn svg, #doctor-btn svg { display: none; }
 }
 
 /* High-contrast accessibility mode disables optical translucency & orbs */
@@ -6200,6 +6320,9 @@ button.radar-pill:hover { background: var(--glass-pill-hover); }
 [data-theme="contrast"] .radar-pill,
 [data-theme="contrast"] .radar-note,
 [data-theme="contrast"] .radar-handoff-pre,
+[data-theme="contrast"] #doctor-kpis .standup-kpi,
+[data-theme="contrast"] #doctor-tabs,
+[data-theme="contrast"] #mcp-counts,
 [data-theme="contrast"] #radar-kpis .standup-kpi,
 [data-theme="contrast"] .cmdk-card,
 [data-theme="contrast"] .standup-card,
@@ -6236,6 +6359,7 @@ button.radar-pill:hover { background: var(--glass-pill-hover); }
   box-shadow: none;
 }
 
+[data-theme="contrast"] #doctor-tabs [aria-selected="true"],
 [data-theme="contrast"] .radar-card [aria-pressed="true"],
 [data-theme="contrast"] .radar-card .ctrl-btn-accent,
 [data-theme="contrast"] .preset-chip.is-selected {

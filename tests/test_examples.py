@@ -131,6 +131,46 @@ class ExamplesTests(unittest.TestCase):
         for idx, code in enumerate(blocks, start=1):
             compile(code, f"{path.name}:heredoc-{idx}", "exec")
 
+    def test_github_actions_pr_guard(self):
+        path = EXAMPLES / "github-action-atb-ci.yml"
+        self.assertTrue(path.is_file(), f"missing {path.name}")
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn("\t", text)
+        self.assertNotRegex(text, r"(?i)\bgit\s+push\b|--push\b")
+        expressions = [line for line in text.splitlines() if "${{" in line]
+        self.assertEqual(expressions, ["          GH_TOKEN: ${{ github.token }}"])
+
+        # Check the template's YAML layout without requiring a YAML dependency.
+        lines = [
+            line for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        body = "\n".join(lines)
+        self.assertRegex(
+            body,
+            r"^name: .+\non:\n  pull_request:\n  workflow_dispatch:\n"
+            r"permissions:\n  contents: read\njobs:\n  guard:\n    runs-on: ubuntu-latest\n",
+        )
+        self.assertEqual(body.count("permissions:"), 1)
+        self.assertIn(
+            "    steps:\n      - uses: actions/checkout@v4\n        with:\n"
+            "          fetch-depth: 0\n          persist-credentials: false\n"
+            '      - uses: actions/setup-python@v5\n        with:\n          python-version: "3.13"',
+            body,
+        )
+        for command in (
+            "python -m pip install agent-taskboard",
+            "atb doctor",
+            "atb lint",
+            "atb check --all --json",
+            "atb ci --json",
+        ):
+            self.assertIn(f"        run: {command}", lines)
+        self.assertIn("atb scan --fail-on conflict", text)
+        readiness = re.search(r"(?m)^          atb status --json \| python -I -c '([^']+)'$", body)
+        self.assertIsNotNone(readiness)
+        compile(textwrap.dedent(readiness.group(1)), f"{path.name}:readiness", "exec")
+
     def test_walkthrough_bash_syntax(self):
         path = EXAMPLES / "walkthrough.sh"
         self.assertTrue(path.is_file(), "missing examples/walkthrough.sh")
@@ -153,7 +193,7 @@ class ExamplesTests(unittest.TestCase):
                 f"bash -n failed for examples/walkthrough.sh:\n{proc.stderr}",
             )
 
-    def test_examples_readme_references_every_example_file(self):
+    def test_readmes_reference_every_example_file(self):
         readme_path = EXAMPLES / "README.md"
         self.assertTrue(readme_path.is_file(), "missing examples/README.md")
         readme_text = readme_path.read_text(encoding="utf-8")
@@ -174,7 +214,13 @@ class ExamplesTests(unittest.TestCase):
         ):
             self.assertIn(expected, example_files)
 
-        missing = [rel for rel in example_files if rel not in readme_text]
+        # The PR guard is linked directly from both project READMEs.
+        guard = "github-action-atb-ci.yml"
+        self.assertIn(guard, example_files)
+        for name in ("README.md", "README.zh-CN.md"):
+            url = f"https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/{guard}"
+            self.assertIn(f"]({url})", (ROOT / name).read_text(encoding="utf-8"), name)
+        missing = [rel for rel in example_files if rel != guard and rel not in readme_text]
         self.assertEqual(
             missing,
             [],

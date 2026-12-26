@@ -32,6 +32,10 @@ from the task drawer.
 (`GET /api/v1/handoff`) and lets you preview and adopt an unmanaged
 worktree (`POST /api/v1/adopt`).
 
+Open **Health & MCP Setup Studio** with `d` to inspect repository diagnostics
+and eight session adapters (`GET /api/v1/doctor`), then copy a portable
+client configuration (`GET /api/v1/mcp-config`). Both endpoints are read-only.
+
 Live updates stream across tabs. `--low-resource` pauses automatic session
 and analytics reads while keeping tasks, notes and Git conflicts live.
 Choose `--read-only` to disable writes or `--observe` for sessions alone,
@@ -54,6 +58,8 @@ session adapters, including Antigravity.
 ### Daily work in the terminal
 
 - Inspect task details and the standup digest in the read-only `atb top` TUI.
+  Press `r` for the live **Worktree Radar** overlay to see conflicts,
+  overlapping lines and worktrees eligible for adoption.
   Import an Issue with `atb new --from-issue`, triage with `atb next` and
   update a task branch with `atb sync`.
 - Use `atb run ID --status`, `--tail` or `--cancel` to check progress,

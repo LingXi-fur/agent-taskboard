@@ -40,7 +40,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from . import adopt, archive, budgets, checks, config, diffview, gitops, handoff, history, issues, lint, notes, pr, prompts, render, runner, scan, scope, standup, stats, storage, usage
+from . import adopt, archive, budgets, checks, config, diffview, doctor, gitops, handoff, history, issues, lint, notes, pr, prompts, render, runner, scan, scope, standup, stats, storage, usage
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
@@ -848,6 +848,199 @@ def _payload_handoff(
             return 400, {"error": msg}
         return 409, {"error": msg, "stale": True}
     return 200, {**result, "file": file_path, "lang": lang}
+
+
+_MCP_UI_CLIENTS: tuple[str, ...] = (
+    "claude",
+    "codex",
+    "cursor",
+    "opencode",
+    "opencode-v1",
+    "antigravity",
+)
+
+_ABS_HOST_PATH_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s'\"`=({\[]))"
+    r"(?:"
+    r"[A-Za-z]:[\\/][^\s'\"`),;\]}]+"
+    r"|\\\\[^\s'\"`),;\]}]+"
+    r"|/(?!api/v\d+/)[^\s'\"`),;\]}]+"
+    r")"
+)
+
+
+def _doctor_replacements(
+    repo_root: Path,
+    cfg: config.Config | None,
+    sheets: list[Sheet] | None = None,
+    *,
+    demo: bool = False,
+) -> list[tuple[str, str]]:
+    """Build longest-first host-path replacements for doctor API diagnostics."""
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(path: Path | None, label: str) -> None:
+        if path is None:
+            return
+        candidates = [path]
+        try:
+            resolved = path.resolve()
+            if resolved != path:
+                candidates.append(resolved)
+        except OSError:
+            pass
+        for cand in candidates:
+            for text in (str(cand), cand.as_posix()):
+                if text and text not in ("/", "\\", ".") and text not in seen:
+                    seen.add(text)
+                    pairs.append((text, label))
+
+    if cfg is not None:
+        try:
+            _add(config.resolve_worktree_root(cfg, repo_root), "<worktree-root>")
+        except OSError:
+            pass
+        for sheet in sheets or ():
+            try:
+                _add(checks.resolve_worktree(cfg, sheet), f"<worktree:{sheet.id}>")
+            except (OSError, ValueError):
+                pass
+    try:
+        for entry in gitops.worktree_list(cwd=repo_root):
+            wt_path = entry.get("path")
+            if wt_path:
+                p = Path(wt_path)
+                if p.resolve() != repo_root.resolve():
+                    _add(p, f"<worktree:{p.name}>")
+    except (GitError, OSError):
+        pass
+    _add(repo_root, ".")
+    if demo:
+        _add(repo_root.parent, "<demo-root>")
+    for env_key in _ADAPTER_ENV_KEYS:
+        env_val = os.environ.get(env_key)
+        if env_val and (os.sep in env_val or "/" in env_val):
+            _add(Path(env_val), "<adapter-home>")
+    try:
+        _add(Path.home(), "~")
+    except RuntimeError:
+        pass
+    pairs.sort(key=lambda item: len(item[0]), reverse=True)
+    return pairs
+
+
+def _sanitize_doctor_text(
+    text: str | None, replacements: list[tuple[str, str]]
+) -> str | None:
+    if text is None:
+        return None
+    out = str(text)
+    for raw, label in replacements:
+        if raw in out:
+            out = out.replace(raw, label)
+    out = _ABS_HOST_PATH_RE.sub("<path>", out)
+    return out
+
+
+def _payload_doctor(
+    repo_root: Path,
+    cfg: config.Config | None = None,
+    sheets: list[Sheet] | None = None,
+    *,
+    demo: bool = False,
+) -> dict[str, Any]:
+    """Run read-only repository & adapter health checks with host paths redacted."""
+    raw, exit_code = doctor.run_doctor(repo_root)
+    if cfg is None:
+        _, cfg = doctor._check_config(repo_root)
+    if sheets is None:
+        _, sheets = doctor._check_sheets(repo_root)
+    replacements = _doctor_replacements(repo_root, cfg, sheets, demo=demo)
+    checks_out: list[dict[str, Any]] = []
+    adapters_out: list[dict[str, Any]] = []
+    ok_count = info_count = warn_count = fail_count = 0
+
+    for item in raw.get("checks", []):
+        status = str(item.get("status") or "OK")
+        if status == "FAIL":
+            fail_count += 1
+        elif status == "WARN":
+            warn_count += 1
+        elif status == "INFO":
+            info_count += 1
+        else:
+            ok_count += 1
+        entry = {
+            "name": str(item.get("name") or ""),
+            "status": status,
+            "message": _sanitize_doctor_text(item.get("message"), replacements) or "",
+            "hint": _sanitize_doctor_text(item.get("hint"), replacements),
+        }
+        if entry["name"].startswith("adapter:"):
+            entry["name"] = entry["name"][len("adapter:"):]
+            adapters_out.append(entry)
+        else:
+            checks_out.append(entry)
+
+    return {
+        "status": raw.get("status", "OK"),
+        "exit_code": int(exit_code),
+        "demo": bool(demo),
+        "counts": {
+            "ok": ok_count,
+            "info": info_count,
+            "warn": warn_count,
+            "fail": fail_count,
+            "total": ok_count + info_count + warn_count + fail_count,
+        },
+        "checks": checks_out,
+        "adapters": adapters_out,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def _payload_mcp_config(
+    *,
+    client: str = "claude",
+    read_only: bool = False,
+    scan_only: bool = False,
+    demo: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Render portable, copy-ready MCP client config snippet (strictly read-only)."""
+    from . import mcp_scan, mcp_server
+
+    chosen = (client or "claude").strip().lower()
+    if chosen not in _MCP_UI_CLIENTS:
+        return 400, {"error": "invalid client"}
+
+    effective_scan_only = bool(demo or scan_only)
+    effective_read_only = bool(read_only or effective_scan_only)
+    snippet = mcp_server.format_client_config(
+        chosen,
+        None,
+        read_only=bool(read_only),
+        scan_only=bool(scan_only),
+        sample=bool(demo),
+    )
+
+    tools = mcp_scan.tools(effective_scan_only)
+    if not effective_scan_only:
+        tools.extend(mcp_server._READ_ONLY_TOOLS)
+    if not effective_read_only:
+        tools.extend(mcp_server._WRITE_TOOLS)
+
+    return 200, {
+        "client": chosen,
+        "clients": list(_MCP_UI_CLIENTS),
+        "read_only": False if demo else bool(read_only),
+        "scan_only": False if demo else bool(scan_only),
+        "demo": bool(demo),
+        "tool_count": len(tools),
+        "prompt_count": 1,
+        "snippet": snippet,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -3037,6 +3230,49 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     file_path=file_path,
                     owner=owner,
                     lang=lang,
+                    demo=bool(self.server.demo),
+                )
+                self._send_json(payload, status=status)
+            elif path == "/api/v1/doctor":
+                repo_root, _ = self._resolve_repo(query)
+                self._send_json(
+                    _payload_doctor(repo_root, demo=bool(self.server.demo))
+                )
+            elif path == "/api/v1/mcp-config":
+                self._resolve_repo(query)
+                strict_query = urllib.parse.parse_qs(
+                    parsed.query, keep_blank_values=True
+                )
+                if "client" in strict_query:
+                    client_vals = strict_query["client"]
+                    if len(client_vals) != 1 or not client_vals[0].strip():
+                        self._send_json({"error": "invalid client"}, status=400)
+                        return
+                    client_name = client_vals[0]
+                else:
+                    client_name = "claude"
+                flags: dict[str, bool] = {}
+                for flag_name in ("read_only", "scan_only"):
+                    if flag_name not in strict_query:
+                        flags[flag_name] = False
+                        continue
+                    vals = strict_query[flag_name]
+                    if len(vals) != 1 or vals[0] not in ("0", "1"):
+                        self._send_json(
+                            {
+                                "error": (
+                                    f"invalid {flag_name} parameter: "
+                                    "must be a single 0 or 1 value"
+                                )
+                            },
+                            status=400,
+                        )
+                        return
+                    flags[flag_name] = vals[0] == "1"
+                status, payload = _payload_mcp_config(
+                    client=client_name,
+                    read_only=flags["read_only"],
+                    scan_only=flags["scan_only"],
                     demo=bool(self.server.demo),
                 )
                 self._send_json(payload, status=status)

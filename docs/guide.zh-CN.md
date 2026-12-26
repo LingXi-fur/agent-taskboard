@@ -708,7 +708,7 @@ stateDiagram-v2
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选的 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 零开销直通）。 |
 | `atb report ID [--json] [--output FILE]` | 从任务单生成可填写的 Markdown 回报骨架，含范围检查与最近测试记录。 |
 | `atb status [--json] [--stale]` | 看板指标、`DIRTY`、`IDLE`（卡住的 `doing` 任务带 `⚠` 和原因）、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议；`--stale` 只列卡住的任务。 |
-| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`d`/`Enter` 任务详情面板（范围/依赖/Issue/测试/阻塞/备注）、`u` 实时 24h 每日站会摘要浮层、`s` 仅卡住、`r` 刷新、`l` 中/英、`?` 帮助、`Esc` 关闭浮层、`q`/`Ctrl-C` 退出；`--once` 或非 TTY 下优雅输出单帧快照）。 |
+| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | 纯标准库终端实时交互看板（严格只读；支持 `↑/↓`/`j/k` 选任务、`d`/`Enter` 任务详情面板（范围/依赖/Issue/测试/阻塞/备注）、`u` 实时 24h 每日站会摘要浮层、`s` 仅卡住、`r` 工作树雷达、`l` 中/英、`?` 帮助、`Esc` 关闭浮层、`q`/`Ctrl-C` 退出；`--once` 或非 TTY 下优雅输出单帧快照）。 |
 | `atb next [--agent NAME] [--json]` | 只读速览：待审、在做、可派三组任务，附各 agent 在做数量。 |
 | `atb standup [--since SPEC] [--agent NAME] [--lang en\|zh] [--format text\|markdown] [--copy] [--json]` | 严格只读生成每日多 Agent 进展简报（汇总 `--since` 窗口内已交付、可合并、被阻塞、进行中/返工含卡住告警与最新备注、可派发 `todo` 及跨任务冲突），支持终端文本、可直接发 GitHub/Slack 的 Markdown（`--format markdown`、`--copy`）与 JSON。 |
 | `atb conflicts [--json]` | 文件重叠、merge-tree 冲突和基线漂移。 |
@@ -898,6 +898,12 @@ atb serve --read-only                  # 关闭写操作接口（纯只读控制
 
 `--read-only` 下可以扫描和复制简报。接管需要可写看板。`--observe` 模式不提供雷达。
 
+### 健康检查与 MCP 配置工作台（Health & MCP Setup Studio）
+
+点击 Web 控制台顶栏的健康检查按钮，按 `d`，或在 `⌘K` 命令面板中打开工作台。
+先查看 `atb doctor` 的仓库诊断和 8 个 AI 会话适配器的状态，再选择 Claude Code、Codex、Cursor、OpenCode v1/v2 或 Antigravity，一键复制 MCP 客户端配置。
+工作台在 `--read-only` 和 `--demo` 模式下均可使用，不会改写客户端文件。
+
 ### 实时进度和任务来源
 
 在已初始化的仓库里用 `atb serve --poll 1 --open` 启动。在另一个终端执行 `atb note T001 "接口测试已通过"`，把编号换成自己的活跃任务。任务单和最近备注会先显示，Git 和会话检查随后补上。顶部时间是最近一次完整读取成功的时间。断线后保留现有数据并自动重试，点击时间也可以手动同步。
@@ -955,12 +961,13 @@ atb top --once --no-color              # 输出单帧无色快照后立即退出
 - **交互快捷键**：
   - `↑` / `↓` 或 `j` / `k` — 上下选中任务，底部详情栏实时展示分支、阻塞代码、卡住原因与最近备注（打开任务详情面板期间同样可用于切换上下任务）
   - `d` / `Enter` — 显示或关闭完整**任务详情面板**（展示 `allow`/`deny` 范围、前置依赖 `depends`、关联 Issue、测试状态/耗时/命令、阻塞项/提醒/卡住原因与最近最多 3 条进度备注）
-  - `u` — 显示或关闭实时 **24h 每日站会摘要**浮层（支持按 `r` 刷新、按 `l` 切换中英文）
+  - `u` — 显示或关闭实时 **24h 每日站会摘要**浮层（按 `l` 切换中英文）
   - `s` — 切换「仅显示卡住」过滤（同 `--stale-only`）
-  - `r` — 立即重新扫描刷新
+  - `r` — 打开**工作树雷达（Worktree Radar）**浮层，实时查看 Git 冲突、重叠行和可接管的工作树
+  - `R` / `Space` — 立即刷新看板（以及当前打开的站会摘要或工作树雷达浮层）
   - `l` — 实时切换中文 / English
   - `?` — 显示或关闭快捷键帮助浮层
-  - `Esc` — 关闭当前打开的浮层（任务详情、每日站会摘要或帮助）
+  - `Esc` — 关闭当前打开的浮层（任务详情、每日站会摘要、工作树雷达或帮助）
   - `q` / `Ctrl-C` — 干净恢复终端屏幕与光标后退出
 - **非 TTY 优雅降级**：传入 `--once` 或在非 TTY / 管道环境中运行时，自动输出一帧整洁快照并以退出码 0 退出（遵循 `--no-color` 与 `NO_COLOR`）。
 
@@ -1075,9 +1082,12 @@ atb hooks run pre-push
 
 ## 示例模板、多 Agent 实战菜谱与 GitHub Actions PR 巡检集成
 
-6 个可直接复制运行的端到端工程工作流见 [多 Agent 实战菜谱](recipes.zh-CN.md)（英文版见 [recipes.md](recipes.md)）。开箱即用的示例与配置模板集中收录在 [`examples/`](../examples/README.md)（包含 `walkthrough.sh`、`workspace.toml`、`runners.toml` 与 `github-actions/taskboard-lint.yml`）：
+6 个可直接复制运行的端到端工程工作流见 [多 Agent 实战菜谱](recipes.zh-CN.md)（英文版见 [recipes.md](recipes.md)）。离线演示、工作区与运行器模板见[示例目录](../examples/README.md)。
 
-- **即插即用 GitHub Actions PR 工作流（`examples/github-actions/taskboard-lint.yml`）**：复制到 `.github/workflows/taskboard-lint.yml` 后，每当 PR 改动 `.taskboard/**`（或手动触发 `workflow_dispatch`）即自动执行严格只读的 `atb lint --json` 与 `atb doctor --json`，发出 PR 告警注解并向 `$GITHUB_STEP_SUMMARY` 发布 Markdown 汇总表（支持通过 `ATB_PACKAGE`、`STRICT_WARNINGS`、`LINT_ALL_SHEETS` 与 `FAIL_ON_DOCTOR` 环境变量自定义）。
+- **检查所有 PR**。将 [`examples/github-action-atb-ci.yml`](../examples/github-action-atb-ci.yml) 复制到 `.github/workflows/`，把 `target` 设为看板的目标分支。工作流依次执行 `atb doctor`、`atb lint` 和 `atb check --all --json`，再根据 `atb status --json` 拦截未满足合并条件的待审任务。只读令牌可能无权查询 Actions 历史，因此 `atb ci --json` 的报告仅供参考。也可手动触发工作流。
+  如果仓库提交了活跃任务单，请在 `atb doctor` 前为运行器准备对应分支和工作树。拉取完整历史不会自动创建工作树。有多个关联工作树时，可取消 `atb scan --fail-on conflict` 步骤的注释来拦截冲突。
+
+- **仅检查改动任务板的 PR**。将 [`examples/github-actions/taskboard-lint.yml`](../examples/github-actions/taskboard-lint.yml) 复制到 `.github/workflows/taskboard-lint.yml` 后，每当 PR 改动 `.taskboard/**`（或手动触发 `workflow_dispatch`）即自动执行严格只读的 `atb lint --json` 与 `atb doctor --json`，发出 PR 告警注解并向 `$GITHUB_STEP_SUMMARY` 发布 Markdown 汇总表（支持通过 `ATB_PACKAGE`、`STRICT_WARNINGS`、`LINT_ALL_SHEETS` 与 `FAIL_ON_DOCTOR` 环境变量自定义）。
 
 ```bash
 mkdir -p .github/workflows

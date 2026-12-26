@@ -26,6 +26,10 @@
 查看重叠行（`GET /api/v1/scan`），重新核验中英文交接简报（`GET /api/v1/handoff`），
 或预览并接管尚未纳入看板的工作树（`POST /api/v1/adopt`）。
 
+按 `d` 打开**健康检查与 MCP 配置工作台（Health & MCP Setup Studio）**，
+查看仓库诊断与 8 个会话适配器的状态（`GET /api/v1/doctor`），一键复制可移植的
+客户端配置（`GET /api/v1/mcp-config`）。两个接口均为只读。
+
 实时事件流让多个标签页保持同步。`--low-resource` 暂停自动读取会话和统计数据，
 任务、备注与 Git 冲突仍会实时更新。用 `--read-only` 禁用写操作，或用 `--observe`
 仅观察会话，后者在仓库外也能使用。绑定非回环地址时会禁用写操作。
@@ -46,6 +50,7 @@ OpenCode 1 请用 `atb mcp-config --format v1`。
 ### 终端日常操作
 
 - 在 `atb top` 只读终端界面（TUI）查看任务详情与站会摘要。
+  按 `r` 打开**工作树雷达（Worktree Radar）**浮层，实时查看冲突、重叠行和可接管的工作树。
   用 `atb new --from-issue` 导入 Issue，`atb next` 筛选下一步任务，`atb sync` 同步任务分支。
 - 用 `atb run ID --status`、`--tail` 或 `--cancel` 查看运行进度、读取最近输出或停止运行器。
 - 用 `atb stats` 查看吞吐量，`atb standup` 汇总进展，`atb pr` 根据任务证据起草 PR 描述。

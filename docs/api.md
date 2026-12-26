@@ -56,7 +56,7 @@ repository and no `.taskboard/` are needed.
   `/api/v1/templates`, `/api/v1/standup`, `/api/v1/stats`, `/api/v1/events`,
   `/api/v1/archive`, `/api/v1/archive/restore`, `/api/v1/batch/check`,
   `/api/v1/batch/sync-preview`, `/api/v1/runners`, `/api/v1/scan`,
-  `/api/v1/handoff`, `/api/v1/adopt` —
+  `/api/v1/handoff`, `/api/v1/adopt`, `/api/v1/doctor`, `/api/v1/mcp-config` —
   both `GET` and `POST`) returns `404` with
   `{"error": "task endpoints are unavailable in observe mode ..."}`.
 - `GET /api/v1/stream` keeps sending `refresh` events; in observe mode the
@@ -86,6 +86,41 @@ The summary strip: `{"mode", "target", "repo_root", "upstream", "summary",
   `used_*` is `null` when no session in that window recorded tokens, and
   `status` is one of `ok`, `near` (>= 80%), `over` (>= 100%), `no_data`.
   Tokens only — atb does not price anything.
+
+## `GET /api/v1/doctor`
+
+The Web Console’s **Health & MCP Setup Studio** reads repository health from
+this endpoint. It is strictly read-only in normal, `--read-only` and `--demo`
+modes and returns `404` in `--observe` mode. In a workspace, use `?repo=<name>`
+to select a configured repository.
+
+Returns `{status, exit_code, demo, counts: {ok, info, warn, fail, total}, checks, adapters, generated_at}`.
+`checks` contains the core `atb doctor` repository diagnostics (even when
+`.taskboard/config.toml` has invalid TOML, returning HTTP `200` with a structured
+`config: FAIL` diagnostic). `adapters` reports the eight AI session adapters
+separately (inactive adapters have status `INFO` and are counted in `counts.info`).
+The server sanitizes local host paths before returning diagnostics and refuses
+symlinked or non-regular taskboard files.
+
+## `GET /api/v1/mcp-config`
+
+Generate a portable MCP client configuration without writing any client
+files. This endpoint is strictly read-only in normal, `--read-only` and
+`--demo` modes and returns `404` in `--observe` mode. In a workspace,
+`?repo=<name>` selects a configured repository.
+
+| Parameter | Accepted values | Default |
+|---|---|---|
+| `client` | `claude`, `codex`, `cursor`, `opencode` (v2), `opencode-v1`, `antigravity` | `claude` |
+| `read_only` | `0` or `1`. Set to `1` for a read-only MCP server. | `0` |
+| `scan_only` | `0` or `1`. Set to `1` for worktree scanning and handoffs only. | `0` |
+
+Invalid, blank, or duplicate client or flag parameters (such as `read_only=` or
+`read_only=0&read_only=1`) return `400`. For example,
+`GET /api/v1/mcp-config?client=codex&read_only=1` returns
+`{client, clients, read_only, scan_only, demo, tool_count, prompt_count, snippet, generated_at}`.
+Copy `snippet` into the selected client’s configuration. It contains no raw
+host paths. The flags configure the MCP server described by the snippet.
 
 ## `GET /api/v1/tasks`
 
@@ -414,7 +449,7 @@ Server capabilities and multi-repository workspace command-center summary:
 - `generated_at` — ISO-8601 UTC timestamp when the summary was collected.
 
 When `atb serve --workspace FILE` is active, any task/overview/events/
-conflicts/templates/standup/stats/archive/batch/runners/issues or write endpoint
+conflicts/templates/standup/stats/archive/batch/runners/issues/doctor/mcp-config or write endpoint
 accepts `?repo=<name>` to select one configured repository by name (unknown
 names return `404`; arbitrary filesystem paths are rejected).
 

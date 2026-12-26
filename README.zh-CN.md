@@ -53,6 +53,7 @@ atb serve --demo --open
 </details>
 
 - **Web 控制台** — 按 `r` 打开**工作树雷达与交接工作台**，查看重叠行、复制重新核验的交接简报，或预览未纳入看板的工作树并**一键接管**。
+- **健康检查与 MCP 配置工作台（Health & MCP Setup Studio）** — 按 `d` 查看仓库诊断与 8 个会话适配器的状态，一键复制 MCP 客户端配置。
 - **低占用模式** — 在已初始化的仓库里，用 `atb serve --low-resource --open` 暂停自动读取会话和统计。任务、备注和 Git 冲突仍会跨标签页更新。每个标签页都能单独切换。按 `?` 查看快捷键。
 
 ## 工作原理
@@ -146,6 +147,8 @@ atb new --from-issue 42 --agent claude --allow "src/api/**"
 
 按需运行 `atb init --hooks`，启用提交范围检查和任务工作树推送保护。
 安装前请先检查已有钩子。
+
+将 [`examples/github-action-atb-ci.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/github-action-atb-ci.yml) 复制到 `.github/workflows/`，即可在 PR 中检查仓库健康、任务单、修改范围和待审任务的合并条件。
 
 ### 从终端启动助手
 

@@ -89,6 +89,10 @@ const state = {
   handoffFetchToken: 0,
   radarReturnFocus: null,
   radarWrites: new Map(),
+  doctorFetchToken: 0,
+  mcpConfigFetchToken: 0,
+  doctorReturnFocus: null,
+  mcpClient: "claude",
   archiveData: null,
   archiveLoading: false,
   archiveBusy: false,
@@ -106,6 +110,7 @@ const state = {
 
 const AGENT_PRESETS = ["claude", "codex", "opencode", "gemini", "cursor", "antigravity"];
 const STANDUP_WINDOWS = ["12h", "24h", "3d", "7d"];
+const MCP_CLIENTS = ["claude", "codex", "cursor", "opencode", "opencode-v1", "antigravity"];
 const KANBAN_STATUSES = ["todo", "doing", "review", "rework", "done"];
 const ALLOWED_KANBAN_TRANSITIONS = {
   todo: { doing: "start" },
@@ -533,6 +538,7 @@ async function loadTexts() {
   $("radar-findings-heading").textContent = radarText("findings");
   $("radar-worktrees-heading").textContent = radarText("worktreesHeading");
   $("radar-readonly").textContent = radarText("readOnly");
+  renderDoctorLabels();
   $("standup-btn").setAttribute("aria-label", t("standup.tooltip"));
   $("standup-heading").textContent = t("standup.heading");
   $("standup-sub").textContent = t("standup.sub");
@@ -910,8 +916,10 @@ async function readBoard(batch, signal) {
   ]);
   if (state.syncBatch !== batch || isStaleFetch(gen, repo, true)) return;
   const observe = overview.mode === "observe";
+  const observeChanged = state.observe !== observe;
   state.workspace = ws;
   const modeChanged = state.readOnly !== Boolean(ws.read_only);
+  const demoChanged = state.demo !== Boolean(ws.demo);
   state.readOnly = Boolean(ws.read_only);
   state.demo = Boolean(ws.demo);
   if (ws.enabled && ws.active && !state.activeRepo) {
@@ -921,12 +929,23 @@ async function readBoard(batch, signal) {
     if (liveEnabled) startStream();
   }
   state.observe = observe;
-  if (observe) closeRadarModal();
-  else if (modeChanged && !$("radar-modal").hidden) fetchRadar();
+  if (observe) {
+    closeDoctorModal();
+    closeRadarModal();
+  } else {
+    if (demoChanged && !$("doctor-modal").hidden) refreshDoctorPanel();
+    if (modeChanged && !$("radar-modal").hidden) fetchRadar();
+  }
   if (!state.overview) {
     state.overview = overview;
     showProgress();
   }
+  if (observeChanged && !$("cmdk-modal").hidden) {
+    state.cmdkItems = buildCmdkItems($("cmdk-input").value);
+    state.cmdkIndex = 0;
+    renderCmdkResults();
+  }
+  if (observeChanged && !$("help-modal").hidden) renderHelp();
   const progress = state.progress;
   const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: activityMode() }, repo), signal);
   if (state.syncBatch !== batch || isStaleFetch(gen, repo, true)) return;
@@ -1132,6 +1151,7 @@ function switchRepo(repoName, options) {
   closeCreateModal();
   closeStandupModal();
   closeRadarModal();
+  closeDoctorModal();
   state.standupData = null;
   closeArchiveModal();
   state.archiveData = null;
@@ -1199,6 +1219,7 @@ function renderModeBadges() {
   }
   roBadge.hidden = state.observe || !state.readOnly;
   $("radar-btn").hidden = $("conflicts-radar-btn").hidden = !radarAvailable();
+  $("doctor-btn").hidden = !state.overview || state.observe;
   if (standupBtn) {
     standupBtn.hidden = Boolean(state.observe);
     standupBtn.disabled = Boolean(state.observe);
@@ -2458,6 +2479,7 @@ function pendingDetail(id) {
 }
 
 function openDetail(id, triggerEl) {
+  closeDoctorModal();
   closeRadarModal();
   closeStandupModal();
   closeArchiveModal();
@@ -4473,7 +4495,7 @@ async function copyPrGhCommand() {
 }
 
 function syncBodyScrollLock() {
-  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "radar-modal", "archive-modal", "pr-modal"]
+  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "radar-modal", "doctor-modal", "archive-modal", "pr-modal"]
     .some((id) => {
       const el = $(id);
       return el && !el.hidden;
@@ -4645,6 +4667,7 @@ async function importIssuePreview() {
 
 function openCreateModal() {
   if (state.readOnly || state.observe || !state.actionToken) return;
+  closeDoctorModal();
   closeRadarModal();
   closeStandupModal();
   closeArchiveModal();
@@ -4959,6 +4982,7 @@ function buildCmdkItems(query) {
     actions.push(
       { title: t("cmdk.actStandup"), meta: "s", run: () => openStandupModal() },
       ...(radarAvailable() ? [{ title: radarText("command"), meta: "r", run: () => openRadarModal($("cmdk-btn")) }] : []),
+      ...(state.overview ? [{ title: t("doctor.command"), meta: "d", run: () => openDoctorModal($("cmdk-btn")) }] : []),
       { title: t("cmdk.actArchive"), meta: "a", run: () => openArchiveModal($("cmdk-btn")) },
     );
     if (!state.readOnly && state.actionToken) {
@@ -5096,6 +5120,7 @@ function renderHelp() {
     ["n", t("help.newTask")],
     ["s", t("help.standup")],
     ...(radarAvailable() ? [["r", radarText("command")]] : []),
+    ...(state.overview && !state.observe ? [["d", t("doctor.command")]] : []),
     ["a", t("help.archive")],
     ["c", t("help.copy")],
     ["p", t("help.copyPr")],
@@ -5114,6 +5139,7 @@ function renderHelp() {
 function openHelp() {
   const modal = $("help-modal");
   if (!modal) return;
+  closeDoctorModal();
   closeRadarModal();
   state.helpReturnFocus = document.activeElement;
   renderHelp();
@@ -5161,6 +5187,7 @@ function radarButton(label, run, className = "ctrl-btn ctrl-btn-compact") {
 function openRadarModal(trigger) {
   const modal = $("radar-modal");
   if (!radarAvailable() || !modal.hidden || state.dndModal?.submitting) return;
+  closeDoctorModal();
   closeHelp();
   closeStandupModal();
   closeArchiveModal();
@@ -5578,6 +5605,260 @@ function openRadarAdopt(panel, tree, current) {
   invalidate();
 }
 
+/* ------------------------------------------ repository health & MCP setup */
+
+function renderDoctorLabels() {
+  $("doctor-btn").querySelector("span").textContent = t("doctor.button");
+  $("doctor-btn").title = `${t("doctor.heading")} (d)`;
+  $("doctor-heading").textContent = t("doctor.heading");
+  $("doctor-sub").textContent = t("doctor.sub");
+  $("doctor-refresh-btn").textContent = t("standup.refresh");
+  $("doctor-close").setAttribute("aria-label", t("close"));
+  $("doctor-close").title = `${t("close")} (Esc)`;
+  $("doctor-tab-health").textContent = t("doctor.healthTab");
+  $("doctor-tab-mcp").textContent = t("doctor.mcpTab");
+  $("doctor-checks-heading").textContent = t("doctor.checks");
+  $("doctor-adapters-heading").textContent = t("doctor.adapters");
+  $("mcp-client-heading").textContent = t("doctor.client");
+  $("mcp-mode-controls").setAttribute("aria-label", t("doctor.modes"));
+  $("mcp-readonly-label").textContent = t("doctor.readOnly");
+  $("mcp-scanonly-label").textContent = t("doctor.scanOnly");
+  $("mcp-demo-note").textContent = t("doctor.demo");
+  $("mcp-snippet-pre").setAttribute("aria-label", t("doctor.snippet"));
+  $("mcp-copy-btn").textContent = t("doctor.copyConfig");
+  $("mcp-client-pills").replaceChildren(...MCP_CLIENTS.map(client => {
+    const button = radarButton(t(`doctor.clients.${client}`), () => {
+      if (state.mcpClient === client) return;
+      state.mcpClient = client;
+      refreshDoctorPanel();
+    }, "radar-pill radar-choice");
+    button.dataset.client = client;
+    return button;
+  }));
+}
+
+function openDoctorModal(trigger) {
+  const modal = $("doctor-modal");
+  if (!state.overview || state.observe || !modal.hidden || state.dndModal?.submitting) return;
+  closeHelp();
+  closeRadarModal();
+  closeStandupModal();
+  closeArchiveModal();
+  closeCreateModal();
+  closeDndModal();
+  closeDetail();
+  state.doctorReturnFocus = trigger || document.activeElement;
+  modal.hidden = false;
+  syncBodyScrollLock();
+  selectDoctorTab("health");
+}
+
+function closeDoctorModal() {
+  const modal = $("doctor-modal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  clearDoctorResults();
+  syncBodyScrollLock();
+  const prev = state.doctorReturnFocus;
+  state.doctorReturnFocus = null;
+  if (prev?.isConnected && prev !== document.body && !prev.closest("[hidden]")) prev.focus();
+  else if (!state.observe) $("doctor-btn").focus();
+}
+
+function selectDoctorTab(tab) {
+  for (const name of ["health", "mcp"]) {
+    const selected = name === tab;
+    const button = $(`doctor-tab-${name}`);
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    $(`doctor-panel-${name}`).hidden = !selected;
+  }
+  $(`doctor-tab-${tab}`).focus();
+  $(`doctor-panel-${tab}`).scrollTop = 0;
+  refreshDoctorPanel();
+}
+
+function onDoctorTabKey(event) {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  let tab;
+  if (event.key === "Home") tab = "health";
+  else if (event.key === "End") tab = "mcp";
+  else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    tab = $("doctor-panel-health").hidden ? "health" : "mcp";
+  } else return;
+  event.preventDefault();
+  if ($(`doctor-panel-${tab}`).hidden) selectDoctorTab(tab);
+}
+
+function clearDoctorResults() {
+  // Retire both requests before switching panels, even on a rapid A → B → A.
+  state.doctorFetchToken++;
+  state.mcpConfigFetchToken++;
+  $("doctor-refresh-btn").removeAttribute("aria-busy");
+  $("doctor-kpis").replaceChildren();
+  $("doctor-checks").replaceChildren();
+  $("doctor-adapters").replaceChildren();
+  $("doctor-status").textContent = "";
+  $("doctor-error").hidden = $("mcp-error").hidden = true;
+  $("mcp-copy-btn").disabled = true;
+  $("mcp-snippet-pre").textContent = "";
+  $("mcp-counts").textContent = "";
+  $("mcp-copy-status").textContent = "";
+  $("mcp-copy-status").classList.remove("form-error");
+}
+
+async function refreshDoctorPanel() {
+  if (state.observe || $("doctor-modal").hidden) return;
+  const repo = activeRepoKey();
+  const mcp = !$("doctor-panel-mcp").hidden;
+  const error = $(mcp ? "mcp-error" : "doctor-error");
+  const status = $(mcp ? "mcp-copy-status" : "doctor-status");
+  const refresh = $("doctor-refresh-btn");
+  if ($("doctor-panel-health").contains(document.activeElement) || document.activeElement === $("mcp-copy-btn")) {
+    refresh.focus();
+  }
+  clearDoctorResults();
+  const token = mcp ? state.mcpConfigFetchToken : state.doctorFetchToken;
+  const current = () => token === (mcp ? state.mcpConfigFetchToken : state.doctorFetchToken) &&
+    repo === activeRepoKey() && !state.observe && !$("doctor-modal").hidden;
+  refresh.setAttribute("aria-busy", "true");
+  status.textContent = mcp ? t("doctor.generating") : t("doctor.checking");
+  try {
+    if (mcp) {
+      for (const button of $("mcp-client-pills").children) {
+        button.setAttribute("aria-pressed", String(button.dataset.client === state.mcpClient));
+      }
+      setMcpDemo(state.demo);
+      const params = {
+        client: state.mcpClient,
+        read_only: $("mcp-opt-readonly").checked ? "1" : "0",
+        scan_only: $("mcp-opt-scanonly").checked ? "1" : "0",
+      };
+      const data = await fetchJSON(apiUrl("/api/v1/mcp-config", params, repo), undefined, "no-store");
+      if (!current()) return;
+      if (data?.client !== params.client || typeof data.snippet !== "string" || !data.snippet.trim() ||
+          !Number.isInteger(data.tool_count) || !Number.isInteger(data.prompt_count) ||
+          typeof data.read_only !== "boolean" || typeof data.scan_only !== "boolean" ||
+          (!data.demo && (
+            data.read_only !== (params.read_only === "1") ||
+            data.scan_only !== (params.scan_only === "1")
+          ))) {
+        throw new Error(t("doctor.invalidResponse"));
+      }
+      setMcpDemo(data.demo);
+      $("mcp-counts").textContent = t(data.prompt_count === 1 ? "doctor.counts" : "doctor.countsPlural", {
+        tools: data.tool_count, prompts: data.prompt_count,
+      });
+      $("mcp-snippet-pre").textContent = data.snippet;
+      $("mcp-copy-btn").disabled = false;
+      const time = localDateTime(data.generated_at);
+      status.textContent = time ? t("standup.generatedAt", { time }) : "";
+    } else {
+      renderDoctorKpis();
+      $("doctor-panel-health").scrollTop = 0;
+      const data = await fetchJSON(apiUrl("/api/v1/doctor", null, repo), undefined, "no-store");
+      if (!current()) return;
+      if (!["OK", "WARN", "FAIL"].includes(data?.status) ||
+          !["ok", "info", "warn", "fail", "total"].every(key => Number.isInteger(data.counts?.[key])) ||
+          !Array.isArray(data.checks) || !Array.isArray(data.adapters)) {
+        throw new Error(t("doctor.invalidResponse"));
+      }
+      renderDoctorKpis(data);
+      renderDoctorRows("doctor-checks", data.checks, current);
+      renderDoctorRows("doctor-adapters", data.adapters, current);
+      const time = localDateTime(data.generated_at);
+      status.textContent = time ? t("standup.generatedAt", { time }) : "";
+    }
+  } catch (err) {
+    if (!current()) return;
+    status.textContent = "";
+    error.textContent = t("doctor.loadFailed", { error: err.message });
+    error.hidden = false;
+  } finally {
+    if (current()) refresh.removeAttribute("aria-busy");
+  }
+}
+
+function doctorTone(status) {
+  if (status === "OK") return "is-ok";
+  if (status === "WARN") return "is-warn";
+  if (status === "FAIL") return "is-error";
+  return "is-zero";
+}
+
+function renderDoctorKpis(data) {
+  const tiles = [
+    [t("doctor.overall"), data?.status, data?.status],
+    [t("doctor.passed"), data?.counts.ok, "OK"],
+    [t("doctor.warnings"), data?.counts.warn, "WARN"],
+    [t("doctor.failures"), data?.counts.fail, "FAIL"],
+  ];
+  $("doctor-kpis").replaceChildren(...tiles.map(([label, value, status]) => {
+    const tile = radarNode("div", "standup-kpi " + doctorTone(value ? status : null));
+    tile.append(radarNode("span", "standup-kpi-value num", value ?? "—"),
+      radarNode("span", "standup-kpi-label", label));
+    return tile;
+  }));
+}
+
+function renderDoctorRows(id, items, current) {
+  const adapter = id === "doctor-adapters";
+  const rows = items.map(item => {
+    const row = radarNode("article", "radar-row");
+    const head = radarNode("div", "radar-line");
+    const status = radarNode("span", "radar-pill radar-severity " + doctorTone(item.status), item.status);
+    if (adapter) {
+      head.append(radarNode("strong", "", item.name), status);
+      row.append(head, radarNode("span", "doctor-message", item.message));
+    } else {
+      head.append(status, radarNode("span", "radar-pill", item.name),
+        radarNode("span", "doctor-message", item.message));
+      row.append(head);
+    }
+    if (item.hint) {
+      const actions = radarNode("div", "radar-line doctor-hint");
+      const feedback = radarNode("span", "radar-feedback");
+      feedback.setAttribute("role", "status");
+      const copy = radarButton(t("doctor.copy"), async () => {
+        if (!current()) return;
+        try {
+          await copyTextToClipboard(item.hint);
+          if (current()) feedback.textContent = t("doctor.copied");
+        } catch (err) {
+          if (current()) feedback.textContent = t("copyFailed", { error: err.message });
+        }
+      });
+      copy.setAttribute("aria-label", t("doctor.copyHint", { name: item.name }));
+      actions.append(radarNode("code", "radar-pill", item.hint), copy, feedback);
+      row.append(actions);
+    }
+    return row;
+  });
+  if (!rows.length) rows.push(radarNode("p", "card-sub", t("doctor.empty")));
+  $(id).replaceChildren(...rows);
+}
+
+function setMcpDemo(demo) {
+  $("mcp-demo-note").hidden = !demo;
+  $("mcp-opt-readonly").disabled = $("mcp-opt-scanonly").disabled = Boolean(demo);
+}
+
+async function copyMcpConfig() {
+  const snippet = $("mcp-snippet-pre").textContent;
+  if (!snippet || $("mcp-copy-btn").disabled || state.observe) return;
+  const token = state.mcpConfigFetchToken;
+  const status = $("mcp-copy-status");
+  status.classList.remove("form-error");
+  try {
+    await copyTextToClipboard(snippet);
+    if (token === state.mcpConfigFetchToken) status.textContent = t("doctor.configCopied");
+  } catch (err) {
+    if (token !== state.mcpConfigFetchToken) return;
+    status.classList.add("form-error");
+    status.textContent = t("copyFailed", { error: err.message });
+  }
+}
+
 /* -------------------------------------------------- daily standup digest */
 
 function standupWindowLabel(win) {
@@ -5721,6 +6002,7 @@ async function fetchStandup(since) {
 
 function openStandupModal(triggerEl) {
   if (state.observe) return;
+  closeDoctorModal();
   closeRadarModal();
   const modal = $("standup-modal");
   if (!modal) return;
@@ -6151,6 +6433,7 @@ async function restoreArchivedTask(taskId) {
 
 function openArchiveModal(triggerEl) {
   if (state.observe) return;
+  closeDoctorModal();
   closeRadarModal();
   const modal = $("archive-modal");
   if (!modal) return;
@@ -6939,6 +7222,16 @@ function onKeyDown(event) {
     return;
   }
 
+  if (!$("doctor-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeDoctorModal();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer($("doctor-modal").querySelector(".modal-card"), event);
+    }
+    return;
+  }
+
   if (!$("radar-modal").hidden) {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -7063,6 +7356,12 @@ function onKeyDown(event) {
   if ((event.key === "r" || event.key === "R") && radarAvailable()) {
     event.preventDefault();
     openRadarModal();
+    return;
+  }
+
+  if ((event.key === "d" || event.key === "D") && state.overview && !state.observe) {
+    event.preventDefault();
+    openDoctorModal();
     return;
   }
 
@@ -7272,6 +7571,7 @@ async function main() {
       renderAll();
       refreshOpenDetail();
       if (!$("radar-modal").hidden) fetchRadar();
+      if (!$("doctor-modal").hidden) refreshDoctorPanel();
       if (!state.observe && !$("standup-modal").hidden) {
         fetchStandup(state.standupWindow);
       } else {
@@ -7323,6 +7623,16 @@ async function main() {
   $("radar-close").addEventListener("click", closeRadarModal);
   $("radar-backdrop").addEventListener("click", closeRadarModal);
   $("radar-refresh-btn").addEventListener("click", fetchRadar);
+  $("doctor-btn").addEventListener("click", () => openDoctorModal($("doctor-btn")));
+  $("doctor-close").addEventListener("click", closeDoctorModal);
+  $("doctor-backdrop").addEventListener("click", closeDoctorModal);
+  $("doctor-refresh-btn").addEventListener("click", refreshDoctorPanel);
+  $("doctor-tab-health").addEventListener("click", () => selectDoctorTab("health"));
+  $("doctor-tab-mcp").addEventListener("click", () => selectDoctorTab("mcp"));
+  $("doctor-tabs").addEventListener("keydown", onDoctorTabKey);
+  $("mcp-opt-readonly").addEventListener("change", refreshDoctorPanel);
+  $("mcp-opt-scanonly").addEventListener("change", refreshDoctorPanel);
+  $("mcp-copy-btn").addEventListener("click", copyMcpConfig);
   $("standup-close").addEventListener("click", closeStandupModal);
   $("standup-backdrop").addEventListener("click", closeStandupModal);
   $("standup-refresh-btn").addEventListener("click", () => fetchStandup(state.standupWindow));

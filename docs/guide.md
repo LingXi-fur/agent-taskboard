@@ -709,7 +709,7 @@ Notes:
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | Opt-in worktree-aware git `pre-commit` scope guard and `pre-push` protection (instant no-op on main worktree). |
 | `atb report ID [--json] [--output FILE]` | Fill-in Markdown report skeleton from the sheet, check scope and last test record. |
 | `atb status [--json] [--stale]` | Board metrics, `DIRTY`, `IDLE` (with `⚠` and a reason for stuck `doing` tasks), last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target; `--stale` lists only stuck tasks. |
-| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (strictly read-only; keyboard navigation `↑/↓`/`j/k`, `d`/`Enter` task detail inspector with scopes/depends/issue/test/blockers/notes, `u` live 24h daily standup overlay, `s` stale-only, `r` refresh, `l` zh/en, `?` help, `Esc` close overlay, `q`/`Ctrl-C` quit; single-frame snapshot with `--once` or non-TTY). |
+| `atb top [--interval SECONDS] [--lang en\|zh] [--once] [--stale-only] [--no-color]` | Pure-stdlib live interactive terminal dashboard (strictly read-only; keyboard navigation `↑/↓`/`j/k`, `d`/`Enter` task detail inspector with scopes/depends/issue/test/blockers/notes, `u` live 24h daily standup overlay, `s` stale-only, `r` Worktree Radar, `l` zh/en, `?` help, `Esc` close overlay, `q`/`Ctrl-C` quit; single-frame snapshot with `--once` or non-TTY). |
 | `atb next [--agent NAME] [--json]` | Read-only triage: awaiting review, in progress, and dispatchable tasks with per-agent `doing` counts. |
 | `atb standup [--since SPEC] [--agent NAME] [--lang en\|zh] [--format text\|markdown] [--copy] [--json]` | Strictly read-only daily multi-agent standup digest (shipped in `--since`, merge-ready reviews, blocked reviews, in-progress/rework with stale warnings & latest notes, dispatchable `todo`, and cross-task conflicts) as terminal text, GitHub/Slack Markdown (`--format markdown`, `--copy`), or JSON. |
 | `atb conflicts [--json]` | File overlap, merge-tree conflicts, and drift. |
@@ -913,6 +913,12 @@ Open the radar from the Web Console’s top bar, press `r`, or find it in the `�
 
 `--read-only` allows scanning and copying briefs. Adoption requires a writable board. The radar is unavailable in `--observe` mode.
 
+### Health & MCP Setup Studio
+
+Click the Web Console’s health button in the top bar, press `d`, or choose **Health & MCP Setup Studio** from `⌘K`.
+Review the `atb doctor` checks and the status of all eight AI session adapters. Choose Claude Code, Codex, Cursor, OpenCode v1/v2 or Antigravity and copy the MCP configuration in one click.
+The studio works in `--read-only` and `--demo` modes. It leaves client files untouched.
+
 ### Live progress and task sources
 
 Start `atb serve --poll 1 --open` in an initialized repository. In another terminal, run `atb note T001 "API tests passed"` with an active task ID. Sheets and recent notes arrive first, followed by Git checks and session activity. The time at the top records the last successful board read. After a disconnect the console retains its data and retries. Click the time to refresh manually.
@@ -970,12 +976,13 @@ atb top --once --no-color              # single non-interactive snapshot (great 
 - **Interactive keyboard shortcuts**:
   - `↑` / `↓` or `j` / `k` — select a task to inspect its branch, blockers, stale reason, and latest note in the footer (also switches tasks while the detail inspector is open)
   - `d` / `Enter` — toggle the full **Task Detail Inspector** overlay showing `allow`/`deny` scopes, `depends`, linked `issue` reference, test status/duration/command, blockers/warnings/stale reason, and up to 3 latest progress notes
-  - `u` — toggle the live **24h Daily Standup Digest** overlay (refreshes with `r`, switches language with `l`)
+  - `u` — toggle the live **24h Daily Standup Digest** overlay (switch language with `l`)
   - `s` — toggle stale-only filter (`--stale-only`)
-  - `r` — force an immediate refresh
+  - `r` — open the live **Worktree Radar** overlay to inspect Git conflicts, overlapping lines and worktrees eligible for adoption
+  - `R` / `Space` — force an immediate refresh of the dashboard (and active Standup / Radar overlay)
   - `l` — toggle English / 中文 live
   - `?` — toggle the keyboard shortcuts help overlay
-  - `Esc` — close any active overlay (detail inspector, standup digest, or help)
+  - `Esc` — close any active overlay (detail inspector, standup digest, radar or help)
   - `q` / `Ctrl-C` — restore the terminal screen/cursor cleanly and exit
 - **Graceful non-TTY fallback**: passing `--once`, or piping stdout / running outside a TTY, prints a single clean snapshot frame and exits 0 (respecting `--no-color` and `NO_COLOR`).
 
@@ -1088,11 +1095,14 @@ atb hooks run pre-push
 - **Safe chaining & uninstall**: Refuses to overwrite an existing custom hook unless `--append` (chains after it, preserving exit status) or `--force` is passed. `atb hooks uninstall` strips only the `# >>> atb-hook:start` … `# <<< atb-hook:end` managed block and keeps custom hooks intact.
 - **Escape hatches**: Set `ATB_SKIP_HOOKS=1` to bypass either hook once, or `ATB_ALLOW_TASK_PUSH=1` to allow an intentional push from a task worktree. Hook health is also surfaced in `atb doctor`.
 
-## Adopter examples, Multi-Agent Cookbook & GitHub Actions PR lint CI
+## Adopter examples, Multi-Agent Cookbook & GitHub Actions PR checks
 
-See the [Multi-Agent Cookbook](recipes.md) ([中文菜谱](recipes.zh-CN.md)) for 6 end-to-end, copy-pasteable engineering workflows. Ready-to-use templates live under [`examples/`](../examples/README.md) (`walkthrough.sh`, `workspace.toml`, `runners.toml`, and `github-actions/taskboard-lint.yml`):
+See the [Multi-Agent Cookbook](recipes.md) ([中文菜谱](recipes.zh-CN.md)) for 6 end-to-end, copy-pasteable engineering workflows. See [the examples index](../examples/README.md) for the offline walkthrough, workspace and runner templates.
 
-- **Drop-in GitHub Actions PR workflow (`examples/github-actions/taskboard-lint.yml`)**: Copy into `.github/workflows/taskboard-lint.yml` to run strictly read-only `atb lint --json` and `atb doctor --json` automatically on pull requests touching `.taskboard/**` (plus manual `workflow_dispatch`), emit PR annotations, and publish a Markdown table to `$GITHUB_STEP_SUMMARY` (configurable via `ATB_PACKAGE`, `STRICT_WARNINGS`, `LINT_ALL_SHEETS`, and `FAIL_ON_DOCTOR`).
+- **Guard every PR** with [`examples/github-action-atb-ci.yml`](../examples/github-action-atb-ci.yml). Copy it into `.github/workflows/` and match `target` to your board. It runs `atb doctor`, `atb lint` and `atb check --all --json`, then blocks on unready reviews from `atb status --json`. The separate `atb ci --json` report is advisory because the read-only token may lack access to Actions history. Manual runs are also supported.
+  If you commit active sheets, make their branches and worktrees available on the runner before `atb doctor`. A full fetch supplies history only. With multiple linked worktrees, uncomment `atb scan --fail-on conflict` to catch conflicts.
+
+- **Lint taskboard changes only** with [`examples/github-actions/taskboard-lint.yml`](../examples/github-actions/taskboard-lint.yml). Copy into `.github/workflows/taskboard-lint.yml` to run strictly read-only `atb lint --json` and `atb doctor --json` automatically on pull requests touching `.taskboard/**` (plus manual `workflow_dispatch`), emit PR annotations, and publish a Markdown table to `$GITHUB_STEP_SUMMARY` (configurable via `ATB_PACKAGE`, `STRICT_WARNINGS`, `LINT_ALL_SHEETS`, and `FAIL_ON_DOCTOR`).
 
 ```bash
 mkdir -p .github/workflows

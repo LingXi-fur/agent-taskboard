@@ -8,15 +8,18 @@ branch, or worktree.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import sys
 import time
 import unicodedata
+from collections.abc import Callable
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from . import checks, config, gitops, notes, standup
+from . import checks, config, gitops, handoff, notes, scan, standup
+from .errors import AtbError, GitError
 
 _STATUS_RANK: dict[str, int] = {
     "review": 0,
@@ -69,15 +72,16 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ready": "READY",
         "blocked": "BLOCKED",
         "dirty": "dirty",
-        "keys": "[↑/↓] select [d/Enter] detail [u] standup [s] stale [r] refresh [l] zh/en [?] help [q] quit",
+        "keys": "[↑/↓] select [d/Enter] detail [u] standup [r] radar [s] stale [R] refresh [l] zh/en [?] help [q] quit",
         "help_title": "Keyboard Shortcuts (press ? or Esc to close)",
         "help_lines": (
             "↑ / k         Move selection up\n"
             "↓ / j         Move selection down\n"
             "d / Enter     Toggle task detail inspector\n"
             "u             Toggle daily standup digest (24h)\n"
+            "r             Toggle Worktree Radar & line overlaps\n"
             "s             Toggle stale-only filter\n"
-            "r             Force immediate refresh\n"
+            "R / Space     Force immediate refresh\n"
             "l             Toggle English / 中文\n"
             "?             Toggle this help panel\n"
             "Esc           Close active overlay\n"
@@ -86,7 +90,7 @@ _TEXTS: dict[str, dict[str, str]] = {
         "stale_mode": "STALE ONLY",
         "detail_title": "Task Detail",
         "detail_hint": "Press d / Enter / Esc to close",
-        "detail_footer": "Press d / Enter / Esc to close  ·  [↑/↓ j/k] switch  [u] standup  [l] zh/en",
+        "detail_footer": "Press d / Enter / Esc to close  ·  [↑/↓] switch  [u] standup  [r] radar  [l] zh/en",
         "detail_agent": "Agent",
         "detail_branch": "Branch",
         "detail_issue": "Issue",
@@ -108,8 +112,19 @@ _TEXTS: dict[str, dict[str, str]] = {
         "detail_notes_none": "(no progress notes)",
         "standup_title": "Daily Standup (24h)",
         "standup_hint": "Press u / Esc to close",
-        "standup_footer": "Press u / Esc to close  ·  [r] refresh  [l] zh/en  [q] quit",
-        "standup_empty": "(no standup digest available — press r to refresh)",
+        "standup_footer": "Press u / Esc to close  ·  [r] radar  [R] refresh  [l] zh/en  [q] quit",
+        "standup_empty": "(no standup digest available — press R to refresh)",
+        "radar_title": "Worktree Radar",
+        "radar_summary": "Worktrees {worktrees} · Adoptable {adoptable} · Conflicts {conflicts} · Pending {pending}",
+        "radar_findings": "Line overlaps",
+        "radar_trees": "Worktrees",
+        "radar_adoptable": "adoptable",
+        "radar_empty": "No conflicts or overlaps detected.",
+        "radar_error": "Scan failed. Check worktrees and target, then press R to retry.",
+        "radar_incomplete": "Incomplete scan · Errors {n}",
+        "radar_unreviewed": "{n} files beyond the line review limit",
+        "radar_unmerged": "unmerged",
+        "radar_footer": "r / Esc close · R / Space refresh · l zh/en · q quit",
         "more_lines": "… (+{n} more lines)",
     },
     "zh": {
@@ -134,15 +149,16 @@ _TEXTS: dict[str, dict[str, str]] = {
         "ready": "可合并",
         "blocked": "被阻塞",
         "dirty": "未提交",
-        "keys": "[↑/↓] 选择 [d/Enter] 详情 [u] 站会 [s] 卡住 [r] 刷新 [l] 中/英 [?] 帮助 [q] 退出",
+        "keys": "[↑/↓] 选择 [d/Enter] 详情 [u] 站会 [r] 雷达 [s] 卡住 [R] 刷新 [l] 中/英 [?] 帮助 [q] 退出",
         "help_title": "快捷键说明（按 ? 或 Esc 关闭）",
         "help_lines": (
             "↑ / k         向上选择任务\n"
             "↓ / j         向下选择任务\n"
             "d / Enter     显示 / 关闭任务详情面板\n"
             "u             显示 / 关闭每日站会摘要 (24h)\n"
+            "r             切换工作树雷达与行级重叠\n"
             "s             切换「仅显示卡住」过滤\n"
-            "r             立即重新扫描\n"
+            "R / Space     立即重新扫描\n"
             "l             切换中文 / English\n"
             "?             显示 / 隐藏此帮助\n"
             "Esc           关闭当前浮层\n"
@@ -151,7 +167,7 @@ _TEXTS: dict[str, dict[str, str]] = {
         "stale_mode": "仅卡住",
         "detail_title": "任务详情",
         "detail_hint": "按 d / Enter / Esc 返回列表",
-        "detail_footer": "按 d / Enter / Esc 返回列表  ·  [↑/↓ j/k] 切换  [u] 站会  [l] 中/英",
+        "detail_footer": "按 d / Enter / Esc 返回列表  ·  [↑/↓] 切换  [u] 站会  [r] 雷达  [l] 中/英",
         "detail_agent": "Agent",
         "detail_branch": "分支",
         "detail_issue": "关联 Issue",
@@ -173,8 +189,19 @@ _TEXTS: dict[str, dict[str, str]] = {
         "detail_notes_none": "（暂无进度备注）",
         "standup_title": "每日站会摘要 (24h)",
         "standup_hint": "按 u / Esc 返回列表",
-        "standup_footer": "按 u / Esc 返回列表  ·  [r] 刷新  [l] 中/英  [q] 退出",
-        "standup_empty": "（暂无站会摘要 — 按 r 刷新）",
+        "standup_footer": "按 u / Esc 返回列表  ·  [r] 雷达  [R] 刷新  [l] 中/英  [q] 退出",
+        "standup_empty": "（暂无站会摘要 — 按 R 刷新）",
+        "radar_title": "工作树雷达",
+        "radar_summary": "工作树 {worktrees} · 可接管 {adoptable} · 冲突 {conflicts} · 未提交重叠 {pending}",
+        "radar_findings": "行级重叠",
+        "radar_trees": "工作树",
+        "radar_adoptable": "可接管",
+        "radar_empty": "未发现冲突或重叠。",
+        "radar_error": "扫描失败。请检查工作树和目标分支，按 R 重试。",
+        "radar_incomplete": "扫描未完成 · {n} 个错误",
+        "radar_unreviewed": "{n} 个文件超出行号分析上限",
+        "radar_unmerged": "未解决冲突",
+        "radar_footer": "r / Esc 关闭 · R / 空格 刷新 · l 中/英 · q 退出",
         "more_lines": "…（另有 {n} 行）",
     },
 }
@@ -264,6 +291,63 @@ def _collect_standup_payload(repo_root: Path, cfg: config.Config) -> dict[str, A
     cli = _cli()
     sheets = cli._load_tasks(repo_root)
     return standup.collect_standup(repo_root, cfg, sheets, since="24h")
+
+
+def _collect_radar_payload(repo_root: Path, cfg: config.Config) -> dict[str, Any]:
+    """Scan on demand. Resolved checkout paths stay local to the ownership check."""
+    try:
+        target = (cfg.target or "").removeprefix("refs/heads/")
+        if not target or not gitops.branch_exists(target, cwd=repo_root):
+            target = None
+        worktree_paths: dict[str, str] = {}
+        data = scan.collect_scan(
+            repo_root, target=target, lines=True, with_tasks=True, worktree_paths=worktree_paths
+        )
+
+        by_branch: dict[str, str] = {}
+        by_path: dict[Path, str] = {}
+        for sheet in _cli()._load_tasks(repo_root):
+            if sheet.status not in ("todo", "doing", "review", "rework"):
+                continue
+            if sheet.branch:
+                by_branch[sheet.branch.removeprefix("refs/heads/")] = sheet.id
+            try:
+                by_path[checks.resolve_worktree(cfg, sheet).resolve()] = sheet.id
+            except (OSError, ValueError):
+                pass
+
+        # A partial scan withholds the path map. Branch matches are still useful.
+        paths = {key: Path(raw).resolve() for key, raw in worktree_paths.items() if raw}
+        main_path = paths.get("W1", repo_root.resolve())
+        target_branch = data["target"]["ref"].removeprefix("refs/heads/")
+        for row in data["worktrees"]:
+            branch = row.get("branch")
+            path = paths.get(row["id"])
+            task_id = by_branch.get(branch) if branch else None
+            if not task_id and path is not None:
+                task_id = by_path.get(path)
+            row["task_id"] = task_id
+            row["adoptable"] = (
+                row["id"] != "W1" and path is not None and path != main_path
+                and not data["errors"] and not row.get("error") and not task_id
+                and bool(branch) and branch != target_branch
+            )
+    except (AtbError, GitError, OSError, ValueError) as exc:
+        # Exception messages from Git and the OS can contain absolute paths.
+        return {"error": type(exc).__name__}
+
+    counts = {
+        key: len(data[key]) for key in ("worktrees", "conflicts", "pending", "mergeable", "errors")
+    }
+    counts["adoptable"] = sum(row["adoptable"] for row in data["worktrees"])
+    return {
+        "counts": counts,
+        "worktrees": data["worktrees"],
+        "reviews": data.get("reviews", []),
+        "unreviewed": data.get("unreviewed", 0),
+        "errors": data["errors"],
+        "target": data["target"],
+    }
 
 
 def collect_snapshot(
@@ -370,6 +454,120 @@ def _resolve_selection(
     return idx, (str(row_id) if row_id is not None else None)
 
 
+def _render_radar(
+    payload: dict[str, Any],
+    width: int,
+    height: int,
+    lang: str,
+    paint: Callable[[str, str], str],
+) -> str:
+    """Fit both review findings and checkout identities in a single terminal box."""
+    if width <= 0 or height <= 0:
+        return ""
+    texts = _TEXTS[lang]
+    inner = max(0, width - 4)
+
+    def border(left: str, label: str, right: str) -> str:
+        title = _truncate(f"─ {label} ", width - 2)
+        return _truncate(left + title + "─" * (width - 2 - _display_width(title)) + right, width)
+
+    def literal(value: str) -> str:
+        # Git permits newlines and terminal control characters in filenames.
+        return value if value.isprintable() else repr(value)[1:-1]
+
+    lines = [paint(border("╭", texts["radar_title"], "╮"), _ANSI_BOLD + _ANSI_CYAN)]
+    if height == 1:
+        return lines[0]
+
+    def add(text: str, style: str = "") -> None:
+        if len(lines) >= height - 1:
+            return
+        line = _truncate("│ " + _pad(literal(text), inner) + " │", width)
+        lines.append(paint(line, style) if style else line)
+
+    def section(rows: list[tuple[str, str]], budget: int) -> None:
+        if len(rows) > budget > 1:
+            hidden = len(rows) - budget + 1
+            rows = rows[:budget - 1] + [(texts["more_lines"].format(n=hidden), _ANSI_DIM)]
+        for text, style in rows[:max(0, budget)]:
+            add(text, style)
+
+    if payload.get("error"):
+        add(texts["radar_error"], _ANSI_RED)
+    else:
+        trees = payload.get("worktrees") or []
+        counts = payload.get("counts") or {}
+        adoptable = counts.get("adoptable", 0)
+        add(texts["radar_summary"].format(
+            worktrees=counts.get("worktrees", len(trees)), adoptable=adoptable,
+            conflicts=counts.get("conflicts", 0), pending=counts.get("pending", 0),
+        ), _ANSI_BOLD)
+        errors = counts.get("errors") or len(payload.get("errors") or [])
+        if errors:
+            add(texts["radar_incomplete"].format(n=errors), _ANSI_RED)
+        if payload.get("unreviewed"):
+            add(texts["radar_unreviewed"].format(n=payload["unreviewed"]), _ANSI_YELLOW)
+
+        findings: list[tuple[str, str]] = []
+        reviews = payload.get("reviews") or []
+        for kind, tag, style in (
+            ("conflicts", "CONFLICT", _ANSI_RED),
+            ("pending", "PENDING", _ANSI_YELLOW),
+            ("mergeable", "MERGEABLE", _ANSI_GREEN),
+        ):
+            for item in reviews:
+                if item["kind"] != kind:
+                    continue
+                path = item["file"]
+                if PureWindowsPath(path).anchor:
+                    path = PureWindowsPath(path).name
+                label = f"[{tag}] {item['a']} ↔ {item['b']}  {literal(path)}"
+                where = handoff.location(item, lang)
+                if _display_width(label + " · " + where) <= inner:
+                    findings.append((label + " · " + where, style))
+                else:
+                    findings.extend([(label, style), ("  " + where, "")])
+                if item.get("id") and not errors:
+                    file_arg = f"  --file {shlex.quote(path)}"
+                    handoff_arg = f"--handoff {item['id']}"
+                    hint = f"{file_arg} {handoff_arg}"
+                    if _display_width(hint) > inner:
+                        findings.append((file_arg, _ANSI_DIM))
+                        hint = "  " + handoff_arg
+                    findings.append((hint, _ANSI_DIM))
+
+        checkouts: list[tuple[str, str]] = []
+        for row in trees:
+            if row.get("unmerged"):
+                findings.append((f"[{texts['radar_unmerged']}] {row['id']}", _ANSI_RED))
+            tag = ""
+            if row.get("task_id"):
+                tag = f" [{row['task_id']}]"
+            elif row.get("adoptable"):
+                tag = f" [{texts['radar_adoptable']}]"
+            if row.get("error"):
+                tag += " [!]"
+            name = PureWindowsPath(row.get("name") or "—").name
+            branch = row.get("branch") or "HEAD"
+            style = _ANSI_RED if row.get("error") else ""
+            checkouts.append((f"{row['id']}{tag}  {branch}  ({name})", style))
+
+        if findings:
+            add(texts["radar_findings"] + "  ·  atb scan --with-tasks", _ANSI_BLUE + _ANSI_BOLD)
+            # Reserve room for checkouts even when the review limit is reached.
+            available = max(0, height - len(lines) - 1 - bool(trees))
+            section(findings, available - min(len(trees), available // 2))
+        elif not errors and not payload.get("unreviewed"):
+            add(texts["radar_empty"], _ANSI_GREEN)
+        if trees:
+            hint = "  ·  atb adopt WORKTREE --agent NAME --dry-run" if adoptable else ""
+            add(texts["radar_trees"] + hint, _ANSI_BLUE + _ANSI_BOLD)
+            section(checkouts, height - len(lines) - 1)
+
+    lines.append(paint(border("╰", texts["radar_footer"], "╯"), _ANSI_DIM))
+    return "\n".join(lines)
+
+
 def render_frame(
     snapshot: dict[str, Any],
     *,
@@ -383,6 +581,8 @@ def render_frame(
     show_detail: bool = False,
     show_standup: bool = False,
     standup_text: str | None = None,
+    show_radar: bool = False,
+    radar_payload: dict[str, Any] | None = None,
 ) -> str:
     """Render one complete terminal frame (pure function, easy to test)."""
     use_color = bool(color) and not os.environ.get("NO_COLOR")
@@ -393,6 +593,9 @@ def render_frame(
 
     def paint(text: str, code: str) -> str:
         return f"{code}{text}{_ANSI_RESET}" if use_color else text
+
+    if show_radar:
+        return _render_radar(radar_payload or {}, int(width), int(height), "zh" if is_zh else "en", paint)
 
     summary = snapshot.get("summary") or {}
     upstream = snapshot.get("upstream") or {}
@@ -933,9 +1136,8 @@ def run_top(
 
     selected = 0
     selected_id: str | None = None
-    show_help = False
-    show_detail = False
-    show_standup = False
+    overlay: str | None = None
+    radar_payload: dict[str, Any] | None = None
     standup_payload: dict[str, Any] | None = None
     standup_text: str | None = None
     cur_lang = lang
@@ -967,10 +1169,12 @@ def run_top(
                 stale_only=cur_stale,
                 lang=cur_lang,
                 color=use_color,
-                show_help=show_help,
-                show_detail=show_detail,
-                show_standup=show_standup,
+                show_help=overlay == "help",
+                show_detail=overlay == "detail",
+                show_standup=overlay == "standup",
                 standup_text=standup_text,
+                show_radar=overlay == "radar",
+                radar_payload=radar_payload,
             )
             sys.stdout.write("\033[H\033[2J" + frame)
             sys.stdout.flush()
@@ -997,20 +1201,19 @@ def run_top(
                     selected = 0
                     selected_id = None
             elif key in ("\r", "\n", "d", "D"):
-                show_detail = not show_detail
-                if show_detail:
-                    show_help = False
-                    show_standup = False
+                overlay = None if overlay == "detail" else "detail"
             elif key in ("u", "U"):
-                show_standup = not show_standup
-                if show_standup:
-                    show_help = False
-                    show_detail = False
+                overlay = None if overlay == "standup" else "standup"
+                if overlay == "standup":
                     if standup_payload is None:
                         standup_payload = _collect_standup_payload(repo_root, cfg)
                     standup_text = standup.render_standup(
                         standup_payload, lang=cur_lang, fmt="text"
                     )
+            elif key == "r":
+                overlay = None if overlay == "radar" else "radar"
+                if overlay == "radar":
+                    radar_payload = _collect_radar_payload(repo_root, cfg)
             elif key in ("s", "S"):
                 cur_stale = not cur_stale
                 next_ordered = _sort_tasks(snap.get("tasks") or [], stale_only=cur_stale)
@@ -1019,7 +1222,7 @@ def run_top(
                 cur_lang = "en" if cur_lang.startswith("zh") else "zh"
                 snap = collect_snapshot(repo_root, cfg, lang=cur_lang)
                 last_refresh = time.monotonic()
-                if show_standup:
+                if overlay == "standup":
                     if standup_payload is None:
                         standup_payload = _collect_standup_payload(repo_root, cfg)
                     standup_text = standup.render_standup(
@@ -1028,18 +1231,14 @@ def run_top(
                 else:
                     standup_text = None
             elif key == "?":
-                show_help = not show_help
-                if show_help:
-                    show_detail = False
-                    show_standup = False
-            elif key == "ESC" and (show_help or show_detail or show_standup):
-                show_help = False
-                show_detail = False
-                show_standup = False
-            elif key in ("r", "R") or (time.monotonic() - last_refresh) >= interval:
+                overlay = None if overlay == "help" else "help"
+            elif key == "ESC":
+                overlay = None
+            elif key in ("R", " ") or (time.monotonic() - last_refresh) >= interval:
                 snap = collect_snapshot(repo_root, cfg, lang=cur_lang)
-                last_refresh = time.monotonic()
-                if show_standup:
+                if overlay == "radar":
+                    radar_payload = _collect_radar_payload(repo_root, cfg)
+                if overlay == "standup":
                     standup_payload = _collect_standup_payload(repo_root, cfg)
                     standup_text = standup.render_standup(
                         standup_payload, lang=cur_lang, fmt="text"
@@ -1047,6 +1246,9 @@ def run_top(
                 else:
                     standup_payload = None
                     standup_text = None
+                last_refresh = time.monotonic()
+            if overlay != "radar":
+                radar_payload = None
     except KeyboardInterrupt:
         return 0
     finally:
