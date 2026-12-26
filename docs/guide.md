@@ -888,7 +888,12 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 
 On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. **Resource saver** beside the task count switches this tab between modes.
 
-Resource saver pauses automatic session attribution, idle alerts, usage and budget reads, statistics, timeline reads and ambient animations. Switch it off to restore them. The preference stays in this tab and leaves the repository configuration alone. Explicit actions such as a standup can still read their inputs. Sessions-only `--observe` requires session reads and does not support this option.
+Resource saver pauses automatic session attribution, idle alerts, usage and budget reads, statistics and timeline reads. Switch it off to restore them. The preference stays in this tab and leaves the repository configuration alone. Explicit actions such as a standup can still read their inputs. Sessions-only `--observe` requires session reads and does not support this option.
+
+Both modes include these optimizations by default.
+
+- **Liquid Glass** renders the background orbs once and keeps the live indicator still, so neither triggers GPU repaints at idle (0 fps). Only the top bar, drawer, modals and toasts use backdrop blur.
+- **Built-in gzip** cuts the initial console asset transfer from about 515 KB to 108 KB. On reload, matching `ETag` values let the server return `304 Not Modified` without resending unchanged assets.
 
 In either mode, hiding a live page closes its stream and suspends scheduled reads. Returning to it reconnects and reconciles the board without discarding draft notes. Sheets and notes retain the `--poll` cadence. Git-only edits can take a few more seconds after an idle period as unchanged probes back off. Click the live indicator to refresh immediately.
 

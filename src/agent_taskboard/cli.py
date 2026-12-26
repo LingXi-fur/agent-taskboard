@@ -23,7 +23,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import completion, config, gitops
+from . import config, gitops
 from .errors import AtbError, CheckError, ConfigError, SheetError
 from .sheet import (
     STATUSES,
@@ -76,6 +76,7 @@ budgets = _LazyModule("budgets")
 checks = _LazyModule("checks")
 clipboard = _LazyModule("clipboard")
 ci = _LazyModule("ci")
+completion = _LazyModule("completion")
 demo = _LazyModule("demo")
 diffview = _LazyModule("diffview")
 doctor = _LazyModule("doctor")
@@ -5095,7 +5096,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_completion.add_argument(
         "shell",
-        choices=list(completion.SUPPORTED_SHELLS),
+        choices=["zsh", "bash", "fish"],
         help="target shell",
     )
     p_completion.set_defaults(func=cmd_completion)

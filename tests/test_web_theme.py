@@ -141,6 +141,35 @@ class WebThemeTests(unittest.TestCase):
         self.assertIn('data-theme="dark"', self.html)
         self.assertIn('themes: ["dark", "light", "auto"]', self.js)
 
+    def test_lightweight_liquid_glass_gpu_budget(self):
+        self.assertNotIn("liquidDrift", self.css)
+        self.assertNotIn("livePulse", self.css)
+
+        chrome = {
+            ".topbar", ".detail-panel", ".detail-backdrop",
+            ".modal-card", ".cmdk-card", ".toast",
+        }
+        active_filters = []
+        # Read leaf blocks so @supports conditions never count as declarations.
+        for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", self.css.lower()):
+            if ".liquid-orb" in selectors:
+                self.assertNotRegex(body, r"will-change\s*:[^;]*\btransform\b")
+
+            for prefix, value in re.findall(
+                r"(?:^|;)\s*(-webkit-)?backdrop-filter\s*:\s*([^;]+)", body
+            ):
+                if re.fullmatch(r"none\s*(!important\s*)?", value):
+                    continue
+                for selector in selectors.split(","):
+                    self.assertIn(selector.strip(), chrome)
+                if not prefix:
+                    active_filters.append(selectors.strip())
+                # Check the radius of both standard and WebKit declarations.
+                for radius in re.findall(r"blur\(\s*(\d*\.?\d+)px\s*\)", value):
+                    self.assertLessEqual(float(radius), 32, selectors.strip())
+
+        self.assertLessEqual(len(active_filters), 5, active_filters)
+
     def test_no_monospace_gradients_or_external_urls_and_reduced_motion(self):
         lowered_css = self.css.lower()
         for forbidden in (

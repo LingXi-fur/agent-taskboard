@@ -1508,7 +1508,7 @@ class TopTuiPinnedSelectionTests(unittest.TestCase):
                 _make_snap([("T001", "review"), ("T003", "review")]),
             ]
         )
-        keys = iter(["j", "r", "r", "q"])
+        keys = iter(["j", "R", "R", "q"])
         seen_selections: list[tuple[int, str | None]] = []
         orig_render = top_tui.render_frame
 

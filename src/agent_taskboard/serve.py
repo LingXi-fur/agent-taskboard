@@ -19,6 +19,7 @@ Security posture:
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -81,6 +82,111 @@ _DEFAULT_MAX_SSE_CONNECTIONS = 8
 _MAX_HEADER_BYTES = 64 * 1024
 _MAX_POST_BODY_BYTES = 64 * 1024
 _DEFAULT_SESSIONS_TTL = 15.0
+_GZIP_MIN_BYTES = 1024
+
+_STATIC_CACHE_LOCK = threading.Lock()
+_STATIC_CACHE: dict[str, tuple[tuple[int, int] | None, bytes, bytes, str, str]] = {}
+
+_QVALUE_RE = re.compile(r"^(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$")
+_ETAG_TOKEN_RE = re.compile(r'(?:W/)?"(?:[^"\\]|\\.)*"')
+
+
+def _join_header_values(headers_obj: Any, name: str) -> str | None:
+    if headers_obj is None:
+        return None
+    get_all = getattr(headers_obj, "get_all", None)
+    if callable(get_all):
+        vals = get_all(name)
+        if not vals:
+            return None
+        return ", ".join(vals)
+    return headers_obj.get(name)
+
+
+def _accepts_gzip(header: str | None) -> bool:
+    """Return True when Accept-Encoding permits gzip per RFC 9110 §12.4.2/12.5.3."""
+    if not header:
+        return False
+    gzip_q: float | None = None
+    star_q: float | None = None
+    for raw_item in header.split(","):
+        parts = [p.strip() for p in raw_item.split(";") if p.strip()]
+        if not parts:
+            continue
+        coding = parts[0].lower()
+        if coding not in ("gzip", "x-gzip", "*"):
+            continue
+        q = 1.0
+        valid = True
+        for param in parts[1:]:
+            if "=" in param:
+                k, v = param.split("=", 1)
+                if k.strip().lower() == "q":
+                    q_str = v.strip()
+                    if not _QVALUE_RE.fullmatch(q_str):
+                        valid = False
+                    else:
+                        q = float(q_str)
+                    break
+        if not valid:
+            continue
+        if coding in ("gzip", "x-gzip"):
+            if q <= 0.0:
+                gzip_q = 0.0
+            elif gzip_q is None:
+                gzip_q = q
+            elif gzip_q > 0.0:
+                gzip_q = max(gzip_q, q)
+        elif coding == "*":
+            if q <= 0.0:
+                star_q = 0.0
+            elif star_q is None:
+                star_q = q
+            elif star_q > 0.0:
+                star_q = max(star_q, q)
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    if star_q is not None:
+        return star_q > 0.0
+    return False
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """RFC 9110 weak comparison for If-None-Match on safe GET/HEAD requests."""
+    if not if_none_match:
+        return False
+    stripped = if_none_match.strip()
+    if stripped == "*":
+        return True
+    for match in _ETAG_TOKEN_RE.finditer(stripped):
+        tag = match.group(0)
+        if tag.startswith("W/"):
+            tag = tag[2:]
+        if tag == etag:
+            return True
+    return False
+
+
+def _get_static_asset(filename: str) -> tuple[bytes, bytes, str, str]:
+    """Return cached (raw, gz, raw_etag, gz_etag) for a static web asset."""
+    resource = _WEB_DIR.joinpath(*filename.split("/"))
+    stamp: tuple[int, int] | None = None
+    try:
+        st = os.stat(resource)  # type: ignore[arg-type]
+        stamp = (st.st_mtime_ns, st.st_size)
+    except (TypeError, OSError):
+        stamp = None
+
+    with _STATIC_CACHE_LOCK:
+        cached = _STATIC_CACHE.get(filename)
+        if cached is not None and cached[0] == stamp:
+            return cached[1], cached[2], cached[3], cached[4]
+        raw = resource.read_bytes()
+        gz = gzip.compress(raw, compresslevel=6)
+        raw_etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+        gz_etag = f'"{hashlib.sha256(gz).hexdigest()[:16]}-gzip"'
+        _STATIC_CACHE[filename] = (stamp, raw, gz, raw_etag, gz_etag)
+        return raw, gz, raw_etag, gz_etag
 
 _ADAPTER_ENV_KEYS: tuple[str, ...] = (
     "ATB_ANTIGRAVITY_DIR",
@@ -950,12 +1056,12 @@ def _payload_doctor(
     *,
     demo: bool = False,
 ) -> dict[str, Any]:
-    """Run read-only repository & adapter health checks with host paths redacted."""
-    raw, exit_code = doctor.run_doctor(repo_root)
+    """Run read-only repository & adapter health checks in a single pass."""
+    raw, exit_code, loaded_cfg, loaded_sheets = doctor._run_doctor_with_context(repo_root)
     if cfg is None:
-        _, cfg = doctor._check_config(repo_root)
+        cfg = loaded_cfg
     if sheets is None:
-        _, sheets = doctor._check_sheets(repo_root)
+        sheets = loaded_sheets
     replacements = _doctor_replacements(repo_root, cfg, sheets, demo=demo)
     checks_out: list[dict[str, Any]] = []
     adapters_out: list[dict[str, Any]] = []
@@ -3024,16 +3130,64 @@ class _RequestHandler(BaseHTTPRequestHandler):
         for name, value in _SECURITY_HEADERS:
             self.send_header(name, value)
 
-    def _send(self, body: bytes, content_type: str, status: int = 200) -> None:
+    def _send(
+        self,
+        body: bytes,
+        content_type: str,
+        status: int = 200,
+        *,
+        cache_control: str = "no-store",
+        etag: str | None = None,
+        compress: bool = False,
+        precompressed: bytes | None = None,
+        already_encoded: bool = False,
+        vary_encoding: bool = False,
+    ) -> None:
         try:
+            payload = body
+            encoded = bool(already_encoded)
+            vary = bool(vary_encoding)
+            if compress and status == 200 and not encoded:
+                vary = True
+                accept_enc = _join_header_values(
+                    getattr(self, "headers", None), "Accept-Encoding"
+                )
+                if _accepts_gzip(accept_enc):
+                    if precompressed is not None:
+                        if len(precompressed) < len(body):
+                            payload = precompressed
+                            encoded = True
+                    elif len(body) >= _GZIP_MIN_BYTES:
+                        gz = gzip.compress(body, compresslevel=1)
+                        if len(gz) < len(body):
+                            payload = gz
+                            encoded = True
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", cache_control)
+            if etag is not None:
+                self.send_header("ETag", etag)
+            if vary:
+                self.send_header("Vary", "Accept-Encoding")
+            if encoded:
+                self.send_header("Content-Encoding", "gzip")
             self._send_security_headers()
             self.end_headers()
             if getattr(self, "command", "") != "HEAD":
-                self.wfile.write(body)
+                self.wfile.write(payload)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def _send_not_modified(self, etag: str) -> None:
+        try:
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Vary", "Accept-Encoding")
+            self._send_security_headers()
+            self.end_headers()
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
@@ -3043,6 +3197,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
             "application/json; charset=utf-8",
             status,
+            compress=(status == 200),
         )
 
     def _resolve_repo(self, query: dict[str, list[str]]) -> tuple[Path, str | None]:
@@ -3602,16 +3757,51 @@ class _RequestHandler(BaseHTTPRequestHandler):
     def _serve_static(self, path: str) -> None:
         filename, content_type = STATIC_FILES[path]
         try:
-            body = _WEB_DIR.joinpath(*filename.split("/")).read_bytes()
+            raw, gz, raw_etag, gz_etag = _get_static_asset(filename)
         except (KeyError, OSError):
             self._send_json({"error": "internal server error"}, status=500)
             return
-        if path == "/" and self.server.low_resource and not self.server.observe:
-            body = body.replace(b"</head>", b'  <meta name="atb-low-resource" content="1">\n</head>', 1)
-        if path == "/" and not self.server.read_only and self.server.csrf_token:
-            meta = f'  <meta name="atb-token" content="{self.server.csrf_token}">\n</head>'
-            body = body.decode("utf-8").replace("</head>", meta, 1).encode("utf-8")
-        self._send(body, content_type)
+        if path == "/":
+            # Dynamic HTML injects per-server CSRF token / low-resource meta:
+            # NEVER attach an ETag or cacheable Cache-Control to '/'.
+            body = raw
+            if self.server.low_resource and not self.server.observe:
+                body = body.replace(
+                    b"</head>",
+                    b'  <meta name="atb-low-resource" content="1">\n</head>',
+                    1,
+                )
+            if not self.server.read_only and self.server.csrf_token:
+                meta = f'  <meta name="atb-token" content="{self.server.csrf_token}">\n</head>'
+                body = body.decode("utf-8").replace("</head>", meta, 1).encode("utf-8")
+            self._send(
+                body,
+                content_type,
+                cache_control="no-store",
+                compress=True,
+                precompressed=gz if body is raw else None,
+            )
+            return
+
+        # Select representation BEFORE conditional validation so gzip and
+        # identity representations carry distinct strong ETags (RFC 9110 §8.8.3.3).
+        accept_enc = _join_header_values(getattr(self, "headers", None), "Accept-Encoding")
+        use_gzip = _accepts_gzip(accept_enc) and len(gz) < len(raw)
+        selected_body = gz if use_gzip else raw
+        selected_etag = gz_etag if use_gzip else raw_etag
+
+        inm = _join_header_values(getattr(self, "headers", None), "If-None-Match")
+        if _etag_matches(inm, selected_etag):
+            self._send_not_modified(selected_etag)
+            return
+        self._send(
+            selected_body,
+            content_type,
+            cache_control="no-cache",
+            etag=selected_etag,
+            already_encoded=use_gzip,
+            vary_encoding=True,
+        )
 
     def _client_disconnected(self) -> bool:
         try:

@@ -29,6 +29,27 @@ rendered in the server's local timezone. JSON responses use `application/json; c
   hostname rather than `0.0.0.0` so remote clients' `Host` headers are in the
   allow-list.
 
+### HTTP compression and cache validation
+
+Send `Accept-Encoding: gzip` to request compression. Successful (`200 OK`)
+responses that benefit from compression carry `Content-Encoding: gzip`, and
+all compressible `200 OK` responses (including static assets, console HTML, and
+JSON API responses regardless of size) include `Vary: Accept-Encoding`. Error
+responses are never compressed.
+
+- **Static assets.** The server uses Python’s standard-library `gzip` to
+  pre-compress `/app.js`, `/style.css`, `/locales/en.json` and `/locales/zh.json`
+  once in memory. Identity and gzip representations carry distinct strong
+  SHA-256 `ETag` values (per RFC 9110 §8.8.3.3) with `Cache-Control: no-cache`.
+  To revalidate a cached asset, send its representation’s tag in
+  `If-None-Match`. A match returns `304 Not Modified` with no response body.
+- **Console HTML.** `GET /` supports gzip when smaller but always sends
+  `Cache-Control: no-store` with no `ETag` because the page embeds the current
+  server run’s CSRF token.
+- **JSON API.** The server compresses `200 OK` JSON bodies of 1024 bytes or
+  more when the client advertises gzip and compression reduces size. Smaller
+  bodies stay uncompressed (still carrying `Vary: Accept-Encoding`).
+
 ### Console security headers
 
 The console sends a strict Content-Security-Policy (CSP). Only same-origin
@@ -92,7 +113,8 @@ The summary strip: `{"mode", "target", "repo_root", "upstream", "summary",
 The Web Console’s **Health & MCP Setup Studio** reads repository health from
 this endpoint. It is strictly read-only in normal, `--read-only` and `--demo`
 modes and returns `404` in `--observe` mode. In a workspace, use `?repo=<name>`
-to select a configured repository.
+to select a configured repository. Each request inspects the configuration
+and task sheets in one pass to avoid duplicate disk reads and Git subprocesses.
 
 Returns `{status, exit_code, demo, counts: {ok, info, warn, fail, total}, checks, adapters, generated_at}`.
 `checks` contains the core `atb doctor` repository diagnostics (even when

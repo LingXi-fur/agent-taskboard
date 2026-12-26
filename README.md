@@ -55,6 +55,7 @@ Press Ctrl-C in the terminal to stop the demo.
 
 - **Web Console** — Press `r` for **Worktree Radar & Handoff Studio**. Inspect overlapping lines, copy a revalidated handoff or preview an unmanaged worktree before **One-Click Adopt**.
 - **Health & MCP Setup Studio** (`d`) — Check repository health and eight session adapters, then copy your MCP client configuration.
+- **Offline console** — Zero third-party runtime dependencies and about 108 KB of gzipped assets. Liquid Glass orbs and status dots trigger no GPU repaints at idle (0 fps).
 - **Resource saver** — In an initialized repo, `atb serve --low-resource --open` pauses automatic session and analytics reads. Tasks, notes and Git conflicts stay live across tabs. Toggle it per tab. Press `?` for shortcuts.
 
 ## How it works

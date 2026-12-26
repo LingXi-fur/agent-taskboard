@@ -35,6 +35,11 @@ worktree (`POST /api/v1/adopt`).
 Open **Health & MCP Setup Studio** with `d` to inspect repository diagnostics
 and eight session adapters (`GET /api/v1/doctor`), then copy a portable
 client configuration (`GET /api/v1/mcp-config`). Both endpoints are read-only.
+The doctor endpoint now checks configuration and task sheets in one pass.
+
+Built-in gzip cuts the first console download by about 79% (515 KB to 108 KB).
+On reload, unchanged assets return `304 Not Modified` after `ETag` validation.
+Liquid Glass orbs and status dots trigger no GPU repaints at idle (0 fps).
 
 Live updates stream across tabs. `--low-resource` pauses automatic session
 and analytics reads while keeping tasks, notes and Git conflicts live.

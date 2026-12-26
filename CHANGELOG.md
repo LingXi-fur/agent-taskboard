@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 15 · Lightweight runtime / 第 15 轮 · 轻量化运行时
+
+- Standard-library gzip cuts the initial console transfer by about 79% (515 KB to 108 KB). Strong `ETag` validation returns `304` for unchanged assets. / 标准库 gzip 将控制台首次传输量减少约 79%（515 KB 降至 108 KB），未变更的静态资源通过强 `ETag` 校验后返回 `304`。
+- Liquid Glass orbs and status dots no longer trigger idle GPU repaints (0 fps). Only floating panels and the top bar use backdrop blur. / 液态玻璃光斑和状态指示点空闲时不再触发 GPU 重绘（0 fps），仅浮层和顶栏使用背景模糊。
+- `GET /api/v1/doctor` checks configuration and task sheets in one pass. The CLI loads the 37 KB `completion` module on demand. / `GET /api/v1/doctor` 一次扫描即可检查配置和任务单，CLI 按需加载 37 KB 的 `completion` 模块。
+
 ### Web Console, terminal and CI / Web 控制台、终端与 CI
 
 - **Health & MCP Setup Studio** (`d`) shows diagnostics and eight session adapters (`GET /api/v1/doctor`) and copies client settings (`GET /api/v1/mcp-config`). / 在 Web 控制台按 `d` 查看仓库诊断和 8 个会话适配器的状态，一键复制 MCP 客户端配置。

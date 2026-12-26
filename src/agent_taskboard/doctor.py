@@ -857,10 +857,10 @@ def _check_adapters() -> list[dict[str, Any]]:
     return items
 
 
-def run_doctor(
+def _run_doctor_with_context(
     repo_root: Path, *, failures_only: bool = False, task_id: str | None = None,
-) -> tuple[dict[str, Any], int]:
-    """Run health checks. Review callers may skip expensive advisory-only probes."""
+) -> tuple[dict[str, Any], int, config.Config | None, list[Sheet]]:
+    """Run health checks once and also return the guarded config & valid sheets."""
     git_item = _check_git_version()
     cfg_item, cfg = _check_config(repo_root)
     sheets_item, valid_sheets = _check_sheets(repo_root)
@@ -913,7 +913,17 @@ def run_doctor(
         "status": overall,
         "exit_code": exit_code,
         "checks": items,
-    }, exit_code
+    }, exit_code, cfg, valid_sheets
+
+
+def run_doctor(
+    repo_root: Path, *, failures_only: bool = False, task_id: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Run health checks. Review callers may skip expensive advisory-only probes."""
+    payload, exit_code, _cfg, _sheets = _run_doctor_with_context(
+        repo_root, failures_only=failures_only, task_id=task_id
+    )
+    return payload, exit_code
 
 
 def render_doctor(result: dict[str, Any]) -> str:
