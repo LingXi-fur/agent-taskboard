@@ -2056,7 +2056,7 @@ def _review_record(
         "last_test_detail": last_test_detail,
         "status_history": status_events,
         "acceptance": _acceptance_text(sheet.body),
-        "notes": notes.load_notes(repo_root, sheet.id)[-3:],
+        "notes": notes.recent_notes(notes.notes_path(repo_root, sheet.id)),
         "usage": usage_data if usage_data is not None else usage.task_usage(
             repo_root, cfg, all_sheets,
             since=usage.scan_since(sheet), task_id=sheet.id,

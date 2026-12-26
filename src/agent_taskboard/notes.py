@@ -10,6 +10,7 @@ last three.
 
 from __future__ import annotations
 
+import heapq
 import json
 from collections.abc import Iterator
 from datetime import datetime, timezone
@@ -83,6 +84,14 @@ def load_notes(repo_root: Path, task_id: str) -> list[dict[str, str]]:
 def read_notes_file(path: Path) -> list[dict[str, str]]:
     """Read notes when the main worktree has already been resolved for a batch."""
     return sorted(_iter_notes(path), key=lambda note: note["timestamp"])
+
+
+def recent_notes(path: Path) -> list[dict[str, str]]:
+    """Keep the drawer's three newest entries, with file order breaking ties."""
+    top = heapq.nlargest(
+        3, enumerate(_iter_notes(path)), key=lambda pair: (pair[1]["timestamp"], pair[0]),
+    )
+    return [entry for _, entry in reversed(top)]
 
 
 def latest_note(path: Path) -> dict[str, str] | None:

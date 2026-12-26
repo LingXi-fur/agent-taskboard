@@ -166,6 +166,21 @@ def file_stamp(folder: Path, suffix: str) -> tuple:
     return tuple(sorted(items))
 
 
+def notes_only(before: tuple | None, after: tuple) -> bool:
+    """A note patch is safe only when the task set and test receipts agree."""
+    return (
+        before is not None and after[0] is not None
+        and before[:2] == after[:2] and before[3:] == after[3:]
+        and before[2] != after[2]
+    )
+
+
+def _changed_note_files(before: tuple, after: tuple) -> list[str]:
+    old = {item[0]: item for item in before}
+    new = {item[0]: item for item in after}
+    return sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
+
+
 class BoardFiles:
     """Read-side caches owned by one server and one configured checkout.
 
@@ -183,15 +198,22 @@ class BoardFiles:
         self._sample_lock = threading.Lock()
         self._until = 0.0
         self._sample: tuple | None = None
-        self._wire = b""
+        self._wire: bytes | None = None
+        self._patch: tuple[tuple, bytes] | None = None
 
-    def sheets(self, read: Callable[[Path], list[Sheet]]) -> list[Sheet]:
+    def sheets(
+        self, read: Callable[[Path], list[Sheet]], *, note_files: list[str] | None = None,
+    ) -> list[Sheet]:
         with self._sheets_lock:
             stamp = file_stamp(self.root / ".taskboard/tasks", ".md")
             if self._sheet_stamp != stamp or not stamp:
                 self._sheets = read(self.root)
                 self._sheet_stamp = stamp
-            # Callers may edit a parsed sheet or its nested lists.
+            # Callers may edit a parsed sheet or its nested lists. For a
+            # note patch, avoid copying unrelated bodies and nested fields.
+            if note_files is not None:
+                changed = set(note_files)
+                return deepcopy([s for s in self._sheets if f"{s.id}.jsonl" in changed])
             return deepcopy(self._sheets)
 
     def _stamp(self, notes_dir: Path | None) -> tuple:
@@ -214,6 +236,7 @@ class BoardFiles:
 
     def sample(
         self, notes_dir: Path | None, encode: Callable[[], bytes], *, fresh: bool = False,
+        previous: tuple | None = None, encode_notes: Callable[[list[str]], bytes] | None = None,
     ) -> tuple[tuple, bytes]:
         # A newly opened or resumed page may follow a save inside another
         # subscriber's polling window. Recheck metadata before its first event.
@@ -225,7 +248,19 @@ class BoardFiles:
                     # Test receipts change readiness, but the sheet-only SSE
                     # payload contains no test results. Reuse those bytes.
                     if self._sample is None or self._sample[:3] != stamp[:3]:
-                        self._wire = encode()
+                        self._wire = None
+                    self._patch = None
                     self._sample = stamp
                 self._until = now + self.window
+            if previous == self._sample:
+                return self._sample, b""
+            # Peers can be at different generations. Keep at most one patch
+            # and compare each subscriber's own baseline, including deletions.
+            if encode_notes and previous is not None and notes_only(previous, self._sample):
+                if self._patch is None or self._patch[0] != previous[2]:
+                    names = _changed_note_files(previous[2], self._sample[2])
+                    self._patch = previous[2], encode_notes(names)
+                return self._sample, self._patch[1]
+            if self._wire is None:
+                self._wire = encode()
             return self._sample, self._wire

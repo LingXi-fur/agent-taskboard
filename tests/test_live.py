@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -161,6 +162,57 @@ class LiveBoardTests(unittest.TestCase):
             server.server_close()
             thread.join(5)
 
+    def test_compact_note_event_and_history_during_blocked_git(self):
+        gate = threading.Event()
+        server = serve.build_server(self.repo, port=0, read_only=False, poll=0.1)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        base = f"http://127.0.0.1:{server.server_port}/api/v1/"
+        try:
+            with (
+                patch.object(server, "stream_checksum", side_effect=lambda *a, **kw: gate.wait(15)),
+                patch.object(cli, "_review_payload", side_effect=AssertionError("review")),
+                patch.object(serve, "_payload_tasks", side_effect=AssertionError("tasks")),
+                patch.object(sessions, "collect_sessions", side_effect=AssertionError("sessions")),
+                opener.open(base + "stream?progress=1&delta=notes", timeout=8) as stream,
+            ):
+                def event(kind):
+                    self.assertEqual(stream.readline(), f"event: {kind}\n".encode())
+                    value = json.loads(stream.readline().removeprefix(b"data: "))
+                    self.assertEqual(stream.readline(), b"\n")
+                    return value
+
+                self.assertTrue(event("progress")["note_updates"])
+                event("refresh")
+                text = "增量" * 130
+                note = notes.append_note(self.repo, "T005", text, "private author")
+                self.assertEqual(event("notes"), {"updates": [{
+                    "id": "T005", "latest_note": {"text": text[:160], "timestamp": note["timestamp"]},
+                }]})
+                with opener.open(base + "tasks/T005/notes", timeout=8) as response:
+                    data = json.load(response)
+                self.assertEqual(data, {"id": "T005", "notes": notes.load_notes(self.repo, "T005")[-3:]})
+                self.assertEqual(data["notes"][-1], note)
+                # A second independent write must not be preceded by another refresh.
+                notes.append_note(self.repo, "T005", "another save", "tester")
+                self.assertEqual(event("notes")["updates"][0]["latest_note"]["text"], "another save")
+                for task, code in (("bad!", 400), ("T999", 404)):
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        opener.open(base + f"tasks/{task}/notes", timeout=8)
+                    self.assertEqual(error.exception.code, code)
+                    error.exception.close()
+                with patch.object(cli, "_load_task", return_value=sheet.Sheet("T999", "wrong", "doing")):
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        opener.open(base + "tasks/T005/notes", timeout=8)
+                    self.assertEqual(error.exception.code, 404)
+                    error.exception.close()
+        finally:
+            gate.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
     def test_sheet_push_precedes_git_and_hides_private_notes(self):
         notes.append_note(self.repo, "T005", "Review complete", "test")
         for read_only, redact in ((False, False), (False, True), (True, False)):
@@ -175,9 +227,16 @@ class LiveBoardTests(unittest.TestCase):
                 try:
                     # Hold back every Git-based refresh. The progress event must
                     # arrive first, without a readiness claim or test output.
-                    with patch.object(server, "stream_checksum", side_effect=lambda _: gate.wait(15)):
+                    with patch.object(server, "stream_checksum", side_effect=lambda *args, **kwargs: gate.wait(15)):
                         url = f"http://127.0.0.1:{server.server_port}/api/v1/stream?progress=1"
                         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                        if read_only or redact:
+                            url += "&delta=notes"
+                            history = f"http://127.0.0.1:{server.server_port}/api/v1/tasks/T005/notes"
+                            with self.assertRaises(urllib.error.HTTPError) as error:
+                                opener.open(history, timeout=8)
+                            self.assertEqual(error.exception.code, 403)
+                            error.exception.close()
                         with opener.open(url, timeout=8) as response:
                             self.assertEqual(response.readline(), b"event: progress\n")
                             data = json.loads(response.readline().decode().removeprefix("data: "))
@@ -185,6 +244,7 @@ class LiveBoardTests(unittest.TestCase):
                             self.assertNotIn("ready", row)
                             self.assertNotIn("body", row)
                             if read_only or redact:
+                                self.assertFalse(data["note_updates"])
                                 self.assertIsNone(row["latest_note"])
                             else:
                                 self.assertEqual(row["latest_note"]["text"], "Review complete")

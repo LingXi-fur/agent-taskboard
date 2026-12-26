@@ -6235,6 +6235,21 @@ kbd,
 .board-source summary:hover { color: var(--text-primary); }
 .board-source p { margin: 8px 0 4px; max-width: 70ch; }
 .board-source code { color: var(--text-primary); }
+#latest-update {
+  max-width: 100%;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-decoration: underline;
+  text-decoration-color: var(--text-tertiary);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+#latest-update:hover { text-decoration-color: currentColor; }
 .resource-options, #resource-toggle { display: inline-flex; align-items: center; gap: 8px; }
 .resource-options { flex-wrap: wrap; gap: 4px 12px; margin-inline-start: auto; }
 #resource-toggle {

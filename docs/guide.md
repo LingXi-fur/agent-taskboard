@@ -857,6 +857,8 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 
 On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. **Resource saver** beside the task count switches this tab between modes.
 
+When the completed count stays still, choose **Latest note** beside the count to open the most recently annotated active task. On writable, unredacted boards, a note updates its card without reloading the whole list. You can keep typing in the drawer.
+
 Resource saver pauses automatic session attribution, idle alerts, usage and budget reads, statistics, timeline reads and ambient animations. Switch it off to restore them. The preference stays in this tab and leaves the repository configuration alone. Explicit actions such as a standup can still read their inputs. Sessions-only `--observe` requires session reads and does not support this option.
 
 In either mode, hiding a live page closes its stream and suspends scheduled reads. Returning to it reconnects and reconciles the board without discarding draft notes. Sheets and notes retain the `--poll` cadence. Git-only edits can take a few more seconds after an idle period as unchanged probes back off. Click the live indicator to refresh immediately.

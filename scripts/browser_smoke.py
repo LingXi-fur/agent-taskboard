@@ -15,7 +15,7 @@ from playwright.sync_api import expect, sync_playwright
 
 # isort: split
 # Import from this checkout after build_scan_demo adds its source directory.
-from agent_taskboard import demo, scan_report, serve, sheet, workspace
+from agent_taskboard import demo, notes, scan_report, serve, sheet, workspace
 
 
 def handoff_check(page, zh: bool) -> None:
@@ -253,7 +253,10 @@ def run_console(browser, port: int, root: Path) -> None:
         const url = String(args[0]);
         if (url.includes('/tasks?')) await wait;
         const result = await original(...args);
-        if (url.includes('/T005/note')) { window.stored = true; await saving; }
+        if (new URL(url, location.href).pathname.endsWith('/T005/note')) {
+          window.stored = true;
+          await saving;
+        }
         return result;
       };
     }""")
@@ -374,6 +377,7 @@ def resource_check(browser, port: int, repo: Path) -> None:
         assert page.evaluate("state.stream !== window.oldStream && !state.suspended")
         page.locator("#detail-close").click()
         expect(card).to_contain_text(updated.title)
+        note_update_check(page, repo, card, draft, requests)
         toggle.click()
         expect(toggle).to_have_attribute("aria-checked", "false")
         page.wait_for_function('state.sessions !== null && !state.sessionsLoading && !state.syncBatch')
@@ -388,6 +392,111 @@ def resource_check(browser, port: int, repo: Path) -> None:
     finally:
         page.close()
         path.write_text(original, encoding="utf-8")
+
+
+def note_update_check(page, repo: Path, card, draft, requests) -> None:
+    """Use real note writes, and hold responses to force both race orderings."""
+    page.wait_for_function("state.noteUpdates && !state.syncBatch && state.liveState === 'live'")
+    page.evaluate("""() => {
+      window.originalCard = document.querySelector('#task-rows [data-id="T005"]');
+    }""")
+    begin = len(requests)
+    marker = "From another window <strong>literal</strong>"
+    notes.append_note(repo, "T005", marker, "demo")
+    expect(card.locator(".latest-note")).to_contain_text(marker, timeout=15000)
+    expect(card.locator(".latest-note strong")).to_have_count(0)
+    assert page.evaluate("window.originalCard.isConnected")
+    assert not [u for u in requests[begin:] if u.startswith(("tasks", "overview", "workspace"))]
+    latest = page.locator("#latest-update")
+    expect(latest).to_contain_text("最新备注 · T005")
+    latest.click()
+    history = page.locator("#detail-note-history")
+    expect(history).to_contain_text(marker, timeout=20000)
+    draft.fill("save while hidden")
+    page.wait_for_function("!state.noteRead && !state.detailRefresh && !state.syncBatch")
+    # A history error offers a targeted retry. The editor and cards survive.
+    begin = len(requests)
+    page.route("**/api/v1/tasks/T005/notes*", lambda r: r.fulfill(status=503, json={"error": "busy"}), times=1)
+    notes.append_note(repo, "T005", "retry the drawer only", "demo")
+    expect(card.locator(".latest-note")).to_contain_text("retry the drawer only")
+    retry = history.locator("button")
+    expect(retry).to_be_visible()
+    retry.click()
+    expect(history).to_contain_text("retry the drawer only")
+    expect(draft).to_have_value("save while hidden")
+    assert not [u for u in requests[begin:] if u.startswith(("tasks?", "tasks/T005?", "overview"))]
+    # Hold a full response from before a note arrives. Releasing it cannot
+    # roll back the live preview or the open history.
+    page.evaluate("""() => {
+      const original = window.fetch;
+      const held = new Promise(resolve => { window.releaseSnapshot = resolve; });
+      window.fetch = async (...args) => {
+        const response = await original(...args);
+        if (new URL(args[0], location.href).pathname.endsWith('/tasks')) {
+          window.fetch = original;
+          window.snapshotReady = true;
+          await held;
+        }
+        return response;
+      };
+      fetchAll();
+    }""")
+    page.wait_for_function("window.snapshotReady")
+    notes.append_note(repo, "T005", "newer than snapshot", "demo")
+    expect(card.locator(".latest-note")).to_contain_text("newer than snapshot")
+    expect(history).to_contain_text("newer than snapshot")
+    page.evaluate("window.releaseSnapshot()")
+    page.wait_for_function("!state.syncBatch && !state.noteRead")
+    expect(card.locator(".latest-note")).to_contain_text("newer than snapshot")
+    expect(draft).to_have_value("save while hidden")
+    # An ordinary save should refresh neither the list nor the Git detail.
+    begin = len(requests)
+    draft.fill("visible save")
+    draft.press("Enter")
+    expect(draft).to_have_value("")
+    expect(card.locator(".latest-note")).to_contain_text("visible save")
+    page.wait_for_function("!state.actionBusy && !state.noteRead")
+    expect(history.locator("li").filter(has_text="visible save")).to_have_count(1)
+    assert not [u for u in requests[begin:] if u.startswith(("tasks?", "tasks/T005?", "overview"))]
+    draft.fill("save while hidden")
+    # Deliver the stream update first, type a new draft and let the saved
+    # POST return while the stream is closed. The entry must appear once.
+    page.evaluate("""() => {
+      const original = window.fetch;
+      const held = new Promise(resolve => { window.releaseWrite = resolve; });
+      window.fetch = async (...args) => {
+        const response = await original(...args);
+        if (new URL(args[0], location.href).pathname.endsWith('/note')) {
+          window.fetch = original;
+          window.writeStored = true;
+          await held;
+        }
+        return response;
+      };
+    }""")
+    draft.press("Enter")
+    page.wait_for_function("window.writeStored")
+    expect(history).to_contain_text("save while hidden")
+    draft.fill("next draft survives")
+    page.evaluate("window.changeVisibility(true); window.releaseWrite()")
+    page.wait_for_function("!state.actionBusy")
+    expect(page.locator("#copy-result")).to_have_text("备注已保存。")
+    expect(draft).to_have_value("next draft survives")
+    expect(history.locator("li").filter(has_text="save while hidden")).to_have_count(1)
+    notes.append_note(repo, "T005", "written while away", "demo")
+    page.evaluate("window.changeVisibility(false)")
+    page.wait_for_function("state.noteUpdates && !state.syncBatch && state.liveState === 'live'")
+    expect(history).to_contain_text("written while away")
+    expect(draft).to_have_value("next draft survives")
+    expect(history.locator("li")).to_have_count(3)
+    page.locator("#detail-close").click()
+    page.locator("#view-list-btn").click()
+    preview = card.locator(".task-item-body .latest-note")
+    expect(preview).to_contain_text("written while away")
+    notes.append_note(repo, "T005", "also visible in list view", "demo")
+    expect(preview).to_contain_text("also visible in list view")
+    expect(card.locator(".latest-note")).to_have_count(1)
+    page.locator("#view-board-btn").click()
 
 
 def two_window_check(browser) -> None:
