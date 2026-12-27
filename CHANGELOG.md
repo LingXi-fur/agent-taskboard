@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 18 · GitHub Actions annotations and SARIF / 第 18 轮 · GitHub Actions 注解与 SARIF
+
+- `atb lint` and `atb check` now emit GitHub Actions annotations with `--format github` and SARIF 2.1.0 with `--format sarif`. The PR guard uses annotations by default. / `atb lint` 和 `atb check` 新增 `--format github` 输出 GitHub Actions 注解，`--format sarif` 输出 SARIF 2.1.0 报告。PR 检查模板默认使用注解。
+- Text output, `--json` and exit codes remain compatible. Bash, zsh and fish complete all four formats. / 保留默认文本输出、`--json` 和原有退出码。Bash、zsh 和 fish 可补全四种格式。
+
 ### Iteration 17 · Idle polling and runtime audit / 第 17 轮 · 空闲轮询与运行开销检查
 
 - `atb watch` skips Git on unchanged idle polls between full scans. Stall checks verify live edits, and `--activity` checks every poll. / `atb watch` 在两次完整扫描之间，空闲且元数据未变时跳过 Git 调用。停滞告警前会复查工作区，`--activity` 仍逐轮检查。

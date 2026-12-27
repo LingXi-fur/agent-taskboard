@@ -37,9 +37,19 @@ jobs:
       - name: Check repository health
         run: atb doctor
       - name: Validate task sheets
-        run: atb lint
+        run: atb lint --format github
+      # atb check --all skips active tasks missing either base or branch.
+      # Without --test, a missing worktree passes if committed changes are in scope.
+      # Keep atb doctor and the atb status --json readiness gate for full PR coverage.
       - name: Check active task scopes
-        run: atb check --all --json
+        run: atb check --all --format github
+
+      # Optional alternative to the scope step above for Code Scanning.
+      # This writes the report even when violations fail the check. Upload it
+      # separately in a workflow authorized to publish Code Scanning results.
+      # - name: Generate SARIF for active task scopes
+      #   run: atb check --all --format sarif > atb-check.sarif
+
       - name: Block reviews that are not ready
         shell: bash
         run: |

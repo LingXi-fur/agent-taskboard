@@ -78,6 +78,14 @@ retries still run on schedule. Use `--activity` to inspect edits every poll.
 idle fingerprint availability and peak RSS where supported. Add `--json` for
 `runtime_budget`. The default health check and Web API skip the audit.
 
+### GitHub Actions PR checks
+
+The [read-only PR guard](../examples/github-action-atb-ci.yml) runs
+`atb lint --format github` and `atb check --all --format github` to annotate
+task sheets and out-of-scope files. Both commands can also write SARIF 2.1.0
+with `--format sarif`. A failed check still emits the findings and exits nonzero.
+Text remains the default and `--json` still works.
+
 ### Daily work in the terminal
 
 - Inspect task details and the standup digest in the read-only `atb top` TUI.

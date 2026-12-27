@@ -385,7 +385,7 @@ atb sync --all --dry-run --json
 atb sync --all --rebase
 ```
 
-- `atb check --all` runs scope checks (and optional `--test` / `--strict`) across every active task with a branch and exits 1 if any task fails.
+- `atb check --all` runs scope checks (and optional `--test` / `--strict`) on active tasks with both `base` and `branch` recorded and exits 1 if any checked task fails.
 - `atb sync --all` previews (`--dry-run`) or updates (`--rebase` default, or `--merge`) every active task branch onto `target`, auto-aborting any conflicting branch cleanly without disturbing the others. Both single-task `atb sync ID` and `atb sync --all` accept `--json`.
 
 #### Terminal unified diff with scope badges (`atb diff`)
@@ -724,7 +724,7 @@ Notes:
 | `atb prompt ID [--lang zh\|en] [--copy] [--json]` | Print the complete handoff (with a "run atb sync first" line when the branch is behind); `--copy` copies it to the clipboard and records a note in task history. |
 | `atb dispatch [--json] [--lang zh\|en] [--copy] [--strict \| --no-lint]` | Print a per-window forwarding checklist (`--copy` copies it to the clipboard). |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | Wait for status/commits/ready/test_fail/new-task changes, stalls, or activity changes (`--loop` streams continuously and emits NDJSON with `--json`); optional localized desktop notifications (`--notify-on`: `ready`, `review`, `stall`, `test_fail`, `activity`, or `all`; default `ready`). |
-| `atb check (ID \| --all) [--test] [--strict] [--isolate-home] [--json]` | Scope check one task or `--all` active tasks; optionally run tests (isolated `HOME` option). |
+| `atb check (ID \| --all) [--test] [--strict] [--isolate-home] [--format FORMAT] [--json]` | Scope check one task or `--all` active tasks; optionally run tests (isolated `HOME` option). |
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | Show colorized terminal unified diff or `--stat` diffstat table with `[ok]` / `[OUTSIDE]` / `[DENIED]` scope badges. |
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | Read-only evidence-backed GitHub PR Markdown description (strips internal rework notes, auto-emits `Closes #N` for issue-linked sheets, warns on blockers, prints copyable `gh pr create` hint; never pushes). |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | Opt-in worktree-aware git `pre-commit` scope guard and `pre-push` protection (instant no-op on main worktree). |
@@ -749,7 +749,7 @@ Notes:
 | `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | Dry-run by default: safely move eligible `done`/`dropped` sheets from `.taskboard/tasks/` into `.taskboard/archive/`, list archived sheets (`--list`), or restore one (`--restore ID`). |
 | `atb workspace (init [DIR ...] [--out FILE] [--max-depth N] [--force] \| status [--file FILE]) [--lang en\|zh] [--json]` | Auto-discover initialized repos into `workspace.toml` (`init`) and display a cross-repo summary table plus priority-sorted attention queue (`status`). |
 | `atb doctor [--perf] [--json]` | One-shot read-only environment and board health check (including templates, configured `[runners.*]` validation & `PATH` availability, git hooks, `.taskboard/agent-runs/` `.gitignore` hygiene, `.taskboard/archive/` integrity, and one line per session adapter). |
-| `atb lint [ID ...] [--json]` | Read-only check of task sheets (default: all `todo` sheets) for wrong IDs, missing allow paths, scope gaps, allow/deny overlaps, missing acceptance criteria, missing dependencies, and empty allow lists. Exits 1 on any `error`, 0 otherwise. |
+| `atb lint [ID ...] [--format FORMAT] [--json]` | Read-only check of task sheets (default: all `todo` sheets) for wrong IDs, missing allow paths, scope gaps, allow/deny overlaps, missing acceptance criteria, missing dependencies, and empty allow lists. Exits 1 on any `error`, 0 otherwise. |
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | Append a short per-task note, or list notes when TEXT is omitted; shown in `atb log` and (last three) `atb review`. |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | Schema-versioned read-only JSON export of tasks, agent session IDs and token usage (see `docs/export.md`). |
@@ -1131,7 +1131,7 @@ atb hooks run pre-push
 
 See the [Multi-Agent Cookbook](recipes.md) ([中文菜谱](recipes.zh-CN.md)) for 6 end-to-end, copy-pasteable engineering workflows. See [the examples index](../examples/README.md) for the offline walkthrough, workspace and runner templates.
 
-- **Guard every PR** with [`examples/github-action-atb-ci.yml`](../examples/github-action-atb-ci.yml). Copy it into `.github/workflows/` and match `target` to your board. It runs `atb doctor`, `atb lint` and `atb check --all --json`, then blocks on unready reviews from `atb status --json`. The separate `atb ci --json` report is advisory because the read-only token may lack access to Actions history. Manual runs are also supported.
+- **Guard every PR** with [`examples/github-action-atb-ci.yml`](../examples/github-action-atb-ci.yml). Copy it into `.github/workflows/` and match `target` to your board. It runs `atb doctor`, `atb lint --format github` and `atb check --all --format github`, then blocks on unready reviews from `atb status --json`. The separate `atb ci --json` report is advisory because the read-only token may lack access to Actions history. Manual runs are also supported.
   If you commit active sheets, make their branches and worktrees available on the runner before `atb doctor`. A full fetch supplies history only. With multiple linked worktrees, uncomment `atb scan --fail-on conflict` to catch conflicts.
 
 - **Lint taskboard changes only** with [`examples/github-actions/taskboard-lint.yml`](../examples/github-actions/taskboard-lint.yml). Copy into `.github/workflows/taskboard-lint.yml` to run strictly read-only `atb lint --json` and `atb doctor --json` automatically on pull requests touching `.taskboard/**` (plus manual `workflow_dispatch`), emit PR annotations, and publish a Markdown table to `$GITHUB_STEP_SUMMARY` (configurable via `ATB_PACKAGE`, `STRICT_WARNINGS`, `LINT_ALL_SHEETS`, and `FAIL_ON_DOCTOR`).
@@ -1140,6 +1140,39 @@ See the [Multi-Agent Cookbook](recipes.md) ([中文菜谱](recipes.zh-CN.md)) fo
 mkdir -p .github/workflows
 cp examples/github-actions/taskboard-lint.yml .github/workflows/taskboard-lint.yml
 ```
+
+### GitHub annotations and SARIF reports
+
+`atb lint` and `atb check` accept `--format text` (default), `json`, `github` or `sarif`.
+`--json` is an alias for `--format json`. You can use them together, but combining
+`--json` with any other format exits with code 2.
+
+```bash
+atb lint --format github
+atb check T001 --format github
+atb lint --format sarif > atb-lint.sarif
+atb check --all --format sarif > atb-check.sarif
+```
+
+GitHub Actions annotations point to the task sheet for lint findings, failed tests,
+task errors and uncommitted changes. Scope violations point to each affected file.
+All locations are repository-relative. For unsafe or ambiguous paths (including
+literal backslashes and control characters), GitHub annotations omit `file`.
+SARIF uses `.taskboard/tasks/<id>.md` instead, or `.taskboard/config.toml` for
+repository errors and invalid task IDs. With no findings, GitHub output is silent
+and SARIF 2.1.0 contains an empty `results` array. Preflight errors such as an
+invalid board configuration produce a report and exit 2.
+
+`atb check --all` skips active tasks missing either `base` or `branch`.
+Without `--test`, a task with a missing worktree passes if its committed changes
+are within scope. For complete PR enforcement, pair the scope check with
+`atb doctor` and a readiness gate that blocks unready reviews using `atb status --json`.
+
+Format selection preserves exit codes. Lint warnings alone pass. Uncommitted
+changes produce a warning and fail the check only with `--strict`. Scope violations
+and failing tests produce a report and exit 1. To publish findings to Code Scanning,
+arrange a separate authorized upload step that can run even when the check fails.
+The read-only template only generates the report if you enable the commented step.
 
 ## Release & distribution tooling
 

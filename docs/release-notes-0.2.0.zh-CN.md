@@ -63,6 +63,13 @@ CLI 按需加载运行器。`atb mcp --scan-only` 列出工具、资源和提示
 
 `atb doctor --perf` 会测量运行时依赖、控制台传输体积、启动导入数、空闲轮询指纹可用性，以及系统支持时的峰值 RSS。加上 `--json` 可读取 `runtime_budget`。默认体检和 Web API 均跳过这项检查。
 
+### GitHub Actions PR 检查
+
+[只读 PR 检查模板](../examples/github-action-atb-ci.yml) 使用 `atb lint --format github` 和
+`atb check --all --format github`，直接在任务单和越界文件上标注问题。
+两条命令都可用 `--format sarif` 输出 SARIF 2.1.0 报告。检查失败时仍会先报告问题，再返回非零退出码。
+默认输出仍为文本，原有的 `--json` 继续可用。
+
 ### 终端日常操作
 
 - 在 `atb top` 只读终端界面（TUI）查看任务详情与站会摘要。

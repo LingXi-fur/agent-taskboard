@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -56,6 +57,7 @@ budgets = _LazyModule("budgets")
 checks = _LazyModule("checks")
 clipboard = _LazyModule("clipboard")
 ci = _LazyModule("ci")
+ci_format = LazyModule("ci_format", globals())
 completion = _LazyModule("completion")
 demo = _LazyModule("demo")
 diffview = _LazyModule("diffview")
@@ -1464,6 +1466,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
 def _check_task(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *, run_tests: bool, strict: bool = False,
+    ci_report: bool = False,
 ) -> dict:
     if not sheet.base:
         raise AtbError(f"task {sheet.id} not started (base is empty); run 'atb start {sheet.id}' first")
@@ -1485,23 +1488,31 @@ def _check_task(
     exit_code = 1 if (denied or outside) else 0
 
     test_result: dict | None = None
+    test_error = None
     if run_tests:
         if not worktree.exists():
             raise AtbError(f"worktree {worktree} does not exist")
         command = sheet.test or cfg.test
-        if cfg.isolate_home:
-            test_result, home_files = _run_test_isolated(
-                command, worktree, cfg.test_timeout
-            )
-            test_result["home_writes"] = bool(home_files)
-            test_result["home_files"] = home_files[:20]
-            test_result["home_files_more"] = max(0, len(home_files) - 20)
-        else:
-            test_result = _run_test(command, worktree, cfg.test_timeout)
-        _append_run(repo_root, sheet.id, command, test_result)
-        if test_result["exit_code"] != 0:
+        try:
+            if cfg.isolate_home:
+                test_result, home_files = _run_test_isolated(
+                    command, worktree, cfg.test_timeout
+                )
+                test_result["home_writes"] = bool(home_files)
+                test_result["home_files"] = home_files[:20]
+                test_result["home_files_more"] = max(0, len(home_files) - 20)
+            else:
+                test_result = _run_test(command, worktree, cfg.test_timeout)
+            _append_run(repo_root, sheet.id, command, test_result)
+        except (AtbError, OSError) as exc:
+            if not ci_report:
+                raise
+            # Keep scope findings and any completed test, without exposing
+            # command arguments, captured output or host paths from the error.
+            action = "record test history" if test_result is not None else "run tests"
+            test_error = f"Could not {action} ({type(exc).__name__})"
             exit_code = 1
-        if test_result.get("home_writes"):
+        if test_result is not None and (test_result["exit_code"] != 0 or test_result.get("home_writes")):
             exit_code = 1
 
     if uncommitted and strict:
@@ -1517,6 +1528,8 @@ def _check_task(
         "uncommitted": uncommitted,
         "ok": exit_code == 0,
     }
+    if test_error:
+        payload["error"] = test_error
     if test_result is not None:
         payload["test"] = test_result
         if "home_writes" in test_result:
@@ -1524,7 +1537,44 @@ def _check_task(
     return payload
 
 
+def _report_format(args: argparse.Namespace) -> str:
+    fmt = getattr(args, "format", None)
+    if args.json and fmt not in (None, "json"):
+        raise AtbError(f"cannot combine --json with --format {fmt}")
+    # Keep main's existing JSON error envelope for either spelling.
+    args.json = args.json or fmt == "json"
+    return "json" if args.json else fmt or "text"
+
+
+def _print_report(command: str, fmt: str, payload: dict) -> None:
+    if fmt == "json":
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    render_report = getattr(ci_format, f"render_{command}_{fmt}")
+    output = render_report(payload)
+    if output:
+        print(output)
+
+
+def _run_report_command(
+    args: argparse.Namespace, command: str, run: Callable[[argparse.Namespace, str], int],
+) -> int:
+    fmt = _report_format(args)
+    if fmt not in ("github", "sarif"):
+        return run(args, fmt)
+    try:
+        return run(args, fmt)
+    except (AtbError, OSError, ValueError, UnicodeError) as exc:
+        print(ci_format.render_error(command, fmt, str(exc)))
+        return exc.exit_code if isinstance(exc, AtbError) else 2
+
+
 def cmd_check(args: argparse.Namespace) -> int:
+    return _run_report_command(args, "check", _check)
+
+
+def _check(args: argparse.Namespace, fmt: str) -> int:
+    ci_report = fmt in ("github", "sarif")
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
@@ -1543,21 +1593,19 @@ def cmd_check(args: argparse.Namespace) -> int:
         any_failed = False
         for sheet in active:
             try:
-                payload = _check_task(repo_root, cfg, sheet, run_tests=args.test, strict=args.strict)
+                payload = _check_task(
+                    repo_root, cfg, sheet, run_tests=args.test, strict=args.strict, ci_report=ci_report,
+                )
                 if not payload.get("ok"):
                     any_failed = True
                 results.append(payload)
-            except AtbError as exc:
+            except (AtbError, OSError) as exc:
+                if not ci_report and isinstance(exc, OSError):
+                    raise
                 any_failed = True
                 results.append({"id": sheet.id, "ok": False, "error": str(exc)})
-        if args.json:
-            print(
-                json.dumps(
-                    {"tasks": results, "ok": not any_failed},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
+        if fmt != "text":
+            _print_report("check", fmt, {"tasks": results, "ok": not any_failed})
         elif not results:
             print("没有活跃任务可检查")
         else:
@@ -1588,11 +1636,18 @@ def cmd_check(args: argparse.Namespace) -> int:
         raise AtbError("atb check requires a task id (or pass --all)")
 
     sheet = _load_task(repo_root, args.id)
-
-    payload = _check_task(repo_root, cfg, sheet, run_tests=args.test, strict=args.strict)
+    try:
+        payload = _check_task(
+            repo_root, cfg, sheet, run_tests=args.test, strict=args.strict, ci_report=ci_report,
+        )
+    except (AtbError, OSError) as exc:
+        if not ci_report:
+            raise
+        _print_report("check", fmt, {"id": args.id, "ok": False, "error": str(exc)})
+        return exc.exit_code if isinstance(exc, AtbError) else 2
     uncommitted = payload["uncommitted"]
-    if args.json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    if fmt != "text":
+        _print_report("check", fmt, payload)
     else:
         denied = payload["denied"]
         outside = payload["outside"]
@@ -1628,7 +1683,7 @@ def cmd_check(args: argparse.Namespace) -> int:
                 if more:
                     print(f"  (另有 {more} 个)")
 
-    if uncommitted and not args.strict:
+    if uncommitted and not args.strict and fmt in ("text", "json"):
         print("warning: uncommitted changes present (use --strict to fail)", file=sys.stderr)
 
     return 0 if payload["ok"] else 1
@@ -3444,6 +3499,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_lint(args: argparse.Namespace) -> int:
+    return _run_report_command(args, "lint", _lint)
+
+
+def _lint(args: argparse.Namespace, fmt: str) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
@@ -3458,8 +3517,8 @@ def cmd_lint(args: argparse.Namespace) -> int:
         all_known_ids=all_known_ids,
         id_prefix=cfg.id_prefix,
     )
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+    if fmt != "text":
+        _print_report("lint", fmt, result)
     else:
         print(lint.render_lint(result))
     return exit_code
@@ -4404,6 +4463,15 @@ def _port_arg(value: str) -> int:
 _RUNNER_PRESET_NAMES = ("aider", "antigravity", "claude", "codex", "gemini", "opencode")
 
 
+def _add_report_options(parser: argparse.ArgumentParser) -> None:
+    # Mirrored by ci_format.FORMATS so help and completion stay cold.
+    parser.add_argument("--json", action="store_true", help="alias for --format json")
+    parser.add_argument(
+        "--format", choices=("text", "json", "github", "sarif"), default=None,
+        help="output text (default), JSON, GitHub Actions annotations or SARIF 2.1.0",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atb",
@@ -4598,7 +4666,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="run tests with a throwaway HOME and flag files they write there",
     )
-    p_check.add_argument("--json", action="store_true")
+    _add_report_options(p_check)
     p_check.set_defaults(func=cmd_check)
 
     p_status = sub.add_parser("status", help="show the task board")
@@ -4737,7 +4805,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint.add_argument(
         "ids", nargs="*", help="optional task ids to check (default: all todo tasks)"
     )
-    p_lint.add_argument("--json", action="store_true")
+    _add_report_options(p_lint)
     p_lint.set_defaults(func=cmd_lint)
     p_log = sub.add_parser("log", help="show chronological history for a task")
     p_log.add_argument("id", help="task id, e.g. T001")
@@ -5222,13 +5290,54 @@ def _force_utf8_stdio() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
+def _sniff_ci_report(raw_argv: list[str]) -> tuple[str, str] | None:
+    """Detect ``atb lint|check ... --format github|sarif`` before argparse exits."""
+    if not raw_argv or raw_argv[0] not in ("lint", "check"):
+        return None
+    command = raw_argv[0]
+    found: str | None = None
+    tokens = raw_argv[1:]
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            break
+        if tok == "--format" and idx + 1 < len(tokens):
+            found = tokens[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--format="):
+            found = tok.split("=", 1)[1]
+        idx += 1
+    if found in ("github", "sarif"):
+        return command, found
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     _force_utf8_stdio()
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     if raw_argv and raw_argv[0] == "__complete-ids":
         return completion.main_complete_ids(raw_argv[1:])
     parser = build_parser()
-    args = parser.parse_args(raw_argv)
+    ci_target = _sniff_ci_report(raw_argv)
+    if ci_target is not None:
+        import contextlib
+        import io
+
+        err_buf = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err_buf):
+                args = parser.parse_args(raw_argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 2
+            if code == 0:
+                return 0
+            msg = err_buf.getvalue().strip() or "invalid arguments"
+            print(ci_format.render_error(ci_target[0], ci_target[1], msg))
+            return code
+    else:
+        args = parser.parse_args(raw_argv)
     try:
         return args.func(args)
     except AtbError as exc:

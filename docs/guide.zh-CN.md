@@ -375,7 +375,7 @@ atb sync --all --dry-run --json
 atb sync --all --rebase
 ```
 
-- `atb check --all` 对所有已有分支的活跃任务逐一执行范围检查（可叠加 `--test` / `--strict`），任意任务失败即以退出码 1 返回。
+- `atb check --all` 逐一检查已记录 `base` 和 `branch` 的活跃任务的改动范围（可叠加 `--test` / `--strict`），任一受检任务失败即以退出码 1 返回。
 - `atb sync --all` 对所有活跃任务分支执行冲突预演（`--dry-run`）或同步（默认 `--rebase`，可选 `--merge`），单个分支遇冲突自动撤回且不影响其余分支；单任务 `atb sync ID` 与 `atb sync --all` 均支持 `--json`。
 
 #### 终端 Diff 与范围徽章（`atb diff`）
@@ -708,7 +708,7 @@ stateDiagram-v2
 | `atb prompt ID [--lang zh\|en] [--copy] [--json]` | 输出完整交接文本（分支落后目标时加"开工前先运行 atb sync ID"）；`--copy` 复制到剪贴板并在任务历史里记录一条备注。 |
 | `atb dispatch [--json] [--lang zh\|en] [--copy] [--strict \| --no-lint]` | 按窗口生成活跃任务转发清单（`--copy` 复制到剪贴板）。 |
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | 监听状态/提交/可审/测试失败/新增任务变化或 stall/activity 告警（`--loop` 持续监听并在 `--json` 下输出流式 NDJSON）；支持中英桌面通知（`--notify-on` 可选 `ready`/`review`/`stall`/`test_fail`/`activity`/`all`，默认 `ready`）。 |
-| `atb check (ID \| --all) [--test] [--strict] [--isolate-home] [--json]` | 范围检查单个任务或 `--all` 全部活跃任务；可选在隔离的临时 `HOME` 运行测试。 |
+| `atb check (ID \| --all) [--test] [--strict] [--isolate-home] [--format FORMAT] [--json]` | 范围检查单个任务或 `--all` 全部活跃任务；可选在隔离的临时 `HOME` 运行测试。 |
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | 终端彩色 unified diff 或 `--stat` 汇总表，自动标注 `[ok]` / `[OUTSIDE]` / `[DENIED]` 范围徽章。 |
 | `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | 严格只读生成带验证证据的 GitHub PR Markdown 描述（自动剥离返工记录、为关联 Issue 任务单自动附加 `Closes #N`、阻塞时插入 `[!WARNING]`、打印可复制的 `gh pr create` 提示，绝不 push）。 |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选的 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 零开销直通）。 |
@@ -733,7 +733,7 @@ stateDiagram-v2
 | `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | 默认 dry-run 预览：安全将符合条件的 `done`/`dropped` 任务单移入 `.taskboard/archive/`，支持 `--list` 查看归档与 `--restore ID` 恢复。 |
 | `atb workspace (init [DIR ...] [--out FILE] [--max-depth N] [--force] \| status [--file FILE]) [--lang en\|zh] [--json]` | 自动扫描已初始化仓库生成 `workspace.toml`（`init`），并输出跨仓库汇总表与按优先级排序的待处理队列（`status`）。 |
 | `atb doctor [--perf] [--json]` | 一次性只读环境体检（含模板配置、已配置 `[runners.*]` 语法校验与 `PATH` 可用性检测、git 钩子、`.taskboard/agent-runs/` `.gitignore` 卫生、`.taskboard/archive/` 目录完整性及每个会话 adapter 状态）。 |
-| `atb lint [ID ...] [--json]` | 只读检查任务单（默认检查所有 `todo` 任务单）：编号写错、allow 路径不存在、规则段文件不在 allow 内、allow/deny 重叠、缺少验收项、依赖不存在、allow 为空。有 `error` 时退出 1，否则 0。 |
+| `atb lint [ID ...] [--format FORMAT] [--json]` | 只读检查任务单（默认检查所有 `todo` 任务单）：编号写错、allow 路径不存在、规则段文件不在 allow 内、allow/deny 重叠、缺少验收项、依赖不存在、allow 为空。有 `error` 时退出 1，否则 0。 |
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | 追加一条简短任务备注；省略 TEXT 则列出备注；备注出现在 `atb log` 时间线，`atb review` 显示最近三条。 |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | 带 schema 版本的只读 JSON 导出：任务、原生 agent 会话 ID 与 token 用量（见 `docs/export.zh-CN.md`）。 |
@@ -1101,7 +1101,7 @@ atb hooks run pre-push
 
 6 个可直接复制运行的端到端工程工作流见 [多 Agent 实战菜谱](recipes.zh-CN.md)（英文版见 [recipes.md](recipes.md)）。离线演示、工作区与运行器模板见[示例目录](../examples/README.md)。
 
-- **检查所有 PR**。将 [`examples/github-action-atb-ci.yml`](../examples/github-action-atb-ci.yml) 复制到 `.github/workflows/`，把 `target` 设为看板的目标分支。工作流依次执行 `atb doctor`、`atb lint` 和 `atb check --all --json`，再根据 `atb status --json` 拦截未满足合并条件的待审任务。只读令牌可能无权查询 Actions 历史，因此 `atb ci --json` 的报告仅供参考。也可手动触发工作流。
+- **检查所有 PR**。将 [`examples/github-action-atb-ci.yml`](../examples/github-action-atb-ci.yml) 复制到 `.github/workflows/`，把 `target` 设为看板的目标分支。工作流依次执行 `atb doctor`、`atb lint --format github` 和 `atb check --all --format github`，再根据 `atb status --json` 拦截未满足合并条件的待审任务。只读令牌可能无权查询 Actions 历史，因此 `atb ci --json` 的报告仅供参考。也可手动触发工作流。
   如果仓库提交了活跃任务单，请在 `atb doctor` 前为运行器准备对应分支和工作树。拉取完整历史不会自动创建工作树。有多个关联工作树时，可取消 `atb scan --fail-on conflict` 步骤的注释来拦截冲突。
 
 - **仅检查改动任务板的 PR**。将 [`examples/github-actions/taskboard-lint.yml`](../examples/github-actions/taskboard-lint.yml) 复制到 `.github/workflows/taskboard-lint.yml` 后，每当 PR 改动 `.taskboard/**`（或手动触发 `workflow_dispatch`）即自动执行严格只读的 `atb lint --json` 与 `atb doctor --json`，发出 PR 告警注解并向 `$GITHUB_STEP_SUMMARY` 发布 Markdown 汇总表（支持通过 `ATB_PACKAGE`、`STRICT_WARNINGS`、`LINT_ALL_SHEETS` 与 `FAIL_ON_DOCTOR` 环境变量自定义）。
@@ -1110,6 +1110,30 @@ atb hooks run pre-push
 mkdir -p .github/workflows
 cp examples/github-actions/taskboard-lint.yml .github/workflows/taskboard-lint.yml
 ```
+
+### GitHub 注解与 SARIF 报告
+
+`atb lint` 和 `atb check` 的 `--format` 可选 `text`（默认）、`json`、`github` 或 `sarif`。
+`--json` 等同于 `--format json`，两者可同时使用。将 `--json` 与其他格式组合会以退出码 2 报错。
+
+```bash
+atb lint --format github
+atb check T001 --format github
+atb lint --format sarif > atb-lint.sarif
+atb check --all --format sarif > atb-check.sarif
+```
+
+GitHub Actions 在任务单上标注 lint 问题、测试失败、任务检查错误和未提交改动，在每个越界文件上标注范围违规。
+定位只使用仓库相对路径。遇到不安全或有歧义的路径（如含反斜杠或控制字符），GitHub 注解省略 `file`。
+SARIF 改为定位到任务单 `.taskboard/tasks/<id>.md`，仓库级错误或任务 ID 无效时定位到 `.taskboard/config.toml`。
+没有发现问题时，GitHub 格式不输出内容，SARIF 2.1.0 报告的 `results` 为空数组。配置无效等预检错误会先输出报告，再以退出码 2 结束。
+
+`atb check --all` 会跳过缺少 `base` 或 `branch` 的活跃任务。未加 `--test` 时，即使工作树（worktree）缺失，只要已提交的改动未越界，任务仍会通过。
+要完整把关 PR，请同时运行 `atb doctor`，并用 `atb status --json` 拦截尚未满足合并条件的待审任务。
+
+切换格式不影响退出码。只有警告时 lint 仍通过。未提交改动会触发警告，仅在加上 `--strict` 时导致检查失败。
+范围越界或测试失败时，命令先输出报告，再以退出码 1 结束。只读模板中的 SARIF 示例默认注释，启用后只生成文件。
+如需发布到 Code Scanning，请另设有上传权限的步骤，并确保检查失败后该步骤仍能执行。
 
 ## 发布与分发工具
 

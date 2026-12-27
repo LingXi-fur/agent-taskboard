@@ -161,12 +161,14 @@ class ExamplesTests(unittest.TestCase):
         for command in (
             "python -m pip install agent-taskboard",
             "atb doctor",
-            "atb lint",
-            "atb check --all --json",
+            "atb lint --format github",
+            "atb check --all --format github",
             "atb ci --json",
         ):
             self.assertIn(f"        run: {command}", lines)
         self.assertIn("atb scan --fail-on conflict", text)
+        self.assertIn("#   run: atb check --all --format sarif > atb-check.sarif", text)
+        self.assertNotIn("--format sarif", body)
         readiness = re.search(r"(?m)^          atb status --json \| python -I -c '([^']+)'$", body)
         self.assertIsNotNone(readiness)
         compile(textwrap.dedent(readiness.group(1)), f"{path.name}:readiness", "exec")

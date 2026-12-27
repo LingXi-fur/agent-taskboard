@@ -156,7 +156,11 @@ atb new --from-issue 42 --agent claude --allow "src/api/**"
 按需运行 `atb init --hooks`，启用提交范围检查和任务工作树推送保护。
 安装前请先检查已有钩子。
 
-将 [`examples/github-action-atb-ci.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/github-action-atb-ci.yml) 复制到 `.github/workflows/`，即可在 PR 中检查仓库健康、任务单、修改范围和待审任务的合并条件。
+将 [`examples/github-action-atb-ci.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/github-action-atb-ci.yml) 复制到 `.github/workflows/`，设置目标分支，并在运行器上准备好活跃任务的分支和工作树。
+工作流检查仓库健康和待审任务的合并条件，用 `atb lint --format github` 在任务单上标注问题，
+用 `atb check --all --format github` 标注越界文件。
+运行 `atb check --all --format sarif > atb-check.sarif` 可保存 SARIF 2.1.0 报告。
+两种格式均保留原有退出码。
 
 ### 从终端启动助手
 

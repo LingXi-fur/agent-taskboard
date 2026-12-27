@@ -5,6 +5,8 @@ live ``argparse.ArgumentParser`` so newly added subcommands and flags appear
 automatically without maintaining a hand-written list. For example,
 ``doctor --perf`` is emitted as ``--perf`` in zsh/bash and ``-l perf`` in fish
 without importing the doctor module or running any of its probes.
+All three shells take the values for ``lint --format`` and ``check --format``
+from the parser's choices without importing the CI renderers.
 
 Task-ID completion runs through the hidden ``atb __complete-ids`` fast path,
 which walks up from the current working directory to find ``.taskboard/tasks/``
@@ -384,6 +386,11 @@ class _OptionSpec:
         self.value_kind = value_kind
         self.metavar = metavar
 
+    @property
+    def choice_words(self) -> str:
+        """Preserve argparse's choice order in all three shell scripts."""
+        return " ".join(self.choices)
+
 
 class _PositionalSpec:
     __slots__ = ("dest", "help", "repeatable", "choices", "value_kind", "task_filter")
@@ -635,8 +642,7 @@ def _zsh_option_specs(opt: _OptionSpec, complete_ids_fn: str) -> list[str]:
     if opt.takes_value:
         mv = _zsh_escape_desc(opt.metavar.lower())
         if opt.value_kind == "choices":
-            choices = " ".join(opt.choices)
-            suffix = f":{mv}:({choices})"
+            suffix = f":{mv}:({opt.choice_words})"
         elif opt.value_kind == "file":
             suffix = f":{mv}:_files"
         elif opt.value_kind == "dir":
@@ -853,7 +859,7 @@ def _render_bash(spec: _CliSpec) -> str:
             for opt in value_opts:
                 pat = "|".join(opt.flags)
                 if opt.value_kind == "choices":
-                    choices_str = _bash_dq(" ".join(opt.choices))
+                    choices_str = _bash_dq(opt.choice_words)
                     lines.append(
                         f'                {pat}) COMPREPLY=( $(compgen -W {choices_str} -- "$cur") ); return 0 ;;'
                     )
@@ -1060,7 +1066,7 @@ def _render_fish(spec: _CliSpec) -> str:
             if opt.takes_value:
                 parts.append("-r")
                 if opt.value_kind == "choices":
-                    parts.extend(["-a", _fish_sq(" ".join(opt.choices))])
+                    parts.extend(["-a", _fish_sq(opt.choice_words)])
                 elif opt.value_kind == "dir":
                     parts.extend(["-a", _fish_sq("(__fish_complete_directories)")])
                 elif opt.value_kind == "task_id":

@@ -163,7 +163,11 @@ atb new --from-issue 42 --agent claude --allow "src/api/**"
 Use `atb init --hooks` to opt into commit scope checks and a task-worktree push guard.
 Review existing hooks first.
 
-For PR checks, copy [`examples/github-action-atb-ci.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/github-action-atb-ci.yml) into `.github/workflows/`. The guard checks repository health, task sheets, scope and review readiness.
+For PR checks, copy [`examples/github-action-atb-ci.yml`](https://github.com/LingXi-fur/agent-taskboard/blob/main/examples/github-action-atb-ci.yml) into `.github/workflows/`. Set the target branch and prepare any active task branches and worktrees on the runner.
+The guard checks repository health and review readiness. It runs `atb lint --format github`
+to annotate task sheets and `atb check --all --format github` to flag out-of-scope files.
+For a SARIF 2.1.0 report, run `atb check --all --format sarif > atb-check.sarif`.
+Both formats preserve the exit code.
 
 ### Run an agent from the terminal
 
