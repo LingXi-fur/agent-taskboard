@@ -845,8 +845,13 @@ All commands accept `--help`. Run `atb --version` to check the installed version
   tasks, their native agent session IDs and token usage for other tools
   (`--json` is required). `--since YYYY-MM-DD` keeps tasks whose last activity
   is on or after that local date, `--max-days N` only scans sessions active in
-  the last N days, and `--no-cache` bypasses the per-file parse cache. See
-  `docs/export.md` for the schema.
+  the last N days, and `--no-cache` bypasses the parse cache for this export.
+  See `docs/export.md` for the schema.
+- OpenCode reads messages newest first and looks up text parts only when
+  inline text is missing. The local cache stores the last message summary,
+  role and any requested events per session. Changes to the database or its
+  write-ahead log trigger revalidation. Set `ATB_NO_CACHE=1` to disable cache
+  reads and writes across commands.
 
 ## Shell completion
 

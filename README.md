@@ -116,6 +116,10 @@ Built-in session adapters check for local stores before loading their parsers.
 `atb sessions --adapter codex` skips plugin discovery and the other seven parsers.
 In `atb doctor --perf`, `sqlite3=deferred` means listing adapters left SQLite unloaded.
 
+`atb sessions`, `atb stats` and `atb export` read OpenCode's SQLite store
+in read-only mode and reuse message summaries and events per session.
+Set `ATB_NO_CACHE=1` to disable the parse cache.
+
 ### Already have a worktree?
 
 After `atb init`, use `atb adopt` in place of `new` and `start`.

@@ -1,9 +1,10 @@
-"""Per-file parse cache for session-store adapters (used by ``atb export``).
+"""Parse cache for session files and individual members of shared stores.
 
-Stores the parsed per-file results of file-based adapters (session metadata,
+Stores the parsed results of adapters (session metadata,
 session token usage, and body-free :class:`SessionEvent` lists) under the
 user's cache directory so repeated exports skip re-reading and re-decompressing
-unchanged session files.
+unchanged session files. OpenCode uses one record per session in its shared
+SQLite database. Its summaries and events are validated separately.
 
 Cache location precedence:
 1. ``$ATB_CACHE_DIR``
@@ -31,7 +32,8 @@ from .adapters.base import SessionEvent, home
 #: Bump this integer whenever any adapter's parsing logic or the cached
 #: record format changes. Entries written by an older version are ignored
 #: automatically and re-parsed from the source file.
-CACHE_VERSION = 2
+#: Version 3 invalidates pre-fix OpenCode summaries and event ordering.
+CACHE_VERSION = 3
 
 _DISABLE_VALUES = frozenset({"1", "true", "yes", "on"})
 _SAFE_ADAPTER_RE = re.compile(r"[^A-Za-z0-9_.-]")
@@ -70,6 +72,14 @@ def _cache_filename(adapter: str, real_path: str) -> str:
         f"{adapter}\0{real_path}".encode("utf-8")
     ).hexdigest()[:32]
     return f"{_safe_adapter(adapter)}__{digest}.json"
+
+
+def _file_stamp(st: os.stat_result | None, stamp: dict | list | None) -> tuple[int, int]:
+    if st is not None:
+        return st.st_size, st.st_mtime_ns
+    if stamp is None:
+        raise ValueError("a source stat or custom stamp is required")
+    return 0, 0
 
 
 def _iso_encode(dt: datetime | None) -> str | None:
@@ -191,27 +201,19 @@ def _validate_meta(raw: Any) -> dict[str, Any]:
 
 def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
     """Write ``payload`` as UTF-8 JSON via a 0600 temp file and ``os.replace``."""
-    try:
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".tmp-", suffix=".json", dir=str(target.parent)
-        )
-    except OSError:
-        return
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".tmp-", suffix=".json", dir=str(target.parent)
+    )
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            json.dump(payload, handle, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         try:
             os.chmod(tmp_path, 0o600)
         except OSError:
             pass
         os.replace(tmp_path, target)
-    except OSError:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -236,10 +238,11 @@ class CacheRecord:
     has_events: bool = False
     raw_events: list[list[Any]] | None = None
     dirty: bool = False
+    stamp: dict | list | None = None
 
 
 class ParseCache:
-    """Per-file parse cache backed by one 0600 JSON file per source file."""
+    """Parse cache backed by one 0600 JSON file per source or store member."""
 
     def __init__(self, directory: Path):
         self.directory = Path(directory)
@@ -258,10 +261,16 @@ class ParseCache:
             self._realpaths[path] = cached
         return cached
 
-    def mark_seen(self, adapter: str, path: Path) -> str:
-        """Record that ``path`` still exists on disk during this run."""
-        real = self._real_path(path)
-        fname = _cache_filename(adapter, real)
+    def _key(self, path: Path, member: str | None) -> str:
+        if member is None:
+            return self._real_path(path)
+        # Shared-store readers pass the canonical path pinned when opening
+        # the store. Resolving it again could follow a newly swapped symlink.
+        return f"{path}\0{member}"
+
+    def mark_seen(self, adapter: str, path: Path, *, member: str | None = None) -> str:
+        """Protect a source or a single store member from pruning."""
+        fname = _cache_filename(adapter, self._key(path, member))
         self._seen.setdefault(adapter, set()).add(fname)
         return fname
 
@@ -270,12 +279,13 @@ class ParseCache:
         self._completed_adapters.add(adapter)
 
     def get(
-        self, adapter: str, path: Path, st: os.stat_result
+        self, adapter: str, path: Path, st: os.stat_result | None,
+        *, member: str | None = None, stamp: dict | list | None = None,
     ) -> CacheRecord | None:
-        """Return the cached record for ``(adapter, path, st)`` or ``None``."""
-        real = self._real_path(path)
-        fname = _cache_filename(adapter, real)
-        self._seen.setdefault(adapter, set()).add(fname)
+        """Match a file stat, or pass None and a JSON stamp for a store member."""
+        real = self._key(path, member)
+        fname = self.mark_seen(adapter, path, member=member)
+        size, mtime_ns = _file_stamp(st, stamp)
 
         existing = self._entries.get(fname)
         if existing is not None:
@@ -283,8 +293,9 @@ class ParseCache:
                 existing.version == CACHE_VERSION
                 and existing.adapter == adapter
                 and existing.real_path == real
-                and existing.size == st.st_size
-                and existing.mtime_ns == st.st_mtime_ns
+                and existing.size == size
+                and existing.mtime_ns == mtime_ns
+                and existing.stamp == stamp
             ):
                 return existing
             return None
@@ -293,7 +304,7 @@ class ParseCache:
         try:
             raw_text = target.read_text(encoding="utf-8")
             data = json.loads(raw_text)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, ValueError, RecursionError):
             return None
 
         try:
@@ -305,9 +316,9 @@ class ParseCache:
                 return None
             if data.get("path") != real:
                 return None
-            if data.get("size") != st.st_size:
+            if data.get("size") != size:
                 return None
-            if data.get("mtime_ns") != st.st_mtime_ns:
+            if data.get("mtime_ns") != mtime_ns or data.get("stamp") != stamp:
                 return None
 
             meta = _validate_meta(data.get("meta"))
@@ -317,15 +328,16 @@ class ParseCache:
             raw_events = data.get("events") if has_events else None
             if has_events and not isinstance(raw_events, list):
                 return None
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, OverflowError):
             return None
 
         record = CacheRecord(
             filename=fname,
             adapter=adapter,
             real_path=real,
-            size=st.st_size,
-            mtime_ns=st.st_mtime_ns,
+            size=size,
+            mtime_ns=mtime_ns,
+            stamp=stamp,
             version=CACHE_VERSION,
             meta=meta,
             has_usage=has_usage,
@@ -341,24 +353,27 @@ class ParseCache:
         self,
         adapter: str,
         path: Path,
-        st: os.stat_result,
+        st: os.stat_result | None,
         meta: dict[str, Any],
         *,
+        member: str | None = None,
+        stamp: dict | list | None = None,
         has_usage: bool = False,
         usage: dict[str, int] | None = None,
         has_events: bool = False,
         events: list[SessionEvent] | None = None,
     ) -> CacheRecord:
         """Store freshly parsed metadata (and optional usage/events) in memory."""
-        real = self._real_path(path)
-        fname = _cache_filename(adapter, real)
-        self._seen.setdefault(adapter, set()).add(fname)
+        real = self._key(path, member)
+        fname = self.mark_seen(adapter, path, member=member)
+        size, mtime_ns = _file_stamp(st, stamp)
         record = CacheRecord(
             filename=fname,
             adapter=adapter,
             real_path=real,
-            size=st.st_size,
-            mtime_ns=st.st_mtime_ns,
+            size=size,
+            mtime_ns=mtime_ns,
+            stamp=stamp,
             version=CACHE_VERSION,
             meta=meta,
             has_usage=has_usage,
@@ -392,48 +407,58 @@ class ParseCache:
             return None
         try:
             return deserialize_events(record.raw_events)
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, OverflowError):
             record.has_events = False
             record.raw_events = None
             return None
 
-    def flush(self) -> None:
-        """Write every dirty cache record atomically with mode 0600."""
-        for record in self._entries.values():
+    def flush(self, *, only: CacheRecord | None = None) -> None:
+        """Persist dirty records, optionally just one late lazy-loader result."""
+        if only is not None and self._entries.get(only.filename) is not only:
+            return
+        for record in (only,) if only is not None else self._entries.values():
             if not record.dirty:
                 continue
-            meta = record.meta
-            payload = {
-                "version": CACHE_VERSION,
-                "adapter": record.adapter,
-                "path": record.real_path,
-                "size": record.size,
-                "mtime_ns": record.mtime_ns,
-                "meta": encode_meta(
-                    session_id=meta["id"],
-                    cwd=meta["cwd"],
-                    branch=meta["branch"],
-                    started_at=meta["started_at"],
-                    last_active_at=meta["last_active_at"],
-                    pending_user_turn=meta["pending_user_turn"],
-                    model=meta["model"],
-                    last_message=meta["last_message"],
-                    extra=meta.get("extra"),
-                ),
-                "has_usage": record.has_usage,
-                "usage": record.usage if record.has_usage else None,
-                "has_events": record.has_events,
-                "events": record.raw_events if record.has_events else None,
-            }
-            _atomic_write_json(self.directory / record.filename, payload)
+            try:
+                meta = record.meta
+                payload = {
+                    "version": CACHE_VERSION,
+                    "adapter": record.adapter,
+                    "path": record.real_path,
+                    "size": record.size,
+                    "mtime_ns": record.mtime_ns,
+                    "meta": encode_meta(
+                        session_id=meta["id"],
+                        cwd=meta["cwd"],
+                        branch=meta["branch"],
+                        started_at=meta["started_at"],
+                        last_active_at=meta["last_active_at"],
+                        pending_user_turn=meta["pending_user_turn"],
+                        model=meta["model"],
+                        last_message=meta["last_message"],
+                        extra=meta.get("extra"),
+                    ),
+                    "has_usage": record.has_usage,
+                    "usage": record.usage if record.has_usage else None,
+                    "has_events": record.has_events,
+                    "events": record.raw_events if record.has_events else None,
+                }
+                if record.stamp is not None:
+                    payload["stamp"] = record.stamp
+                _atomic_write_json(self.directory / record.filename, payload)
+            except (TypeError, ValueError, OSError, KeyError, AttributeError, RecursionError):
+                # One invalid record or failed atomic replacement must not
+                # prevent other sessions from being saved. ValueError includes
+                # UnicodeEncodeError for unpaired surrogates.
+                continue
             record.dirty = False
 
     def prune(self) -> int:
         """Delete cache files for completed adapters not seen in this run."""
         if not self._completed_adapters or not self.directory.is_dir():
             return 0
-        prefixes = {
-            f"{_safe_adapter(adapter)}__": adapter
+        patterns = {
+            adapter: re.compile(rf"{re.escape(_safe_adapter(adapter))}__[0-9a-f]{{32}}\.json")
             for adapter in self._completed_adapters
         }
         removed = 0
@@ -443,21 +468,20 @@ class ParseCache:
             return 0
         for entry in entries:
             name = entry.name
-            if not name.endswith(".json") or name.startswith(".tmp-"):
-                continue
-            owner = None
-            for prefix, adapter in prefixes.items():
-                if name.startswith(prefix):
-                    owner = adapter
-                    break
-            if owner is None:
-                continue
-            if name not in self._seen.get(owner, set()):
+            for adapter, pattern in patterns.items():
+                if not pattern.fullmatch(name) or name in self._seen.get(adapter, ()):
+                    continue
                 try:
-                    entry.unlink(missing_ok=True)
-                    removed += 1
-                except OSError:
-                    pass
+                    if entry.is_symlink() or not entry.is_file():
+                        break
+                    data = json.loads(entry.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("adapter") == adapter:
+                        entry.unlink()
+                        removed += 1
+                        break
+                except (OSError, ValueError, RecursionError):
+                    # Without a readable owner, leave the file alone.
+                    break
         return removed
 
     def finish(self) -> None:

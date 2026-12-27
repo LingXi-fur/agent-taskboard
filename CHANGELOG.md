@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 22 · Faster OpenCode reads / 第 22 轮 · 加速读取 OpenCode 会话
+
+- OpenCode reads the newest messages first and uses indexed part order for events. / OpenCode 优先读取最新消息，并按索引顺序读取事件片段。
+- `atb sessions`, `atb stats` and `atb export` share a per-session OpenCode cache. / 三个命令按会话共享 OpenCode 解析缓存。
+
 ### Iteration 21 · Batched Git queries / 第 21 轮 · 批量查询 Git
 
 - `atb doctor`, `atb gc` and `atb export` batch branch lookups and consult Git directly for case-only mismatches or invalid UTF-8. / 三个命令批量查询分支，遇到仅大小写不同或无法按 UTF-8 解码的分支名时，直接向 Git 核实。

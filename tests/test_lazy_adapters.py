@@ -387,8 +387,7 @@ class DispatchTests(unittest.TestCase):
             with self.subTest(adapter=name), patch.object(factory, "sessions", autospec=True) as read:
                 proxy = adapters.LazyAdapter(name)
                 proxy.sessions(SINCE, cache=cache)
-                # Antigravity also supports ParseCache in this checkout.
-                if name in ("claude-code", "codex", "gemini-cli", "antigravity"):
+                if name in ("antigravity", "claude-code", "codex", "gemini-cli", "opencode"):
                     read.assert_called_once_with(proxy._resolve(), SINCE, cache=cache)
                 else:
                     read.assert_called_once_with(proxy._resolve(), SINCE)

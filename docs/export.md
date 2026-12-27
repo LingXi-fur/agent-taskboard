@@ -8,7 +8,7 @@ it never writes an agent session store and never changes `.taskboard/`.
 atb export --json > export.json
 atb export --json --since 2026-11-01          # tasks active on/after a date
 atb export --json --max-days 30               # bound the session scan
-atb export --json --no-cache                  # bypass the per-file parse cache
+atb export --json --no-cache                  # bypass the parse cache
 ```
 
 Without `--json` the command prints a usage line and exits with code 2 —
@@ -111,28 +111,27 @@ export or in the parse cache.
 
 ## Parse cache
 
-Repeated `atb export` runs reuse a per-file parse cache so unchanged session
-files are not re-read or re-decompressed on every invocation.
+Repeated `atb export` runs reuse `ParseCache` entries for session files and
+individual OpenCode sessions.
 
-- **Location**: `$ATB_CACHE_DIR`; if unset, `$XDG_CACHE_HOME/agent-taskboard/`;
-  otherwise `~/.cache/agent-taskboard/`.
-- **Cache key**: real path (`os.path.realpath`), file size, `st_mtime_ns`,
-  adapter name, and an internal `CACHE_VERSION` constant. Any file change or
-  parser version bump invalidates the entry; unreadable or corrupt cache files
-  are silently ignored and re-parsed. Files that no longer exist on disk are
-  pruned from the cache after a completed adapter scan.
-- **What is cached**: per-file parsed output for file-based adapters
-  (`claude-code`, `codex`, `gemini-cli`, `antigravity`): session metadata (`id`, `cwd`,
-  `branch`, `started_at`, `last_active_at`, `model`, the 120-character
-  `last_message` summary, pending-turn flag, `extra`), session token usage,
-  and the `SessionEvent` list (timestamp, evidence string, per-event usage).
-  **Note on sensitivity**: evidence summaries may contain file paths, tool
-  names, command snippets, and short message text prefixes used for task
-  attribution (full message bodies and tool outputs are never cached).
-  OpenCode reads its SQLite database directly without file caching.
-  Antigravity's cache key also covers the `<uuid>.db-wal` sidecar size and
-  mtime, because the running app may write only to the WAL while the main
-  database file stays unchanged.
+- **Location** is set by `$ATB_CACHE_DIR`, then `$XDG_CACHE_HOME/agent-taskboard/`,
+  falling back to `~/.cache/agent-taskboard/`.
+- **File-based adapters** (`claude-code`, `codex`, `gemini-cli`, `antigravity`)
+  use the real file path, size and `st_mtime_ns` to validate session metadata,
+  token totals and events. Antigravity also checks the size and modification
+  time of the `<uuid>.db-wal` sidecar.
+- **OpenCode** (`opencode`) opens SQLite read-only and caches the last message
+  summary, role and events per session. The key combines the real database
+  path and session ID. Each scan reads current session counters and checks
+  indexed message and part summaries. Database or WAL changes trigger a fresh
+  check of the latest message and, when events are requested, their source
+  content. Unreliable file identities disable reuse.
+- **Invalidation** applies to each adapter. A `CACHE_VERSION` bump invalidates
+  previous records. Unreadable or corrupt entries are rebuilt on demand.
+  A completed scan can prune entries for deleted files or sessions.
+- **Sensitive data** can include paths, tool names, command snippets, short
+  text prefixes used for attribution and a `last_message` summary of up to
+  120 characters. Full message bodies and tool outputs are never cached.
 - **File permissions and safety**: each entry is written atomically to a
   temporary file and moved into place via `os.replace`, with permissions set
   to `0600` (owner read/write only).

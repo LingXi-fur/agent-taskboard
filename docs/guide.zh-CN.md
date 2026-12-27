@@ -801,8 +801,11 @@ stateDiagram-v2
 - **`atb export --json`** 输出带 schema 版本的只读 JSON，供其他工具读取任务、
   原生 agent 会话 ID 和 token 用量（必须带 `--json`）。`--since YYYY-MM-DD`
   只保留最近活动在该本地日期及之后的任务，`--max-days N` 只扫描最近 N 天
-  活跃的会话，`--no-cache` 绕过按文件的解析缓存。字段说明见
+  活跃的会话，`--no-cache` 让本次导出绕过解析缓存。字段说明见
   `docs/export.zh-CN.md`。
+- OpenCode 从最新消息往前查找，仅在消息内没有正文时查询文本片段。本地缓存按会话
+  保存最后一条消息的摘要、角色和按需读取的事件。数据库或预写日志（WAL）变化后
+  会重新核验缓存。设置 `ATB_NO_CACHE=1` 可让所有命令停用缓存读写。
 
 ## 命令补全
 

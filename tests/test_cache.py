@@ -1,4 +1,4 @@
-"""Tests for per-file parse cache, single-pass zstd decompression, and _worktree_hit."""
+"""Tests for the parse cache, single-pass zstd decompression, and _worktree_hit."""
 
 import io
 import json
@@ -270,6 +270,20 @@ class ParseCacheBehaviorTests(unittest.TestCase):
             s3 = list(ClaudeCodeAdapter(root=claude_root).sessions(SINCE, cache=c3))[0]
             self.assertEqual(s3.resolved_usage()["input"], 350)
             c3.finish()
+
+    def test_opencode_v2_summary_cannot_be_reused(self):
+        # Version 2 could contain non-text parts in the last-message summary.
+        self.assertGreaterEqual(cache_mod.CACHE_VERSION, 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            db = root / "opencode.db"
+            with mock.patch.object(cache_mod, "CACHE_VERSION", 2):
+                old = cache_mod.ParseCache(root)
+                meta = cache_mod.encode_meta(session_id="a", last_message="internal")
+                old.put("opencode", db, None, meta, member="a", stamp=[1])
+                old.flush()
+            current = cache_mod.ParseCache(root)
+            self.assertIsNone(current.get("opencode", db, None, member="a", stamp=[1]))
 
     def test_invalidation_on_cache_version_bump(self):
         with tempfile.TemporaryDirectory() as tmp:

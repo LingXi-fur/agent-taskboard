@@ -105,6 +105,8 @@ atb done T001 --merge
 
 内置会话适配器先检查本地存储是否存在，再按需加载解析器。`atb sessions --adapter codex` 会跳过插件扫描和其余七个解析器。`atb doctor --perf` 中的 `sqlite3=deferred` 表示列出适配器时未加载 SQLite。
 
+`atb sessions`、`atb stats` 和 `atb export` 只读访问 OpenCode 的 SQLite 数据库，按会话复用消息摘要和事件。设置 `ATB_NO_CACHE=1` 可停用解析缓存。
+
 ### 已有工作树怎么办？
 
 执行 `atb init` 后，可以用 `atb adopt` 代替 `new` 和 `start`。
