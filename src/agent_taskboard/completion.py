@@ -2,7 +2,9 @@
 
 Completion scripts for zsh, bash, and fish are generated directly from the
 live ``argparse.ArgumentParser`` so newly added subcommands and flags appear
-automatically without maintaining a hand-written list.
+automatically without maintaining a hand-written list. For example,
+``doctor --perf`` is emitted as ``--perf`` in zsh/bash and ``-l perf`` in fish
+without importing the doctor module or running any of its probes.
 
 Task-ID completion runs through the hidden ``atb __complete-ids`` fast path,
 which walks up from the current working directory to find ``.taskboard/tasks/``

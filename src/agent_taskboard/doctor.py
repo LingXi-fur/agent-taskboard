@@ -916,13 +916,199 @@ def _run_doctor_with_context(
     }, exit_code, cfg, valid_sheets
 
 
+def _collect_dependencies() -> dict[str, Any]:
+    """Inspect the running distribution or its own source tree only."""
+    import tomllib
+    from importlib import metadata
+
+    from . import _fingerprint
+
+    source = "importlib.metadata"
+    try:
+        requirements = metadata.requires("agent-taskboard") or []
+    except (metadata.PackageNotFoundError, OSError, ValueError):
+        source = "pyproject.toml"
+        try:
+            here = Path(__file__).resolve()
+            pkg_root = here.parents[2]
+            if (
+                here != pkg_root / "src" / "agent_taskboard" / "doctor.py"
+                or not (pkg_root / "src" / "agent_taskboard" / "__init__.py").is_file()
+            ):
+                raise ValueError("not a source checkout")
+            raw = _fingerprint.read_regular_file(pkg_root, "pyproject.toml", max_bytes=64 * 1024)
+            project = tomllib.loads(raw.decode("utf-8")).get("project")
+            if not isinstance(project, dict) or project.get("name") != "agent-taskboard":
+                raise ValueError("unexpected project")
+            requirements = project.get("dependencies")
+            if not isinstance(requirements, list) or not all(isinstance(d, str) for d in requirements):
+                raise ValueError("invalid dependency list")
+        except (OSError, ValueError, RecursionError, IndexError):
+            return {"runtime_count": None, "runtime": [], "source": "unavailable"}
+
+    # A direct reference may contain local paths, credentials or a private URL.
+    runtime = []
+    for requirement in requirements:
+        name, _, marker = requirement.partition(";")
+        if re.search(r"\bextra\s*==", marker):
+            continue
+        match = re.match(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)", name)
+        runtime.append(match[1] if match else "unknown")
+    return {"runtime_count": len(runtime), "runtime": runtime, "source": source}
+
+
+def _web_asset_budget() -> dict[str, Any]:
+    import gzip
+    from importlib import resources
+
+    web = resources.files("agent_taskboard").joinpath("web")
+    files = {}
+    css = ""
+    for name in ("index.html", "app.js", "style.css", "locales/en.json", "locales/zh.json"):
+        raw = web.joinpath(*name.split("/")).read_bytes()
+        files[name] = {
+            "raw_bytes": len(raw),
+            "gzip_bytes": len(gzip.compress(raw, compresslevel=6)),
+        }
+        if name == "style.css":
+            css = re.sub(r"/\*.*?\*/", "", raw.decode("utf-8"), flags=re.S)
+    raw_bytes = sum(item["raw_bytes"] for item in files.values())
+    gzip_bytes = sum(item["gzip_bytes"] for item in files.values())
+    # Count active standard declarations once, excluding @supports and WebKit aliases.
+    filters = re.findall(r"[{;]\s*backdrop-filter\s*:\s*([^;}]+)", css, re.I)
+    return {
+        "raw_bytes": raw_bytes,
+        "gzip_bytes": gzip_bytes,
+        "savings_pct": round(100 * (raw_bytes - gzip_bytes) / raw_bytes, 1) if raw_bytes else 0.0,
+        "files": files,
+        "backdrop_filter_count": sum(
+            not re.fullmatch(r"none\s*(!important\s*)?", value.strip(), re.I) for value in filters
+        ),
+        "idle_animation_count": len(re.findall(
+            r"@(?:-webkit-)?keyframes\s+(?:liquidDrift|livePulse)\b", css
+        )),
+    }
+
+
+def _startup_modules() -> dict[str, Any]:
+    """One isolated interpreter, with a fresh package import for every entry point."""
+    import json
+
+    names = ("mcp_server", "mcp_scan", "cli_parser", "top_tui")
+    result: dict[str, Any] = dict.fromkeys(names)
+    result["latency_ms"] = dict.fromkeys(names)
+    probe = """
+import importlib, json, sys, time
+sys.path.insert(0, sys.argv[1])
+results = {}
+for name in sys.argv[2:]:
+    for key in tuple(sys.modules):
+        if key == 'agent_taskboard' or key.startswith('agent_taskboard.'):
+            del sys.modules[key]
+    start = time.perf_counter()
+    module = importlib.import_module('agent_taskboard.' + ('cli' if name == 'cli_parser' else name))
+    if name == 'cli_parser':
+        module.build_parser()
+    elapsed = round(1000 * (time.perf_counter() - start), 2)
+    results[name] = [sum(k.startswith('agent_taskboard.') for k in sys.modules), elapsed]
+print(json.dumps(results))
+"""
+    try:
+        # No cwd, sitecustomize or ambient PYTHONPATH on the import path.
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", "-c", probe, str(Path(__file__).resolve().parents[1]), *names],
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding="utf-8", timeout=5, check=True,
+        )
+        measured = json.loads(proc.stdout)
+        for name in names:
+            count, elapsed = measured[name]
+            if type(count) is int and type(elapsed) in (int, float):
+                result[name] = count
+                result["latency_ms"][name] = elapsed
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        pass  # Advisory only. Never echo child output or host paths.
+    return result
+
+
+def _process_budget() -> dict[str, Any]:
+    rss = None
+    if sys.platform in ("darwin", "linux"):
+        try:
+            import resource
+
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            if sys.platform == "darwin":
+                rss //= 1024
+        except (ImportError, OSError):
+            pass
+    return {"python_version": sys.version.split()[0], "rss_kb": rss}
+
+
+def collect_runtime_budget(repo_root: Path) -> dict[str, Any]:
+    """Read local package and polling costs without changing health or exit status."""
+    from . import _fingerprint
+
+    cfg = _fingerprint.safe_load_config(repo_root, config.Config(repo_root=repo_root))
+    trusted_git = _fingerprint.resolve_trusted_git(repo_root)
+    fp = _fingerprint.repo_fingerprint(repo_root, cfg, trusted_git=trusted_git)
+    try:
+        assets = _web_asset_budget()
+    except (OSError, UnicodeError):
+        assets = None
+    return {
+        "dependencies": _collect_dependencies(),
+        "web_assets": assets,
+        "startup_modules": _startup_modules(),
+        "fingerprint": {"active": fp is not None, "entries": len(fp or ())},
+        "process": _process_budget(),
+    }
+
+
+def _render_runtime_budget(budget: dict[str, Any]) -> list[str]:
+    lines = ["", "Runtime Budget (Lightweight Audit)"]
+    count = budget["dependencies"]["runtime_count"]
+    deps = "unavailable" if count is None else str(count)
+    if count == 0:
+        deps += " (Python stdlib + git)"
+    lines.append(f"Runtime dependencies: {deps}")
+    web = budget["web_assets"]
+    if web is None:
+        lines.append("Web Console bundle: unavailable")
+    else:
+        lines.append(
+            f"Web Console bundle: {web['raw_bytes'] / 1024:.1f} KB raw -> "
+            f"{web['gzip_bytes'] / 1024:.1f} KB gzip (-{web['savings_pct']:.1f}%)"
+            f" · backdrop-filter: {web['backdrop_filter_count']}/5"
+            f" · idle animations: {web['idle_animation_count']}"
+        )
+    startup = budget["startup_modules"]
+    lines.append("Lazy imports: " + " · ".join(
+        f"{name.removesuffix('_parser')}={startup[name] if startup[name] is not None else 'unavailable'}"
+        for name in ("mcp_server", "mcp_scan", "cli_parser", "top_tui")
+    ))
+    fp = budget["fingerprint"]
+    lines.append(
+        f"Idle fingerprint: active ({fp['entries']} entries, 0 git forks)"
+        if fp["active"] else "Idle fingerprint: inactive (full scans)"
+    )
+    rss = budget["process"]["rss_kb"]
+    if rss is not None:
+        lines.append(f"Process RSS: {rss / 1024:.1f} MB")
+    return lines
+
+
 def run_doctor(
     repo_root: Path, *, failures_only: bool = False, task_id: str | None = None,
+    include_perf: bool = False,
 ) -> tuple[dict[str, Any], int]:
     """Run health checks. Review callers may skip expensive advisory-only probes."""
     payload, exit_code, _cfg, _sheets = _run_doctor_with_context(
         repo_root, failures_only=failures_only, task_id=task_id
     )
+    if include_perf:
+        payload["runtime_budget"] = collect_runtime_budget(repo_root)
     return payload, exit_code
 
 
@@ -934,4 +1120,6 @@ def render_doctor(result: dict[str, Any]) -> str:
         lines.append(
             f"{item['status']:<4}  {item['name']}: {item['message']}{hint}"
         )
+    if "runtime_budget" in result:
+        lines.extend(_render_runtime_budget(result["runtime_budget"]))
     return "\n".join(lines)

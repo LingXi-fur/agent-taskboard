@@ -86,6 +86,7 @@ top_tui = _LazyModule("top_tui")
 usage = _LazyModule("usage")
 watch = _LazyModule("watch")
 workspace = _LazyModule("workspace")
+_fingerprint = LazyModule("_fingerprint", globals())
 _sessions = _LazyModule("sessions", global_name="_sessions")
 
 
@@ -2969,21 +2970,40 @@ WATCH_STALL_STATUSES = ("doing", "rework")
 
 
 def _watch_activity(cfg, sheet, repo_root, tip, commit_ts=None):
-    """Return ``(dirty, idle_seconds)`` for a task, or ``(None, None)``."""
+    """Retain the exact wall-clock activity time alongside integer idle seconds."""
     if tip is None:
-        return None, None
+        return None, None, None
     worktree = checks.resolve_worktree(cfg, sheet)
     if not worktree.exists():
-        return None, None
+        return None, None, None
     try:
         entries = gitops.uncommitted_entries(worktree)
         paths = [path for _status, ps in entries for path in ps]
         activity = _last_activity(
             worktree, sheet.branch, repo_root, paths, commit_ts=commit_ts
         )
-        return len(entries), max(0, int(time.time() - activity))
+        return len(entries), max(0, int(time.time() - activity)), float(activity)
     except (gitops.GitError, OSError):
-        return None, None
+        return None, None, None
+
+
+def _watch_sheets(repo_root: Path):
+    """Keep enumeration and sheet reads relative to the same checked directory."""
+    try:
+        with _fingerprint.board_directory(_tasks_dir(repo_root)) as tasks:
+            for name in tasks.names():
+                if not _fingerprint.is_markdown_filename(name):
+                    continue
+                try:
+                    raw = _fingerprint.read_regular_file(tasks, name)
+                    sheet = parse(raw.decode("utf-8"))
+                except (AtbError, ValueError, OSError, RecursionError):
+                    sheet = None
+                yield Path(name).stem, sheet
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"cannot read .taskboard/tasks: {exc}") from exc
 
 
 def _watch_scan(
@@ -2995,21 +3015,15 @@ def _watch_scan(
     """
     snapshot: dict[str, dict] = {}
     failed: set[str] = set()
-    tasks_dir = _tasks_dir(repo_root)
-    if not tasks_dir.is_dir():
-        return snapshot, failed
     branches = (
         _branch_snapshot(cfg, repo_root, ahead_behind=False) if use_snapshot else None
     )
-    for path in sorted(tasks_dir.glob("*.md")):
-        task_id = path.stem
-        try:
-            sheet = parse(path.read_text(encoding="utf-8"))
-        except (AtbError, UnicodeDecodeError, OSError):
+    for task_id, sheet in _watch_sheets(repo_root):
+        if sheet is None:
             failed.add(task_id)
             continue
         if branches is not None:
-            entry = branches.get(sheet.branch) if sheet.branch else None
+            entry = branches.get(sheet.branch.removeprefix("refs/heads/"))
             tip = entry["tip"] if entry else None
             commit_ts = entry["committer_time"] if entry else None
         else:
@@ -3020,7 +3034,7 @@ def _watch_scan(
                     tip = gitops.rev_parse(sheet.branch, cwd=repo_root)
                 except gitops.GitError:
                     tip = None
-        dirty, idle = _watch_activity(cfg, sheet, repo_root, tip, commit_ts=commit_ts)
+        dirty, idle, activity_ts = _watch_activity(cfg, sheet, repo_root, tip, commit_ts=commit_ts)
         last_run = checks.last_test_record(repo_root, task_id)
         last_test = (
             (str(last_run.get("timestamp") or ""), last_run.get("exit_code"))
@@ -3028,31 +3042,53 @@ def _watch_scan(
             else None
         )
         snapshot[task_id] = {
+            "branch": sheet.branch,
             "status": sheet.status,
             "title": sheet.title,
             "tip": tip,
             "dirty": dirty,
             "idle": idle,
+            "activity_ts": activity_ts,
             "last_test": last_test,
         }
     return snapshot, failed
+
+
+_DEFAULT_WATCH_SCAN = _watch_scan
 
 
 def _change(task_id, kind, text, *, source=None, target=None):
     return {"id": task_id, "kind": kind, "from": source, "to": target, "text": text}
 
 
-def _stall_changes(snapshot: dict, stall_seconds, reported: set[str]) -> list[dict]:
+def _stall_due(state: dict, threshold: float, *, elapsed: float | None = None) -> bool:
+    if state.get("activity_ts") is not None:
+        return time.time() - state["activity_ts"] >= threshold
+    # A legacy row may have lost up to a second to integer truncation.
+    # Use that margin only to request a scan, never to report a stall.
+    margin = 0 if elapsed is None else max(0.0, elapsed) + 1.0
+    return state["idle"] is not None and state["idle"] + margin >= threshold
+
+
+def _stall_changes(
+    snapshot: dict,
+    stall_seconds,
+    reported: set[str],
+    *,
+    skip_ids: set[str] | None = None,
+) -> list[dict]:
     if stall_seconds is None:
         return []
     changes: list[dict] = []
     for task_id in sorted(snapshot):
+        if skip_ids and task_id in skip_ids:
+            continue
         state = snapshot[task_id]
         if task_id in reported:
             continue
         if state["status"] not in WATCH_STALL_STATUSES:
             continue
-        if state["idle"] is None or state["idle"] < stall_seconds:
+        if not _stall_due(state, stall_seconds):
             continue
         dirty = state["dirty"] if state["dirty"] is not None else 0
         minutes = stall_seconds / 60
@@ -3066,6 +3102,22 @@ def _stall_changes(snapshot: dict, stall_seconds, reported: set[str]) -> list[di
     return changes
 
 
+def _ready_eligible(state: dict | None, tip: str) -> bool:
+    return bool(
+        state
+        and tip
+        and state["tip"] == tip
+        and state["status"] in watch.WATCH_ACTIVE_STATUSES
+    )
+
+
+def _ready_poll_needed(state: dict | None, tip: str) -> bool:
+    # Only tasks with a live checked-out worktree (dirty is not None) need
+    # active polling to notice unstaged cleanups; a missing worktree appearing
+    # later already modifies .git/worktrees/ and wakes the fingerprint.
+    return _ready_eligible(state, tip) and state is not None and state.get("dirty") is not None
+
+
 def _watch_changes(
     old: dict, new: dict, repo_root: Path, *,
     stall_seconds, activity: bool, reported_stall: set[str],
@@ -3073,8 +3125,13 @@ def _watch_changes(
     reported_ready: set[tuple[str, str]] | None = None,
     pending_ready: dict[str, str] | None = None,
     reported_test_fail: set[tuple[str, str]] | None = None,
+    failed_ids: set[str] | None = None,
 ) -> list[dict]:
     changes: list[dict] = []
+    if pending_ready is not None:
+        for task_id, tip in list(pending_ready.items()):
+            if not _ready_eligible(new.get(task_id), tip):
+                del pending_ready[task_id]
     for task_id in sorted(set(new) - set(old) - (known_ids or set())):
         changes.append(_change(
             task_id, "new_task", f"{task_id} 新增任务",
@@ -3111,33 +3168,26 @@ def _watch_changes(
                         f"{task_id} 新提交 {count} 个（{after['tip'][:7]}）",
                         source=before["tip"], target=after["tip"],
                     ))
-                    if pending_ready is not None:
-                        pending_ready[task_id] = after["tip"]
             else:
                 changes.append(_change(
                     task_id, "branch_rewritten",
                     f"{task_id} 分支被改写（{before['tip'][:7]} → {after['tip'][:7]}）",
                     source=before["tip"], target=after["tip"],
                 ))
-                if pending_ready is not None:
-                    pending_ready.pop(task_id, None)
         elif before["tip"] and not after["tip"]:
             changes.append(_change(
                 task_id, "branch_deleted", f"{task_id} 分支已删除",
                 source=before["tip"],
             ))
-            if pending_ready is not None:
-                pending_ready.pop(task_id, None)
         has_pending_commit = (
             pending_ready is not None and pending_ready.get(task_id) == after["tip"]
         )
-        if (
+        awaiting_ready = (
             (has_new_commit or has_pending_commit)
-            and after["status"] in WATCH_STALL_STATUSES
-            and after["tip"]
-            and after["dirty"] == 0
+            and _ready_eligible(after, after["tip"])
             and (reported_ready is None or (task_id, after["tip"]) not in reported_ready)
-        ):
+        )
+        if awaiting_ready and after["dirty"] == 0:
             subject = watch.commit_subject(after["tip"], repo_root)
             ready_detail = (
                 f"{after['tip'][:7]}：{subject}" if subject else after["tip"][:7]
@@ -3151,6 +3201,8 @@ def _watch_changes(
                 reported_ready.add((task_id, after["tip"]))
             if pending_ready is not None:
                 pending_ready.pop(task_id, None)
+        elif awaiting_ready and pending_ready is not None:
+            pending_ready[task_id] = after["tip"]
         if (
             activity
             and before["dirty"] is not None
@@ -3179,7 +3231,9 @@ def _watch_changes(
             ))
             if reported_test_fail is not None:
                 reported_test_fail.add((task_id, after_test[0]))
-    changes.extend(_stall_changes(new, stall_seconds, reported_stall))
+    changes.extend(
+        _stall_changes(new, stall_seconds, reported_stall, skip_ids=failed_ids)
+    )
     return changes
 
 
@@ -3217,12 +3271,12 @@ def _watch_report(
     return 0
 
 
-def _watch_timeout(args: argparse.Namespace) -> int:
+def _watch_timeout(args: argparse.Namespace, *, streaming: bool = False) -> int:
     if args.json:
         print(json.dumps(
             {"changed": False, "changes": [], "timeout": True},
-            ensure_ascii=False, indent=2,
-        ))
+            ensure_ascii=False, indent=None if streaming else 2,
+        ), flush=True)
     else:
         print("无变化")
     return 3
@@ -3231,14 +3285,30 @@ def _watch_timeout(args: argparse.Namespace) -> int:
 def cmd_watch(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     _require_initialized(repo_root)
-    cfg = config.load_config(repo_root)
+    cfg = _fingerprint.safe_load_config(repo_root)
     notify_on = watch.parse_notify_on(getattr(args, "notify_on", watch.DEFAULT_NOTIFY_ON))
     interval = args.interval
     loop_mode = bool(getattr(args, "loop", False))
     stall_seconds = args.stall * 60 if args.stall is not None else None
     deadline = time.monotonic() + args.timeout if args.timeout is not None else None
 
+    trusted_git = _fingerprint.resolve_trusted_git(repo_root)
+    full_interval = max(interval * 10.0, 30.0)
+
+    # Discover branches before the first Git snapshot. Sampling after it could
+    # hide a concurrent update to a loose ref until the periodic full scan.
+    monitored_branches = {s.branch for _, s in _watch_sheets(repo_root) if s and s.branch}
+
+    def sample(target_cfg):
+        return _fingerprint.repo_fingerprint(
+            repo_root, target_cfg, trusted_git=trusted_git, extra_refs=monitored_branches,
+        )
+
+    cfg, last_fp, _ = _fingerprint.reload_after_sample(
+        repo_root, cfg, sample(cfg), sample, _fingerprint.safe_load_config,
+    )
     baseline, failed = _watch_scan(repo_root, cfg)
+    last_full_scan = time.monotonic()
     failure_counts = {task_id: 1 for task_id in failed}
     reported_stall: set[str] = set()
     reported_ready: set[tuple[str, str]] = set()
@@ -3262,18 +3332,53 @@ def cmd_watch(args: argparse.Namespace) -> int:
             return 0
 
     previous = baseline
+
+    def timed_out() -> int:
+        if loop_mode and any_reported:
+            return 0
+        return _watch_timeout(args, streaming=loop_mode)
+
     try:
         while True:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return 0 if (loop_mode and any_reported) else _watch_timeout(args)
+                    return timed_out()
                 wait = min(interval, remaining)
             else:
                 wait = interval
             time.sleep(wait)
 
+            monitored_branches = {s["branch"] for s in previous.values() if s.get("branch")}
+            # Keep the pre-scan sample so writes during collection wake the next tick.
+            fp_before = sample(cfg)
+            # Recompute elapsed and stall eligibility AFTER sampling so a stall
+            # threshold crossed during fingerprint collection is never missed.
+            elapsed = time.monotonic() - last_full_scan
+            can_skip = (
+                _watch_scan is _DEFAULT_WATCH_SCAN
+                and not failed and not args.activity
+                and not any(
+                    _ready_poll_needed(previous.get(task_id), tip)
+                    for task_id, tip in pending_ready.items()
+                )
+                and elapsed < full_interval
+                and (stall_seconds is None or not any(
+                    task_id not in reported_stall
+                    and state["status"] in WATCH_STALL_STATUSES
+                    and _stall_due(state, stall_seconds, elapsed=elapsed)
+                    for task_id, state in previous.items()
+                ))
+            )
+            if can_skip and fp_before is not None and fp_before == last_fp:
+                continue  # The loop checks the deadline before sleeping again.
+
+            cfg, fp_before, _ = _fingerprint.reload_after_sample(
+                repo_root, cfg, fp_before, sample, _fingerprint.safe_load_config,
+            )
             current, failed = _watch_scan(repo_root, cfg)
+            last_fp = fp_before
+            last_full_scan = time.monotonic()
             # A sheet that fails to parse this round keeps its last known state,
             # so it is neither dropped nor later re-reported as a new task.
             for task_id in failed:
@@ -3294,6 +3399,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 reported_ready=reported_ready,
                 pending_ready=pending_ready,
                 reported_test_fail=reported_test_fail,
+                failed_ids=failed,
             )
             known_ids.update(current)
             for task_id in sorted(failed):
@@ -3314,7 +3420,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     return 0
             previous = current
             if deadline is not None and time.monotonic() >= deadline:
-                return 0 if (loop_mode and any_reported) else _watch_timeout(args)
+                return timed_out()
     except KeyboardInterrupt:
         return 0
 
@@ -3325,7 +3431,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
 def cmd_doctor(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
-    result, exit_code = doctor.run_doctor(repo_root)
+    result, exit_code = doctor.run_doctor(repo_root, include_perf=getattr(args, "perf", False))
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
@@ -4623,6 +4729,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.set_defaults(func=cmd_watch)
 
     p_doctor = sub.add_parser("doctor", help="run a one-shot read-only health check")
+    p_doctor.add_argument("--perf", action="store_true", help="audit runtime dependencies, web assets, startup and memory")
     p_doctor.add_argument("--json", action="store_true")
     p_doctor.set_defaults(func=cmd_doctor)
 

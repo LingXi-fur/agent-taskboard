@@ -246,6 +246,10 @@ atb watch --stall 30 --activity --notify --timeout 3600
 atb watch --loop --stall 30 --notify --notify-on all --lang zh
 ```
 
+长时间值守可用 `atb watch --loop --stall 30`。首次扫描后，每轮只需先比较看板和 Git 元数据。任务单、备注、测试记录或已检出分支发生变化时，当轮就会重新扫描。仅新增备注不会单独发出通知。空闲且元数据未变的轮询不会启动 Git 进程。在关联工作树中启动时，会额外调用一次 Git 来核实元数据目录。
+
+为发现未暂存的修改，距离上次完整扫描满 10 个轮询间隔或 30 秒（取较长者，默认 5 分钟）后会再次完整扫描。加上 `--activity` 可逐轮完整扫描。等待确认 `ready`、任务单解析失败或指纹不完整时也会继续扫描。达到 `--stall` 阈值时，会先复查工作区最新改动再决定是否告警。
+
 在临时仓库中真实触发 `--activity`（未提交改动变化）和 `--stall`（无活动超阈值）时的输出：
 
 ```text
@@ -576,6 +580,8 @@ atb gc --foreign --repo /path/to/repo --ignore-untracked 'ui/world/node_modules'
 atb doctor
 ```
 
+运行 `atb doctor --perf` 可只读检查运行开销。用 `atb doctor --perf --json` 可获取 `runtime_budget` 对象，查看运行时依赖、5 个控制台资源的原始和 gzip 体积、启用的背景滤镜和空闲动画数量、启动导入模块数与耗时、空闲轮询指纹状态，以及系统支持时的进程峰值 RSS。一个隔离的 Python 进程会为每个入口重新导入包，整个探测限时 5 秒。测量失败不影响体检状态和退出码。默认命令和 Web API 均跳过这项检查。
+
 真实输出（在 walkthrough 执行 `atb gc --apply` 之前运行）：
 
 ```text
@@ -726,7 +732,7 @@ stateDiagram-v2
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | 预览或安全清理 `done`/`dropped` 任务遗留的 worktree 和分支；`--foreign` 检查非 atb 创建的 worktree。 |
 | `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | 默认 dry-run 预览：安全将符合条件的 `done`/`dropped` 任务单移入 `.taskboard/archive/`，支持 `--list` 查看归档与 `--restore ID` 恢复。 |
 | `atb workspace (init [DIR ...] [--out FILE] [--max-depth N] [--force] \| status [--file FILE]) [--lang en\|zh] [--json]` | 自动扫描已初始化仓库生成 `workspace.toml`（`init`），并输出跨仓库汇总表与按优先级排序的待处理队列（`status`）。 |
-| `atb doctor [--json]` | 一次性只读环境体检（含模板配置、已配置 `[runners.*]` 语法校验与 `PATH` 可用性检测、git 钩子、`.taskboard/agent-runs/` `.gitignore` 卫生、`.taskboard/archive/` 目录完整性及每个会话 adapter 状态）。 |
+| `atb doctor [--perf] [--json]` | 一次性只读环境体检（含模板配置、已配置 `[runners.*]` 语法校验与 `PATH` 可用性检测、git 钩子、`.taskboard/agent-runs/` `.gitignore` 卫生、`.taskboard/archive/` 目录完整性及每个会话 adapter 状态）。 |
 | `atb lint [ID ...] [--json]` | 只读检查任务单（默认检查所有 `todo` 任务单）：编号写错、allow 路径不存在、规则段文件不在 allow 内、allow/deny 重叠、缺少验收项、依赖不存在、allow 为空。有 `error` 时退出 1，否则 0。 |
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | 追加一条简短任务备注；省略 TEXT 则列出备注；备注出现在 `atb log` 时间线，`atb review` 显示最近三条。 |

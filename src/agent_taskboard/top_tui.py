@@ -11,23 +11,20 @@ import os
 import re
 import shlex
 import shutil
-import stat
 import sys
 import time
-import tomllib
 import unicodedata
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
 from datetime import datetime, timezone
-from itertools import islice
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from . import checks, config, gitops, notes
+from . import _fingerprint, checks, config, gitops
 from ._lazy import LazyModule
-from .errors import AtbError, ConfigError, GitError
+from .errors import AtbError, GitError
 
 handoff = LazyModule("handoff", globals())
+notes = LazyModule("notes", globals())
 scan = LazyModule("scan", globals())
 standup = LazyModule("standup", globals())
 
@@ -414,260 +411,22 @@ def _collect_radar_payload(repo_root: Path, cfg: config.Config) -> dict[str, Any
     }
 
 
-_USE_DIR_FD = (
-    os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
-    and os.scandir in os.supports_fd and hasattr(os, "O_DIRECTORY")
-    and hasattr(os, "O_NOFOLLOW")
-)
+# Forward the TUI's local hooks without mutating the shared watch/doctor engine.
+_USE_DIR_FD = _fingerprint._USE_DIR_FD
+_pointer_path = _fingerprint._pointer_path
+_resolve_trusted_git = _fingerprint.resolve_trusted_git
 
 
-def _plain(info: os.stat_result) -> bool:
-    return not (
-        stat.S_ISLNK(info.st_mode)
-        or getattr(info, "st_reparse_tag", 0)
-        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
+def _directory(path: Path, parent=None):
+    return _fingerprint._directory(path, parent, use_dir_fd=_USE_DIR_FD)
 
 
-class _Directory:
-    """Keep all lookups relative to a checked, open directory where supported."""
-
-    def __init__(self, path: Path, fd: int | None):
-        self.path = path
-        self.fd = fd
-
-    def info(self, name: str) -> os.stat_result | None:
-        try:
-            if self.fd is None:
-                info = (self.path / name).lstat()
-            else:
-                info = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
-        if not _plain(info):
-            raise ValueError("unsafe entry")
-        return info
-
-    def names(self, cap: int) -> list[str]:
-        with os.scandir(self.fd if self.fd is not None else self.path) as scan:
-            entries = list(islice(scan, cap + 1))
-        if len(entries) > cap:
-            raise ValueError("incomplete fingerprint")
-        return sorted(entry.name for entry in entries)
-
-
-@contextmanager
-def _directory(path: Path, parent: _Directory | None = None) -> Iterator[_Directory]:
-    """Walk every component, never following a directory link or junction."""
-    path = path.absolute()
-    if parent is None:
-        path = _pointer_path(Path.cwd(), str(path))
-    base = parent.path if parent else Path(path.anchor)
-    fd = parent.fd if parent else None
-    with ExitStack() as stack:
-        if _USE_DIR_FD:
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-            if fd is None:
-                fd = os.open(base, flags)
-                stack.callback(os.close, fd)
-        for name in path.relative_to(base).parts:
-            if name == "..":
-                raise ValueError("unsafe directory component")
-            base /= name
-            if fd is not None:
-                fd = os.open(name, flags, dir_fd=fd)
-                stack.callback(os.close, fd)
-            else:
-                info = base.lstat()
-                if not _plain(info) or not stat.S_ISDIR(info.st_mode):
-                    raise ValueError("unsafe directory")
-        yield _Directory(path, fd)
-
-
-def _is_directory(path: Path, parent: _Directory | None = None) -> bool:
-    try:
-        with _directory(path, parent):
-            return True
-    except (OSError, ValueError):
-        return False
-
-
-def _git_line(path: Path, parent: _Directory | None = None) -> str:
-    """Read only small, regular Git pointer files. Never block on a FIFO."""
-    try:
-        if parent is None:
-            with _directory(path.absolute().parent) as directory:
-                return _git_line(path, directory)
-        info = parent.info(path.name)
-        if info is None or not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
-            return ""
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(path.name if parent.fd is not None else path, flags, dir_fd=parent.fd)
-        try:
-            opened = os.fstat(fd)
-            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
-                return ""
-            raw = os.read(fd, 4097)
-        finally:
-            os.close(fd)
-    except (OSError, ValueError):
-        return ""
-    line = raw.rstrip(b"\r\n")
-    if len(raw) > 4096 or b"\0" in line or b"\n" in line or b"\r" in line:
-        return ""
-    return os.fsdecode(line)
-
-
-def _pointer_path(base: Path, value: str) -> Path:
-    """Normalize Git's relative paths without resolving arbitrary host paths."""
-    raw = value.replace("\\", "/")
-    if not raw or raw.startswith("//") or ("\\" in value and os.name != "nt"):
-        raise ValueError("invalid Git pointer")
-    path = Path(raw)
-    if path.anchor and not path.is_absolute():
-        raise ValueError("drive-relative Git pointer")
-    if path.anchor:
-        base = Path(path.anchor)
-        parts = path.parts[1:]
-    else:
-        parts = path.parts
-        # Never collapse an unchecked component followed by "..".
-        while parts and parts[0] == "..":
-            base = base.parent
-            parts = parts[1:]
-    for name in parts:
-        if name == ".." or ":" in name or (os.name == "nt" and (
-            name.endswith((" ", ".")) or PureWindowsPath(name).is_reserved()
-        )):
-            raise ValueError("invalid Git component")
-    root = base.joinpath(*parts)
-    # macOS exposes its temporary directories through these system aliases.
-    if sys.platform == "darwin" and root.parts[1:2] in (("var",), ("tmp",)):
-        root = Path("/private").joinpath(*root.parts[1:])
-    return root
-
-
-_GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
-_MAX_CONFIG_BYTES = 256 * 1024
-_MAX_SYMREF_DEPTH = 8
-
-
-def _is_valid_ref(ref: str) -> bool:
-    names = ref.split("/", 32)
-    return not (
-        not ref.startswith("refs/")
-        or len(names) > 32
-        or "\\" in ref
-        or ":" in ref
-        or any(
-            name in ("", ".", "..")
-            or name.endswith((" ", "."))
-            or PureWindowsPath(name).is_reserved()
-            for name in names
-        )
-    )
-
-
-def _is_valid_head(text: str) -> bool:
-    if not text:
-        return False
-    if text.startswith("ref: "):
-        return _is_valid_ref(text[5:])
-    return bool(_GIT_OID_RE.fullmatch(text))
-
-
-def _resolve_trusted_git(repo_root: Path) -> tuple[Path, Path] | None:
-    """Resolve linked worktree git roots once via Git at startup (0 idle forks)."""
-    try:
-        marker = repo_root / ".git"
-        info = marker.lstat()
-        if not _plain(info) or not stat.S_ISREG(info.st_mode):
-            return None
-        proc = gitops._run(
-            ["rev-parse", "--git-dir", "--git-common-dir"],
-            cwd=repo_root,
-            check=False,
-        )
-        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-        if proc.returncode != 0 or len(lines) != 2:
-            return None
-        base = _pointer_path(Path.cwd(), str(repo_root.absolute()))
-        gd = _pointer_path(base, lines[0])
-        cd = _pointer_path(base, lines[1])
-        if gd.parent.name == "worktrees" and gd.parent.parent == cd:
-            return (gd, cd)
-    except (OSError, GitError, ValueError):
-        return None
-    return None
+def _git_line(path: Path, parent=None) -> str:
+    return _fingerprint._git_line(path, parent, directory_ctx=_directory)
 
 
 def _safe_load_config(repo_root: Path, fallback: config.Config) -> config.Config:
-    """Reload ``.taskboard/config.toml`` safely without following symlinks or blocking on FIFOs."""
-    cfg_path = repo_root / ".taskboard" / "config.toml"
-    try:
-        with _directory(repo_root) as repo:
-            if repo.info(".taskboard") is None:
-                return fallback
-            with _directory(repo.path / ".taskboard", repo) as board:
-                info = board.info("config.toml")
-                if info is None:
-                    return config.Config(repo_root=repo_root, config_path=cfg_path)
-                if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_CONFIG_BYTES:
-                    return fallback
-                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                fd = os.open(
-                    "config.toml" if board.fd is not None else board.path / "config.toml",
-                    flags,
-                    dir_fd=board.fd,
-                )
-                try:
-                    opened = os.fstat(fd)
-                    if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
-                        return fallback
-                    chunks: list[bytes] = []
-                    total = 0
-                    while total <= _MAX_CONFIG_BYTES:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        chunks.append(chunk)
-                finally:
-                    os.close(fd)
-        if total > _MAX_CONFIG_BYTES:
-            return fallback
-        data = tomllib.loads(b"".join(chunks).decode("utf-8"))
-        merged: dict[str, Any] = dict(config.DEFAULTS)
-        extra: dict[str, Any] = {}
-        for key, value in data.items():
-            if key in config.TYPES:
-                expected = config.TYPES[key]
-                if not isinstance(value, expected):
-                    return fallback
-                merged[key] = value
-            else:
-                extra[key] = value
-        return config.Config(
-            target=merged["target"],
-            worktree_root=merged["worktree_root"],
-            branch_pattern=merged["branch_pattern"],
-            test=merged["test"],
-            id_prefix=merged["id_prefix"],
-            test_timeout=merged["test_timeout"],
-            merge_message=merged["merge_message"],
-            isolate_home=merged["isolate_home"],
-            require_ready_for_done=merged["require_ready_for_done"],
-            stale_hours=merged["stale_hours"],
-            extra=extra,
-            repo_root=repo_root,
-            config_path=cfg_path,
-        )
-    except (OSError, ValueError, ConfigError, UnicodeError, tomllib.TOMLDecodeError):
-        return fallback
-
-
-def _signature(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+    return _fingerprint.safe_load_config(repo_root, fallback, directory_ctx=_directory)
 
 
 def _top_fingerprint(
@@ -676,143 +435,10 @@ def _top_fingerprint(
     *,
     trusted_git: tuple[Path, Path] | None = None,
 ) -> tuple[Any, ...] | None:
-    """Sample a complete bounded set of board and Git metadata without Git.
-
-    Any unsafe or incomplete scan is a cache miss. Periodic full refreshes
-    cover unstaged edits and time-based alerts.
-    """
-    parts: list[Any] = []
-    refs = {"refs/heads/" + (cfg.target or "").removeprefix("refs/heads/")}
-
-    def stamp(directory: _Directory, name: str) -> None:
-        info = directory.info(name)
-        if info is not None:
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("unexpected metadata type")
-            parts.append((directory.path / name, *_signature(info)))
-
-    def board(root: _Directory) -> None:
-        if root.info(".taskboard") is None:
-            return
-        with _directory(root.path / ".taskboard", root) as directory:
-            parts.append(directory.path)
-            stamp(directory, "config.toml")
-            stamp(directory, "events.jsonl")
-            for name in ("tasks", "notes", "runs", "agent-runs"):
-                if directory.info(name) is None:
-                    continue
-                with _directory(directory.path / name, directory) as folder:
-                    rows = []
-                    for filename in folder.names(512):
-                        if name == "tasks" and not filename.endswith(".md"):
-                            continue
-                        # DirEntry.stat() can report zero device/inode on Windows.
-                        info = folder.info(filename)
-                        if info is None:
-                            raise ValueError("record disappeared during scan")
-                        rows.append((filename, *_signature(info)))
-                    parts.append((name, tuple(rows)))
-
-    def ref_stamp(common: _Directory, ref: str) -> None:
-        seen: set[str] = set()
-        cur = ref
-        for _ in range(_MAX_SYMREF_DEPTH):
-            if cur in seen or not _is_valid_ref(cur):
-                raise ValueError("unsafe or cyclic ref")
-            seen.add(cur)
-            names = cur.split("/")
-            try:
-                with _directory(common.path.joinpath(*names[:-1]), common) as directory:
-                    info = directory.info(names[-1])
-                    if info is None:
-                        return  # The loose ref may be absent or packed.
-                    if not stat.S_ISREG(info.st_mode):
-                        raise ValueError("unexpected metadata type")
-                    parts.append((directory.path / names[-1], *_signature(info)))
-                    target = _git_line(directory.path / names[-1], directory)
-                    if not target:
-                        raise ValueError("unreadable ref")
-                    if target.startswith("ref: "):
-                        cur = target[5:]
-                        continue
-                    if not _GIT_OID_RE.fullmatch(target):
-                        raise ValueError("invalid ref target")
-                    return
-            except FileNotFoundError:
-                return  # The loose ref may be absent or packed.
-        raise ValueError("symbolic ref chain too deep")
-
-    def checkout(directory: _Directory) -> None:
-        stamp(directory, "index")
-        stamp(directory, "HEAD")
-        head = _git_line(directory.path / "HEAD", directory)
-        if not _is_valid_head(head):
-            raise ValueError("invalid or unreadable HEAD")
-        if head.startswith("ref: "):
-            refs.add(head[5:])
-
-    try:
-        with ExitStack() as stack:
-            repo = stack.enter_context(_directory(repo_root))
-            board(repo)
-            marker = repo.path / ".git"
-            info = repo.info(".git")
-            if info is None:
-                return tuple(parts) or None
-            if stat.S_ISDIR(info.st_mode):
-                common = stack.enter_context(_directory(marker, repo))
-                # A normal repository cannot nominate another metadata root.
-                if common.info("commondir") is not None:
-                    return None
-            elif stat.S_ISREG(info.st_mode):
-                stamp(repo, ".git")
-                pointer = _git_line(marker, repo)
-                if not pointer.startswith("gitdir: "):
-                    return None
-                gitdir = _pointer_path(repo.path, pointer.removeprefix("gitdir: "))
-                if gitdir.parent.name != "worktrees" or not gitdir.name:
-                    return None
-                # Derive the only possible common directory from the layout.
-                # Never follow a linked-worktree .git pointer file unless Git
-                # verified the (gitdir, common) pair once at startup.
-                shared = gitdir.parent.parent
-                if trusted_git is None or (gitdir, shared) != trusted_git:
-                    return None
-                main = stack.enter_context(_directory(shared.parent))
-                common = stack.enter_context(_directory(shared, main))
-                with _directory(gitdir, common) as linked:
-                    if _pointer_path(gitdir, _git_line(gitdir / "commondir", linked)) != shared:
-                        return None
-                    if _pointer_path(gitdir, _git_line(gitdir / "gitdir", linked)) != marker:
-                        return None
-                    stamp(linked, "commondir")
-                if not (
-                    _is_valid_head(_git_line(shared / "HEAD", common))
-                    and _is_directory(shared / "objects", common)
-                    and _is_directory(shared / "refs", common)
-                ):
-                    return None
-                if shared.name == ".git":
-                    board(main)
-                board(common)
-            else:
-                return None
-
-            parts.append((common.path, info.st_dev, info.st_ino))
-            stamp(common, "packed-refs")
-            checkout(common)
-            if common.info("worktrees") is not None:
-                with _directory(common.path / "worktrees", common) as worktrees:
-                    for name in worktrees.names(128):
-                        with _directory(worktrees.path / name, worktrees) as directory:
-                            parts.append(name)
-                            stamp(directory, "gitdir")
-                            checkout(directory)
-            for ref in sorted(refs):
-                ref_stamp(common, ref)
-            return tuple(parts)
-    except (OSError, ValueError):
-        return None
+    return _fingerprint.repo_fingerprint(
+        repo_root, cfg, trusted_git=trusted_git,
+        directory_ctx=_directory, git_line_fn=_git_line, pointer_path=_pointer_path,
+    )
 
 
 def collect_snapshot(
@@ -1627,7 +1253,7 @@ def run_top(
             return _top_fingerprint(repo_root, target_cfg)
         return _top_fingerprint(repo_root, target_cfg, trusted_git=trusted_git)
 
-    def refresh(*, initial: bool = False, automatic: bool = False, language: bool = False) -> bool:
+    def refresh(*, automatic: bool = False, language: bool = False) -> bool:
         nonlocal cur_cfg, last_fp, last_refresh, last_full_refresh, snap
         nonlocal radar_payload, standup_payload, standup_text
 
@@ -1641,20 +1267,11 @@ def run_top(
                 return False
 
         reuse_overlay = language and fp_before == last_fp
-        if not initial:
-            updated = _safe_load_config(repo_root, cur_cfg)
-            if updated.target != cur_cfg.target:
-                reuse_overlay = False
-                # Re-sample fingerprint for the new target, then reload config
-                # strictly AFTER fp_before so a concurrent second edit can never
-                # advance last_fp past the collected config/snapshot.
-                fp_before = _sample_fp(updated)
-                updated_after = _safe_load_config(repo_root, updated)
-                if updated_after.target != updated.target:
-                    fp_before = None
-                cur_cfg = updated_after
-            else:
-                cur_cfg = updated
+        cur_cfg, fp_before, target_changed = _fingerprint.reload_after_sample(
+            repo_root, cur_cfg, fp_before, _sample_fp, _safe_load_config,
+        )
+        if target_changed:
+            reuse_overlay = False
 
         snap = collect_snapshot(repo_root, cur_cfg, lang=cur_lang)
         if overlay == "radar" and not reuse_overlay:
@@ -1682,7 +1299,7 @@ def run_top(
     try:
         sys.stdout.write("\033[?1049h\033[?25l")
         sys.stdout.flush()
-        refresh(initial=True)
+        refresh()
         redraw = True
         while True:
             size = shutil.get_terminal_size((100, 30))

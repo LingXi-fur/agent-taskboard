@@ -247,6 +247,19 @@ atb watch --stall 30 --activity --notify --timeout 3600
 atb watch --loop --stall 30 --notify --notify-on all --lang en
 ```
 
+For a quiet long-running watcher, use `atb watch --loop --stall 30`. After the
+initial scan, each poll compares board and Git metadata. Changes to task sheets,
+notes, test records or checked-out branches trigger a scan on that poll. A note
+alone does not produce a notification. An unchanged idle poll starts zero Git
+processes. A linked worktree needs one extra Git call at startup to verify its
+metadata directories.
+
+A full scan checks for unstaged edits after ten polling intervals or 30 seconds,
+whichever is longer (five minutes at the default interval). Use `--activity`
+for a full scan every poll. A pending `ready` check, a sheet parse failure or
+an incomplete fingerprint also forces a scan. At the `--stall` threshold,
+the watcher checks current edits before reporting inactivity.
+
 Real outputs captured in a temporary repository when uncommitted edits start (`--activity`) and when an active task goes silent past the threshold (`--stall`):
 
 ```text
@@ -577,6 +590,14 @@ atb gc --foreign --repo /path/to/repo --ignore-untracked 'ui/world/node_modules'
 atb doctor
 ```
 
+Run `atb doctor --perf` for a read-only runtime audit or `atb doctor --perf --json`
+for the `runtime_budget` object. It reports runtime dependencies, raw and gzip
+sizes for five console assets, active backdrop filters, idle animations, startup
+module counts and timings, the idle fingerprint and peak process RSS where available.
+A single isolated Python process measures each entry point with fresh package
+imports and a five-second timeout. Unavailable measurements leave the health
+status and exit code unchanged. The default command and Web API skip this audit.
+
 Real output (before running `atb gc --apply` in the walkthrough):
 
 ```text
@@ -727,7 +748,7 @@ Notes:
 | `atb gc [ID...] [--apply] [--include-unmerged] [--json]` / `atb gc --foreign [--repo PATH] [--target BRANCH] [--ignore-untracked PATTERN]... [--apply]` | Preview or safely clean up leftover worktrees and branches for `done`/`dropped` tasks; `--foreign` inspects worktrees atb did not create. |
 | `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | Dry-run by default: safely move eligible `done`/`dropped` sheets from `.taskboard/tasks/` into `.taskboard/archive/`, list archived sheets (`--list`), or restore one (`--restore ID`). |
 | `atb workspace (init [DIR ...] [--out FILE] [--max-depth N] [--force] \| status [--file FILE]) [--lang en\|zh] [--json]` | Auto-discover initialized repos into `workspace.toml` (`init`) and display a cross-repo summary table plus priority-sorted attention queue (`status`). |
-| `atb doctor [--json]` | One-shot read-only environment and board health check (including templates, configured `[runners.*]` validation & `PATH` availability, git hooks, `.taskboard/agent-runs/` `.gitignore` hygiene, `.taskboard/archive/` integrity, and one line per session adapter). |
+| `atb doctor [--perf] [--json]` | One-shot read-only environment and board health check (including templates, configured `[runners.*]` validation & `PATH` availability, git hooks, `.taskboard/agent-runs/` `.gitignore` hygiene, `.taskboard/archive/` integrity, and one line per session adapter). |
 | `atb lint [ID ...] [--json]` | Read-only check of task sheets (default: all `todo` sheets) for wrong IDs, missing allow paths, scope gaps, allow/deny overlaps, missing acceptance criteria, missing dependencies, and empty allow lists. Exits 1 on any `error`, 0 otherwise. |
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | Append a short per-task note, or list notes when TEXT is omitted; shown in `atb log` and (last three) `atb review`. |

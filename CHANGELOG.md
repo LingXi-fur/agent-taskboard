@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 17 · Idle polling and runtime audit / 第 17 轮 · 空闲轮询与运行开销检查
+
+- `atb watch` skips Git on unchanged idle polls between full scans. Stall checks verify live edits, and `--activity` checks every poll. / `atb watch` 在两次完整扫描之间，空闲且元数据未变时跳过 Git 调用。停滞告警前会复查工作区，`--activity` 仍逐轮检查。
+- `atb doctor --perf` adds a read-only audit of dependencies, web assets, startup imports, idle polling and peak RSS. Use `--json` for `runtime_budget`. / `atb doctor --perf` 只读检查依赖、Web 资源、启动导入、空闲轮询和峰值 RSS。配合 `--json` 可读取 `runtime_budget`。
+
 ### Iteration 16 · CLI, MCP and terminal dashboard / 第 16 轮 · 命令行、MCP 和终端看板
 
 - The CLI parser defers the runner. `atb mcp --scan-only` handles discovery without importing scan or handoff code. / CLI 解析参数时不加载运行器。`atb mcp --scan-only` 初始化及列出工具、资源和提示词时不加载扫描和交接模块。

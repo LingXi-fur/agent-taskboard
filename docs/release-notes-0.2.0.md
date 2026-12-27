@@ -70,6 +70,14 @@ a complete, unchanged metadata scan skips Git calls. Identical frames are drawn 
 Press `p` to pause or resume automatic checks. `R` or `Space` refreshes the
 board and open overlay once without ending a pause.
 
+`atb watch` shares the dashboard’s metadata fingerprint. Unchanged idle polls
+launch zero Git processes between full scans. Pending ready checks and sheet
+retries still run on schedule. Use `--activity` to inspect edits every poll.
+
+`atb doctor --perf` measures dependencies, console transfer sizes, startup imports,
+idle fingerprint availability and peak RSS where supported. Add `--json` for
+`runtime_budget`. The default health check and Web API skip the audit.
+
 ### Daily work in the terminal
 
 - Inspect task details and the standup digest in the read-only `atb top` TUI.

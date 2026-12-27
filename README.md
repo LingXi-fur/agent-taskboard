@@ -101,6 +101,11 @@ Watch progress with `atb top`. Press `p` to pause or resume automatic checks and
 `R` or `Space` to refresh once, even while paused. Between full refreshes,
 unchanged board and Git metadata mean no Git processes or screen redraws.
 
+For alerts in a terminal, run `atb watch --loop --stall 30`. Between full scans,
+unchanged idle polls start zero Git processes. Add `--activity` to check for
+uncommitted file count changes every poll. Run `atb doctor --perf` to inspect
+dependencies, console size, startup imports, idle polling and peak memory.
+
 ### Already have a worktree?
 
 After `atb init`, use `atb adopt` in place of `new` and `start`.
