@@ -84,9 +84,16 @@ class _Directory:
 
 
 def _native_path(path: Path) -> Path:
-    # macOS exposes its temporary directories through these system aliases.
+    # macOS exposes /var -> private/var and /tmp -> private/tmp aliases.
+    # Verify the root symlink exists on this host so tests mocking
+    # sys.platform="darwin" on Linux never rewrite /tmp to /private/tmp.
     if sys.platform == "darwin" and path.parts[1:2] in (("var",), ("tmp",)):
-        return Path("/private").joinpath(*path.parts[1:])
+        head = path.parts[1]
+        try:
+            if os.readlink(f"/{head}") == f"private/{head}":
+                return Path("/private").joinpath(*path.parts[1:])
+        except OSError:
+            pass
     return path
 
 
