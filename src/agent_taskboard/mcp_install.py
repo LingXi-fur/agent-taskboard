@@ -458,7 +458,7 @@ def _write(
             if current is None or not os.path.samestat(info, current):
                 raise AtbError("temporary file changed during write")
             if original is None:
-                if hasattr(os, "fchmod") and new_mode != 0o600:
+                if os.name != "nt" and hasattr(os, "fchmod") and new_mode != 0o600:
                     os.fchmod(output.fileno(), new_mode)
                 # Publishing a hard link fails atomically if another writer
                 # claimed the name. Never replace a newly created config.
@@ -478,7 +478,7 @@ def _write(
                 else:
                     raise AtbError("descriptor-relative config replacement unavailable")
                 renamed = True
-                if hasattr(os, "fchmod") and expected.st_mode & preserve_mode_mask != 0o600:
+                if os.name != "nt" and hasattr(os, "fchmod") and expected.st_mode & preserve_mode_mask != 0o600:
                     os.fchmod(output.fileno(), expected.st_mode & preserve_mode_mask)
         finally:
             if not renamed:

@@ -129,7 +129,7 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual(data["target"], str(root / path))
                     self.assertEqual(data["scope"], scope)
         summary = self.invoke("--install", "cursor")
-        for token in ("create", ".cursor/mcp.json", NAME,
+        for token in ("create", str(Path(".cursor/mcp.json")), NAME,
                       "Dry-run only — pass --apply to write atomically (automatic backup created)."):
             self.assertIn(token, summary)
         self.assertEqual(list(self.root.iterdir()), [])

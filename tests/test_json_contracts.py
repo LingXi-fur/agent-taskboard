@@ -436,6 +436,7 @@ def _collect(
         ("hooks", ["hooks", "status", "--json"], 0),
         ("run", ["run", "--list-presets", "--json"], 0),
         ("standup", ["standup", "--json"], 0),
+        ("mcp", ["mcp", "--install", "claude", "--json"], 0),
         ("workspace", ["workspace", "status", "--file", str(ws_file), "--json"], 0),
     ]
     results: dict[str, tuple[int, dict]] = {}

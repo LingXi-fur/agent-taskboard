@@ -1,0 +1,23 @@
+{
+  "keys": {
+    "action": "string",
+    "applied": "boolean",
+    "backup_path": "null",
+    "client": "string",
+    "entry": {
+      "keys": {
+        "args": {
+          "items": "string",
+          "type": "array"
+        },
+        "command": "string"
+      },
+      "type": "object"
+    },
+    "format": "string",
+    "preview": "string",
+    "scope": "string",
+    "target": "string"
+  },
+  "type": "object"
+}
