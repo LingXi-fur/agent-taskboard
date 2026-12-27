@@ -17,24 +17,24 @@ root with ``ATB_CODEX_HOME``.
 from __future__ import annotations
 
 import json
-import os
 import re
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import _paths
 from .base import (
     TAIL_BYTES,
     USAGE_SCAN_LIMIT,
     AdapterError,
     Session,
     SessionEvent,
+    adapter_home as home,
     add_usage,
     classify_state,
     evidence_text,
     finish_usage,
-    home,
     iter_lines_bounded,
     json_lines,
     parse_iso,
@@ -70,19 +70,17 @@ class CodexAdapter:
 
     def _base_root(self) -> Path:
         if self._root is None:
-            base = os.environ.get("ATB_CODEX_HOME")
-            self._root = Path(base) if base else home() / ".codex"
+            self._root = _paths.codex_root(get_home=home)
         return self._root
 
     def store(self) -> Path:
-        return self._base_root() / "sessions"
+        return _paths.codex_store(self._base_root())
 
     def _stores(self) -> list[Path]:
-        base = self._base_root()
-        return [base / "sessions", base / "archived_sessions"]
+        return _paths.codex_stores(self._base_root())
 
     def available(self) -> bool:
-        return any(directory.is_dir() for directory in self._stores())
+        return _paths.codex_available(self._stores())
 
     def sessions(
         self, since: datetime, *, cache: ParseCache | None = None

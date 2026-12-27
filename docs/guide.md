@@ -605,6 +605,12 @@ A single isolated Python process measures each entry point with fresh package
 imports and a five-second timeout. Unavailable measurements leave the health
 status and exit code unchanged. The default command and Web API skip this audit.
 
+On the `Lazy imports` line, `adapters` counts internal modules imported to list
+adapters. `sqlite3=deferred` means that step left SQLite unloaded. The corresponding
+fields under `runtime_budget.startup_modules` are `adapters_load` and `sqlite3_loaded`
+(`null` if unavailable). Built-ins check store paths before loading parsers.
+Selecting a built-in with `atb sessions --adapter codex` also skips plugin discovery.
+
 Real output (before running `atb gc --apply` in the walkthrough):
 
 ```text

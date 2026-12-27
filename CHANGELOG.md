@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 20 · Lazy session adapters / 第 20 轮 · 按需加载会话适配器
+
+- Built-in adapters check store paths before loading parsers. `atb sessions --adapter codex` skips plugin discovery. / 内置适配器先检查存储路径，再按需加载解析器。`atb sessions --adapter codex` 会跳过插件扫描。
+- `atb doctor --perf` reports the adapter loader's module count and whether it deferred `sqlite3`. / `atb doctor --perf` 显示加载适配器列表时导入的模块数，以及是否延迟加载了 `sqlite3`。
+
 ### Iteration 19 · MCP setup and test detection / 第 19 轮 · MCP 配置与测试命令识别
 
 - `atb mcp --install` and `--uninstall` preview six client formats. Use `--scope`, `--target` or `--json` to inspect the plan and `--apply` to back up and atomically replace existing settings. / 支持六种客户端配置，默认预览安装或移除操作。可指定范围和路径、输出 JSON，显式加上 `--apply` 才会备份并原子替换已有配置。

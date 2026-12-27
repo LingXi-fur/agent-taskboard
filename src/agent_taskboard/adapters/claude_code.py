@@ -14,23 +14,23 @@ that pair. Override the root with ``ATB_CLAUDE_HOME``.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import _paths
 from .base import (
     USAGE_SCAN_LIMIT,
     AdapterError,
     Session,
     SessionEvent,
+    adapter_home as home,
     add_usage,
     classify_state,
     evidence_text,
     finish_usage,
-    home,
     iter_lines_bounded,
     json_lines,
     parse_iso,
@@ -95,12 +95,11 @@ class ClaudeCodeAdapter:
 
     def store(self) -> Path:
         if self._root is None:
-            base = os.environ.get("ATB_CLAUDE_HOME")
-            self._root = Path(base) if base else home() / ".claude"
-        return self._root / "projects"
+            self._root = _paths.claude_code_root(get_home=home)
+        return _paths.claude_code_store(self._root)
 
     def available(self) -> bool:
-        return self.store().is_dir()
+        return _paths.claude_code_available(self.store())
 
     def sessions(
         self, since: datetime, *, cache: ParseCache | None = None

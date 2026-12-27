@@ -19,7 +19,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import cache as cache_mod
 from . import checks, config, gitops, history, sessions, stale
 from .adapters.base import USAGE_KEYS
 from .sheet import Sheet
@@ -203,6 +202,8 @@ def build_export(
     use_cache: bool = True,
 ) -> dict:
     """Build the schema-1 export payload (read-only over repo and stores)."""
+    from . import cache as cache_mod
+
     repo_root = Path(repo_root)
     main_root = gitops.main_worktree_root(repo_root)
     transitions, _committed = _transitions(repo_root)

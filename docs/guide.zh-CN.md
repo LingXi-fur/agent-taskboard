@@ -589,6 +589,8 @@ atb doctor
 
 运行 `atb doctor --perf` 可只读检查运行开销。用 `atb doctor --perf --json` 可获取 `runtime_budget` 对象，查看运行时依赖、5 个控制台资源的原始和 gzip 体积、启用的背景滤镜和空闲动画数量、启动导入模块数与耗时、空闲轮询指纹状态，以及系统支持时的进程峰值 RSS。一个隔离的 Python 进程会为每个入口重新导入包，整个探测限时 5 秒。测量失败不影响体检状态和退出码。默认命令和 Web API 均跳过这项检查。
 
+`Lazy imports` 行的 `adapters` 是列出适配器时导入的内部模块数，`sqlite3=deferred` 表示这一步未加载 SQLite。对应的 JSON 字段是 `runtime_budget.startup_modules` 下的 `adapters_load` 和 `sqlite3_loaded`，无法测量时为 `null`。内置适配器先检查存储路径，再按需加载解析器。用 `atb sessions --adapter codex` 指定内置适配器还会跳过插件扫描。
+
 真实输出（在 walkthrough 执行 `atb gc --apply` 之前运行）：
 
 ```text

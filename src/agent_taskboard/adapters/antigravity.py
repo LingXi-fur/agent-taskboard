@@ -41,13 +41,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
+from . import _paths
 from .base import (
     Session,
     SessionEvent,
+    adapter_home as home,
     add_usage,
     classify_state,
     finish_usage,
-    home,
     usage_bucket,
     utcnow,
 )
@@ -326,25 +327,8 @@ class _Parsed:
 
 
 def data_dir() -> Path:
-    """Antigravity's data directory (default ``~/.gemini/antigravity``).
-
-    ``AntigravityAdapter.store()`` reads ``<data_dir>/conversations`` unless
-    ``ATB_ANTIGRAVITY_DIR`` points directly at an override directory; when that
-    override ends in ``conversations``, return its parent so sibling data
-    directories (such as ``brain/``) are covered too -- unless that parent is
-    the home directory or a filesystem root, which would make the off-repo
-    check ignore every path under it.
-    """
-    override = os.environ.get("ATB_ANTIGRAVITY_DIR")
-    if override:
-        path = Path(override)
-        if path.name != "conversations":
-            return path
-        parent = path.parent
-        if parent == parent.parent or parent.expanduser() == home():
-            return path
-        return parent
-    return home() / ".gemini" / "antigravity"
+    """Return the data directory containing Antigravity's session artifacts."""
+    return _paths.antigravity_data_dir(get_home=home)
 
 
 class AntigravityAdapter:
@@ -355,16 +339,11 @@ class AntigravityAdapter:
 
     def store(self) -> Path:
         if self._root is None:
-            override = os.environ.get("ATB_ANTIGRAVITY_DIR")
-            self._root = (
-                Path(override)
-                if override
-                else data_dir() / "conversations"
-            )
+            self._root = _paths.antigravity_store(data_dir=data_dir)
         return Path(self._root)
 
     def available(self) -> bool:
-        return self.store().is_dir()
+        return _paths.antigravity_available(self.store())
 
     def _databases(self) -> list[Path]:
         root = self.store()

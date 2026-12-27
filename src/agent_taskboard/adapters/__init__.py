@@ -15,10 +15,15 @@ whose module can be imported; a broken registration is reported through
 
 from __future__ import annotations
 
-import importlib.metadata
+import importlib
+import sys
+from _thread import allocate_lock
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
+from . import _paths, base
 from .base import Adapter, AdapterError, Session  # noqa: F401 (re-export)
 
 ENTRY_POINT_GROUP = "agent_taskboard.adapters"
@@ -32,50 +37,144 @@ class LoaderState:
     errors: list[dict[str, str]] = field(default_factory=list)
 
 
-def _builtins() -> list[Any]:
-    # imported lazily so the base types never circle back through __init__
-    from .antigravity import AntigravityAdapter
-    from .claude_code import ClaudeCodeAdapter
-    from .cline import ClineAdapter
-    from .codex import CodexAdapter
-    from .cursor import CursorAdapter
-    from .gemini_cli import GeminiCliAdapter
-    from .opencode import OpenCodeAdapter
-    from .windsurf import WindsurfAdapter
+_BUILTINS = {
+    "antigravity": "AntigravityAdapter",
+    "claude-code": "ClaudeCodeAdapter",
+    "cline": "ClineAdapter",
+    "codex": "CodexAdapter",
+    "cursor": "CursorAdapter",
+    "gemini-cli": "GeminiCliAdapter",
+    "opencode": "OpenCodeAdapter",
+    "windsurf": "WindsurfAdapter",
+}
 
-    return [
-        AntigravityAdapter(),
-        ClaudeCodeAdapter(),
-        ClineAdapter(),
-        CodexAdapter(),
-        CursorAdapter(),
-        GeminiCliAdapter(),
-        OpenCodeAdapter(),
-        WindsurfAdapter(),
-    ]
+_PINNED_ROOT_RESOLVERS = {
+    "antigravity": lambda get_home: _paths.antigravity_store(get_home=get_home),
+    "claude-code": lambda get_home: _paths.claude_code_root(get_home=get_home),
+    "codex": lambda get_home: _paths.codex_root(get_home=get_home),
+    "gemini-cli": lambda get_home: _paths.gemini_cli_root(get_home=get_home),
+}
+
+_PINNED_AVAILABILITY = {
+    "antigravity": lambda root: _paths.antigravity_available(root),
+    "claude-code": lambda root: _paths.claude_code_available(_paths.claude_code_store(root)),
+    "codex": lambda root: _paths.codex_available(_paths.codex_stores(root)),
+    "gemini-cli": lambda root: _paths.gemini_cli_available(_paths.gemini_cli_store(root)),
+}
 
 
-def load_adapters() -> LoaderState:
-    """Return the built-in adapters and any entry-point registered ones."""
-    state = LoaderState(adapters=_builtins())
+class LazyAdapter:
+    """Probe a built-in store without importing its parser."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self._module = name.replace("-", "_")
+        self._class = _BUILTINS[name]
+        self._instance: Adapter | None = None
+        self._pinned_root: Any = None
+        self._lock = allocate_lock()
+
+    def _resolve(self) -> Adapter:
+        if self._instance is None:
+            # Let importlib handle concurrent module initialization outside the lock.
+            module = importlib.import_module(f".{self._module}", __name__)
+            with self._lock:
+                if self._instance is None:
+                    cls = getattr(module, self._class)
+                    self._instance = (
+                        cls(root=self._pinned_root)
+                        if self._pinned_root is not None
+                        else cls()
+                    )
+        return self._instance
+
+    def available(self) -> bool:
+        if self._instance is not None:
+            return self._instance.available()
+        if f"{__name__}.{self._module}" in sys.modules:
+            return self._resolve().available()
+        resolver = _PINNED_ROOT_RESOLVERS.get(self.name)
+        if resolver is not None:
+            with self._lock:
+                if self._instance is not None:
+                    return self._instance.available()
+                if self._pinned_root is None:
+                    self._pinned_root = resolver(base.home)
+                pinned = self._pinned_root
+            return _PINNED_AVAILABILITY[self.name](pinned)
+        probe = getattr(_paths, f"{self._module}_available")
+        return probe(get_home=base.home)
+
+    def sessions(self, since: datetime, *, cache: Any = None) -> Iterator[Session]:
+        return iter_sessions(self._resolve(), since, cache)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._resolve(), name)
+
+    def __repr__(self) -> str:
+        return f"LazyAdapter({self.name!r})"
+
+
+def iter_sessions(adapter: Any, since: datetime, cache: Any) -> Iterator[Session]:
+    """Forward an optional cache only to readers that declare it."""
+    if cache is None:
+        return adapter.sessions(since)
+    if isinstance(adapter, LazyAdapter):
+        return adapter.sessions(since, cache=cache)
+
+    import inspect
 
     try:
+        params = inspect.signature(adapter.sessions).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "cache" in params and params["cache"].kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
+    ):
+        return adapter.sessions(since, cache=cache)
+    return adapter.sessions(since)
+
+
+def load_adapters(*, only: str | None = None) -> LoaderState:
+    """Return matching adapters. A built-in selection skips plugin discovery."""
+    if only in _BUILTINS:
+        return LoaderState(adapters=[LazyAdapter(only)])
+
+    state = LoaderState()
+    if not only:
+        state.adapters = [LazyAdapter(name) for name in _BUILTINS]
+
+    try:
+        import importlib.metadata
+
         entries = importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)
     except Exception:  # pragma: no cover - packaging edge cases
         return state
+    exact_matches: list[Any] = []
+    alias_matches: list[Any] = []
     for entry in entries:
+        adapter_name: Any = None
         try:
             factory = entry.load()
             adapter = factory() if callable(factory) else factory
             if not hasattr(adapter, "name"):
                 raise TypeError("adapter must have a `name` attribute")
+            adapter_name = adapter.name
             if not hasattr(adapter, "available") or not hasattr(
                 adapter, "sessions"
             ):
                 raise TypeError("adapter must implement the Adapter protocol")
-            state.adapters.append(adapter)
+            if not only:
+                state.adapters.append(adapter)
+            elif adapter.name == only:
+                exact_matches.append(adapter)
+            elif entry.name == only:
+                alias_matches.append(adapter)
         except Exception as exc:
-            state.errors.append(
-                {"adapter": entry.name, "error": f"{type(exc).__name__}: {exc}"}
-            )
+            if not only or entry.name == only or adapter_name == only:
+                state.errors.append(
+                    {"adapter": entry.name, "error": f"{type(exc).__name__}: {exc}"}
+                )
+    if only:
+        state.adapters = exact_matches if exact_matches else alias_matches
     return state

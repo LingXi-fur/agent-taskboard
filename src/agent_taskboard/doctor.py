@@ -994,8 +994,10 @@ def _startup_modules() -> dict[str, Any]:
     """One isolated interpreter, with a fresh package import for every entry point."""
     import json
 
-    names = ("mcp_server", "mcp_scan", "cli_parser", "top_tui")
+    # Probe adapters first so other entry points cannot warm sqlite3.
+    names = ("adapters_load", "mcp_server", "mcp_scan", "cli_parser", "top_tui")
     result: dict[str, Any] = dict.fromkeys(names)
+    result["sqlite3_loaded"] = None
     result["latency_ms"] = dict.fromkeys(names)
     probe = """
 import importlib, json, sys, time
@@ -1006,9 +1008,13 @@ for name in sys.argv[2:]:
         if key == 'agent_taskboard' or key.startswith('agent_taskboard.'):
             del sys.modules[key]
     start = time.perf_counter()
-    module = importlib.import_module('agent_taskboard.' + ('cli' if name == 'cli_parser' else name))
+    module_name = {'cli_parser': 'cli', 'adapters_load': 'adapters'}.get(name, name)
+    module = importlib.import_module('agent_taskboard.' + module_name)
     if name == 'cli_parser':
         module.build_parser()
+    elif name == 'adapters_load':
+        module.load_adapters()
+        results['sqlite3_loaded'] = 'sqlite3' in sys.modules or '_sqlite3' in sys.modules
     elapsed = round(1000 * (time.perf_counter() - start), 2)
     results[name] = [sum(k.startswith('agent_taskboard.') for k in sys.modules), elapsed]
 print(json.dumps(results))
@@ -1027,6 +1033,8 @@ print(json.dumps(results))
             if type(count) is int and type(elapsed) in (int, float):
                 result[name] = count
                 result["latency_ms"][name] = elapsed
+        if isinstance(measured.get("sqlite3_loaded"), bool):
+            result["sqlite3_loaded"] = measured["sqlite3_loaded"]
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
         pass  # Advisory only. Never echo child output or host paths.
     return result
@@ -1084,10 +1092,16 @@ def _render_runtime_budget(budget: dict[str, Any]) -> list[str]:
             f" · idle animations: {web['idle_animation_count']}"
         )
     startup = budget["startup_modules"]
-    lines.append("Lazy imports: " + " · ".join(
+    imports = [
         f"{name.removesuffix('_parser')}={startup[name] if startup[name] is not None else 'unavailable'}"
         for name in ("mcp_server", "mcp_scan", "cli_parser", "top_tui")
-    ))
+    ]
+    adapters = startup.get("adapters_load")
+    imports.append(f"adapters={adapters if adapters is not None else 'unavailable'}")
+    sqlite = startup.get("sqlite3_loaded")
+    if sqlite is not None:
+        imports.append("sqlite3=loaded" if sqlite else "sqlite3=deferred")
+    lines.append("Lazy imports: " + " · ".join(imports))
     fp = budget["fingerprint"]
     lines.append(
         f"Idle fingerprint: active ({fp['entries']} entries, 0 git forks)"

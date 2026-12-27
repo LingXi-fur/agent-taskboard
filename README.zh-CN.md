@@ -101,6 +101,8 @@ atb done T001 --merge
 
 只想在终端接收提醒时，运行 `atb watch --loop --stall 30`。两次完整扫描之间，空闲且元数据未变的轮询不会启动 Git 进程。加上 `--activity` 可逐轮检查未提交文件数。用 `atb doctor --perf` 查看依赖、控制台体积、启动导入数、空闲轮询状态和峰值内存。
 
+内置会话适配器先检查本地存储是否存在，再按需加载解析器。`atb sessions --adapter codex` 会跳过插件扫描和其余七个解析器。`atb doctor --perf` 中的 `sqlite3=deferred` 表示列出适配器时未加载 SQLite。
+
 ### 已有工作树怎么办？
 
 执行 `atb init` 后，可以用 `atb adopt` 代替 `new` 和 `start`。

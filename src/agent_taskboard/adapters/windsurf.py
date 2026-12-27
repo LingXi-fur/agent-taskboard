@@ -17,23 +17,22 @@ so a running editor never breaks ``atb sessions`` or ``atb serve``.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import unquote, urlparse
 
+from . import _paths
 from .base import (
     AdapterError,
     Session,
+    adapter_home as home,
     add_usage,
     classify_state,
     epoch_ms,
     finish_usage,
-    home,
     parse_iso,
     pretty_model,
     sqlite_mtime,
@@ -54,47 +53,6 @@ _BUSY_STATUSES = frozenset(
 )
 _PB_URI_RE = re.compile(rb"file:///[A-Za-z0-9_./:%+~ -]{2,260}")
 _PB_SCAN_BYTES = 65536
-
-
-def _default_stores() -> list[Path]:
-    override = os.environ.get("ATB_WINDSURF_HOME")
-    if override:
-        return _stores_under(Path(override))
-
-    candidates: list[Path] = [home() / ".codeium" / "windsurf" / "cascade"]
-    if sys.platform == "darwin":
-        candidates.append(
-            home()
-            / "Library"
-            / "Application Support"
-            / "Windsurf"
-            / "User"
-            / "workspaceStorage"
-        )
-    elif os.name == "nt":
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else home() / "AppData" / "Roaming"
-        candidates.append(base / "Windsurf" / "User" / "workspaceStorage")
-    else:
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        base = Path(xdg) if xdg else home() / ".config"
-        candidates.append(base / "Windsurf" / "User" / "workspaceStorage")
-    return candidates
-
-
-def _stores_under(root: Path) -> list[Path]:
-    found: list[Path] = []
-    for sub in (
-        root / "cascade",
-        root / "windsurf" / "cascade",
-        root / "User" / "workspaceStorage",
-        root / "workspaceStorage",
-    ):
-        if sub.is_dir() and sub not in found:
-            found.append(sub)
-    if not found and root.is_dir():
-        found.append(root)
-    return found
 
 
 def _file_uri_to_path(uri: str) -> str:
@@ -373,12 +331,10 @@ class WindsurfAdapter:
         self._root = Path(root) if root is not None else None
 
     def stores(self) -> list[Path]:
-        if self._root is not None:
-            return _stores_under(self._root)
-        return _default_stores()
+        return _paths.windsurf_stores(self._root, get_home=home)
 
     def available(self) -> bool:
-        return any(path.is_dir() for path in self.stores())
+        return _paths.windsurf_available(self.stores())
 
     def _iter_cascade_dir(
         self, root: Path, since: datetime, seen: set[str]

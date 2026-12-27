@@ -22,11 +22,27 @@ import os
 import re
 import shutil
 import subprocess
-import sqlite3  # noqa: F401  (re-exported for adapters)
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Protocol
+
+from ._paths import home
+
+
+def adapter_home() -> Path:
+    """Look up the re-export dynamically so adapters can override either binding."""
+    return home()
+
+
+def __getattr__(name: str) -> Any:
+    if name == "sqlite3":
+        import sqlite3
+
+        globals()[name] = sqlite3
+        return sqlite3
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 #: How long a session stays "waiting" after its last activity.
 IDLE_WINDOW = timedelta(minutes=30)
@@ -609,8 +625,3 @@ def _root(primary: str | os.PathLike, *fallbacks: str | os.PathLike) -> Path:
         if Path(candidate).is_dir():
             return Path(candidate)
     return Path(primary)
-
-
-def home() -> Path:
-    """The user home (``$HOME`` / ``%USERPROFILE%``)."""
-    return Path(os.environ.get("HOME") or Path.home())

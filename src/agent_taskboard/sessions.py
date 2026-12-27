@@ -7,17 +7,16 @@ never writes anything: adapters are read-only observers.
 
 from __future__ import annotations
 
-import inspect
 import os
 import re
+import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from . import adapters, cache as cache_mod, config
-from .adapters import antigravity
+from . import adapters, config
 from .adapters.base import USAGE_KEYS
 from .paths import is_host_abs
 from .sheet import Sheet
@@ -26,18 +25,6 @@ if TYPE_CHECKING:
     from .cache import ParseCache
 
 _CACHE_UNSET: Any = object()
-
-
-def _iter_adapter_sessions(adapter, since, cache: ParseCache | None):
-    if cache is None:
-        return adapter.sessions(since)
-    try:
-        params = inspect.signature(adapter.sessions).parameters
-    except (TypeError, ValueError):
-        params = {}
-    if "cache" in params:
-        return adapter.sessions(since, cache=cache)
-    return adapter.sessions(since)
 
 
 def collect_sessions(
@@ -56,9 +43,11 @@ def collect_sessions(
     """
     owned_cache = False
     if cache is _CACHE_UNSET:
+        from . import cache as cache_mod
+
         cache = cache_mod.open_cache(enabled=True)
         owned_cache = cache is not None
-    state = adapters.load_adapters()
+    state = adapters.load_adapters(only=adapter_filter)
     collected: list = []
     entries: list[dict] = []
     try:
@@ -70,8 +59,6 @@ def collect_sessions(
                 "count": 0,
             })
         for adapter in state.adapters:
-            if adapter_filter and adapter.name != adapter_filter:
-                continue
             entry = {
                 "name": adapter.name,
                 "available": False,
@@ -84,7 +71,7 @@ def collect_sessions(
                 entry["error"] = f"{type(exc).__name__}: {exc}"
             if entry["available"] and entry["error"] is None:
                 try:
-                    for session in _iter_adapter_sessions(adapter, since, cache):
+                    for session in adapters.iter_sessions(adapter, since, cache):
                         collected.append(session)
                         entry["count"] += 1
                 except Exception as exc:
@@ -244,7 +231,16 @@ def ignored_evidence_roots(allowed_roots: list[Path] = ()) -> list[Path]:
     ``/var/folders``) is skipped so sibling directories next to that
     repository are still recognized as outside it.
     """
-    roots = evidence_roots([antigravity.data_dir()])
+    antigravity = sys.modules.get("agent_taskboard.adapters.antigravity")
+    data_dir_fn = (
+        getattr(antigravity, "data_dir", None) if antigravity is not None else None
+    )
+    data_dir = (
+        data_dir_fn()
+        if callable(data_dir_fn)
+        else adapters._paths.antigravity_data_dir(get_home=adapters.base.home)
+    )
+    roots = evidence_roots([data_dir])
     temp_candidates = [tempfile.gettempdir()]
     if os.name != "nt":
         temp_candidates.extend(_MACOS_TEMP_PREFIXES)

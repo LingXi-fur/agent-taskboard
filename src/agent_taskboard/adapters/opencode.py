@@ -16,23 +16,23 @@ rather than zeroed. Override the data directory with ``ATB_OPENCODE_HOME``.
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import _paths
 from .base import (
     AdapterError,
     Session,
     SessionEvent,
+    adapter_home as home,
     add_usage,
     classify_state,
     epoch_ms,
     evidence_text,
     finish_usage,
-    home,
     usage_bucket,
     pretty_model,
     summarize,
@@ -145,21 +145,10 @@ class OpenCodeAdapter:
         self._root = root
 
     def db_path(self) -> Path:
-        if self._root is not None:
-            return Path(self._root) / "opencode.db"
-        override = os.environ.get("ATB_OPENCODE_HOME")
-        if override:
-            return Path(override) / "opencode.db"
-        data_home = os.environ.get("XDG_DATA_HOME")
-        if data_home:
-            return Path(data_home) / "opencode" / "opencode.db"
-        local_appdata = os.environ.get("LOCALAPPDATA")
-        if local_appdata:
-            return Path(local_appdata) / "opencode" / "opencode.db"
-        return home() / ".local" / "share" / "opencode" / "opencode.db"
+        return _paths.opencode_db_path(self._root, get_home=home)
 
     def available(self) -> bool:
-        return self.db_path().is_file()
+        return _paths.opencode_available(self.db_path())
 
     def sessions(self, since: datetime) -> Iterator[Session]:
         db_path = self.db_path()

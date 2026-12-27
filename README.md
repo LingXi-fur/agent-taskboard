@@ -107,6 +107,10 @@ unchanged idle polls start zero Git processes. Add `--activity` to check for
 uncommitted file count changes every poll. Run `atb doctor --perf` to inspect
 dependencies, console size, startup imports, idle polling and peak memory.
 
+Built-in session adapters check for local stores before loading their parsers.
+`atb sessions --adapter codex` skips plugin discovery and the other seven parsers.
+In `atb doctor --perf`, `sqlite3=deferred` means listing adapters left SQLite unloaded.
+
 ### Already have a worktree?
 
 After `atb init`, use `atb adopt` in place of `new` and `start`.

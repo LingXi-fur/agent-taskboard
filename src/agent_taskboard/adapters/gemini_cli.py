@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 from collections.abc import Iterator
 from datetime import datetime
@@ -23,15 +22,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..paths import basename_any, is_abs_any
+from . import _paths
 from .base import (
     AdapterError,
     Session,
     SessionEvent,
+    adapter_home as home,
     add_usage,
     classify_state,
     evidence_text,
     finish_usage,
-    home,
     parse_iso,
     pretty_model,
     usage_bucket,
@@ -90,12 +90,11 @@ class GeminiCliAdapter:
 
     def store(self) -> Path:
         if self._root is None:
-            base = os.environ.get("ATB_GEMINI_HOME")
-            self._root = Path(base) if base else home() / ".gemini"
-        return self._root / "tmp"
+            self._root = _paths.gemini_cli_root(get_home=home)
+        return _paths.gemini_cli_store(self._root)
 
     def available(self) -> bool:
-        return self.store().is_dir()
+        return _paths.gemini_cli_available(self.store())
 
     def sessions(
         self, since: datetime, *, cache: ParseCache | None = None
