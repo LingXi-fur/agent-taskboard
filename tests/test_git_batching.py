@@ -31,9 +31,12 @@ class GitBatchingTests(unittest.TestCase):
 
     def git(self, *args, cwd=None, stdin=None):
         return subprocess.run(
-            ["git", *args], cwd=cwd or self.repo, input=stdin, capture_output=True,
-            text=True, encoding="utf-8", check=True,
-        ).stdout.strip()
+            ["git", *args],
+            cwd=cwd or self.repo,
+            input=(stdin.encode("utf-8") if stdin is not None else None),
+            capture_output=True,
+            check=True,
+        ).stdout.decode("utf-8").strip()
 
     def commit(self, cwd, filename):
         (cwd / filename).write_text(filename + "\n", encoding="utf-8")
