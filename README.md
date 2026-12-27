@@ -107,6 +107,11 @@ unchanged idle polls start zero Git processes. Add `--activity` to check for
 uncommitted file count changes every poll. Run `atb doctor --perf` to inspect
 dependencies, console size, startup imports, idle polling and peak memory.
 
+`atb doctor`, `atb gc` and `atb export` batch local branch lookups. On Git 2.41+,
+`atb export` and `atb scan` also batch commit counts. Before removing a worktree,
+`atb gc --apply` checks for new edits and verifies any branch it plans to delete
+is still merged into the target.
+
 Built-in session adapters check for local stores before loading their parsers.
 `atb sessions --adapter codex` skips plugin discovery and the other seven parsers.
 In `atb doctor --perf`, `sqlite3=deferred` means listing adapters left SQLite unloaded.

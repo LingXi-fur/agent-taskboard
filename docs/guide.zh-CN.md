@@ -591,6 +591,12 @@ atb doctor
 
 `Lazy imports` 行的 `adapters` 是列出适配器时导入的内部模块数，`sqlite3=deferred` 表示这一步未加载 SQLite。对应的 JSON 字段是 `runtime_budget.startup_modules` 下的 `adapters_load` 和 `sqlite3_loaded`，无法测量时为 `null`。内置适配器先检查存储路径，再按需加载解析器。用 `atb sessions --adapter codex` 指定内置适配器还会跳过插件扫描。
 
+`atb doctor`、`atb gc` 和 `atb export` 会批量查询本地分支。遇到仅大小写不同的分支名时，会让 Git 按给定拼写核实。若分支名无法按 UTF-8 解码，则放弃该批结果，改为逐个查询。
+
+`atb gc` 一次查出已合并的分支，优先使用与标签同名的本地目标分支，并逐个检查工作树状态。移除工作树前，`atb gc --apply` 会重新检查本地修改，并确认待删除的分支仍已合入目标分支。清理外部工作树时，这些检查也会在删除 `--ignore-untracked` 指定的文件之前完成。
+
+使用 Git 2.41 及以上版本时，`atb export` 和 `atb scan` 会批量统计领先和落后的提交数，旧版 Git 则逐个计算。导出时，进行中的任务共用一次目标分支查询。若差异或提交数查询失败，导出会重新核实任务分支的最新提交。扫描时，分离 HEAD 或分支已移动的工作树仍按最初记录的提交逐个计算，只有提交对及其顺序都相同时才复用合并基点。
+
 真实输出（在 walkthrough 执行 `atb gc --apply` 之前运行）：
 
 ```text

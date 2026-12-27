@@ -66,7 +66,10 @@ def _check_git_version() -> dict[str, Any]:
     return _check_entry("git", "OK", f"git {ver_str} (>= 2.38)")
 
 
-def _check_config(repo_root: Path) -> tuple[dict[str, Any], config.Config | None]:
+def _check_config(
+    repo_root: Path, *, existing_branches: set[str] | None = None,
+    lower_branches: set[str] | None = None,
+) -> tuple[dict[str, Any], config.Config | None]:
     board_dir = repo_root / ".taskboard"
     config_path = board_dir / "config.toml"
     if board_dir.is_symlink() or config_path.is_symlink():
@@ -149,7 +152,11 @@ def _check_config(repo_root: Path) -> tuple[dict[str, Any], config.Config | None
 
     issues: list[str] = []
     hints: list[str] = []
-    if not gitops.branch_exists(cfg.target, cwd=repo_root):
+    has_target = (
+        gitops.branch_in_snapshot(cfg.target, existing_branches, repo_root, _lower=lower_branches)[0]
+        if existing_branches is not None else gitops.branch_exists(cfg.target, cwd=repo_root)
+    )
+    if not has_target:
         issues.append(f"target branch {cfg.target!r} does not exist")
         hints.append(f"create {cfg.target!r} or update target in .taskboard/config.toml")
 
@@ -269,8 +276,38 @@ def _check_sheets(repo_root: Path) -> tuple[dict[str, Any], list[Sheet]]:
     )
 
 
+def _same_branch_ref(
+    actual: str,
+    expected: str,
+    repo_root: Path,
+    existing_branches: set[str] | None,
+) -> bool:
+    """True when ``actual`` and ``expected`` refer to the same local branch.
+
+    On case-insensitive filesystems, Git can resolve a differently capitalized
+    loose ref while ``for-each-ref`` and ``symbolic-ref`` report the on-disk
+    spelling. Never fold case when both spellings exist distinctly.
+    """
+    if actual == expected:
+        return True
+    if actual.lower() != expected.lower():
+        return False
+    if existing_branches is None:
+        try:
+            existing_branches = set(gitops.branch_snapshot(cwd=repo_root))
+        except gitops.GitError:
+            return False
+    return (
+        actual in existing_branches
+        and expected not in existing_branches
+        and gitops.branch_exists(expected, cwd=repo_root)
+    )
+
+
 def _check_active_tasks(
-    valid_sheets: list[Sheet], cfg: config.Config | None, repo_root: Path
+    valid_sheets: list[Sheet], cfg: config.Config | None, repo_root: Path,
+    *, existing_branches: set[str] | None = None,
+    lower_branches: set[str] | None = None,
 ) -> dict[str, Any]:
     if cfg is None:
         return _check_entry(
@@ -290,7 +327,10 @@ def _check_active_tasks(
             problems.append(f"{sheet.id} ({sheet.status}) has no branch set")
             hints.append(f"atb start {sheet.id}")
             continue
-        has_branch = gitops.branch_exists(sheet.branch, cwd=repo_root)
+        has_branch = (
+            gitops.branch_in_snapshot(sheet.branch, existing_branches, repo_root, _lower=lower_branches)[0]
+            if existing_branches is not None else gitops.branch_exists(sheet.branch, cwd=repo_root)
+        )
         wt = checks.resolve_worktree(cfg, sheet)
         has_wt = wt.exists()
         if not has_branch or not has_wt:
@@ -310,7 +350,7 @@ def _check_active_tasks(
             problems.append(f"{sheet.id} worktree error: {exc}")
             hints.append(f"git -C {shlex.quote(str(wt))} switch {shlex.quote(sheet.branch)}")
             continue
-        if actual_branch != sheet.branch:
+        if not _same_branch_ref(actual_branch, sheet.branch, repo_root, existing_branches):
             problems.append(
                 f"{sheet.id} worktree is on {actual_branch!r} instead of {sheet.branch!r}"
             )
@@ -327,7 +367,9 @@ def _check_active_tasks(
 
 
 def _check_gc_leftovers(
-    valid_sheets: list[Sheet], cfg: config.Config | None, repo_root: Path
+    valid_sheets: list[Sheet], cfg: config.Config | None, repo_root: Path,
+    *, existing_branches: set[str] | None = None,
+    lower_branches: set[str] | None = None,
 ) -> dict[str, Any]:
     if cfg is None:
         return _check_entry(
@@ -336,7 +378,10 @@ def _check_gc_leftovers(
             "skipped leftover check because config could not be loaded",
             "fix config first",
         )
-    candidates = gc.collect_candidates(valid_sheets, cfg, repo_root)
+    candidates = gc.collect_candidates(
+        valid_sheets, cfg, repo_root, existing_branches=existing_branches,
+        lower_branches=lower_branches, snapshot_attempted=True,
+    )
     if not candidates:
         return _check_entry(
             "leftovers", "OK", "no leftover worktrees or branches for done/dropped tasks"
@@ -862,18 +907,25 @@ def _run_doctor_with_context(
 ) -> tuple[dict[str, Any], int, config.Config | None, list[Sheet]]:
     """Run health checks once and also return the guarded config & valid sheets."""
     git_item = _check_git_version()
-    cfg_item, cfg = _check_config(repo_root)
+    local_branches = gitops.local_branch_names(cwd=repo_root)
+    lower_branches = {name.lower() for name in local_branches} if local_branches is not None else None
+    cfg_item, cfg = _check_config(
+        repo_root, existing_branches=local_branches, lower_branches=lower_branches,
+    )
     sheets_item, valid_sheets = _check_sheets(repo_root)
     # The review drawer reports only failures for its selected task. Sheet
     # and dependency validation above still covers the entire repository.
     active = valid_sheets
     if failures_only and task_id is not None:
         active = [s for s in valid_sheets if s.id == task_id]
-    active_item = _check_active_tasks(active, cfg, repo_root)
+    active_item = _check_active_tasks(
+        active, cfg, repo_root, existing_branches=local_branches, lower_branches=lower_branches,
+    )
     upstream_item = None if failures_only else _check_upstream(cfg, repo_root)
     # Neither GC suggestions nor optional session adapters can produce a FAIL.
-    # Probing them costs a git process per finished task and a session scan.
-    leftover_item = None if failures_only else _check_gc_leftovers(valid_sheets, cfg, repo_root)
+    leftover_item = None if failures_only else _check_gc_leftovers(
+        valid_sheets, cfg, repo_root, existing_branches=local_branches, lower_branches=lower_branches,
+    )
     orphan_item = _check_orphan_worktrees(valid_sheets, cfg, repo_root)
     gitignore_item = None if failures_only else _check_gitignore(repo_root)
     agent_runs_item = _check_agent_runs_gitignore(repo_root, cfg)

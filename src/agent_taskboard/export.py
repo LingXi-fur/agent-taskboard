@@ -192,6 +192,18 @@ def _segment_usage(segments: list) -> dict[str, int] | None:
     return tokens or None
 
 
+def _branch_heads(repo_root: Path, base: str | None) -> dict[str, dict] | None:
+    if base is not None:
+        try:
+            return gitops.branch_snapshot(base, cwd=repo_root, ahead_behind=True)
+        except (gitops.GitError, OSError, ValueError):
+            pass  # Git before 2.41 lacks %(ahead-behind). Try just the tips.
+    try:
+        return gitops.branch_snapshot(cwd=repo_root)
+    except (gitops.GitError, OSError, ValueError):
+        return None
+
+
 def build_export(
     repo_root: Path,
     cfg: config.Config,
@@ -239,6 +251,15 @@ def build_export(
         if parse_cache is not None:
             parse_cache.finish()
 
+    base = None
+    if any(s.status == "doing" and s.branch for s in sheets):
+        try:
+            base = checks.base_ref(cfg, repo_root)
+        except (gitops.GitError, OSError):
+            pass  # Use each sheet's recorded base.
+    branch_heads = _branch_heads(repo_root, base)
+    lower_branches = {name.lower() for name in branch_heads} if branch_heads is not None else None
+
     tasks: list[dict] = []
     for sheet in sorted(sheets, key=lambda item: item.id):
         task_transitions = transitions.get(sheet.id, [])
@@ -282,24 +303,45 @@ def build_export(
         ]
         merged = sheet.id in merges
         session_info = _segment_session_info(segments)
+        branch_entry = branch_heads.get(sheet.branch) if branch_heads is not None else None
         file_ts = (
-            stale.file_activity_at(sheet, cfg, repo_root)
+            stale.file_activity_at(
+                sheet, cfg, repo_root,
+                commit_ts=branch_entry.get("committer_time") if branch_entry else None,
+            )
             if sheet.status in checks.ACTIVE_STATUSES
             else None
         )
         all_paths: list[str] = []
         ahead: int | None = None
-        if sheet.status == "doing" and sheet.branch:
+        head_resolved = branch_heads is not None
+        if sheet.branch:
             try:
-                if gitops.branch_exists(sheet.branch, cwd=repo_root):
-                    all_paths = checks.task_changed_paths(sheet, cfg, repo_root)
-                    ahead, _behind = checks.task_ahead_behind(
-                        sheet, cfg, repo_root
+                if branch_heads is not None:
+                    has_branch, case_match = gitops.branch_in_snapshot(
+                        sheet.branch, branch_heads, repo_root, _lower=lower_branches,
                     )
+                    head_resolved = not case_match
+                else:
+                    has_branch = sheet.status == "doing" and gitops.branch_exists(sheet.branch, cwd=repo_root)
+                if sheet.status == "doing" and has_branch:
+                    start = base if base is not None else sheet.base
+                    all_paths = checks.task_changed_paths(sheet, cfg, repo_root, base=start)
+                    if branch_entry is not None and "ahead" in branch_entry:
+                        ahead = branch_entry["ahead"]
+                    else:
+                        ahead, _ = checks.task_ahead_behind(sheet, cfg, repo_root, base=start)
             except (gitops.GitError, OSError):
+                # A branch may have disappeared since for-each-ref. Verify evidence live.
+                branch_entry = None
+                head_resolved = False
                 all_paths = []
                 ahead = None
-        evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet)
+        evidence = checks.evaluate_test_evidence(
+            repo_root, cfg, sheet,
+            current_head=branch_entry["tip"] if branch_entry is not None else None,
+            head_resolved=head_resolved,
+        )
         activity_fields = stale.stale_fields(
             sheet, cfg, repo_root,
             file_ts=file_ts,

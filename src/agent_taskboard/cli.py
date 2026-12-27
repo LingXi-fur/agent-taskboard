@@ -1918,7 +1918,7 @@ def _task_board_row(
         if evidence is None:
             evidence = checks.evaluate_test_evidence(
                 repo_root, cfg, sheet, current_head=entry["tip"] if entry else None,
-                uncommitted=uncommitted_paths,
+                uncommitted=uncommitted_paths, head_resolved=branches is not None,
             )
         row["test"] = checks.test_status(evidence)
         if branches is not None and cfg.target in branches:

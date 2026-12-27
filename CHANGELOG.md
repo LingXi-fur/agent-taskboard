@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 21 · Batched Git queries / 第 21 轮 · 批量查询 Git
+
+- `atb doctor`, `atb gc` and `atb export` batch branch lookups and consult Git directly for case-only mismatches or invalid UTF-8. / 三个命令批量查询分支，遇到仅大小写不同或无法按 UTF-8 解码的分支名时，直接向 Git 核实。
+- GC prefers local target branches over same-named tags. Apply rechecks ancestry and worktree status before cleanup, including foreign worktrees. / GC 优先使用与标签同名的本地目标分支。执行清理前会重新检查合并关系和工作树状态，外部工作树也适用。
+- `atb export` and `atb scan` batch commit counts on Git 2.41+ using verified commit IDs. Export refreshes test evidence after Git query failures. Scan caches merge bases by ordered commit pair. / 两个命令在 Git 2.41 及以上版本使用已验证的提交 ID 批量统计提交数。导出在 Git 查询失败后重新核实测试依据。扫描按有序提交对缓存合并基点。
+
 ### Iteration 20 · Lazy session adapters / 第 20 轮 · 按需加载会话适配器
 
 - Built-in adapters check store paths before loading parsers. `atb sessions --adapter codex` skips plugin discovery. / 内置适配器先检查存储路径，再按需加载解析器。`atb sessions --adapter codex` 会跳过插件扫描。

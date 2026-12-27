@@ -611,6 +611,22 @@ fields under `runtime_budget.startup_modules` are `adapters_load` and `sqlite3_l
 (`null` if unavailable). Built-ins check store paths before loading parsers.
 Selecting a built-in with `atb sessions --adapter codex` also skips plugin discovery.
 
+`atb doctor`, `atb gc` and `atb export` batch local branch lookups. If a name
+differs only in case, Git checks that spelling directly. A branch name that
+cannot be decoded as UTF-8 invalidates the batch and triggers individual checks.
+
+GC checks merged branches in one query. A local target branch takes precedence
+over a tag with the same name. Each worktree still needs its own status check.
+Before removal, `atb gc --apply` checks for new edits and verifies that any
+branch slated for deletion is still merged. For foreign worktrees these checks
+also precede deletion of files allowed by `--ignore-untracked`.
+
+On Git 2.41+, `atb export` and `atb scan` batch ahead and behind counts. Older
+versions count individually. Export shares one target lookup across active
+tasks and rechecks the task tip if a diff or count fails. Scan counts detached
+or moved tips individually and reuses merge bases only for the same ordered
+pair of commits.
+
 Real output (before running `atb gc --apply` in the walkthrough):
 
 ```text

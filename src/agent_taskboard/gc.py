@@ -18,18 +18,26 @@ GC_STATUSES = ("done", "dropped")
 
 def is_branch_merged(branch: str, target: str, cwd: str | Path) -> bool:
     """Return whether ``branch`` is an ancestor of ``target`` locally."""
-    proc = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", branch, target],
-        cwd=str(cwd),
-        env=gitops.git_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    if not isinstance(branch, str) or not branch or "\0" in branch or branch.startswith("-"):
+        return False
+    target_oid = gitops.resolve_target_commit(target, cwd)
+    if target_oid is None:
+        return False
+    try:
+        proc = _git_text(["merge-base", "--is-ancestor", f"refs/heads/{branch}", target_oid], cwd)
+    except OSError:
+        return False
     return proc.returncode == 0
+
+
+class _Candidate(dict):
+    """Plain dict JSON payload carrying the sheet's declared branch for revalidation."""
+
+    __slots__ = ("sheet_branch",)
+
+    def __init__(self, payload: dict[str, Any], *, sheet_branch: str | None = None):
+        super().__init__(payload)
+        self.sheet_branch = sheet_branch
 
 
 def _describe_targets(has_worktree: bool, has_branch: bool) -> str:
@@ -47,14 +55,22 @@ def evaluate_candidate(
     repo_root: Path,
     *,
     include_unmerged: bool = False,
+    existing_branches: set[str] | None = None,
+    lower_branches: set[str] | None = None,
+    merged_branches: set[str] | None = None,
 ) -> dict[str, Any]:
     """Classify one ``done`` or ``dropped`` task for garbage collection."""
     worktree_path = checks.resolve_worktree(cfg, sheet)
     has_worktree = worktree_path.exists()
     branch_name = sheet.branch or None
-    has_branch = bool(
-        branch_name and gitops.branch_exists(branch_name, cwd=repo_root)
-    )
+    has_branch = case_match = False
+    if branch_name:
+        if existing_branches is None:
+            has_branch = gitops.branch_exists(branch_name, cwd=repo_root)
+        else:
+            has_branch, case_match = gitops.branch_in_snapshot(
+                branch_name, existing_branches, repo_root, _lower=lower_branches,
+            )
 
     worktree_str = str(worktree_path) if has_worktree else None
     branch_str = branch_name if has_branch else None
@@ -92,7 +108,9 @@ def evaluate_candidate(
             }
 
     if has_branch and branch_name is not None:
-        if not is_branch_merged(branch_name, cfg.target, repo_root):
+        merged = (branch_name in merged_branches if merged_branches is not None and not case_match
+                  else is_branch_merged(branch_name, cfg.target, repo_root))
+        if not merged:
             if include_unmerged and has_worktree:
                 return {
                     "id": sheet.id,
@@ -117,14 +135,17 @@ def evaluate_candidate(
                 ),
             }
 
-    return {
-        "id": sheet.id,
-        "status": sheet.status,
-        "worktree": worktree_str,
-        "branch": branch_str,
-        "action": "remove",
-        "reason": f"ready to remove {_describe_targets(has_worktree, has_branch)}",
-    }
+    return _Candidate(
+        {
+            "id": sheet.id,
+            "status": sheet.status,
+            "worktree": worktree_str,
+            "branch": branch_str,
+            "action": "remove",
+            "reason": f"ready to remove {_describe_targets(has_worktree, has_branch)}",
+        },
+        sheet_branch=branch_name,
+    )
 
 
 def collect_candidates(
@@ -134,6 +155,10 @@ def collect_candidates(
     *,
     task_ids: list[str] | None = None,
     include_unmerged: bool = False,
+    existing_branches: set[str] | None = None,
+    lower_branches: set[str] | None = None,
+    merged_branches: set[str] | None = None,
+    snapshot_attempted: bool = False,
 ) -> list[dict[str, Any]]:
     """Collect ``done`` / ``dropped`` gc candidates in display order."""
     by_id = {sheet.id: sheet for sheet in sheets}
@@ -150,10 +175,22 @@ def collect_candidates(
     else:
         selected = [sheet for sheet in sheets if sheet.status in GC_STATUSES]
 
+    # Doctor may already have tried and failed to read the snapshot.
+    if selected and existing_branches is None and not snapshot_attempted:
+        existing_branches = gitops.local_branch_names(cwd=repo_root)
+    if selected and existing_branches is not None and lower_branches is None:
+        lower_branches = {name.lower() for name in existing_branches}
+    if merged_branches is None and existing_branches and any(
+        sheet.branch in existing_branches for sheet in selected
+    ):
+        merged_branches = gitops.merged_branches(cfg.target, cwd=repo_root)
+
     candidates: list[dict[str, Any]] = []
     for sheet in selected:
         item = evaluate_candidate(
-            sheet, cfg, repo_root, include_unmerged=include_unmerged
+            sheet, cfg, repo_root, include_unmerged=include_unmerged,
+            existing_branches=existing_branches, lower_branches=lower_branches,
+            merged_branches=merged_branches,
         )
         if not task_ids and item["action"] == "skip: missing":
             continue
@@ -161,27 +198,153 @@ def collect_candidates(
     return candidates
 
 
-def apply_candidate(candidate: dict[str, Any], repo_root: Path) -> str | None:
+def _resolve_apply_target(
+    target: str | None, repo_root: str | Path, *, prefer_config: bool
+) -> str | None:
+    if target is not None:
+        return target
+    if prefer_config:
+        try:
+            loaded = config.load_config(Path(repo_root))
+            if loaded.target:
+                return loaded.target
+        except (ConfigError, OSError):
+            pass
+    return detect_default_branch(repo_root)
+
+
+def _is_commit_merged(oid: str, target: str, cwd: str | Path) -> bool:
+    if not oid or "\x00" in oid or oid.startswith("-"):
+        return False
+    target_oid = gitops.resolve_target_commit(target, cwd=cwd)
+    if target_oid is None:
+        return False
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", oid, target_oid],
+        cwd=str(cwd),
+        env=gitops.git_env(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _check_merged(branch: str | None, target: str | None, repo_root: str | Path) -> str | None:
+    if not branch:
+        return None
+    if target is None:
+        return f"cannot verify merge status of branch {branch!r}: target branch unknown"
+    if not is_branch_merged(branch, target, repo_root):
+        return f"branch {branch!r} is no longer merged into {target!r}"
+    return None
+
+
+def _check_worktree_ancestry(
+    worktree: str | Path,
+    branch: str | None,
+    target: str | None,
+    repo_root: str | Path,
+    *,
+    sheet_branch: str | None = None,
+) -> str | None:
+    """Re-verify branch and checked-out HEAD ancestry right before removal."""
+    if error := _check_merged(branch, target, repo_root):
+        return error
+    if (
+        sheet_branch
+        and sheet_branch != branch
+        and gitops.branch_exists(sheet_branch, cwd=repo_root)
+    ):
+        if error := _check_merged(sheet_branch, target, repo_root):
+            return error
+    try:
+        live_branch = gitops.current_branch(cwd=worktree)
+    except (gitops.GitError, OSError) as exc:
+        return f"cannot inspect worktree branch: {exc}"
+    if live_branch and live_branch != "HEAD":
+        if live_branch != branch:
+            if error := _check_merged(live_branch, target, repo_root):
+                return error
+    else:
+        if target is None:
+            return "cannot verify merge status of detached worktree: target branch unknown"
+        try:
+            head_oid = gitops.rev_parse("HEAD", cwd=worktree)
+        except (gitops.GitError, OSError) as exc:
+            return f"cannot inspect worktree HEAD: {exc}"
+        if not _is_commit_merged(head_oid, target, repo_root):
+            return f"worktree HEAD {head_oid[:7]!r} is not merged into {target!r}"
+    return None
+
+
+def _delete_merged_branch(branch: str, target: str | None, repo_root: str | Path) -> str | None:
+    # The branch can move even while Git removes a large checkout.
+    if error := _check_merged(branch, target, repo_root):
+        return error
+    try:
+        gitops.branch_delete(branch, cwd=repo_root)
+    except (gitops.GitError, OSError) as exc:
+        return f"branch_delete failed: {exc}"
+    return None
+
+
+def apply_candidate(
+    candidate: dict[str, Any],
+    repo_root: Path,
+    *,
+    target: str | None = None,
+    sheet_branch: str | None = None,
+) -> str | None:
     """Execute cleanup for one actionable candidate; return error message or None."""
     action = candidate["action"]
     if action not in ("remove", "remove-worktree"):
         return None
 
+    effective_target = (
+        _resolve_apply_target(target, repo_root, prefer_config=True)
+        if action == "remove"
+        else target
+    )
+    branch = candidate.get("branch") if action == "remove" else None
+    if action == "remove" and sheet_branch is None:
+        sheet_branch = getattr(candidate, "sheet_branch", None)
+    if action == "remove" and sheet_branch is None and not branch:
+        task_id = candidate.get("id")
+        if (
+            isinstance(task_id, str)
+            and task_id
+            and "/" not in task_id
+            and "\\" not in task_id
+            and task_id not in (".", "..")
+        ):
+            task_file = Path(repo_root) / ".taskboard" / "tasks" / f"{task_id}.md"
+            if task_file.is_file():
+                try:
+                    sheet_branch = sheet_mod.parse(task_file.read_text(encoding="utf-8")).branch or None
+                except (SheetError, OSError, UnicodeDecodeError):
+                    pass
     worktree = candidate.get("worktree")
     if worktree:
         try:
+            if gitops.uncommitted_files(worktree):
+                return f"worktree {worktree!r} has uncommitted changes"
+        except (gitops.GitError, OSError) as exc:
+            return f"cannot inspect worktree status: {exc}"
+        if action == "remove":
+            if error := _check_worktree_ancestry(
+                worktree, branch, effective_target, repo_root, sheet_branch=sheet_branch
+            ):
+                return error
+        try:
             gitops.worktree_remove(worktree, cwd=repo_root)
-        except gitops.GitError as exc:
+        except (gitops.GitError, OSError) as exc:
             return f"worktree_remove failed: {exc}"
 
-    branch = candidate.get("branch")
-    if action == "remove" and branch:
-        try:
-            gitops.branch_delete(branch, cwd=repo_root)
-        except gitops.GitError as exc:
-            return f"branch_delete failed: {exc}"
-
-    return None
+    return _delete_merged_branch(branch, effective_target, repo_root) if branch else None
 
 
 def run_gc(
@@ -201,13 +364,20 @@ def run_gc(
         task_ids=task_ids,
         include_unmerged=include_unmerged,
     )
+    sheet_by_id = {sheet.id: sheet for sheet in sheets}
     errors: list[dict[str, str]] = []
     if apply:
         for item in candidates:
             if item["action"] not in ("remove", "remove-worktree"):
                 item["result"] = "skipped"
                 continue
-            err = apply_candidate(item, repo_root)
+            sheet = sheet_by_id.get(item["id"])
+            err = apply_candidate(
+                item,
+                repo_root,
+                target=cfg.target,
+                sheet_branch=(sheet.branch if sheet is not None else None),
+            )
             if err is not None:
                 errors.append({"id": item["id"], "error": err})
                 item["error"] = err
@@ -308,8 +478,10 @@ def detect_default_branch(repo_root: str | Path) -> str | None:
         if gitops.branch_exists(local, cwd=repo_root):
             return local
         return remote
+    existing_branches = gitops.local_branch_names(cwd=repo_root)
     for name in ("main", "master"):
-        if gitops.branch_exists(name, cwd=repo_root):
+        if (gitops.branch_in_snapshot(name, existing_branches, repo_root)[0] if existing_branches is not None
+                else gitops.branch_exists(name, cwd=repo_root)):
             return name
     for entry in gitops.worktree_list(cwd=repo_root):
         if entry.get("branch"):
@@ -334,6 +506,7 @@ def _foreign_entry(
     main_path: Path,
     current_path: Path,
     ignore_untracked: list[str],
+    merged_branches: set[str] | None = None,
 ) -> dict[str, Any]:
     path = Path(entry["path"]).resolve()
     branch = entry.get("branch")
@@ -366,7 +539,10 @@ def _foreign_entry(
     ignored = [item for item in untracked
                if _ignored_untracked(item, ignore_untracked)]
 
-    merged = bool(branch and is_branch_merged(branch, target, repo_root))
+    merged = bool(branch and (
+        branch in merged_branches if merged_branches is not None
+        else is_branch_merged(branch, target, repo_root)
+    ))
 
     if path == main_path:
         classification = "main"
@@ -468,6 +644,7 @@ def collect_foreign_worktrees(
     main_path = Path(entries[0]["path"]).resolve()
     current_path = Path(os.getcwd()).resolve()
     managed_paths, managed_branches = _atb_managed_worktrees(main_path)
+    merged_branches = gitops.merged_branches(target, cwd=repo_root)
     patterns = list(ignore_untracked or [])
     items: list[dict[str, Any]] = []
     for entry in entries:
@@ -486,68 +663,83 @@ def collect_foreign_worktrees(
                 main_path=main_path,
                 current_path=current_path,
                 ignore_untracked=patterns,
+                merged_branches=merged_branches,
             )
         )
     return items
 
 
 def _discard_ignored_untracked(
-    path: str | Path, ignore_untracked: list[str]
-) -> str | None:
+    path: str | Path,
+    ignore_untracked: list[str],
+    *,
+    before_delete: Any = None,
+) -> tuple[str | None, int]:
     """Delete only the untracked paths the caller explicitly allowed.
 
     ``git worktree remove`` (without ``--force``) refuses any untracked file,
     so these paths must go first. Tracked files are never touched here.
     """
-    if not ignore_untracked:
-        return None
     root = Path(path)
     try:
         entries = gitops.uncommitted_entries(root)
-    except gitops.GitError:
-        return None
+    except (gitops.GitError, OSError) as exc:
+        return f"cannot inspect worktree status: {exc}", 0
+    # Validate the entire fresh status before deleting even the first allowed file.
+    allowed = []
     for status, paths in entries:
-        if not status.startswith("??"):
-            continue
+        if status != "??":
+            return f"worktree {str(root)!r} has uncommitted tracked changes", 0
         for relative in paths:
             if not _ignored_untracked(relative, ignore_untracked):
-                continue
-            target = root / relative
-            try:
-                if target.is_symlink() or not target.is_dir():
-                    target.unlink()
-                else:
-                    shutil.rmtree(target)
-            except OSError as exc:
-                return f"cannot delete ignored untracked {relative!r}: {exc}"
-    return None
+                return f"worktree has a non-ignored untracked file {relative!r}", 0
+            allowed.append(relative)
+    if before_delete is not None:
+        if err := before_delete():
+            return err, 0
+    for relative in allowed:
+        target = root / relative
+        try:
+            if target.is_symlink() or not target.is_dir():
+                target.unlink()
+            else:
+                shutil.rmtree(target)
+        except OSError as exc:
+            return f"cannot delete ignored untracked {relative!r}: {exc}", len(allowed)
+    return None, len(allowed)
 
 
 def apply_foreign_worktree(
     item: dict[str, Any],
     repo_root: str | Path,
     *,
+    target: str | None = None,
     ignore_untracked: list[str] | None = None,
 ) -> str | None:
     """Remove one eligible foreign worktree and its merged branch."""
     if item["action"] != "remove":
         return None
     path = item["path"]
+    branch = item.get("branch")
+    effective_target = _resolve_apply_target(target, repo_root, prefer_config=False)
     patterns = list(ignore_untracked or [])
-    err = _discard_ignored_untracked(path, patterns)
+    err, deleted = _discard_ignored_untracked(
+        path,
+        patterns,
+        before_delete=lambda: _check_worktree_ancestry(
+            path, branch, effective_target, repo_root
+        ),
+    )
     if err is not None:
         return err
+    if deleted:
+        if error := _check_worktree_ancestry(path, branch, effective_target, repo_root):
+            return error
     try:
         gitops.worktree_remove(path, cwd=repo_root)
-    except gitops.GitError as exc:
+    except (gitops.GitError, OSError) as exc:
         return f"worktree_remove failed: {exc}"
-    branch = item.get("branch")
-    if branch:
-        try:
-            gitops.branch_delete(branch, cwd=repo_root)
-        except gitops.GitError as exc:
-            return f"branch_delete failed: {exc}"
-    return None
+    return _delete_merged_branch(branch, effective_target, repo_root) if branch else None
 
 
 def run_foreign_gc(
@@ -567,7 +759,7 @@ def run_foreign_gc(
                 item["result"] = "skipped"
                 continue
             err = apply_foreign_worktree(
-                item, repo_root, ignore_untracked=ignore_untracked)
+                item, repo_root, target=target, ignore_untracked=ignore_untracked)
             if err is not None:
                 errors.append({"path": item["path"], "error": err})
                 item["error"] = err

@@ -13,7 +13,7 @@ import subprocess
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Iterable, Iterator
+from typing import Collection, Iterable, Iterator
 
 from .errors import GitError
 
@@ -65,30 +65,32 @@ def _run(
     *,
     check: bool = True,
     stdin: str | None = None,
+    raw: bool = False,
 ) -> subprocess.CompletedProcess:
     # Universal newline conversion can silently alias two distinct Git paths
     # (CR versus LF). Preserve bytes until after reading a NUL-delimited list.
-    nul = "-z" in args
+    binary = raw or "-z" in args
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd is not None else None,
         env=git_env(),
-        input=stdin.encode() if nul and stdin is not None else stdin,
+        input=stdin.encode() if binary and stdin is not None else stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=not nul,
-        encoding=None if nul else "utf-8",
-        errors=None if nul else "replace",
+        text=not binary,
+        encoding=None if binary else "utf-8",
+        errors=None if binary else "replace",
         check=False,
     )
-    if nul:
+    if binary:
+        proc.stderr = proc.stderr.decode("utf-8", errors="replace")
+    if binary and not raw:
         # Replacement characters could turn two different byte names into an
         # apparent match. An incomplete scan is preferable to a false handoff.
         try:
             proc.stdout = proc.stdout.decode("utf-8", errors="strict" if _PER_WORKTREE.get() else "replace")
         except UnicodeDecodeError:
             raise GitError("cannot compare non-UTF-8 Git paths safely") from None
-        proc.stderr = proc.stderr.decode("utf-8", errors="replace")
     if check and proc.returncode != 0:
         detail = proc.stderr.strip() or "command failed"
         raise GitError(f"git {' '.join(args)} failed: {detail}")
@@ -111,6 +113,25 @@ def resolve_commit(ref: str, cwd: Path) -> str:
     return oid
 
 
+def resolve_target_commit(target: str, cwd: str | Path | None = None) -> str | None:
+    """Pin a target to a commit, preferring a local branch over a same-named tag."""
+    if not isinstance(target, str) or not target or "\x00" in target or target.startswith("-"):
+        return None
+    refs = (target,) if target.startswith("refs/") or target in ("HEAD", "@") else (
+        f"refs/heads/{target}", target,
+    )
+    for ref in refs:
+        try:
+            proc = _run(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                        cwd=cwd, check=False)
+        except (GitError, OSError):
+            return None
+        if proc.returncode == 0:
+            oid = proc.stdout.removesuffix("\n")
+            return oid if _HEX_OID_RE.fullmatch(oid) else None
+    return None
+
+
 def has_commits(cwd: str | Path | None = None) -> bool:
     """Return whether the repository has at least one commit (a valid HEAD)."""
     proc = _run(["rev-parse", "--verify", "-q", "HEAD"], cwd=cwd, check=False)
@@ -127,6 +148,20 @@ def branch_exists(name: str, cwd: str | Path | None = None) -> bool:
     return proc.returncode == 0
 
 
+def branch_in_snapshot(
+    name: str, snapshot: Collection[str], cwd: str | Path, *, _lower: set[str] | None = None,
+) -> tuple[bool, bool]:
+    """Return (exists, matched by Git after a case-only snapshot miss)."""
+    if name in snapshot:
+        return True, False
+    lower = _lower if _lower is not None else {branch.lower() for branch in snapshot}
+    if name.lower() not in lower:
+        return False, False
+    # Loose and packed refs can behave differently even on the same filesystem.
+    exists = branch_exists(name, cwd=cwd)
+    return exists, exists
+
+
 def branch_snapshot(
     target: str | None = None,
     cwd: str | Path | None = None,
@@ -140,15 +175,23 @@ def branch_snapshot(
     relative to ``target``; that uses ``%(ahead-behind:<rev>)`` which requires
     git >= 2.41 (callers fall back to ``rev-list`` on older git).
     """
-    fields = ["%(refname:short)", "%(objectname)", "%(committerdate:unix)"]
+    # Strip only refs/heads/. :short can add "heads/" for a same-named tag.
+    fields = ["%(refname:lstrip=2)", "%(objectname)", "%(committerdate:unix)"]
     if ahead_behind and target:
-        fields.append(f"%(ahead-behind:{target})")
+        target_oid = resolve_target_commit(target, cwd)
+        if target_oid is not None:
+            fields.append(f"%(ahead-behind:{target_oid})")
     proc = _run(
         ["for-each-ref", "--format=" + "\t".join(fields), "refs/heads"],
-        cwd=cwd,
+        cwd=cwd, raw=True,
     )
+    try:
+        output = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GitError("non-UTF-8 branch name in refs/heads") from None
     snapshot: dict[str, dict] = {}
-    for line in proc.stdout.splitlines():
+    # Git forbids tabs and LF in ref names, but allows Unicode line separators.
+    for line in output.split("\n"):
         parts = line.split("\t")
         if len(parts) < 3:
             continue
@@ -160,6 +203,29 @@ def branch_snapshot(
                 entry["behind"] = int(counts[1])
         snapshot[parts[0]] = entry
     return snapshot
+
+
+def local_branch_names(cwd: str | Path | None = None) -> set[str] | None:
+    """An empty snapshot is authoritative. None requests individual probes."""
+    try:
+        return set(branch_snapshot(cwd=cwd))
+    except (GitError, OSError, ValueError):
+        return None
+
+
+def merged_branches(target: str, cwd: str | Path | None = None) -> set[str] | None:
+    """Return local branches reachable from target, or None if Git cannot tell."""
+    oid = resolve_target_commit(target, cwd)
+    if oid is None:
+        return None
+    try:
+        proc = _run(
+            ["for-each-ref", f"--merged={oid}", "--format=%(refname:lstrip=2)", "refs/heads"],
+            cwd=cwd, raw=True,
+        )
+        return {line.decode("utf-8") for line in proc.stdout.split(b"\n") if line}
+    except (GitError, OSError, UnicodeDecodeError):
+        return None
 
 
 def worktree_add(

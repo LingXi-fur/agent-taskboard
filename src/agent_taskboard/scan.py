@@ -28,7 +28,10 @@ def _target(root: Path, entries: list[dict], ref: str | None) -> tuple[str, str]
     return first.get("branch") or first["head"][:12], first["head"]
 
 
-def _collect_row(root: Path, entry: dict, key: str, base: str, statuses: dict | None) -> dict:
+def _collect_row(
+    root: Path, entry: dict, key: str, base: str, statuses: dict | None,
+    branches: dict[str, dict] | None = None,
+) -> dict:
     path = Path(entry["path"])
     head = entry.get("head")
     row = {
@@ -53,7 +56,14 @@ def _collect_row(root: Path, entry: dict, key: str, base: str, statuses: dict | 
             if head == base:
                 row["ahead"] = row["behind"] = 0
             else:
-                row["ahead"], row["behind"] = gitops.rev_list_count(base, head, cwd=root)
+                # Worktree enumeration pins the tip even if the branch moves.
+                info = None
+                if branches and entry.get("branch") and not entry.get("detached"):
+                    info = branches.get(entry["branch"])
+                if info and info.get("tip") == head and "ahead" in info and "behind" in info:
+                    row["ahead"], row["behind"] = info["ahead"], info["behind"]
+                else:
+                    row["ahead"], row["behind"] = gitops.rev_list_count(base, head, cwd=root)
                 if row["ahead"]:
                     row["committed"] = sorted(gitops.changed_files(base, head, cwd=root))
         except (GitError, OSError):
@@ -81,6 +91,8 @@ def collect_scan(
 
     A target without its own checkout gets a synthetic BASE endpoint. A
     checkout at that ref contributes its dirty paths to the same comparison.
+    Evaluate history lazily. Local-only overlaps, empty intersections and
+    a fork equal to a tip need no further Git queries for those paths.
     """
     if root is None:
         root = config.find_repo_root()
@@ -91,7 +103,16 @@ def collect_scan(
         raise GitError("no Git working trees found")
     ref, base = _target(root, entries, target)
     statuses = {} if lines or with_tasks else None
-    rows = [_collect_row(root, e, f"W{i}", base, statuses) for i, e in enumerate(entries, 1)]
+    branches = None
+    if any(e.get("branch") and e.get("head") != base for e in entries):
+        try:
+            branches = gitops.branch_snapshot(base, cwd=root, ahead_behind=True)
+        except (GitError, OSError, ValueError):
+            pass  # Older Git lacks %(ahead-behind). Count pinned tips individually.
+    rows = [
+        _collect_row(root, e, f"W{i}", base, statuses, branches)
+        for i, e in enumerate(entries, 1)
+    ]
     active = [r for r in rows if not r["error"]]
     baseline = next((
         r for r in active
@@ -131,7 +152,14 @@ def collect_scan(
 
     @lru_cache(maxsize=256)
     def paths_since(other: str, tip: str) -> set[str]:
+        if other == tip:
+            return set()
         return set(gitops.changed_files(other, tip, cwd=root))
+
+    # Preserve argument order. Criss-cross histories can have multiple best bases.
+    @lru_cache(maxsize=None)
+    def merge_base(a: str, b: str) -> str:
+        return gitops.merge_base(a, b, cwd=root)
 
     for left, right in pairs:
         a, b = left["id"], right["id"]
@@ -151,16 +179,21 @@ def collect_scan(
             # Same tip (common for Codex): only local edits can overlap.
             paths_a, paths_b = set(), set()
         common = (paths_a | local_a) & (paths_b | local_b)
-        # Stacked branches may inherit the same commit. Count only edits
-        # made on both sides after the two tips diverged, not shared history.
-        if common and left is not baseline and left["head"] != right["head"] and (
-            left["ahead"] > 1 or right["ahead"] > 1
+        # Stacked branches may inherit the same commit. Skip history for local
+        # overlaps and stop diffing at an identical tip or empty intersection.
+        if (
+            common and left is not baseline and left["head"] != right["head"]
+            and (left["ahead"] > 1 or right["ahead"] > 1)
+            and not common <= (local_a & local_b)
         ):
             try:
-                fork = gitops.merge_base(left["head"], right["head"], cwd=root)
+                fork = merge_base(left["head"], right["head"])
                 if fork != base:
-                    common &= paths_since(fork, left["head"]) | local_a
-                    common &= paths_since(fork, right["head"]) | local_b
+                    # Local edits survive the intersection regardless of history.
+                    if not common <= local_a:
+                        common &= paths_since(fork, left["head"]) | local_a
+                    if common and not common <= local_b:
+                        common &= paths_since(fork, right["head"]) | local_b
             except GitError:
                 result["errors"].append({"tasks": [a, b], "code": "diff_failed"})
                 common.clear()

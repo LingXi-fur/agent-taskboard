@@ -29,6 +29,19 @@ def resolve_worktree(cfg: config.Config, sheet: Sheet) -> Path:
     return config.resolve_worktree_root(cfg) / sheet.id
 
 
+def base_ref(
+    cfg: config.Config, repo_root: Path, *, existing_branches: set[str] | None = None,
+) -> str | None:
+    """Return the shared local target ref, or None to use each task's recorded base."""
+    if not cfg.target:
+        return None
+    exists = (
+        gitops.branch_in_snapshot(cfg.target, existing_branches, repo_root)[0]
+        if existing_branches is not None else gitops.branch_exists(cfg.target, cwd=repo_root)
+    )
+    return f"refs/heads/{cfg.target}" if exists else None
+
+
 def task_base_rev(sheet: Sheet, cfg: config.Config, repo_root: Path) -> str:
     """Return the revision the task's committed changes start from.
 
@@ -38,23 +51,24 @@ def task_base_rev(sheet: Sheet, cfg: config.Config, repo_root: Path) -> str:
     task changes.  Falls back to the recorded ``sheet.base`` when the target
     branch cannot be resolved (e.g. it does not exist).
     """
-    if cfg.target and gitops.branch_exists(cfg.target, cwd=repo_root):
-        return cfg.target
-    return sheet.base
+    return cfg.target if base_ref(cfg, repo_root) else sheet.base
 
 
-def task_committed(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[str]:
-    start = task_base_rev(sheet, cfg, repo_root)
-    return gitops.changed_files(start, sheet.branch, cwd=repo_root)
+def task_committed(
+    sheet: Sheet, cfg: config.Config, repo_root: Path, *, base: str | None = None,
+) -> list[str]:
+    if base is None:
+        return gitops.changed_files(task_base_rev(sheet, cfg, repo_root), sheet.branch, cwd=repo_root)
+    return gitops.changed_files(base, f"refs/heads/{sheet.branch}", cwd=repo_root)
 
 
 def task_ahead_behind(
-    sheet: Sheet, cfg: config.Config, repo_root: Path
+    sheet: Sheet, cfg: config.Config, repo_root: Path, *, base: str | None = None,
 ) -> tuple[int, int]:
     """Return ``(ahead, behind)`` of the task branch relative to the target."""
-    return gitops.rev_list_count(
-        task_base_rev(sheet, cfg, repo_root), sheet.branch, cwd=repo_root
-    )
+    if base is None:
+        return gitops.rev_list_count(task_base_rev(sheet, cfg, repo_root), sheet.branch, cwd=repo_root)
+    return gitops.rev_list_count(base, f"refs/heads/{sheet.branch}", cwd=repo_root)
 
 
 def task_uncommitted(sheet: Sheet, cfg: config.Config) -> list[str]:
@@ -64,8 +78,11 @@ def task_uncommitted(sheet: Sheet, cfg: config.Config) -> list[str]:
     return gitops.uncommitted_files(worktree)
 
 
-def task_changed_paths(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[str]:
-    return list(dict.fromkeys(task_committed(sheet, cfg, repo_root) + task_uncommitted(sheet, cfg)))
+def task_changed_paths(
+    sheet: Sheet, cfg: config.Config, repo_root: Path, *, base: str | None = None,
+) -> list[str]:
+    committed = task_committed(sheet, cfg, repo_root, base=base)
+    return list(dict.fromkeys(committed + task_uncommitted(sheet, cfg)))
 
 
 def classify_violations(
@@ -103,6 +120,7 @@ def last_test_result(repo_root: Path, task_id: str) -> str | None:
 def evaluate_test_evidence(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *,
     current_head: str | None = None, uncommitted: list[str] | None = None,
+    head_resolved: bool = False,
 ) -> dict[str, Any]:
     """Evaluate the latest run against the task tip, never the coordinator's HEAD.
 
@@ -111,10 +129,11 @@ def evaluate_test_evidence(
     """
     record = last_test_record(repo_root, sheet.id)
     tested_head = record.get("head_sha") if record else None
-    if current_head is None and sheet.branch:
+    # A successful snapshot can also establish that a branch is missing.
+    if current_head is None and not head_resolved and sheet.branch:
         try:
             current_head = gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=repo_root)
-        except gitops.GitError:
+        except (gitops.GitError, OSError):
             pass
     commits_since = 0
     state = "passed"
