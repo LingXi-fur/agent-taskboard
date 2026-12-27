@@ -386,10 +386,11 @@ def repo_fingerprint(
                         return  # The loose ref may be absent or packed.
                     if not stat.S_ISREG(info.st_mode):
                         raise ValueError("unexpected metadata type")
-                    parts.append((directory.path / names[-1], *_signature(info)))
                     target = git_line_fn(directory.path / names[-1], directory)
                     if not target:
                         raise ValueError("unreadable ref")
+                    # Same-size in-place writes can share a filesystem clock tick.
+                    parts.append((directory.path / names[-1], *_signature(info), target))
                     if target.startswith("ref: "):
                         cur = target[5:]
                         continue

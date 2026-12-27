@@ -7,6 +7,8 @@ automatically without maintaining a hand-written list. For example,
 without importing the doctor module or running any of its probes.
 All three shells take the values for ``lint --format`` and ``check --format``
 from the parser's choices without importing the CI renderers.
+MCP install/uninstall clients and scopes use the same choice handling.
+The MCP --target FILE metavar requests path completion in all three shells.
 
 Task-ID completion runs through the hidden ``atb __complete-ids`` fast path,
 which walks up from the current working directory to find ``.taskboard/tasks/``

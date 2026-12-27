@@ -79,6 +79,7 @@ atb prompt T001 --lang en --copy
 ```
 
 Check the detected target branch and test command in `.taskboard/config.toml`.
+`atb init` recognizes uv + pytest, Vitest, Jest, Gradle, Maven, .NET, RSpec, Elixir and PHPUnit alongside the existing stacks. Use `--test` on first setup to choose a different command.
 Paste the prompt into the agent’s session. Have it commit the fix in the
 worktree printed by `atb start`. Back on the target branch, run the checks.
 
@@ -125,7 +126,18 @@ Use `atb conflicts` to check for collisions across board tasks and `atb diff T00
 
 ## Connect an MCP client
 
-Choose one command and copy its output into your client. Try the demo before granting access to a project.
+Preview a scan-only connection in the current repo, apply it to `.mcp.json`, or preview removal.
+
+```bash
+atb mcp --install claude --scan-only
+atb mcp --install claude --scan-only --apply
+atb mcp --uninstall claude
+```
+
+Only `--apply` writes changes. It backs up an existing config before replacing it atomically. To remove the entry, repeat the last command with `--apply`.
+Claude, Cursor and OpenCode default to project settings. Codex and Antigravity default to user settings. Use `--scope` to select a location, `--target FILE` for a custom path or `--json` to inspect the plan.
+
+For manual setup, copy one of these snippets. Try the demo before granting access to a project.
 
 ```bash
 atb mcp --demo --print-config codex

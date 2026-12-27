@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 19 · MCP setup and test detection / 第 19 轮 · MCP 配置与测试命令识别
+
+- `atb mcp --install` and `--uninstall` preview six client formats. Use `--scope`, `--target` or `--json` to inspect the plan and `--apply` to back up and atomically replace existing settings. / 支持六种客户端配置，默认预览安装或移除操作。可指定范围和路径、输出 JSON，显式加上 `--apply` 才会备份并原子替换已有配置。
+- `atb init` bounds manifest reads and detects uv + pytest, Vitest, Jest, Gradle, Maven, .NET, RSpec, Elixir and PHPUnit. / 初始化时限制清单读取大小，新增九种测试环境识别。
+- Loose-ref fingerprints include the target to detect same-timestamp updates on Windows. / Git 松散引用指纹包含引用目标，能识别 Windows 上时间戳相同的更新。
+
 ### Iteration 18 · GitHub Actions annotations and SARIF / 第 18 轮 · GitHub Actions 注解与 SARIF
 
 - `atb lint` and `atb check` now emit GitHub Actions annotations with `--format github` and SARIF 2.1.0 with `--format sarif`. The PR guard uses annotations by default. / `atb lint` 和 `atb check` 新增 `--format github` 输出 GitHub Actions 注解，`--format sarif` 输出 SARIF 2.1.0 报告。PR 检查模板默认使用注解。

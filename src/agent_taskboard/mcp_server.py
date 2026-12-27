@@ -1162,7 +1162,11 @@ PRINT_CONFIG_CLIENTS: tuple[str, ...] = (
 )
 
 
-def _mcp_args(repo_root: Path | None, *, read_only: bool = False, scan_only: bool = False) -> list[str]:
+def _mcp_args(
+    repo_root: Path | None, *, read_only: bool = False, scan_only: bool = False, sample: bool = False,
+) -> list[str]:
+    if sample:
+        return ["mcp", "--demo"]
     args = ["mcp"]
     if repo_root is not None:
         args.extend(["--repo", str(repo_root)])
@@ -1171,6 +1175,22 @@ def _mcp_args(repo_root: Path | None, *, read_only: bool = False, scan_only: boo
     if scan_only:
         args.append("--scan-only")
     return args
+
+
+def client_config_entry(client: str, args: list[str]) -> dict[str, Any]:
+    """Shared server value for printed snippets and config file edits."""
+    if client in ("opencode", "opencode-v1"):
+        return {"type": "local", "command": ["atb", *args]}
+    return {"command": "atb", "args": args}
+
+
+def codex_table(args: list[str]) -> str:
+    toml_args = ", ".join(json.dumps(item, ensure_ascii=False) for item in args)
+    return (
+        "[mcp_servers.agent-taskboard]\n"
+        'command = "atb"\n'
+        f"args = [{toml_args}]\n"
+    )
 
 
 def format_client_config(
@@ -1187,25 +1207,12 @@ def format_client_config(
         allowed = ", ".join(PRINT_CONFIG_CLIENTS)
         raise AtbError(f"unknown MCP client {client!r} (expected one of: {allowed})")
 
-    args = ["mcp", "--demo"] if sample else _mcp_args(repo_root, read_only=read_only, scan_only=scan_only)
-    json_entry = {
-        "mcpServers": {
-            "agent-taskboard": {
-                "command": "atb",
-                "args": args,
-            }
-        }
-    }
+    args = _mcp_args(repo_root, read_only=read_only, scan_only=scan_only, sample=sample)
+    json_entry = {"mcpServers": {"agent-taskboard": client_config_entry("claude", args)}}
     # OpenCode 2 nests servers under mcp.servers. Keep the v1 shape opt-in
     # so a client never sees two entries for the same process.
-    opencode_servers = {"agent-taskboard": {"type": "local", "command": ["atb", *args]}}
-    toml_args = ", ".join(json.dumps(item, ensure_ascii=False) for item in args)
-    codex_snippet = (
-        "# ~/.codex/config.toml\n"
-        "[mcp_servers.agent-taskboard]\n"
-        'command = "atb"\n'
-        f"args = [{toml_args}]\n"
-    )
+    opencode_servers = {"agent-taskboard": client_config_entry("opencode", args)}
+    codex_snippet = "# ~/.codex/config.toml\n" + codex_table(args)
     cli_args = shlex.join(args)
     claude_snippet = (
         f"# Claude Code CLI one-liner:\n"

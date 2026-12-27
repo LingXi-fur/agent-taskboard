@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
@@ -21,7 +22,8 @@ from .errors import ConfigError
 
 # Shared by the lightweight argument parser and the lazily imported stdio server.
 MCP_CLIENTS = ("claude", "cursor", "codex", "antigravity", "opencode")
-MCP_CONFIG_CHOICES = (*MCP_CLIENTS, "opencode-v1", "all")
+INSTALLABLE_CLIENTS = (*MCP_CLIENTS, "opencode-v1")
+MCP_CONFIG_CHOICES = (*INSTALLABLE_CLIENTS, "all")
 
 #: Default values for the known configuration keys (DESIGN.md section 3).
 DEFAULTS: dict[str, Any] = {
@@ -128,6 +130,37 @@ def detect_target_branch(repo_root: str | os.PathLike) -> str:
     return DEFAULTS["target"]
 
 
+def _uses_pytest(text: str) -> bool:
+    try:
+        data = tomllib.loads(text)
+    except (ValueError, RecursionError):
+        return False
+
+    def table(value: Any) -> dict:
+        return value if isinstance(value, dict) else {}
+
+    tool = table(data.get("tool"))
+    if isinstance(tool.get("pytest"), dict):
+        return True
+    project = table(data.get("project"))
+    for dependencies in (
+        project.get("dependencies"),
+        *table(project.get("optional-dependencies")).values(),
+        *table(data.get("dependency-groups")).values(),
+    ):
+        if isinstance(dependencies, list) and any(
+            isinstance(dep, str) and re.match(r"^\s*pytest\s*(?:$|[\[(@;!<>=~])", dep, re.I)
+            for dep in dependencies
+        ):
+            return True
+    poetry = table(tool.get("poetry"))
+    for group in (poetry, *table(poetry.get("group")).values()):
+        dependencies = table(table(group).get("dependencies"))
+        if any(key.lower() == "pytest" and isinstance(spec, (str, dict)) for key, spec in dependencies.items()):
+            return True
+    return False
+
+
 def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
     """Infer a sensible test command and stack label from repository files.
 
@@ -136,59 +169,83 @@ def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
     """
     root = Path(repo_root)
 
-    if (root / "Cargo.toml").is_file():
-        return ("cargo test", "rust")
+    from ._fingerprint import read_regular_file
 
-    if (root / "go.mod").is_file():
+    def marker(name: str) -> bool:
+        try:
+            return stat.S_ISREG((root / name).lstat().st_mode)
+        except OSError:
+            return False
+
+    def manifest(name: str) -> str:
+        try:
+            return read_regular_file(root, name, max_bytes=64 * 1024).decode("utf-8")
+        except (OSError, ValueError):
+            return ""
+
+    def has_file(*, suffix: tuple[str, ...]) -> bool:
+        try:
+            with os.scandir(root) as files:
+                return any(
+                    f.name.endswith(suffix) and f.is_file(follow_symlinks=False) for f in files
+                )
+        except OSError:
+            return False
+
+    if marker("Cargo.toml"):
+        return ("cargo test", "rust")
+    if marker("go.mod"):
         return ("go test ./...", "go")
 
-    pkg_json = root / "package.json"
-    if pkg_json.is_file():
+    if marker("package.json"):
+        if marker("bun.lock") or marker("bun.lockb"):
+            return ("bun test", "bun")
         try:
-            data = json.loads(pkg_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            data = json.loads(manifest("package.json"))
+        except (ValueError, RecursionError):
             data = {}
         scripts = data.get("scripts") if isinstance(data, dict) else None
-        test_script = scripts.get("test") if isinstance(scripts, dict) else None
-        has_real_test = (
-            isinstance(test_script, str)
-            and test_script.strip()
-            and "no test specified" not in test_script.lower()
-        )
-        if (root / "bun.lock").is_file() or (root / "bun.lockb").is_file():
-            return ("bun test", "bun")
-        if has_real_test:
-            if (root / "pnpm-lock.yaml").is_file():
+        test = scripts.get("test") if isinstance(scripts, dict) else None
+        pnpm, yarn = marker("pnpm-lock.yaml"), marker("yarn.lock")
+        if isinstance(test, str) and test.strip() and "no test specified" not in test.lower():
+            if pnpm:
                 return ("pnpm test", "pnpm")
-            if (root / "yarn.lock").is_file():
+            if yarn:
                 return ("yarn test", "yarn")
             return ("npm test", "node")
 
-    if (root / "pytest.ini").is_file() or (root / "conftest.py").is_file():
-        return ("pytest", "python-pytest")
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            text = pyproject.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        if "[tool.pytest" in text or re.search(r'["\']pytest\b', text):
-            return ("pytest", "python-pytest")
-    setup_cfg = root / "setup.cfg"
-    if setup_cfg.is_file():
-        try:
-            if "[tool:pytest]" in setup_cfg.read_text(encoding="utf-8", errors="replace"):
-                return ("pytest", "python-pytest")
-        except OSError:
-            pass
+        deps = data.get("devDependencies") if isinstance(data, dict) else None
+        if not isinstance(deps, dict):
+            deps = {}
+        extensions = ("ts", "js", "mts", "mjs", "cts", "cjs")
+        if "vitest" in deps or any(marker(f"vitest.config.{ext}") for ext in extensions):
+            runner = "pnpm exec" if pnpm else "yarn" if yarn else "npx"
+            return (f"{runner} vitest run", "vitest")
+        if "jest" in deps or any(marker(f"jest.config.{ext}") for ext in (*extensions, "json")):
+            return ("npx jest", "jest")
 
-    makefile = root / "Makefile"
-    if makefile.is_file() and not pyproject.is_file() and not (root / "setup.py").is_file():
-        try:
-            mk_text = makefile.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            mk_text = ""
-        if re.search(r"(?m)^test\s*:", mk_text):
+    if (marker("pytest.ini") or marker("conftest.py") or _uses_pytest(manifest("pyproject.toml"))
+            or "[tool:pytest]" in manifest("setup.cfg")):
+        if marker("uv.lock"):
+            return ("uv run pytest", "python-uv-pytest")
+        return ("pytest", "python-pytest")
+
+    if marker("gradlew"):
+        return ("./gradlew test", "gradle")
+    if marker("build.gradle") or marker("build.gradle.kts"):
+        return ("gradle test", "gradle")
+    if marker("pom.xml"):
+        return ("mvn test", "maven")
+    if has_file(suffix=(".sln", ".csproj")):
+        return ("dotnet test", "dotnet")
+    if marker("Gemfile") and not (root / "spec").is_symlink() and (root / "spec").is_dir():
+        return ("bundle exec rspec", "ruby-rspec")
+    if marker("mix.exs"):
+        return ("mix test", "elixir")
+    if marker("composer.json") and (marker("phpunit.xml") or marker("phpunit.xml.dist")):
+        return ("./vendor/bin/phpunit", "php-phpunit")
+    if not marker("pyproject.toml") and not marker("setup.py"):
+        if re.search(r"(?m)^test\s*:", manifest("Makefile")):
             return ("make test", "make")
 
     return (DEFAULTS["test"], "python-unittest")
@@ -489,13 +546,16 @@ def load_config(repo_root: str | os.PathLike) -> Config:
     repo_root = Path(repo_root)
     config_path = repo_root / ".taskboard" / "config.toml"
 
-    data: dict[str, Any] = {}
-    if config_path.exists():
-        try:
-            with config_path.open("rb") as handle:
-                data = tomllib.load(handle)
-        except tomllib.TOMLDecodeError as exc:
-            raise ConfigError(f"invalid config file {config_path}: {exc}") from exc
+    return parse_config(repo_root, config_path.read_bytes() if config_path.exists() else b"")
+
+
+def parse_config(repo_root: Path, raw: bytes) -> Config:
+    """Parse an already-read config without reopening its path."""
+    config_path = repo_root / ".taskboard" / "config.toml"
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ConfigError(f"invalid config file {config_path}: {exc}") from exc
 
     merged: dict[str, Any] = dict(DEFAULTS)
     extra: dict[str, Any] = {}

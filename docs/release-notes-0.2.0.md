@@ -60,6 +60,12 @@ Chinese. Generate OpenCode 2 settings with `atb mcp-config --format v2`
 `atb sessions` maps local activity to tasks through eight read-only
 session adapters, including Antigravity.
 
+### Client setup and project initialization
+
+Preview a project entry with `atb mcp --install claude --scan-only` or its removal with `atb mcp --uninstall claude`. Add `--apply` to write changes and back up existing settings. Cursor, Codex, Antigravity and OpenCode v1/v2 are also supported. Choose a location with `--scope` or `--target` and inspect the plan with `--json`.
+
+`atb init` now detects uv + pytest, Vitest, Jest, Gradle, Maven, .NET, RSpec, Elixir and PHPUnit. Polling compares Git loose-ref contents it already reads, catching updates that share a Windows timestamp.
+
 ### Lighter startup and idle checks
 
 The CLI defers the runner, and `atb mcp --scan-only` lists tools, resources and

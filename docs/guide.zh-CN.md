@@ -113,6 +113,13 @@ atb init --agent-rules CLAUDE.md
 
 `atb init` 会自动探测仓库当前/默认分支以及常见项目栈的测试命令（`cargo test`、`go test ./...`、`bun`/`pnpm`/`yarn`/`npm test`、`pytest`、`make test`，默认回退到 `python3 -m unittest discover -s tests`）。首次初始化时可用 `--target` 与 `--test` 手动覆盖（已有 `.taskboard/config.toml` 时绝不覆盖）。传入 `--agent-rules [FILE]`（默认 `AGENTS.md`）可幂等写入或更新给 AI Agent 阅读的 `atb` 协作规则片段；传入 `--hooks` 可在初始化同时一键安装 worktree 感知的 `pre-commit` 范围守卫与 `pre-push` 防误推钩子（例如 `atb init --agent-rules --hooks`）。
 
+首次初始化时，`atb init --json` 会返回 `detected_stack` 和 `test`。读取 `package.json`、`pyproject.toml`、`setup.cfg` 和 `Makefile` 时，只接受不超过 64 KiB 的普通文件，跳过符号链接和命名管道。
+
+- Python 项目同时有 pytest 配置或依赖和 `uv.lock` 时，使用 `uv run pytest`。
+- Node 项目优先使用 Bun 或有效的 `scripts.test`。缺少这些信号时，根据配置文件或开发依赖选择 Vitest（`npx vitest run`、`pnpm exec vitest run` 或 `yarn vitest run`）或 Jest（`npx jest`）。
+- Gradle 项目优先用 `./gradlew test`，没有包装脚本时用 `gradle test`。Maven 使用 `mvn test`，仓库根目录有 `*.sln` 或 `*.csproj` 时使用 `dotnet test`。
+- Ruby 的 `Gemfile` 和 `spec/` 对应 `bundle exec rspec`，Elixir 的 `mix.exs` 对应 `mix test`。PHP 项目同时有 `composer.json` 和 PHPUnit 配置时使用 `./vendor/bin/phpunit`。
+
 ### 1. 写任务单（`atb new`）
 
 ```bash
@@ -726,6 +733,7 @@ stateDiagram-v2
 | `atb run ID [--cmd TEMPLATE \| --preset NAME] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--json]` | 可选无头 Agent 启动器：在独立 worktree 执行并记录日志至 `.taskboard/agent-runs/`，可选自动跑 `check --test`。 |
 | `atb run ID (--status \| --tail \| --cancel) [--json]` | 查看运行状态、日志或取消运行。用 `atb run --list-presets [--json]` 查看模板。 |
 | `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | 输出客户端配置或启动 stdio MCP 服务。可仅开放两个扫描工具。 |
+| `atb mcp (--install CLIENT \| --uninstall CLIENT) [--scope project\|user] [--target FILE] [--apply] [--json]` | 预览或写入客户端配置变更。 |
 | `atb mcp-config [--format v1\|v2] [--repo PATH \| --demo] [--read-only] [--scan-only]` | 生成 OpenCode 客户端配置，默认为 v2。 |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | 按 agent 汇总产出、返工率、周期与测试健康度。 |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | 只读观察本机 Antigravity / Claude Code / Cline & Roo Code / Codex / Cursor / Gemini CLI / OpenCode / Windsurf 会话并对应到任务。 |
@@ -1037,7 +1045,34 @@ atb mcp --repo /path/to/repo --scan-only --print-config claude
 atb mcp --repo /path/to/repo --read-only --print-config cursor
 ```
 
-- `--print-config [CLIENT]` 输出配置后退出，支持 `claude`、`cursor`、`codex`、`antigravity`、`opencode`、`all`。不加这个参数时，由客户端启动 `atb mcp` 服务。
+### 安装或移除客户端配置
+
+先预览目标路径和服务条目。确认后，在同一条命令末尾加上 `--apply`。移除时使用相同的客户端和路径。
+
+```bash
+atb mcp --install cursor --read-only
+atb mcp --install cursor --read-only --apply
+atb mcp --install codex --scope project --scan-only --json
+atb mcp --uninstall cursor --apply
+```
+
+加粗路径为默认值。项目路径相对于仓库根目录。可用 `--repo PATH` 指定仓库。
+
+| 客户端 | `--scope project` | `--scope user` |
+|---|---|---|
+| `claude` | **`.mcp.json`** | `~/.claude.json` |
+| `cursor` | **`.cursor/mcp.json`** | `~/.cursor/mcp.json` |
+| `opencode`, `opencode-v1` | **`opencode.json`** | `~/.config/opencode/opencode.json` |
+| `codex` | `.codex/config.toml` | **`~/.codex/config.toml`** |
+| `antigravity` | — | **`~/.gemini/antigravity/mcp_config.json`** |
+
+- `--target FILE` 可覆盖安装和移除路径，也适用于 Antigravity。项目范围在仓库外须指定 `--repo` 或 `--target`。安装参数与 `--print-config` 一致，演示模式仅写入 `mcp --demo` 启动参数。
+- `--install` 和 `--uninstall` 默认只预览。加上 `--json` 可查看 `action`、`applied`、`backup_path` 和 `preview`。配置相同（`unchanged`）或待移除的条目不存在（`absent`）时不会写入。
+- `--apply` 会在原子替换已有文件前，在同一目录创建 `.bak`、`.bak.1` 等备份。备份可能含密钥，请勿提交。仅接受不超过 1 MiB 的 UTF-8 普通文件。JSON 会重新排版，保留其他服务和设置。Codex 更新时保留注释和显式子表，移除时一并删除该服务的子表。请先将内联或点分键形式的 `mcp_servers` 改为独立表。
+
+### 手动配置与服务权限
+
+- `--print-config [CLIENT]` 输出配置后退出，支持 `claude`、`cursor`、`codex`、`antigravity`、`opencode`、`opencode-v1`、`all`。不指定配置操作时，由客户端启动 `atb mcp` 服务。
 - `opencode` 默认生成 OpenCode 2 的 `mcp.servers` 配置，OpenCode 1 请改用 `opencode-v1`，服务条目直接置于 `mcp` 下。`all` 只展示各客户端的当前格式。将选中条目合并到已有配置时，请保留其他服务。
 - 用 `atb mcp-config --format v2`（默认）或 `atb mcp-config --format v1` 也可生成对应版本的 OpenCode 配置。
 - `--demo` 为这个服务创建 5 个临时工作树。试着用 `{"file":"src/cart.ts","details":true}` 调用 `atb_scan`。将返回的 `file` 和 `id` 作为 `file` 和 `finding` 交给 `atb_handoff`。结果会标明示例，服务退出时清理。演示时不要同时指定 `--repo`。

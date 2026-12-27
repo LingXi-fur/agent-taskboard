@@ -52,6 +52,12 @@
 OpenCode 1 请用 `atb mcp-config --format v1`。
 `atb sessions` 通过包括 Antigravity 在内的 8 个只读会话适配器，将本地活动关联到任务。
 
+### 配置客户端与初始化项目
+
+`atb mcp --install claude --scan-only` 可预览项目配置，`atb mcp --uninstall claude` 可预览移除。加上 `--apply` 才会写入变更并备份已有文件。也支持 Cursor、Codex、Antigravity 和 OpenCode v1/v2。用 `--scope` 或 `--target` 指定位置，`--json` 查看计划。
+
+`atb init` 新增 uv + pytest、Vitest、Jest、Gradle、Maven、.NET、RSpec、Elixir 和 PHPUnit 检测。轮询会比较已读取的 Git 松散引用内容，即使 Windows 上两次写入时间戳相同，也能识别引用变化。
+
 ### 减少启动和空闲开销
 
 CLI 按需加载运行器。`atb mcp --scan-only` 列出工具、资源和提示词时无需加载扫描或交接模块。

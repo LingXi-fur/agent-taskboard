@@ -77,6 +77,7 @@ atb prompt T001 --lang zh --copy
 ```
 
 检查 `.taskboard/config.toml` 自动识别的目标分支和测试命令。
+`atb init` 还支持 uv + pytest、Vitest、Jest、Gradle、Maven、.NET、RSpec、Elixir 和 PHPUnit。首次初始化时可用 `--test` 指定其他命令。
 把提示词粘贴给助手，让它在 `atb start` 指定的工作树里修改并提交。
 回到主工作树的目标分支，运行检查。
 
@@ -119,7 +120,18 @@ detached HEAD 可以直接扫描，接管前需要先切换到本地分支。
 
 ## 接入 MCP 客户端
 
-选一条命令生成配置，复制到相应客户端。先用临时仓库试用，再按需开放项目权限。
+在当前仓库预览只读扫描配置，确认后写入 `.mcp.json`。最后一条命令可预览移除操作。
+
+```bash
+atb mcp --install claude --scan-only
+atb mcp --install claude --scan-only --apply
+atb mcp --uninstall claude
+```
+
+只有加上 `--apply` 才会写入变更。已有配置会先备份，再原子替换。要移除条目，在最后一条命令后加上 `--apply`。
+Claude、Cursor 和 OpenCode 默认使用项目配置，Codex 和 Antigravity 默认使用用户配置。用 `--scope` 选择范围，`--target FILE` 指定路径，`--json` 查看结构化计划。
+
+也可以选一条命令生成配置，手动复制到客户端。先用临时仓库试用，再按需开放项目权限。
 
 ```bash
 atb mcp --demo --print-config codex

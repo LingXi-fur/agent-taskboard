@@ -114,6 +114,13 @@ atb init --agent-rules CLAUDE.md
 
 `atb init` auto-detects the repository's default/current branch and common test commands (`cargo test`, `go test ./...`, `bun`/`pnpm`/`yarn`/`npm test`, `pytest`, `make test`, or `python3 -m unittest discover -s tests`). Use `--target` and `--test` to override the detected values on first initialization (an existing `.taskboard/config.toml` is never overwritten). Pass `--agent-rules [FILE]` (defaults to `AGENTS.md`) to write or idempotently update an `atb` workflow rules snippet that AI coding agents read automatically, and pass `--hooks` to install the opt-in worktree-aware `pre-commit` scope guard and `pre-push` no-push protection hooks in the same command (`atb init --agent-rules --hooks`).
 
+On first setup, `atb init --json` reports `detected_stack` and `test`. Reads of `package.json`, `pyproject.toml`, `setup.cfg` and `Makefile` skip symlinks, pipes and files over 64 KiB.
+
+- Python projects with pytest settings or dependencies and a `uv.lock` use `uv run pytest`.
+- Node projects prefer Bun or a real `scripts.test`. Otherwise, configuration files or development dependencies select Vitest (`npx vitest run`, `pnpm exec vitest run` or `yarn vitest run`) or Jest (`npx jest`).
+- Gradle uses `./gradlew test` when the wrapper exists and `gradle test` otherwise. Maven uses `mvn test`. A root-level `*.sln` or `*.csproj` selects `dotnet test`.
+- Ruby projects with `Gemfile` and `spec/` use `bundle exec rspec`. Elixir's `mix.exs` selects `mix test`. PHP projects with `composer.json` and a PHPUnit configuration use `./vendor/bin/phpunit`.
+
 ### 1. Write task sheets (`atb new`)
 
 ```bash
@@ -742,6 +749,7 @@ Notes:
 | `atb run ID [--cmd TEMPLATE \| --preset NAME] [--start] [--check] [--lang zh\|en] [--timeout SECONDS] [--dry-run] [--json]` | Opt-in headless agent runner inside the task worktree (logs to `.taskboard/agent-runs/`, optional auto `check --test`). |
 | `atb run ID (--status \| --tail \| --cancel) [--json]` | Inspect or cancel a run. Use `atb run --list-presets [--json]` for templates. |
 | `atb mcp [--repo PATH \| --demo] [--scan-only] [--read-only] [--print-config [CLIENT]]` | Print client settings or start a stdio server. Optionally expose only the two worktree tools. |
+| `atb mcp (--install CLIENT \| --uninstall CLIENT) [--scope project\|user] [--target FILE] [--apply] [--json]` | Preview or apply a client configuration change. |
 | `atb mcp-config [--format v1\|v2] [--repo PATH \| --demo] [--read-only] [--scan-only]` | Print an OpenCode client configuration (default v2). |
 | `atb stats [--since YYYY-MM-DD] [--agent NAME] [--json] [--lang zh\|en]` | Per-agent throughput, rework rate, cycle times and test health. |
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json] [--lang zh\|en]` | Read-only view of local Antigravity / Claude Code / Cline & Roo Code / Codex / Cursor / Gemini CLI / OpenCode / Windsurf sessions, mapped to tasks. |
@@ -1067,7 +1075,34 @@ atb mcp --repo /path/to/repo --scan-only --print-config claude
 atb mcp --repo /path/to/repo --read-only --print-config cursor
 ```
 
-- `--print-config [CLIENT]` prints configuration and exits. Choose `claude`, `cursor`, `codex`, `antigravity`, `opencode` or `all`. Without this flag the host starts `atb mcp` and communicates over standard input and output.
+### Install or remove a client entry
+
+Review the target and server entry first. Repeat the command with `--apply` to write it. Use the same client and location for removal.
+
+```bash
+atb mcp --install cursor --read-only
+atb mcp --install cursor --read-only --apply
+atb mcp --install codex --scope project --scan-only --json
+atb mcp --uninstall cursor --apply
+```
+
+Default paths are bold. Project paths start at the checkout root. Use `--repo PATH` to specify that root.
+
+| Client | `--scope project` | `--scope user` |
+|---|---|---|
+| `claude` | **`.mcp.json`** | `~/.claude.json` |
+| `cursor` | **`.cursor/mcp.json`** | `~/.cursor/mcp.json` |
+| `opencode`, `opencode-v1` | **`opencode.json`** | `~/.config/opencode/opencode.json` |
+| `codex` | `.codex/config.toml` | **`~/.codex/config.toml`** |
+| `antigravity` | — | **`~/.gemini/antigravity/mcp_config.json`** |
+
+- `--target FILE` overrides either operation’s location, including for Antigravity. Outside a checkout, project scope needs `--repo` or `--target`. Installation uses the same server arguments as `--print-config`. Demo mode records only `mcp --demo`.
+- Both `--install` and `--uninstall` preview by default. Add `--json` for `action`, `applied`, `backup_path` and `preview`. An identical entry (`unchanged`) or missing removal target (`absent`) causes no writes.
+- `--apply` saves a sibling `.bak`, `.bak.1`, etc. before atomically replacing an existing file. Backups may contain secrets. Keep them out of version control. Configs must be regular UTF-8 files up to 1 MiB. JSON is reformatted while retaining other settings and servers. Codex updates keep comments and explicit subtables. Removal includes that server’s subtables. Convert inline or dotted `mcp_servers` definitions to separate tables first.
+
+### Manual configuration and server permissions
+
+- `--print-config [CLIENT]` prints configuration and exits. Choose `claude`, `cursor`, `codex`, `antigravity`, `opencode`, `opencode-v1` or `all`. With no configuration action the host starts `atb mcp` and communicates over standard input and output.
 - `opencode` emits OpenCode 2 JSON with `mcp.servers`. Select `opencode-v1` for the older `mcp` layout. `all` prints the current version for each client. Merge the selected entry into your settings, keeping other servers.
 - For OpenCode you can also run `atb mcp-config --format v2` (default) or `atb mcp-config --format v1`.
 - `--demo` creates five disposable worktrees for this server. Try `atb_scan` with `{"file":"src/cart.ts","details":true}`. Pass the returned `file` and `id` as `file` and `finding` to `atb_handoff`. The sample is labeled and cleaned up when the server exits. Omit `--repo` in demo mode.

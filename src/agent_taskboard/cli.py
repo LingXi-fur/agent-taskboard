@@ -68,6 +68,7 @@ history = _LazyModule("history")
 hooks = _LazyModule("hooks")
 issues = _LazyModule("issues")
 lint = _LazyModule("lint")
+mcp_install = LazyModule("mcp_install", globals())
 mcp_server = _LazyModule("mcp_server")
 next_cmd = _LazyModule("next_cmd")
 notes = _LazyModule("notes")
@@ -294,23 +295,56 @@ def _dedup(paths: list[str]) -> list[str]:
 _GITIGNORE_ENTRIES = (".taskboard/runs/", ".taskboard/notes/", ".taskboard/agent-runs/")
 
 
+def _read_init_file(path: Path) -> bytes | None:
+    try:
+        return _fingerprint.read_regular_file(path.parent, path.name, max_bytes=256 * 1024)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise AtbError(f"expected a regular file of at most 256 KiB at {path}: {exc}") from exc
+
+
 def _ensure_gitignore(repo_root: Path) -> Path:
     """Make sure local-only .taskboard state stays out of git."""
     path = repo_root / ".gitignore"
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        text = ""
+        with mcp_install._parent(path, create=False) as directory:
+            original, expected = (
+                mcp_install._read(directory, path.name) if directory else (None, None)
+            )
+    except (AtbError, OSError, ValueError) as exc:
+        raise AtbError(f"expected a regular file of at most 256 KiB at {path}: {exc}") from exc
+    if original is not None and len(original) > 256 * 1024:
+        raise AtbError(f"expected a regular file of at most 256 KiB at {path}: file exceeds 256 KiB")
+    try:
+        text = (original or b"").decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AtbError(f"invalid UTF-8 in {path}") from exc
     lines = {line.strip() for line in text.splitlines()}
     if ".taskboard/" in lines or ".taskboard/*" in lines:
         return path
     missing = [entry for entry in _GITIGNORE_ENTRIES if entry not in lines]
     if not missing:
         return path
+    newline = "\r\n" if "\r\n" in text else "\n"
     if text and not text.endswith("\n"):
-        text += "\n"
-    text += "".join(f"{entry}\n" for entry in missing)
-    path.write_text(text, encoding="utf-8")
+        text += newline
+    text += "".join(entry + newline for entry in missing)
+    encoded = text.encode("utf-8")
+    if len(encoded) > 256 * 1024:
+        raise AtbError("updated .gitignore would exceed 256 KiB")
+    try:
+        mcp_install._write(
+            path,
+            original,
+            expected,
+            encoded,
+            create_backup=False,
+            new_mode=0o644,
+            preserve_mode_mask=0o777,
+        )
+    except (OSError, ValueError) as exc:
+        raise AtbError(f"cannot update {path}: {exc}") from exc
     return path
 
 
@@ -320,13 +354,17 @@ def cmd_init(args: argparse.Namespace) -> int:
     config_path = tb_dir / "config.toml"
     tasks_dir = tb_dir / "tasks"
 
-    already_exists = config_path.exists()
-    tb_dir.mkdir(parents=True, exist_ok=True)
-    tasks_dir.mkdir(parents=True, exist_ok=True)
+    raw = _read_init_file(config_path)
+    already_exists = raw is not None
+    existing_cfg = config.parse_config(repo_root, raw) if raw is not None else None
+    gitignore_path = _ensure_gitignore(repo_root)
+    try:
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise AtbError(f"cannot initialize {tasks_dir}: {exc}") from exc
 
     detected_test, detected_stack = config.detect_test_command(repo_root)
-    if already_exists:
-        existing_cfg = config.load_config(repo_root)
+    if existing_cfg is not None:
         target_branch = existing_cfg.target
         test_cmd = existing_cfg.test
         message = f".taskboard already exists; nothing overwritten ({config_path})"
@@ -334,10 +372,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         target_branch = getattr(args, "target", None) or config.detect_target_branch(repo_root)
         override_test = getattr(args, "test", None)
         test_cmd = override_test if override_test is not None else detected_test
-        config_path.write_text(
-            config.render_config_toml(target=target_branch, test=test_cmd),
-            encoding="utf-8",
-        )
+        try:
+            with config_path.open("x", encoding="utf-8") as handle:
+                handle.write(config.render_config_toml(target=target_branch, test=test_cmd))
+        except OSError as exc:
+            raise AtbError(f"cannot initialize {config_path}: {exc}") from exc
         message = (
             f"initialized {config_path} "
             f"(target={target_branch}, test={test_cmd!r}, stack={detected_stack})"
@@ -360,8 +399,6 @@ def cmd_init(args: argparse.Namespace) -> int:
             "'atb conflicts' needs merge-tree --write-tree",
             file=sys.stderr,
         )
-
-    gitignore_path = _ensure_gitignore(repo_root)
 
     if args.json:
         print(json.dumps({
@@ -4003,18 +4040,39 @@ def cmd_completion(args: argparse.Namespace) -> int:
 
 def cmd_mcp(args: argparse.Namespace) -> int:
     client = getattr(args, "print_config", None)
+    install_client = None
     if args.command == "mcp-config":
         client = "opencode-v1" if args.format == "v1" else "opencode"
-    if client:
-        repo_root: Path | None = None
-        if getattr(args, "repo", None):
-            repo_root = Path(args.repo).expanduser().resolve()
-        elif not args.demo:
+    else:
+        install_client = args.install or args.uninstall
+        if not install_client and (args.apply or args.scope or args.target is not None or args.json):
+            raise AtbError("--apply, --scope, --target and --json require --install or --uninstall")
+    start = None
+    if getattr(args, "repo", None) is not None:
+        try:
+            raw_repo = args.repo
+            if not raw_repo:
+                raise AtbError("--repo must point to an existing Git checkout or a directory inside it.")
+            expanded = Path(raw_repo).expanduser()
+            if client:
+                # --print-config / mcp-config historically accept placeholder paths.
+                start = expanded.resolve()
+            else:
+                start = expanded.absolute()
+                if not start.is_dir():
+                    raise AtbError("--repo must point to an existing Git checkout or a directory inside it.")
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise AtbError(f"cannot use --repo {args.repo!r}: {exc}") from exc
+    if client or install_client:
+        repo_root = start
+        if repo_root is None and (not args.demo or (install_client and args.target is None)):
             try:
                 with gitops.per_worktree():
                     repo_root = config.find_repo_root()
             except AtbError:
                 repo_root = None
+        if install_client:
+            return mcp_install.run(args, repo_root)
         sys.stdout.write(
             mcp_server.format_client_config(
                 client,
@@ -4028,9 +4086,6 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     if args.demo:
         with demo.scan_repository() as repo:
             return mcp_server.serve_stdio(repo, sample=True)
-    start = Path(args.repo).expanduser() if getattr(args, "repo", None) else None
-    if start is not None and not start.is_dir():
-        raise AtbError("--repo must point to an existing Git checkout or a directory inside it.")
     with gitops.per_worktree():
         repo_root = config.find_repo_root(start)
     return mcp_server.serve_stdio(
@@ -4959,6 +5014,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mcp = sub.add_parser(
         "mcp",
+        allow_abbrev=False,  # Writes require the full --apply flag.
         help="run the zero-dependency stdio MCP server for AI coding hosts",
     )
     mcp_source = p_mcp.add_mutually_exclusive_group()
@@ -4978,7 +5034,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="expose only the read-only worktree tools and counts, also in initialized projects",
     )
-    p_mcp.add_argument(
+    mcp_action = p_mcp.add_mutually_exclusive_group()
+    mcp_action.add_argument(
         "--print-config",
         nargs="?",
         const="all",
@@ -4986,6 +5043,14 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="CLIENT",
         help="print MCP host settings (" + ", ".join(config.MCP_CONFIG_CHOICES) + ") and exit",
     )
+    mcp_action.add_argument("--install", choices=config.INSTALLABLE_CLIENTS,
+                            help="preview adding or updating the agent-taskboard server")
+    mcp_action.add_argument("--uninstall", choices=config.INSTALLABLE_CLIENTS,
+                            help="preview removing the agent-taskboard server")
+    p_mcp.add_argument("--apply", action="store_true", help="write changes atomically with a backup")
+    p_mcp.add_argument("--scope", choices=("project", "user"), help="choose the client config location")
+    p_mcp.add_argument("--target", metavar="FILE", help="override the client config file path")
+    p_mcp.add_argument("--json", action="store_true", help="report the install or uninstall plan as JSON")
     p_mcp.set_defaults(func=cmd_mcp)
 
     p_mcp_config = sub.add_parser("mcp-config", help="print OpenCode MCP settings")
