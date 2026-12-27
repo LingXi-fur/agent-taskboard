@@ -644,13 +644,16 @@ class OpenCodeTests(unittest.TestCase):
         big_lo = (1 << 53)
         big_hi = (1 << 53) + 1
         self.assertLess(opencode._sqlite_sort_key(big_lo), opencode._sqlite_sort_key(big_hi))
-        with sqlite3.connect(self.db) as con:
+        con = sqlite3.connect(self.db)
+        try:
             con.execute("DELETE FROM session_part WHERE message_id = 'm1'")
             con.execute(
                 "INSERT INTO session_part VALUES ('m1','a',?,'text',1,0,?), ('m1','a',?,'text',1,0,?)",
                 (big_hi, '{"type":"text","text":"high"}', big_lo, '{"type":"text","text":"low"}'),
             )
             con.commit()
+        finally:
+            con.close()
         out = self.read(None)
         self.assertEqual(out["a"].last_message, "high")
         self.assertEqual(out["a"].resolved_events()[-1].evidence, "low high")
@@ -665,7 +668,8 @@ class OpenCodeTests(unittest.TestCase):
         self.assertNotEqual(d_str.hexdigest(), d_bytes.hexdigest())
 
         # P1-2: inline reasoning blocks in session_message.data.content never leak to last_message or cache
-        with sqlite3.connect(self.db) as con:
+        con = sqlite3.connect(self.db)
+        try:
             con.execute(
                 "UPDATE session_message SET data = ? WHERE id = 'm1'",
                 (json.dumps({"content": [
@@ -674,6 +678,8 @@ class OpenCodeTests(unittest.TestCase):
                 ]}),),
             )
             con.commit()
+        finally:
+            con.close()
         populated = self.populate()
         self.assertEqual(populated["a"].last_message, "public")
         self.assertNotIn("secret-reasoning", self.entry("a").read_text(encoding="utf-8"))
