@@ -211,9 +211,13 @@ class OpenCodeTests(unittest.TestCase):
             self.assertEqual(database, self.db.as_uri() + "?mode=ro")
             self.assertTrue(kwargs["uri"])
             db = connect(database, **kwargs)
-            opened.append(db)
-            traces.append([])
-            db.set_trace_callback(traces[-1].append)
+            try:
+                opened.append(db)
+                traces.append([])
+                db.set_trace_callback(traces[-1].append)
+            except BaseException:
+                db.close()
+                raise
             return db
 
         with patch.object(sqlite3, "connect", side_effect=traced):
@@ -302,7 +306,11 @@ class OpenCodeTests(unittest.TestCase):
 
         def traced(*args, **kwargs):
             db = connect(*args, **kwargs)
-            db.set_trace_callback(statements.append)
+            try:
+                db.set_trace_callback(statements.append)
+            except BaseException:
+                db.close()
+                raise
             return db
 
         with (patch.object(self.adapter, "_attach_last_messages", side_effect=AssertionError),
@@ -624,11 +632,14 @@ class OpenCodeTests(unittest.TestCase):
     def test_read_failure_closes_connection(self):
         self.execute("DROP TABLE session_message")
         db = sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)
-        with patch.object(sqlite3, "connect", return_value=db):
-            with self.assertRaises(AdapterError):
-                self.read()
-        with self.assertRaises(sqlite3.ProgrammingError):
-            db.execute("SELECT 1")
+        try:
+            with patch.object(sqlite3, "connect", return_value=db):
+                with self.assertRaises(AdapterError):
+                    self.read()
+            with self.assertRaises(sqlite3.ProgrammingError):
+                db.execute("SELECT 1")
+        finally:
+            db.close()
 
     def test_startup_budgets(self):
         counts = doctor._startup_modules()

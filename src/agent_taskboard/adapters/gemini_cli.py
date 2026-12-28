@@ -15,14 +15,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Iterator
 from datetime import datetime
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..paths import basename_any, is_abs_any
 from . import _paths
+from ._files import _is_junction
 from .base import (
     AdapterError,
     Session,
@@ -82,6 +85,40 @@ def _cwd_from_projects(folder: str, projects: dict[str, str | None]) -> str:
     return ""
 
 
+def _chat_files(store: Path) -> list[Path]:
+    """Only tmp/chats and tmp/<scratch>/chats can contain sessions."""
+    folders = [store / "chats"]
+    try:
+        with os.scandir(store) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False) and not _is_junction(entry):
+                        folders.append(Path(entry.path) / "chats")
+                except OSError:
+                    continue
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        raise AdapterError(f"cannot scan {store}: {exc}") from exc
+
+    paths = []
+    for folder in folders:
+        try:
+            # Only the literal terminal component may be a directory symlink.
+            if os.name == "nt" and not folder.is_symlink() and _is_junction(folder):
+                continue
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    try:
+                        if fnmatch(entry.name, "session-*.json") and entry.is_file():
+                            paths.append(Path(entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue  # missing or inaccessible child
+    return sorted(paths)
+
+
 class GeminiCliAdapter:
     name = NAME
 
@@ -100,12 +137,13 @@ class GeminiCliAdapter:
         self, since: datetime, *, cache: ParseCache | None = None
     ) -> Iterator[Session]:
         store = self.store()
-        if not store.is_dir():
+        paths = _chat_files(store)
+        if not paths:
             return
         now = utcnow()
         project_roots: dict[Path, str] = {}
         projects_map = _load_projects_map(store.parent)
-        for path in sorted(store.rglob("chats/session-*.json")):
+        for path in paths:
             if cache is not None:
                 cache.mark_seen(NAME, path)
             try:

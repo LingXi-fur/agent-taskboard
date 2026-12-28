@@ -29,10 +29,10 @@ from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from ..cache import CacheRecord, ParseCache, encode_meta, is_disabled
 from . import _paths
+from ._sqlite import sqlite_uri as _sqlite_uri
 from .base import (
     AdapterError,
     Session,
@@ -78,18 +78,6 @@ def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
 def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(row[1]) for row in rows}
-
-
-def _sqlite_uri(path: Path) -> str:
-    raw = os.fspath(path)
-    if raw.startswith(("\\\\", "//")):
-        # Keep the UNC server in the path. SQLite expects an empty authority.
-        uri = "file://" + quote(raw.replace("\\", "/"))
-    elif raw[1:3] in (":\\", ":/"):
-        uri = "file:///" + raw[:2] + quote(raw[2:].replace("\\", "/"))
-    else:
-        uri = Path(path).absolute().as_uri()
-    return uri + "?mode=ro"
 
 
 @contextmanager

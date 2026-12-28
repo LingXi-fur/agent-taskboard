@@ -14,6 +14,7 @@ that pair. Override the root with ``ATB_CLAUDE_HOME``.
 from __future__ import annotations
 
 import json
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import _paths
+from ._files import session_files
 from .base import (
     USAGE_SCAN_LIMIT,
     AdapterError,
@@ -74,6 +76,8 @@ def _subagent_files(path: Path) -> list[Path]:
 def _stamp(path: Path, subagents: list[Path]) -> _Stamp:
     """Combine main file and subagent stats so any subagent write busts cache."""
     st = path.stat()
+    if stat.S_ISDIR(st.st_mode):
+        raise AdapterError(f"cannot read {path.name}: expected a transcript, found a directory")
     size = st.st_size
     mtime_ns = st.st_mtime_ns
     for sub in subagents:
@@ -105,20 +109,20 @@ class ClaudeCodeAdapter:
         self, since: datetime, *, cache: ParseCache | None = None
     ) -> Iterator[Session]:
         store = self.store()
-        if not store.is_dir():
+        try:
+            paths = session_files(store, "*.jsonl", skip_dir="subagents", strict_root=True)
+        except (FileNotFoundError, NotADirectoryError):
             return
+        except OSError as exc:
+            raise AdapterError(f"cannot scan {store}: {exc}") from exc
         now = utcnow()
-        for path in sorted(store.rglob("*.jsonl")):
-            if "subagents" in path.parts:
-                continue  # sub-agent transcripts are not user sessions
+        for path in paths:
             if cache is not None:
                 cache.mark_seen(NAME, path)
             try:
                 session = self._session_from_file(path, since, now, cache=cache)
-            except AdapterError:
-                raise
-            except OSError as exc:
-                raise AdapterError(f"cannot read {path.name}: {exc}") from exc
+            except OSError:
+                continue  # An inaccessible transcript doesn't invalidate its siblings.
             if session is not None:
                 yield session
 
@@ -141,7 +145,7 @@ class ClaudeCodeAdapter:
                         continue
                     try:
                         obj = json.loads(raw)
-                    except (json.JSONDecodeError, UnicodeDecodeError):
+                    except (ValueError, RecursionError):
                         continue
                     if not isinstance(obj, dict) or obj.get("type") != "assistant":
                         continue
@@ -201,7 +205,7 @@ class ClaudeCodeAdapter:
                 continue
             try:
                 obj = json.loads(raw)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(obj, dict):
                 continue
@@ -290,6 +294,8 @@ class ClaudeCodeAdapter:
             started: datetime | None = None
             head = read_head(path)
             for obj in json_lines(head):
+                if not isinstance(obj, dict):
+                    continue
                 stamp = parse_iso(obj.get("timestamp"))
                 if stamp is not None:
                     started = stamp
@@ -304,6 +310,8 @@ class ClaudeCodeAdapter:
             pending_user_turn = False
 
             for obj in json_lines(read_tail(path)):
+                if not isinstance(obj, dict):
+                    continue
                 stamp = parse_iso(obj.get("timestamp"))
                 if stamp is not None:
                     last_active = stamp

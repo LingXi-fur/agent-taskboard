@@ -313,7 +313,8 @@ def json_lines(raw: str) -> Iterator[dict]:
             continue
         try:
             yield json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
+            # Oversized integers can fail conversion before a truncated line ends.
             continue
 
 

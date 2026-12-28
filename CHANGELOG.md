@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 24 · Faster session reads and doctor checks / 第 24 轮 · 加速会话读取与诊断
+
+- Antigravity skips unused protobuf data and tracks WAL changes through symlinks. `atb doctor` samples conversation schemas and reads the parse cache without updating it. / Antigravity 跳过无关字段并跟踪符号链接目标的 WAL 变化。诊断时抽查会话表结构，只读解析缓存。
+- Gemini CLI and Claude Code skip unrelated directories. Codex keeps distinct rollouts on filesystems that report zero inodes. / Gemini CLI 和 Claude Code 跳过无关目录，Codex 在 inode 为零时也能区分不同会话。
+
 ### Iteration 23 · Interactive offline board / 第 23 轮 · 离线交互看板
 
 - `atb board --out board.html` (also `--html`) adds task and conflict counts, search, filters, sortable columns and a theme switcher to the standalone snapshot. / 单文件快照新增任务与冲突统计、搜索、筛选、列排序和主题切换，原有的 `--html` 仍可使用。

@@ -22,7 +22,7 @@ still load. Antigravity records no working directory (its temporary-project
 sessions only carry ``outside-*`` ids), so ``cwd`` stays empty: task attribution
 uses the absolute file paths in tool calls and the task time window.
 
-The parse cache key includes the ``-wal`` sidecar size and mtime: while the app
+The parse cache key includes the ``-wal`` sidecar identity and header: while the app
 runs, writes often land in ``<uuid>.db-wal`` and the main file alone can stay
 unchanged. Override the store with ``ATB_ANTIGRAVITY_DIR``.
 """
@@ -32,17 +32,21 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import struct
 from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from heapq import nlargest
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import unquote
 
 from . import _paths
+from ._sqlite import sqlite_uri as _sqlite_uri
 from .base import (
+    AdapterError,
     Session,
     SessionEvent,
     adapter_home as home,
@@ -146,17 +150,87 @@ def _clean_text(value: str) -> str:
     return text.strip()
 
 
-def _tool_parts(value: bytes) -> list[str]:
+# Hot readers compare full tags (field << 3 | wire) and pass absolute
+# bounds into nested messages. Only selected leaf strings need a slice.
+def _long_varint(buf: bytes, pos: int, end: int) -> tuple[int, int]:
+    """Continue after a high-bit byte, respecting the enclosing message."""
+    value = buf[pos - 1] & 0x7f
+    shift = 7
+    while pos < end and shift < 70:
+        byte = buf[pos]
+        pos += 1
+        value |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            return value, pos
+        shift += 7
+    raise _BadProtobuf("truncated or oversized varint")
+
+
+def _skip_field(buf: bytes, pos: int, end: int, tag: int) -> int:
+    """Validate an unwanted value without materializing it."""
+    if tag < 8:
+        raise _BadProtobuf("invalid field number 0")
+    wire = tag & 7
+    if wire == _WIRE_BYTES:
+        if pos >= end:
+            raise _BadProtobuf("truncated or oversized varint")
+        length = buf[pos]
+        pos += 1
+        if length >= 0x80:
+            length, pos = _long_varint(buf, pos, end)
+        pos += length
+        if length < 0 or pos > end:
+            raise _BadProtobuf("truncated length-delimited field")
+    elif wire == _WIRE_VARINT:
+        limit = pos + 10
+        while pos < end and pos < limit:
+            pos += 1
+            if buf[pos - 1] < 0x80:
+                return pos
+        raise _BadProtobuf("truncated or oversized varint")
+    elif wire == _WIRE_FIXED64:
+        pos += 8
+        if pos > end:
+            raise _BadProtobuf("truncated fixed64")
+    elif wire == _WIRE_FIXED32:
+        pos += 4
+        if pos > end:
+            raise _BadProtobuf("truncated fixed32")
+    else:
+        raise _BadProtobuf(f"unknown wire type {wire}")
+    return pos
+
+
+def _tool_parts(value: bytes, pos: int = 0, end: int | None = None) -> list[str]:
     """Tool name plus its path/command arguments from one field-4 message."""
+    if end is None:
+        end = len(value)
     tool = ""
     args = None
-    for inner, inner_wire, inner_value in _iter_fields(value):
-        if inner == 2 and inner_wire == _WIRE_BYTES:
-            tool = _decode(inner_value) or ""
-        elif inner == 3 and inner_wire == _WIRE_BYTES:
+    while pos < end:
+        tag = value[pos]
+        pos += 1
+        if tag >= 0x80:
+            tag, pos = _long_varint(value, pos, end)
+        if tag not in (18, 26):
+            pos = _skip_field(value, pos, end, tag)
+            continue
+        if pos >= end:
+            raise _BadProtobuf("truncated or oversized varint")
+        length = value[pos]
+        pos += 1
+        if length >= 0x80:
+            length, pos = _long_varint(value, pos, end)
+        start = pos
+        pos += length
+        if length < 0 or pos > end:
+            raise _BadProtobuf("truncated length-delimited field")
+        if tag == 18:
+            tool = _decode(value[start:pos]) or ""
+        else:
             try:
-                parsed = json.loads(inner_value.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
+                parsed = json.loads(value[start:pos].decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, RecursionError):
                 parsed = None
             if isinstance(parsed, dict):
                 args = parsed
@@ -165,58 +239,132 @@ def _tool_parts(value: bytes) -> list[str]:
         parts.append(tool[:80])
     if args is not None:
         for key in _EVIDENCE_KEYS:
-            value = args.get(key)
-            if not isinstance(value, str) or not value:
+            argument = args.get(key)
+            if not isinstance(argument, str) or not argument:
                 continue
-            cleaned = _clean_text(value)
+            cleaned = _clean_text(argument)
             if cleaned:
                 parts.append(cleaned[:300])
     return parts
 
 
-def _step_info(metadata: bytes) -> tuple[int | None, str]:
-    """Read a step once: time from ``metadata.1.1`` and tool evidence.
-
-    Parsing both fields in one pass matters on a large conversation store:
-    the blobs add up to tens of megabytes.
-    """
-    seconds = None
-    parts: list[str] = []
-    for field, wire, value in _iter_fields(metadata):
-        if field == 1 and wire == _WIRE_BYTES and seconds is None:
-            for inner, inner_wire, inner_value in _iter_fields(value):
-                if inner == 1 and inner_wire == _WIRE_VARINT and inner_value > 0:
-                    seconds = inner_value
-                    break
-        elif field == 4 and wire == _WIRE_BYTES:
-            parts.extend(_tool_parts(value))
-    return seconds, " ".join(parts)
-
-
-def _usage_parts(usage: bytes) -> tuple[int, int, int]:
-    """Decode ``1.4``: input field 2, output field 3, cache read field 5."""
-    inp = outp = cache_read = 0
-    for field, wire, value in _iter_fields(usage):
-        if wire != _WIRE_VARINT:
+def _step_seconds(buf: bytes, pos: int, end: int) -> int | None:
+    """Stop at the first positive field 1, as in the original reader."""
+    while pos < end:
+        tag = buf[pos]
+        pos += 1
+        if tag >= 0x80:
+            tag, pos = _long_varint(buf, pos, end)
+        if tag != 8:
+            pos = _skip_field(buf, pos, end, tag)
             continue
-        if field == 2:
-            inp = value
-        elif field == 3:
-            outp = value
-        elif field == 5:
-            cache_read = value
+        if pos >= end:
+            raise _BadProtobuf("truncated or oversized varint")
+        number = buf[pos]
+        pos += 1
+        if number >= 0x80:
+            number, pos = _long_varint(buf, pos, end)
+        if number > 0:
+            return number
+    return None
+
+
+def _step_info(metadata: bytes) -> tuple[int | None, str]:
+    """Read time from metadata.1.1 and tool evidence from metadata.4."""
+    pos = 0
+    end = len(metadata)
+    seconds = None
+    parts = None
+    while pos < end:
+        tag = metadata[pos]
+        pos += 1
+        if tag >= 0x80:
+            tag, pos = _long_varint(metadata, pos, end)
+        if tag not in (10, 34):
+            pos = _skip_field(metadata, pos, end, tag)
+            continue
+        if pos >= end:
+            raise _BadProtobuf("truncated or oversized varint")
+        length = metadata[pos]
+        pos += 1
+        if length >= 0x80:
+            length, pos = _long_varint(metadata, pos, end)
+        start = pos
+        pos += length
+        if length < 0 or pos > end:
+            raise _BadProtobuf("truncated length-delimited field")
+        if tag == 10:
+            if seconds is None:
+                seconds = _step_seconds(metadata, start, pos)
+        elif parts is None:
+            parts = _tool_parts(metadata, start, pos)
+        else:
+            parts.extend(_tool_parts(metadata, start, pos))
+    return seconds, " ".join(parts) if parts else ""
+
+
+def _usage_parts(
+    usage: bytes, pos: int = 0, end: int | None = None,
+) -> tuple[int, int, int]:
+    """Decode 1.4: input field 2, output field 3, cache read field 5."""
+    if end is None:
+        end = len(usage)
+    inp = outp = cache_read = 0
+    while pos < end:
+        tag = usage[pos]
+        pos += 1
+        if tag >= 0x80:
+            tag, pos = _long_varint(usage, pos, end)
+        if tag not in (16, 24, 40):
+            pos = _skip_field(usage, pos, end, tag)
+            continue
+        if pos >= end:
+            raise _BadProtobuf("truncated or oversized varint")
+        number = usage[pos]
+        pos += 1
+        if number >= 0x80:
+            number, pos = _long_varint(usage, pos, end)
+        if tag == 16:
+            inp = number
+        elif tag == 24:
+            outp = number
+        else:
+            cache_read = number
     return inp, outp, cache_read
 
 
-def _kv_entry(value: bytes) -> tuple[str | None, bytes | None]:
+def _kv_entry(
+    value: bytes, pos: int = 0, end: int | None = None, *, known_only: bool = False,
+) -> tuple[str | None, bytes | None]:
+    if end is None:
+        end = len(value)
     key = None
-    raw_value = None
-    for inner, inner_wire, inner_value in _iter_fields(value):
-        if inner == 1 and inner_wire == _WIRE_BYTES:
-            key = _decode(inner_value)
-        elif inner == 2 and inner_wire == _WIRE_BYTES:
-            raw_value = inner_value
-    return key, raw_value
+    raw_start = raw_end = None
+    while pos < end:
+        tag = value[pos]
+        pos += 1
+        if tag >= 0x80:
+            tag, pos = _long_varint(value, pos, end)
+        if tag not in (10, 18):
+            pos = _skip_field(value, pos, end, tag)
+            continue
+        if pos >= end:
+            raise _BadProtobuf("truncated or oversized varint")
+        length = value[pos]
+        pos += 1
+        if length >= 0x80:
+            length, pos = _long_varint(value, pos, end)
+        start = pos
+        pos += length
+        if length < 0 or pos > end:
+            raise _BadProtobuf("truncated length-delimited field")
+        if tag == 10:
+            key = _decode(value[start:pos])
+        else:
+            raw_start, raw_end = start, pos
+    if known_only and key not in ("request_id", "last_step_index"):
+        return key, None
+    return key, value[raw_start:raw_end] if raw_start is not None else None
 
 
 @dataclass(frozen=True)
@@ -232,32 +380,50 @@ class _GenCall:
 
 
 def _gen_call(data: bytes) -> _GenCall | None:
-    outer = None
-    for field, wire, value in _iter_fields(data):
-        if field == 1 and wire == _WIRE_BYTES:
-            outer = value
-            break
-    if outer is None:
-        return None
-
-    usage = None
+    pos = 0
+    end = len(data)
+    wanted = (10,)  # envelope field 1
     model = ""
-    entries: dict[str, bytes] = {}
-    for field, wire, value in _iter_fields(outer):
-        if field == 4 and wire == _WIRE_BYTES:
-            usage = value
-        elif field == 19 and wire == _WIRE_BYTES:
-            model = _decode(value) or ""
-        elif field == 20 and wire == _WIRE_BYTES:
-            key, raw_value = _kv_entry(value)
-            if key is not None and raw_value is not None:
-                entries[key] = raw_value
-    if usage is None:
+    usage_start = usage_end = None
+    request_id = raw_step = None
+    while pos < end:
+        tag = data[pos]
+        pos += 1
+        if tag >= 0x80:
+            tag, pos = _long_varint(data, pos, end)
+        if tag not in wanted:
+            pos = _skip_field(data, pos, end, tag)
+            continue
+        if pos >= end:
+            raise _BadProtobuf("truncated or oversized varint")
+        length = data[pos]
+        pos += 1
+        if length >= 0x80:
+            length, pos = _long_varint(data, pos, end)
+        start = pos
+        pos += length
+        if length < 0 or pos > end:
+            raise _BadProtobuf("truncated length-delimited field")
+        if tag == 10:
+            # Descend into the first field 1 only. Ignore its outer siblings.
+            pos, end = start, pos
+            wanted = (34, 154, 162)  # usage, model, key/value
+        elif tag == 34:
+            # Only the final usage message is decoded.
+            usage_start, usage_end = start, pos
+        elif tag == 154:
+            model = _decode(data[start:pos]) or ""
+        else:
+            key, raw = _kv_entry(data, start, pos, known_only=True)
+            if raw is not None:
+                if key == "request_id":
+                    request_id = raw
+                elif key == "last_step_index":
+                    raw_step = raw
+    if usage_start is None:
         return None
-    inp, outp, cache_read = _usage_parts(usage)
-    request_id = entries.get("request_id")
+    inp, outp, cache_read = _usage_parts(data, usage_start, usage_end)
     step_index = None
-    raw_step = entries.get("last_step_index")
     if raw_step is not None:
         try:
             step_index = int(raw_step.decode("ascii"))
@@ -273,47 +439,193 @@ def _gen_call(data: bytes) -> _GenCall | None:
     )
 
 
+def _wal_prefix(canonical: Path, length: int) -> bytes | None:
+    try:
+        with open(str(canonical) + "-wal", "rb", buffering=0) as wal:
+            if os.fstat(wal.fileno()).st_size < length:
+                return None
+            raw = wal.read(length)
+            return raw if len(raw) == length else None
+    except OSError:
+        return None
+
+
+def _wal_checksum(data: bytes, big: bool, s0: int = 0, s1: int = 0) -> tuple[int, int]:
+    """SQLite sums word pairs in the byte order indicated by the WAL magic."""
+    for a, b in struct.iter_unpack(">2I" if big else "<2I", data):
+        s0 = (s0 + a + s1) & 0xFFFFFFFF
+        s1 = (s1 + b + s0) & 0xFFFFFFFF
+    return s0, s1
+
+
+def _has_plausible_wal(connection: sqlite3.Connection, canonical: Path) -> bool:
+    """Only a valid WAL header and first frame can excuse a missing schema."""
+    try:
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+    except (sqlite3.Error, TypeError, IndexError):
+        return False
+    if (not isinstance(page_size, int) or not 512 <= page_size <= 65536
+            or page_size & (page_size - 1)):
+        return False
+
+    raw = _wal_prefix(canonical, 32 + 24 + page_size)
+    if raw is None:
+        return False
+    wal_hdr = raw[:32]
+    if (wal_hdr[:4] not in (b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83")
+            or int.from_bytes(wal_hdr[4:8], "big") != 3007000
+            or int.from_bytes(wal_hdr[8:12], "big") != page_size):
+        return False
+    big = wal_hdr[:4] == b"\x37\x7f\x06\x83"
+    header_sum = _wal_checksum(wal_hdr[:24], big)
+    if header_sum != struct.unpack(">2I", wal_hdr[24:32]):
+        return False
+
+    frame_hdr, frame_page = raw[32:56], raw[56:]
+    if int.from_bytes(frame_hdr[:4], "big") == 0 or frame_hdr[8:16] != wal_hdr[16:24]:
+        return False
+    partial = _wal_checksum(frame_hdr[:8], big, *header_sum)
+    return _wal_checksum(frame_page, big, *partial) == struct.unpack(">2I", frame_hdr[16:24])
+
+
+class _WalStamp(NamedTuple):
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int | None
+    header_hex: str | None
+
+
 @dataclass(frozen=True)
 class _Stamp:
-    """``stat`` subset used by the parse cache (main file plus ``-wal``)."""
+    """Keep the file identities separate even when aggregate stats coincide."""
 
     st_size: int
     st_mtime_ns: int
+    st_dev: int
+    st_ino: int
+    st_ctime_ns: int | None
+    wal: _WalStamp | None
+
+    @property
+    def has_wal(self) -> bool:
+        return self.wal is not None and self.wal.size > 0
+
+    @property
+    def cacheable(self) -> bool:
+        if self.st_ino == 0 or self.st_ctime_ns is None:
+            return False
+        return (self.wal is None or not self.wal.size
+                or (self.wal.ino != 0 and self.wal.ctime_ns is not None
+                    and self.wal.header_hex is not None))
+
+    @property
+    def cache_stamp(self) -> list:
+        return [self.st_dev, self.st_ino, self.st_ctime_ns, list(self.wal) if self.wal else None]
+
+    @property
+    def latest_mtime_ns(self) -> int:
+        return max(self.st_mtime_ns, self.wal.mtime_ns) if self.wal else self.st_mtime_ns
 
 
-def _stamp(path: Path) -> _Stamp:
-    """Cache identity: main database plus its WAL sidecar.
-
-    Antigravity writes through WAL, so the main file can keep its old size and
-    mtime while a conversation grows in ``<uuid>.db-wal``. Summing both sizes
-    and taking the newest mtime invalidates the entry on either change.
-    """
-    stat = path.stat()
-    size = stat.st_size
-    mtime_ns = stat.st_mtime_ns
-    wal = path.with_name(path.name + "-wal")
+def _stamp(canonical: Path) -> _Stamp:
+    """Look for the WAL beside the canonical database path."""
+    stat = os.stat(canonical)
     try:
-        wal_stat = wal.stat()
-    except OSError:
-        pass
+        sidecar = os.stat(str(canonical) + "-wal")
+    except FileNotFoundError:
+        wal = None
     else:
-        size += wal_stat.st_size
-        mtime_ns = max(mtime_ns, wal_stat.st_mtime_ns)
-    return _Stamp(size, mtime_ns)
+        # Include both salts so a recycled WAL cannot reuse a previous snapshot.
+        header = _wal_prefix(canonical, 32) if sidecar.st_ino and sidecar.st_size >= 32 else None
+        wal = _WalStamp(sidecar.st_dev, sidecar.st_ino, sidecar.st_size,
+                        sidecar.st_mtime_ns, getattr(sidecar, "st_ctime_ns", None),
+                        header.hex() if header else None)
+    return _Stamp(stat.st_size, stat.st_mtime_ns, stat.st_dev, stat.st_ino,
+                  getattr(stat, "st_ctime_ns", None), wal)
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
-    """Open read-only; never create or recover the file."""
-    uri = f"file:{Path(os.path.abspath(path)).as_posix()}?mode=ro"
+def _unchanged(canonical: Path, stamp: _Stamp) -> bool:
     try:
-        connection = sqlite3.connect(uri, uri=True, timeout=2.0)
+        return _stamp(canonical) == stamp
+    except OSError:
+        return False
+
+
+def _ancestor_stamps(canonical: Path) -> tuple[tuple[int, int, int, int], ...] | None:
+    """Renaming a directory and restoring it still changes its parent's times."""
+    try:
+        return tuple(
+            (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+            for st in map(os.stat, canonical.parents)
+        )
+    except OSError:
+        return None
+
+
+class _ReadConnection(sqlite3.Connection):
+    """Report the open mode without changing the connection API."""
+
+    used_immutable: bool
+
+
+def _connect_ro(path: Path, *, immutable: bool = False) -> _ReadConnection:
+    """Prefer a WAL-aware reader for sessions and a sidecar-free schema probe."""
+    uri = _sqlite_uri(path)
+    # Even mode=ro can create -shm and -wal on a writable filesystem.
+    timeout = 0 if immutable else 2.0
+    try:
+        connection = sqlite3.connect(uri + ("&immutable=1" if immutable else ""),
+                                     uri=True, timeout=timeout, factory=_ReadConnection)
     except sqlite3.Error:
-        try:
-            connection = sqlite3.connect(uri + "&immutable=1", uri=True, timeout=2.0)
-        except sqlite3.Error:
+        if immutable:
             raise
-    connection.execute("PRAGMA query_only = 1")
-    return connection
+        immutable = True
+        connection = sqlite3.connect(uri + "&immutable=1", uri=True, timeout=timeout,
+                                     factory=_ReadConnection)
+    ready = False
+    try:
+        connection.execute("PRAGMA query_only = 1")
+        if type(connection) is _ReadConnection:
+            connection.used_immutable = immutable
+        ready = True
+        return connection
+    finally:
+        if not ready:
+            connection.close()
+
+
+def _data_version(connection: sqlite3.Connection) -> int | None:
+    """SQLite's data version is comparable only on the same open connection."""
+    try:
+        return connection.execute("PRAGMA data_version").fetchone()[0]
+    except (OSError, sqlite3.Error, TypeError, IndexError):
+        return None
+
+
+def _matches_source(
+    connection: sqlite3.Connection, canonical: Path, stamp: _Stamp, version: int | None,
+) -> bool:
+    """Check the open reader against the pre-open file and WAL identities."""
+    try:
+        opened = next((file for _, name, file in connection.execute("PRAGMA database_list")
+                       if name == "main"), None)
+        if not opened or os.path.realpath(opened) != str(canonical):
+            return False
+        if version is None or version != _data_version(connection):
+            return False
+        if not _unchanged(canonical, stamp):
+            return False
+        if stamp.has_wal:
+            # A live snapshot can legitimately differ from the main header.
+            return True
+
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        page_count = connection.execute("PRAGMA page_count").fetchone()[0]
+        return page_size * page_count == stamp.st_size
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, IndexError):
+        return False
 
 
 @dataclass
@@ -324,6 +636,17 @@ class _Parsed:
     model: str
     usage: dict[str, int] | None
     events: list[SessionEvent]
+    used_immutable: bool = field(default=False, compare=False)
+    validated_stamp: _Stamp | None = field(default=None, compare=False)
+
+    def can_cache(self, path: Path, stamp: _Stamp) -> bool:
+        # Equality covers both the initial scan and the immediate pre-open
+        # stamp. Recheck after close, including WAL creation or removal.
+        return (
+            self.validated_stamp == stamp
+            and not (self.used_immutable and stamp.has_wal)
+            and _unchanged(path, stamp)
+        )
 
 
 def data_dir() -> Path:
@@ -345,19 +668,76 @@ class AntigravityAdapter:
     def available(self) -> bool:
         return _paths.antigravity_available(self.store())
 
+    def _database_entries(self) -> Iterator[os.DirEntry[str]]:
+        with os.scandir(self.store()) as entries:
+            for entry in entries:
+                if entry.name.endswith(".db") and entry.name != "conversation_summaries.db":
+                    yield entry
+
     def _databases(self) -> list[Path]:
-        root = self.store()
+        paths = []
         try:
-            entries = sorted(root.iterdir())
+            for entry in self._database_entries():
+                try:
+                    if entry.is_file():
+                        paths.append(Path(entry.path))
+                except OSError:
+                    continue  # inaccessible individual conversation
         except OSError:
             return []
-        return [
-            path
-            for path in entries
-            if path.is_file()
-            and path.suffix == ".db"
-            and path.name != "conversation_summaries.db"
-        ]
+        return sorted(paths)
+
+    def _doctor_probe(self) -> None:
+        """Check store access and sample schemas without decoding conversations."""
+
+        saw_db_entries = False
+
+        def candidates() -> Iterator[tuple[int, str]]:
+            nonlocal saw_db_entries
+            for entry in self._database_entries():
+                saw_db_entries = True
+                try:
+                    if entry.is_file():
+                        yield entry.stat().st_mtime_ns, entry.path
+                except OSError:
+                    continue
+
+        try:
+            newest = nlargest(3, candidates())
+        except OSError as exc:
+            raise AdapterError(f"cannot scan {self.store()}: {exc}") from exc
+        if saw_db_entries and not newest:
+            raise AdapterError(f"cannot access any conversation database in {self.store()}")
+
+        inconclusive = False
+        for _, path in newest:
+            try:
+                canonical = Path(os.path.realpath(path))
+                connection = _connect_ro(canonical, immutable=True)
+                try:
+                    # Force SQLite to read the schema before considering WAL-only tables.
+                    connection.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+                    try:
+                        connection.execute(
+                            "SELECT typeof(idx), typeof(metadata) FROM steps LIMIT 1"
+                        ).fetchone()
+                        connection.execute(
+                            "SELECT typeof(idx), typeof(data) FROM gen_metadata LIMIT 1"
+                        ).fetchone()
+                    except sqlite3.OperationalError as exc:
+                        if (str(exc).lower().startswith(("no such table", "no such column"))
+                                and _has_plausible_wal(connection, canonical)):
+                            inconclusive = True
+                        continue
+                finally:
+                    connection.close()
+            except (sqlite3.Error, OSError):
+                continue
+            return
+        if newest and not inconclusive:
+            raise AdapterError(
+                f"cannot read conversation tables in any of {len(newest)} sampled databases"
+            )
 
     def sessions(
         self, since: datetime, *, cache: ParseCache | None = None
@@ -370,28 +750,31 @@ class AntigravityAdapter:
         )
         since_ts = since_aware.timestamp()
 
-        candidates: list[tuple[Path, _Stamp]] = []
+        # The first sorted alias supplies the session ID. All I/O uses its target.
+        candidates: dict[Path, tuple[str, _Stamp]] = {}
+        cached = {}
+        misses: list[Path] = []
         for path in self._databases():
             try:
-                stamp = _stamp(path)
+                canonical = Path(os.path.realpath(path))
+                if canonical in candidates:
+                    continue
+                stamp = _stamp(canonical)
             except OSError:
                 continue
             if cache is not None:
-                cache.mark_seen(NAME, path)
-            # A file whose every byte is older than the cutoff cannot hold a
-            # newer step; skip the SQLite open entirely.
-            if stamp.st_mtime_ns / 1_000_000_000 < since_ts:
+                cache.mark_seen(NAME, canonical, resolved=True)
+            if stamp.latest_mtime_ns / 1_000_000_000 < since_ts:
                 continue
-            candidates.append((path, stamp))
-
-        cached: dict[Path, object] = {}
-        misses: list[Path] = []
-        for path, stamp in candidates:
-            record = cache.get(NAME, path, stamp) if cache is not None else None
+            candidates[canonical] = (path.stem, stamp)
+            record = (
+                cache.get(NAME, canonical, stamp)
+                if cache is not None and stamp.cacheable else None
+            )
             if record is not None:
-                cached[path] = record
+                cached[canonical] = record
             else:
-                misses.append(path)
+                misses.append(canonical)
 
         # Each conversation is an independent SQLite file; reading and
         # protobuf-decoding several at once keeps a cold store (hundreds of
@@ -399,18 +782,18 @@ class AntigravityAdapter:
         parsed = self._parse_many(misses)
 
         now = utcnow()
-        for path, stamp in candidates:
-            record = cached.get(path)
+        for canonical, (session_id, stamp) in candidates.items():
+            record = cached.get(canonical)
             if record is not None:
                 meta = record.meta
                 usage = dict(record.usage) if record.usage is not None else None
-                events_loader = _cached_events_loader(cache, record, path, self)
+                events_loader = _cached_events_loader(cache, record, canonical, self, stamp)
             else:
-                result = parsed.get(path)
+                result = parsed.get(canonical)
                 if result is None:
                     continue  # locked/corrupt session: skip, keep the rest
                 meta = {
-                    "id": result.id,
+                    "id": session_id,
                     "cwd": "",
                     "branch": "",
                     "started_at": result.started_at,
@@ -423,10 +806,10 @@ class AntigravityAdapter:
                 usage = result.usage
                 events = result.events
                 events_loader = lambda events=events: events
-                if cache is not None:
+                if cache is not None and result.can_cache(canonical, stamp):
                     record = cache.put(
                         NAME,
-                        path,
+                        canonical,
                         stamp,
                         meta,
                         has_usage=True,
@@ -435,7 +818,7 @@ class AntigravityAdapter:
                         events=events,
                     )
                     events_loader = _cached_events_loader(
-                        cache, record, path, self
+                        cache, record, canonical, self, stamp
                     )
 
             last_active = meta["last_active_at"]
@@ -443,7 +826,7 @@ class AntigravityAdapter:
                 continue
             yield Session(
                 adapter=NAME,
-                id=meta["id"],
+                id=session_id,
                 cwd="",
                 branch="",
                 started_at=meta["started_at"],
@@ -469,28 +852,46 @@ class AntigravityAdapter:
     def _parse_safe(self, path: Path) -> _Parsed | None:
         try:
             return self._parse(path)
-        except (sqlite3.Error, OSError, _BadProtobuf, ValueError, TypeError):
+        except (sqlite3.Error, OSError, _BadProtobuf, ValueError, TypeError, RecursionError):
             return None
 
     def _parse(self, path: Path) -> _Parsed | None:
         """Read one conversation database; returns None when it has no steps."""
+        try:
+            stamp = _stamp(path)
+        except OSError:
+            stamp = None  # May still be readable, but cannot safely populate the cache.
+        ancestors_before = _ancestor_stamps(path)
+        # Only SQLite may open the database. Closing a separate descriptor
+        # can release another connection's POSIX locks in this process.
         connection = _connect_ro(path)
         try:
+            used_immutable = getattr(connection, "used_immutable", False)
+            version = _data_version(connection)
             rows = connection.execute(
                 "SELECT idx, metadata FROM steps ORDER BY idx"
             ).fetchall()
             gen_rows = connection.execute(
                 "SELECT idx, data FROM gen_metadata ORDER BY idx"
             ).fetchall()
+            verified = (
+                stamp is not None and stamp.cacheable
+                and type(connection) is _ReadConnection
+                and ancestors_before is not None
+                and _matches_source(connection, path, stamp, version)
+                and _ancestor_stamps(path) == ancestors_before
+            )
         finally:
             connection.close()
+        if verified:
+            verified = _ancestor_stamps(path) == ancestors_before and _unchanged(path, stamp)
 
         timestamps: dict[int, datetime] = {}
         evidence: dict[int, str] = {}
         for idx, metadata in rows:
             if type(idx) is not int or not isinstance(metadata, (bytes, bytearray)):
                 continue
-            blob = bytes(metadata)
+            blob = metadata if type(metadata) is bytes else bytes(metadata)
             try:
                 seconds, tool = _step_info(blob)
             except _BadProtobuf:
@@ -516,7 +917,7 @@ class AntigravityAdapter:
             if not isinstance(data, (bytes, bytearray)):
                 continue
             try:
-                call = _gen_call(bytes(data))
+                call = _gen_call(data if type(data) is bytes else bytes(data))
             except _BadProtobuf:
                 continue
             if call is None or call.input + call.output + call.cache_read == 0:
@@ -567,11 +968,13 @@ class AntigravityAdapter:
             model=models.most_common(1)[0][0] if models else "",
             usage=usage,
             events=events,
+            used_immutable=used_immutable,
+            validated_stamp=stamp if verified else None,
         )
 
 
 def _cached_events_loader(
-    cache: ParseCache, record, path: Path, adapter: AntigravityAdapter
+    cache: ParseCache, record, path: Path, adapter: AntigravityAdapter, stamp: _Stamp
 ):
     """Decode events from the cache; re-read the database on a corrupt entry."""
 
@@ -579,11 +982,8 @@ def _cached_events_loader(
         decoded = cache.decode_events(record)
         if decoded is not None:
             return decoded
-        try:
-            parsed = adapter._parse(path)
-        except (sqlite3.Error, OSError, _BadProtobuf):
-            return []
-        if parsed is None:
+        parsed = adapter._parse_safe(path)
+        if parsed is None or not parsed.can_cache(path, stamp):
             return []
         cache.set_events(record, parsed.events)
         return parsed.events

@@ -456,52 +456,54 @@ class ExportSegmentsTests(unittest.TestCase):
     def _build_db(self, path: Path, worktrees: dict[str, Path]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(path)
-        connection.executescript(
-            """
-            CREATE TABLE session_v2 (
-                id TEXT, directory TEXT, title TEXT, model TEXT,
-                time_created INTEGER, time_updated INTEGER,
-                time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
-                tokens_input INTEGER, tokens_output INTEGER,
-                tokens_cache_read INTEGER, tokens_cache_write INTEGER
-            );
-            CREATE TABLE session_message (
-                id TEXT, session_id TEXT, type TEXT, seq INTEGER,
-                time_created INTEGER, time_updated INTEGER, data TEXT
-            );
-            """
-        )
-        base_ms = int(T0.timestamp() * 1000)
-        connection.execute(
-            "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("ses-long", "/elsewhere", "long", '{"id":"glm-5.3"}',
-             base_ms, base_ms + 3_700_000, base_ms + 3_700_000, base_ms + 3_700_000,
-             None, 600, 60, 0, 0),
-        )
-        messages = [
-            (base_ms + 60_000,
-             {"time": {"created": base_ms + 60_000},
-              "content": [{"type": "tool", "name": "Read",
-                           "state": {"input": {"filePath": str(worktrees["T001"] / "src" / "app.py")}}}],
-              "tokens": {"input": 100, "output": 10, "total": 110}}),
-            (base_ms + 1_860_000,
-             {"time": {"created": base_ms + 1_860_000},
-              "content": [{"type": "tool", "name": "Bash",
-                           "state": {"input": {"command": "atb check T002"}}}],
-              "tokens": {"input": 200, "output": 20, "total": 220}}),
-            (base_ms + 3_660_000,
-             {"time": {"created": base_ms + 3_660_000},
-              "content": [{"type": "text", "text": "SECRET_BODY_TEXT working"}],
-              "tokens": {"input": 300, "output": 30, "total": 330}}),
-        ]
-        for index, (created, data) in enumerate(messages):
-            connection.execute(
-                "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
-                (f"m{index}", "ses-long", "assistant", index, created, created,
-                 json.dumps(data)),
+        try:
+            connection.executescript(
+                """
+                CREATE TABLE session_v2 (
+                    id TEXT, directory TEXT, title TEXT, model TEXT,
+                    time_created INTEGER, time_updated INTEGER,
+                    time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
+                    tokens_input INTEGER, tokens_output INTEGER,
+                    tokens_cache_read INTEGER, tokens_cache_write INTEGER
+                );
+                CREATE TABLE session_message (
+                    id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                    time_created INTEGER, time_updated INTEGER, data TEXT
+                );
+                """
             )
-        connection.commit()
-        connection.close()
+            base_ms = int(T0.timestamp() * 1000)
+            connection.execute(
+                "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("ses-long", "/elsewhere", "long", '{"id":"glm-5.3"}',
+                 base_ms, base_ms + 3_700_000, base_ms + 3_700_000, base_ms + 3_700_000,
+                 None, 600, 60, 0, 0),
+            )
+            messages = [
+                (base_ms + 60_000,
+                 {"time": {"created": base_ms + 60_000},
+                  "content": [{"type": "tool", "name": "Read",
+                               "state": {"input": {"filePath": str(worktrees["T001"] / "src" / "app.py")}}}],
+                  "tokens": {"input": 100, "output": 10, "total": 110}}),
+                (base_ms + 1_860_000,
+                 {"time": {"created": base_ms + 1_860_000},
+                  "content": [{"type": "tool", "name": "Bash",
+                               "state": {"input": {"command": "atb check T002"}}}],
+                  "tokens": {"input": 200, "output": 20, "total": 220}}),
+                (base_ms + 3_660_000,
+                 {"time": {"created": base_ms + 3_660_000},
+                  "content": [{"type": "text", "text": "SECRET_BODY_TEXT working"}],
+                  "tokens": {"input": 300, "output": 30, "total": 330}}),
+            ]
+            for index, (created, data) in enumerate(messages):
+                connection.execute(
+                    "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+                    (f"m{index}", "ses-long", "assistant", index, created, created,
+                     json.dumps(data)),
+                )
+            connection.commit()
+        finally:
+            connection.close()
 
     def test_long_session_split_by_three_evidences(self):
         with tempfile.TemporaryDirectory() as tmp:

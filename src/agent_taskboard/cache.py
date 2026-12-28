@@ -56,11 +56,13 @@ def cache_dir() -> Path:
     return home() / ".cache" / "agent-taskboard"
 
 
-def open_cache(*, enabled: bool = True, directory: Path | None = None) -> ParseCache | None:
+def open_cache(
+    *, enabled: bool = True, directory: Path | None = None, read_only: bool = False,
+) -> ParseCache | None:
     """Return a :class:`ParseCache` when caching is enabled, else ``None``."""
     if not enabled or is_disabled():
         return None
-    return ParseCache(directory if directory is not None else cache_dir())
+    return ParseCache(directory if directory is not None else cache_dir(), read_only=read_only)
 
 
 def _safe_adapter(adapter: str) -> str:
@@ -69,17 +71,22 @@ def _safe_adapter(adapter: str) -> str:
 
 def _cache_filename(adapter: str, real_path: str) -> str:
     digest = hashlib.sha256(
-        f"{adapter}\0{real_path}".encode("utf-8")
+        f"{adapter}\0{real_path}".encode("utf-8", errors="surrogateescape")
     ).hexdigest()[:32]
     return f"{_safe_adapter(adapter)}__{digest}.json"
 
 
-def _file_stamp(st: os.stat_result | None, stamp: dict | list | None) -> tuple[int, int]:
+def _file_stamp(
+    st: os.stat_result | None, stamp: dict | list | None,
+) -> tuple[int, int, dict | list | None]:
     if st is not None:
-        return st.st_size, st.st_mtime_ns
+        # A composite source can carry additional JSON identity (e.g. a WAL).
+        if stamp is None:
+            stamp = getattr(st, "cache_stamp", None)
+        return st.st_size, st.st_mtime_ns, stamp
     if stamp is None:
         raise ValueError("a source stat or custom stamp is required")
-    return 0, 0
+    return 0, 0, stamp
 
 
 def _iso_encode(dt: datetime | None) -> str | None:
@@ -244,7 +251,8 @@ class CacheRecord:
 class ParseCache:
     """Parse cache backed by one 0600 JSON file per source or store member."""
 
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, read_only: bool = False):
+        self.read_only = bool(read_only)
         self.directory = Path(directory)
         self._realpaths: dict[Path, str] = {}
         self._entries: dict[str, CacheRecord] = {}
@@ -268,8 +276,14 @@ class ParseCache:
         # the store. Resolving it again could follow a newly swapped symlink.
         return f"{path}\0{member}"
 
-    def mark_seen(self, adapter: str, path: Path, *, member: str | None = None) -> str:
+    def mark_seen(
+        self, adapter: str, path: Path, *, member: str | None = None, resolved: bool = False,
+    ) -> str:
         """Protect a source or a single store member from pruning."""
+        if resolved:
+            # Keep the caller's pinned identity for subsequent get/put calls.
+            # Even a previously canonical path can be replaced with a symlink.
+            self._realpaths[path] = str(path)
         fname = _cache_filename(adapter, self._key(path, member))
         self._seen.setdefault(adapter, set()).add(fname)
         return fname
@@ -285,7 +299,7 @@ class ParseCache:
         """Match a file stat, or pass None and a JSON stamp for a store member."""
         real = self._key(path, member)
         fname = self.mark_seen(adapter, path, member=member)
-        size, mtime_ns = _file_stamp(st, stamp)
+        size, mtime_ns, stamp = _file_stamp(st, stamp)
 
         existing = self._entries.get(fname)
         if existing is not None:
@@ -366,7 +380,7 @@ class ParseCache:
         """Store freshly parsed metadata (and optional usage/events) in memory."""
         real = self._key(path, member)
         fname = self.mark_seen(adapter, path, member=member)
-        size, mtime_ns = _file_stamp(st, stamp)
+        size, mtime_ns, stamp = _file_stamp(st, stamp)
         record = CacheRecord(
             filename=fname,
             adapter=adapter,
@@ -380,7 +394,7 @@ class ParseCache:
             usage=dict(usage) if usage is not None else None,
             has_events=has_events,
             raw_events=serialize_events(events or []) if has_events else None,
-            dirty=True,
+            dirty=not self.read_only,
         )
         self._entries[fname] = record
         return record
@@ -388,18 +402,18 @@ class ParseCache:
     def set_usage(
         self, record: CacheRecord, usage: dict[str, int] | None
     ) -> None:
-        """Attach resolved session usage to ``record`` and mark it dirty."""
+        """Attach resolved session usage to ``record`` in memory."""
         record.has_usage = True
         record.usage = dict(usage) if usage is not None else None
-        record.dirty = True
+        record.dirty = not self.read_only
 
     def set_events(
         self, record: CacheRecord, events: list[SessionEvent]
     ) -> None:
-        """Attach resolved segmentation events to ``record`` and mark it dirty."""
+        """Attach resolved segmentation events to ``record`` in memory."""
         record.has_events = True
         record.raw_events = serialize_events(events)
-        record.dirty = True
+        record.dirty = not self.read_only
 
     def decode_events(self, record: CacheRecord) -> list[SessionEvent] | None:
         """Decode cached events from ``record``, or ``None`` if absent/corrupt."""
@@ -414,6 +428,8 @@ class ParseCache:
 
     def flush(self, *, only: CacheRecord | None = None) -> None:
         """Persist dirty records, optionally just one late lazy-loader result."""
+        if self.read_only:
+            return
         if only is not None and self._entries.get(only.filename) is not only:
             return
         for record in (only,) if only is not None else self._entries.values():
@@ -455,7 +471,7 @@ class ParseCache:
 
     def prune(self) -> int:
         """Delete cache files for completed adapters not seen in this run."""
-        if not self._completed_adapters or not self.directory.is_dir():
+        if self.read_only or not self._completed_adapters or not self.directory.is_dir():
             return 0
         patterns = {
             adapter: re.compile(rf"{re.escape(_safe_adapter(adapter))}__[0-9a-f]{{32}}\.json")
@@ -486,5 +502,7 @@ class ParseCache:
 
     def finish(self) -> None:
         """Persist dirty records and prune stale entries."""
+        if self.read_only:
+            return
         self.flush()
         self.prune()

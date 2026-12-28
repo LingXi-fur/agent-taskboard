@@ -115,24 +115,48 @@ class LazyAdapter:
         return f"LazyAdapter({self.name!r})"
 
 
-def iter_sessions(adapter: Any, since: datetime, cache: Any) -> Iterator[Session]:
-    """Forward an optional cache only to readers that declare it."""
-    if cache is None:
-        return adapter.sessions(since)
-    if isinstance(adapter, LazyAdapter):
-        return adapter.sessions(since, cache=cache)
+def _doctor_probe_for(adapter: Any):
+    """Only the registered Antigravity class owns the private fast probe."""
+    if type(adapter) is LazyAdapter:
+        if adapter._class != _BUILTINS["antigravity"]:
+            return None
+        adapter = adapter._resolve()
+    module = sys.modules.get(f"{__name__}.antigravity")
+    if module is not None and type(adapter) is vars(module).get(_BUILTINS["antigravity"]):
+        return adapter._doctor_probe
+    return None
 
+
+def _accepts_cache_kwarg(sessions: Any, *, required_only: bool = False) -> bool:
+    """Legacy wrappers may pass every unnamed option to a cache-unaware reader."""
     import inspect
 
     try:
-        params = inspect.signature(adapter.sessions).parameters
+        try:
+            import annotationlib
+        except ImportError:
+            signature = inspect.signature(sessions)
+        else:
+            # PEP 649 annotations may refer to imports under TYPE_CHECKING.
+            signature = inspect.signature(sessions, annotation_format=annotationlib.Format.STRING)
     except (TypeError, ValueError):
-        params = {}
-    if "cache" in params and params["cache"].kind in (
-        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
+        return False
+    param = signature.parameters.get("cache")
+    return (
+        param is not None
+        and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        and (not required_only or param.default is inspect.Parameter.empty)
+    )
+
+
+def iter_sessions(adapter: Any, since: datetime, cache: Any) -> Iterator[Session]:
+    """Shared dispatch for doctor and collection. Never retry a failed reader."""
+    sessions = adapter.sessions
+    if isinstance(adapter, LazyAdapter) or _accepts_cache_kwarg(
+        sessions, required_only=cache is None
     ):
-        return adapter.sessions(since, cache=cache)
-    return adapter.sessions(since)
+        return sessions(since, cache=cache)
+    return sessions(since)
 
 
 def load_adapters(*, only: str | None = None) -> LoaderState:

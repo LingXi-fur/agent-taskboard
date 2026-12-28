@@ -44,34 +44,36 @@ def _copy_fixture(source: Path, target: Path, worktree: str) -> None:
 def _build_db(path: Path, directory: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
-    connection.executescript(
-        f"""
-        CREATE TABLE session_v2 (
-            id TEXT, directory TEXT, title TEXT, model TEXT,
-            time_created INTEGER, time_updated INTEGER,
-            time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
-            tokens_input INTEGER, tokens_output INTEGER,
-            tokens_cache_read INTEGER, tokens_cache_write INTEGER
-        );
-        CREATE TABLE session_message (
-            id TEXT, session_id TEXT, type TEXT, seq INTEGER,
-            time_created INTEGER, time_updated INTEGER, data TEXT
-        );
-        INSERT INTO session_v2 VALUES (
-            'ses_demo1', '{directory}', 'demo task',
-            '{{"id":"glm-5.3","providerID":"opencode-go"}}',
-            1795000000000, 1795000600000,
-            1795000600000, 1795000000000, NULL,
-            11223, 2537, 99000, 4000
-        );
-        INSERT INTO session_message VALUES (
-            'msg2', 'ses_demo1', 'assistant', 2, 1795000600000, 1795000600000,
-            '{{"content":[{{"type":"text","text":"Skeleton in place."}}]}}'
-        );
-        """
-    )
-    connection.commit()
-    connection.close()
+    try:
+        connection.executescript(
+            f"""
+            CREATE TABLE session_v2 (
+                id TEXT, directory TEXT, title TEXT, model TEXT,
+                time_created INTEGER, time_updated INTEGER,
+                time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
+                tokens_input INTEGER, tokens_output INTEGER,
+                tokens_cache_read INTEGER, tokens_cache_write INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT
+            );
+            INSERT INTO session_v2 VALUES (
+                'ses_demo1', '{directory}', 'demo task',
+                '{{"id":"glm-5.3","providerID":"opencode-go"}}',
+                1795000000000, 1795000600000,
+                1795000600000, 1795000000000, NULL,
+                11223, 2537, 99000, 4000
+            );
+            INSERT INTO session_message VALUES (
+                'msg2', 'ses_demo1', 'assistant', 2, 1795000600000, 1795000600000,
+                '{{"content":[{{"type":"text","text":"Skeleton in place."}}]}}'
+            );
+            """
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 class SessionsTests(unittest.TestCase):

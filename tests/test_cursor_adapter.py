@@ -32,19 +32,21 @@ def _create_workspace(
     )
     db_path = ws_dir / "state.vscdb"
     conn = sqlite3.connect(db_path)
-    conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
-    if composer_data is not None:
-        conn.execute(
-            "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
-            ("composer.composerData", json.dumps(composer_data)),
-        )
-    if aichat_data is not None:
-        conn.execute(
-            "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
-            ("workbench.panel.aichat.view.aichat.chatdata", json.dumps(aichat_data)),
-        )
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+        if composer_data is not None:
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                ("composer.composerData", json.dumps(composer_data)),
+            )
+        if aichat_data is not None:
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                ("workbench.panel.aichat.view.aichat.chatdata", json.dumps(aichat_data)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
     return db_path
 
 

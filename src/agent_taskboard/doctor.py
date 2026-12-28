@@ -842,9 +842,11 @@ def _check_adapters() -> list[dict[str, Any]]:
     A broken or missing adapter is never a FAIL: observing sessions is
     optional, so it must not turn `atb doctor` red.
     """
-    from . import adapters
+    from . import adapters, cache
 
     items: list[dict[str, Any]] = []
+    ro_cache = cache.open_cache(read_only=True)
+    probe_since = datetime.now(timezone.utc) - timedelta(minutes=5)
     state = adapters.load_adapters()
     for failure in state.errors:
         items.append(
@@ -879,11 +881,16 @@ def _check_adapters() -> list[dict[str, Any]]:
                 )
             )
             continue
-        # cheap read probe: a store that exists but cannot be parsed is a WARN
+        # Attribute lookup resolves a lazy parser, so wait for availability.
         try:
-            probe_since = datetime.now(timezone.utc) - timedelta(minutes=5)
-            for _ in adapter.sessions(probe_since):
-                pass  # only recent files are read, so this stays fast
+            probe = adapters._doctor_probe_for(adapter)
+            if callable(probe):
+                probe()
+                detail = "store accessible; no conclusive error in sampled databases"
+            else:
+                for _ in adapters.iter_sessions(adapter, probe_since, ro_cache):
+                    pass  # exhaust generators to surface read errors
+                detail = "store found; sessions observable"
         except Exception as exc:
             items.append(
                 _check_entry(
@@ -894,11 +901,7 @@ def _check_adapters() -> list[dict[str, Any]]:
                 )
             )
             continue
-        items.append(
-            _check_entry(
-                f"adapter:{name}", "OK", "store found; sessions observable"
-            )
-        )
+        items.append(_check_entry(f"adapter:{name}", "OK", detail))
     return items
 
 

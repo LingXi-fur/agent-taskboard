@@ -17,6 +17,7 @@ root with ``ATB_CODEX_HOME``.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterator
 from datetime import datetime
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import _paths
+from ._files import session_files
 from .base import (
     TAIL_BYTES,
     USAGE_SCAN_LIMIT,
@@ -89,19 +91,19 @@ class CodexAdapter:
         if not stores:
             return
         now = utcnow()
-        seen_inodes: set[tuple[int, int]] = set()
+        seen: set[tuple[int, int] | str] = set()
         for store in stores:
-            try:
-                paths = sorted(store.rglob("rollout-*.jsonl*"))
-            except OSError:
-                continue
-            for path in paths:
+            for path in session_files(store, "rollout-*.jsonl*"):
                 try:
                     st = path.stat()
-                    key = (st.st_dev, st.st_ino)
-                    if key in seen_inodes:
+                    # FAT and some Windows stores report zero for every file.
+                    key = (
+                        (st.st_dev, st.st_ino) if st.st_ino
+                        else os.path.normcase(os.path.realpath(path))
+                    )
+                    if key in seen:
                         continue
-                    seen_inodes.add(key)
+                    seen.add(key)
                 except OSError:
                     continue
                 if cache is not None:

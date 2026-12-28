@@ -1268,22 +1268,24 @@ class AdapterHardeningTests(unittest.TestCase):
                 encoding="utf-8",
             )
             conn = sqlite3.connect(c_ws / "state.vscdb")
-            conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
-            conn.execute(
-                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
-                (
-                    "composer.composerData",
-                    json.dumps({
-                        "allComposers": [{
-                            "composerId": "hash-comp-1",
-                            "name": "Hash path session",
-                            "lastUpdatedAt": fresh_ms,
-                        }]
-                    }),
-                ),
-            )
-            conn.commit()
-            conn.close()
+            try:
+                conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+                conn.execute(
+                    "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                    (
+                        "composer.composerData",
+                        json.dumps({
+                            "allComposers": [{
+                                "composerId": "hash-comp-1",
+                                "name": "Hash path session",
+                                "lastUpdatedAt": fresh_ms,
+                            }]
+                        }),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
             c_sessions = list(CursorAdapter(root=special_dir / "cursor").sessions(since))
             self.assertEqual([s.id for s in c_sessions], ["hash-comp-1"])
@@ -1295,22 +1297,24 @@ class AdapterHardeningTests(unittest.TestCase):
                 encoding="utf-8",
             )
             conn = sqlite3.connect(w_ws / "state.vscdb")
-            conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
-            conn.execute(
-                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
-                (
-                    "windsurf.cascadeData",
-                    json.dumps({
-                        "cascades": [{
-                            "cascadeId": "hash-cascade-1",
-                            "name": "Hash path cascade",
-                            "lastUpdatedAt": fresh_ms,
-                        }]
-                    }),
-                ),
-            )
-            conn.commit()
-            conn.close()
+            try:
+                conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+                conn.execute(
+                    "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                    (
+                        "windsurf.cascadeData",
+                        json.dumps({
+                            "cascades": [{
+                                "cascadeId": "hash-cascade-1",
+                                "name": "Hash path cascade",
+                                "lastUpdatedAt": fresh_ms,
+                            }]
+                        }),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
             w_sessions = list(WindsurfAdapter(root=special_dir / "windsurf").sessions(since))
             self.assertEqual([s.id for s in w_sessions], ["hash-cascade-1"])
@@ -1395,26 +1399,28 @@ class AdapterHardeningTests(unittest.TestCase):
             )
             c_db = c_ws / "state.vscdb"
             conn = sqlite3.connect(c_db)
-            conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
-            conn.execute(
-                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
-                (
-                    "composer.composerData",
-                    json.dumps(
-                        {
-                            "allComposers": [
-                                {
-                                    "composerId": "wal-comp-1",
-                                    "name": "WAL active session",
-                                    "lastUpdatedAt": fresh_ms,
-                                }
-                            ]
-                        }
+            try:
+                conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+                conn.execute(
+                    "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                    (
+                        "composer.composerData",
+                        json.dumps(
+                            {
+                                "allComposers": [
+                                    {
+                                        "composerId": "wal-comp-1",
+                                        "name": "WAL active session",
+                                        "lastUpdatedAt": fresh_ms,
+                                    }
+                                ]
+                            }
+                        ),
                     ),
-                ),
-            )
-            conn.commit()
-            conn.close()
+                )
+                conn.commit()
+            finally:
+                conn.close()
             os.utime(c_db, (old_ts, old_ts))
             c_wal = c_db.with_name(c_db.name + "-wal")
             c_wal.write_bytes(b"")
@@ -1432,26 +1438,28 @@ class AdapterHardeningTests(unittest.TestCase):
             )
             w_db = w_ws / "state.vscdb"
             conn = sqlite3.connect(w_db)
-            conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
-            conn.execute(
-                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
-                (
-                    "windsurf.cascadeData",
-                    json.dumps(
-                        {
-                            "cascades": [
-                                {
-                                    "cascadeId": "shm-cascade-1",
-                                    "name": "SHM active session",
-                                    "lastUpdatedAt": fresh_ms,
-                                }
-                            ]
-                        }
+            try:
+                conn.execute("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+                conn.execute(
+                    "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                    (
+                        "windsurf.cascadeData",
+                        json.dumps(
+                            {
+                                "cascades": [
+                                    {
+                                        "cascadeId": "shm-cascade-1",
+                                        "name": "SHM active session",
+                                        "lastUpdatedAt": fresh_ms,
+                                    }
+                                ]
+                            }
+                        ),
                     ),
-                ),
-            )
-            conn.commit()
-            conn.close()
+                )
+                conn.commit()
+            finally:
+                conn.close()
             os.utime(w_db, (old_ts, old_ts))
             w_shm = w_db.with_name(w_db.name + "-shm")
             w_shm.write_bytes(b"")
