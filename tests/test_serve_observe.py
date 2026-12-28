@@ -84,7 +84,8 @@ class ObserveModeTests(unittest.TestCase):
             with urllib.request.urlopen(request, timeout=10) as response:
                 return response.status, json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as error:
-            return error.code, json.loads(error.read().decode("utf-8"))
+            with error:
+                return error.code, json.loads(error.read().decode("utf-8"))
 
     def test_server_bind_does_not_call_reverse_dns(self):
         """HTTPServer's getfqdn() lookup hangs on CI runners without DNS.
@@ -300,7 +301,8 @@ class ObserveAutoSwitchTests(unittest.TestCase):
             ) as response:
                 self.fail("task endpoint should be 404")
         except urllib.error.HTTPError as error:
-            self.assertEqual(error.code, 404)
+            with error:
+                self.assertEqual(error.code, 404)
         finally:
             process.terminate()
             process.wait(timeout=10)

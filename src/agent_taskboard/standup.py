@@ -173,22 +173,6 @@ def _file_activity_ts(
     return latest
 
 
-def _note_dir(root: Path) -> Path | None:
-    """Git lists the main worktree first. Notes live there even in linked checkouts."""
-    try:
-        with gitops.per_worktree():
-            rows = gitops.worktree_list(cwd=root)
-        if rows and rows[0].get("path"):
-            main = Path(rows[0]["path"]).resolve()
-            return main / ".taskboard" / "notes"
-    except (gitops.GitError, OSError, RuntimeError):
-        pass
-    try:
-        return notes.storage_root(root) / ".taskboard" / "notes"
-    except (AtbError, OSError):
-        return None
-
-
 def _review_blockers(
     item: Sheet, cfg: config.Config, root: Path, *,
     actual: str | gitops.GitError, target: str, tip: str,
@@ -268,7 +252,7 @@ def collect_standup(
         except (gitops.GitError, OSError):
             target_failed = True
             target_tip = ""
-    note_dir = _note_dir(root) if active_sheets else None
+    note_dir = (cfg.repo_root if cfg.repo_root.is_absolute() else root) / ".taskboard" / "notes"
     live = {}
     review_tips = set()
     for item in active_sheets:

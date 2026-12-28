@@ -63,7 +63,7 @@ atb scan --file src/cart.ts --with-tasks --handoff ID --owner W2 --lang zh
 
 将 `ID` 和 `W2` 换成上次扫描给出的发现编号和可选工作树。省略 `--owner` 就是共同复核。普通 Git 仓库两条命令都去掉 `--with-tasks`，试用示例时两次都加 `--demo`。保持 `--target`、`--current` 和任务设置一致。
 
-`--with-tasks` 使用当前工作树的看板，只关联分支唯一匹配的活跃任务（`doing`、`review`、`rework`）。若任务明确禁止修改或超出允许范围，该工作树不能作为建议负责人。仅在双方任务都能确定且只有一方在范围内时，才建议由这一方负责。若双方任务都不允许改这个文件，请先暂停编辑、共同核对分工。此时即使可以起草，也只能生成共同复核的草稿。未匹配或存在歧义时请自行核对分工。
+`--with-tasks` 优先使用主工作树中已配置的协调看板。若主工作树没有看板配置，则使用当前关联工作树自己配置的独立看板。扫描只关联分支唯一匹配的活跃任务（`doing`、`review`、`rework`）。若任务明确禁止修改或超出允许范围，该工作树不能作为建议负责人。仅在双方任务都能确定且只有一方在范围内时，才建议由这一方负责。若双方任务都不允许改这个文件，请先暂停编辑、共同核对分工。此时即使可以起草，也只能生成共同复核的草稿。未匹配或存在歧义时请自行核对分工。
 
 `--handoff` 会重新扫描。若证据已变、扫描不完整或负责人不符合条件，请重新扫描后使用新编号。索引尚有未解决冲突、未提交改动无法可靠定位时，不提供交接草稿。退出码仍遵循原扫描规则，确认存在提交冲突时，即使草稿生成成功也可能返回 1。草稿不会自动发送、派单、执行测试或改代码。离线报告只预览生成当时的结果，转发前请复查。
 
@@ -651,7 +651,7 @@ atb note T002              # 列出备注
 atb note T002 --json --lang en
 ```
 
-备注存放在主 worktree 的 `.taskboard/notes/<ID>.jsonl`（在任务 worktree 里执行也一样）。`--by` 指定作者（默认取任务单的 `agent`）；`@FILE` 从 UTF-8 文件读正文。备注会出现在 `atb log` 时间线里，`atb review` 显示最近三条。
+备注存放在看板根目录下的 `.taskboard/notes/<ID>.jsonl`。主工作树已配置协调看板时，所有关联工作树共用该看板的备注。否则，使用当前关联工作树的独立看板存放备注。`--by` 指定作者（默认取任务单的 `agent`）；`@FILE` 从 UTF-8 文件读正文。备注会出现在 `atb log` 时间线里，`atb review` 显示最近三条。
 
 ### 11. 看 CI 是不是真红（`atb ci`）
 
@@ -764,7 +764,7 @@ stateDiagram-v2
 | `atb board (--html FILE \| --out FILE) [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、升级版 `--demo` 演示仓库、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
-| `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
+| `atb completion zsh\|bash\|fish\|powershell` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 
 所有命令均支持 `--help`。用 `atb --version` 查看已安装的版本。
 
@@ -817,7 +817,7 @@ stateDiagram-v2
 
 ## 命令补全
 
-`atb completion zsh|bash|fish` 直接从当前 CLI 解析器动态生成补全脚本，新增子命令和选项会自动同步，无需手工维护。
+`atb completion zsh|bash|fish|powershell` 直接从当前 CLI 解析器动态生成补全脚本，新增子命令和选项会自动同步，无需手工维护。
 
 任务号参数（例如 `T047`）会实时读取 `.taskboard/tasks/` 下任务单的头部元数据（不跑 git、不扫描会话），并按子命令过滤：
 
@@ -867,6 +867,15 @@ atb completion bash > ~/.local/share/bash-completion/completions/atb
 ```fish
 mkdir -p ~/.config/fish/completions
 atb completion fish > ~/.config/fish/completions/atb.fish
+```
+
+### PowerShell
+
+在 PowerShell 中保存并加载补全脚本。任务号按字面前缀匹配。
+
+```powershell
+atb completion powershell | Set-Content -Encoding utf8 ./atb-completion.ps1
+. ./atb-completion.ps1
 ```
 
 ## 派单前检查任务单（`atb lint`）
@@ -952,7 +961,7 @@ atb serve --read-only                  # 关闭写操作接口（纯只读控制
 
 在已登录本机 Antigravity 的环境，运行 `atb serve --enable-antigravity --open` 为当前单仓库会话启用 `agy`。只允许本机回环地址上的可写服务，保留已有同名配置。新建任务时选择 **Antigravity (agy)**。在详情中点击**预演命令**，展开查看交接文本。预览仅在本机生成，编辑后请重新预览。点击**运行 Agent** 才会读取最新任务单并派发。
 
-- 在本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）上，`atb serve` 默认启用带一次性 CSRF Token 防护的交互操作（新建/编辑任务单——其中 `+ 新建任务` 弹窗内置 **GitHub Issue 快速导入栏**，输入 `#42`、`owner/repo#42` 或完整 Issue URL，调用只读 `POST /api/v1/issues/preview` / `gh issue view` 自动回填建议标题、背景/验收项并持久化已校验的 `issue`/`issue_url` 供 `atb pr` 自动追加 `Closes #N`，在 `--demo`/`--read-only` 下自动隐藏——开工建 worktree、同步目标分支与预演、运行 `check --test`、追加备注、提交审查、打回返工、本地 `done --merge`——绝不自动 push）。传入 `--read-only` 可关闭写接口；绑定非本机 `--host` 时会强制进入 `--read-only`。
+- 在本机回环地址（`127.0.0.1`、`localhost`、`[::1]`）上，从主工作树启动的 `atb serve` 默认启用带一次性 CSRF Token 防护的交互操作（新建/编辑任务单——其中 `+ 新建任务` 弹窗内置 **GitHub Issue 快速导入栏**，输入 `#42`、`owner/repo#42` 或完整 Issue URL，调用只读 `POST /api/v1/issues/preview` / `gh issue view` 自动回填建议标题、背景/验收项并持久化已校验的 `issue`/`issue_url` 供 `atb pr` 自动追加 `Closes #N`，在 `--demo`/`--read-only` 下自动隐藏——开工建 worktree、同步目标分支与预演、运行 `check --test`、追加备注、提交审查、打回返工、本地 `done --merge`——绝不自动 push）。传入 `--read-only` 可关闭写接口；绑定非本机 `--host` 时会强制进入 `--read-only`，从关联 worktree 启动时也会自动进入只读模式（如需执行写操作或本地合并，请从主工作树启动）。
 - **带工程门禁的看板拖拽（Guarded Kanban Drag-and-Drop）**：在可写看板视图中，直接拖拽任务卡片即可触发合法状态流转：`todo → doing` 自动开工建 worktree、`rework → doing` 恢复 worktree、`doing`/`rework → review` 提交审查、`doing`/`review → rework` 弹出必填返工意见弹窗（下次交接自动置顶）、`review → done` 弹出合并确认框并实时刷新就绪状态/阻塞项，确认后仅在本地 `--no-ff` 合并到目标分支（绝不 push）。非法拖拽（如从 `done` 拖出、跳过 `review` 直接合并、已开工退回 `todo`）会被自动拦截并弹出原因 Toast。
 - 控制台配备悬浮液态玻璃顶栏与 **SSE 实时连接指示胶囊**（已连接 `/api/v1/stream` 时呈翡翠绿发光圆点，重连中为琥珀色）、5 列看板 / 列表双视图（按 `v` 键即可一键切换列表 ↔ 看板）、激活态筛选汇总条（显示 `显示 X / 共 Y` 与一键重置）、看板与列表卡片上的前置依赖数徽章、任务抽屉内嵌可点击展开的 unified git diff 阅读器（逐文件标注 `范围内` / `超出范围` / `禁止路径` 范围徽章）、任务抽屉内点击即复制分支名卡片与**可点击的「关联 Issue」磨砂玻璃卡片**（严格校验仅允许 `https://github.com/<owner>/<repo>/issues/<n>` 安全链接并在新标签页以 `rel="noopener noreferrer"` 打开，非法/不安全 URL 自动清洗为 `null`）、只读磨砂液态玻璃 **PR 描述预览弹窗**（在详情抽屉内点击「PR 描述」或按 `p`，由 `GET /api/v1/tasks/{id}/pr?lang=en|zh` 驱动——内置实时「可合并 / 需处理」状态胶囊、可选 `Closes #N` 徽章、EN/中文 实时切换、阻塞项汇总、可复制的建议 PR 标题、完整可滚动 Markdown 预览、可复制 `gh pr create` 命令栏及一键「复制 Markdown」+「复制 gh 命令」按钮；严格只读，绝不推送或创建 PR）、纯 SVG 依赖关系图（DAG）、按 Agent 效能分析表、**每日站会摘要弹窗**（点击顶栏「站会摘要」按钮、按 `s` 键或在 `⌘K` 中运行「打开每日站会摘要」，支持 `12h`/`24h`/`3d`/`7d` 窗口切换、KPI 概览条、Markdown 预览与一键复制 Markdown）、**任务单归档管理液态玻璃弹窗**（点击顶栏「归档」按钮、按 `a` 键或 `⌘K` → 「打开归档管理」，可预览可归档/被跳过的已完成任务、通过 `POST /api/v1/archive` 一键归档，并通过 `POST /api/v1/archive/restore` 一键恢复）、**一键批量操作**（**批量检查** `POST /api/v1/batch/check` 与只读**同步预演** `GET /api/v1/batch/sync-preview`，工具栏与 `⌘K` 均支持触发）、窄屏响应式布局优化（`<= 720px`）以及 **Linear/Raycast 键盘优先导航**：列表与看板视图均支持 `j`/`k` + `Enter` 移动聚焦并打开任务详情抽屉，`a` 打开归档管理，详情抽屉内按 `p` 打开只读液态玻璃 PR 描述预览弹窗、按 `c` 复制交接文本，配合 `⌘K` / `Ctrl+K`（命令面板）、`/`（搜索）、`v`（列表 ↔ 看板）、`n`（新建任务）、`s`（每日站会摘要）、`t`（切换主题）、随中英切换实时刷新的 `?` 快捷键帮助与 `Esc`（关闭抽屉或弹窗）。
 - **零活跃 / 全部完成优雅空状态**：当仓库没有活跃任务（全部任务已完成，或全新空看板）时，看板居中呈现 Apple 液态玻璃主卡片，全部完成态提供一键「新建任务」「展开已完成 (N)」「归档管理」按钮，空仓库态提供「创建第一个任务」按钮与可一键复制的 `atb new --from-issue` 快捷命令提示。

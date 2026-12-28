@@ -30,7 +30,7 @@ def linked_activity(cfg: config.Config, sheets: list[Sheet]) -> dict:
         end = session.last_active_at
         if end is None:
             continue
-        task_id = sessions.map_session_to_task(session, worktrees, branches)
+        task_id = sessions.map_session_to_task(session, worktrees, branches, repo_root=cfg.repo_root)
         if not task_id:
             continue
         if end.tzinfo is None:

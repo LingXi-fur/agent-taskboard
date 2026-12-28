@@ -22,7 +22,7 @@ PLACEHOLDER = "REPO_WT_PLACEHOLDER"
 ANTIGRAVITY_ID = "a1b2c3d4-0000-4000-8000-000000000044"
 
 
-def _copy_fixture(source: Path, target: Path, worktree: str) -> None:
+def _copy_fixture(source: Path, target: Path, worktree: str, *, repo: Path | None = None) -> None:
     """Copy a fixture tree, rewriting the worktree placeholder.
 
     The path is written with forward slashes: on Windows a backslash path
@@ -36,6 +36,9 @@ def _copy_fixture(source: Path, target: Path, worktree: str) -> None:
         destination = target / path.relative_to(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         text = path.read_text(encoding="utf-8")
+        if repo is not None:
+            # Exercise branch fallback from the coordinator, outside task worktrees.
+            text = text.replace("/scratch/unmapped-place", repo.resolve().as_posix())
         destination.write_text(
             text.replace(PLACEHOLDER, posix_worktree), encoding="utf-8"
         )
@@ -143,7 +146,7 @@ class SessionsTests(unittest.TestCase):
         _copy_fixture(
             FIXTURES / "claude_code" / "projects",
             base / "claude-home" / "projects",
-            str(worktree),
+            str(worktree), repo=repo,
         )
         _copy_fixture(
             FIXTURES / "codex" / "sessions",

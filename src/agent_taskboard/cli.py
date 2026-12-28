@@ -25,20 +25,22 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, gitops
+from .gitops import _same_directory
 from ._lazy import LazyModule
 from .errors import AtbError, CheckError, ConfigError, SheetError
 from .sheet import (
     STATUSES,
     Sheet,
-    TEMPLATE_BODY,
     append_rework_note,
     dump,
-    extract_section,
+    acceptance_text,
     next_id,
     normalize_body,
     parse,
+    render_new_sheet,
     slugify,
     to_dict,
+    validate_task_id,
 )
 
 
@@ -110,12 +112,7 @@ def _map_session_to_task(*args, **kwargs):
 
 
 def _session_task_maps(cfg: config.Config, sheets: list[Sheet]):
-    worktrees, branches = _sessions.session_task_maps(cfg, sheets)
-    adopted = {
-        sheet.id: checks.resolve_worktree(cfg, sheet).resolve()
-        for sheet in sheets if sheet.branch and sheet.extra.get("worktree")
-    }
-    return [(adopted.get(tid, path), tid) for path, tid in worktrees], branches
+    return _sessions.session_task_maps(cfg, sheets)
 
 
 def _task_session_activity(*args, **kwargs):
@@ -188,7 +185,7 @@ def _tasks_dir(repo_root: Path) -> Path:
 
 def _require_initialized(repo_root: Path) -> None:
     """Raise a friendly error when ``.taskboard/`` has not been initialised."""
-    if not (repo_root / ".taskboard" / "config.toml").exists():
+    if config.read_board_config(repo_root) is None:
         raise ConfigError("no .taskboard/ found here; run 'atb init' first")
 
 
@@ -295,15 +292,6 @@ def _dedup(paths: list[str]) -> list[str]:
 _GITIGNORE_ENTRIES = (".taskboard/runs/", ".taskboard/notes/", ".taskboard/agent-runs/")
 
 
-def _read_init_file(path: Path) -> bytes | None:
-    try:
-        return _fingerprint.read_regular_file(path.parent, path.name, max_bytes=256 * 1024)
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        raise AtbError(f"expected a regular file of at most 256 KiB at {path}: {exc}") from exc
-
-
 def _ensure_gitignore(repo_root: Path) -> Path:
     """Make sure local-only .taskboard state stays out of git."""
     path = repo_root / ".gitignore"
@@ -354,7 +342,7 @@ def cmd_init(args: argparse.Namespace) -> int:
     config_path = tb_dir / "config.toml"
     tasks_dir = tb_dir / "tasks"
 
-    raw = _read_init_file(config_path)
+    raw = config.read_board_config(repo_root)
     already_exists = raw is not None
     existing_cfg = config.parse_config(repo_root, raw) if raw is not None else None
     gitignore_path = _ensure_gitignore(repo_root)
@@ -520,9 +508,10 @@ def _like_body(template: Sheet, task_id: str, rest: str) -> str:
 
 
 def cmd_new(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     tasks_dir = _tasks_dir(repo_root)
 
     if getattr(args, "list_templates", False):
@@ -630,13 +619,15 @@ def cmd_new(args: argparse.Namespace) -> int:
     if args.body is not None:
         body = _read_body_argument(args.body)
     elif template is not None:
-        body = TEMPLATE_BODY
+        body = render_new_sheet(lang=lang)
     elif issue_data is not None:
-        body = issues.render_issue_body(issue_data)
+        body = issues.render_issue_body(
+            issue_data, lang=config.resolve_lang(args.lang, cfg, default="en")
+        )
     elif named_tpl is not None and named_tpl.body.strip():
         body = named_tpl.body
     else:
-        body = TEMPLATE_BODY
+        body = render_new_sheet(lang=lang)
 
     sheet_test = (
         template.test
@@ -723,7 +714,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             sheet,
             repo_root,
             known_ids={s.id for s in _load_tasks(repo_root)},
-            id_prefix=cfg.id_prefix,
+            id_prefix=cfg.id_prefix, lang=lang,
         )
         if findings:
             print(lint.render_findings(findings), file=sys.stderr)
@@ -733,20 +724,22 @@ def cmd_new(args: argparse.Namespace) -> int:
 def cmd_adopt(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg, default="en")
     payload = adopt.adopt_worktree(
-        repo_root, config.load_config(repo_root), Path(args.worktree),
+        repo_root, cfg, Path(args.worktree),
         agent=args.agent, title=args.title, allow=args.allow, deny=args.deny,
-        depends=args.depends, dry_run=args.dry_run,
+        depends=args.depends, dry_run=args.dry_run, lang=lang,
     )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(adopt.render_adopt(payload, lang=args.lang))
+        print(adopt.render_adopt(payload, lang=lang))
     return 0
 
 
 def cmd_edit(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     sheet = _load_task(repo_root, args.id)
 
@@ -804,7 +797,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     sheets = _load_tasks(repo_root, status=args.status)
 
@@ -822,7 +815,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_show(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     sheet = _load_task(repo_root, args.id)
 
@@ -852,6 +845,7 @@ def _preflight_lint(
     known = {sheet.id for sheet in _load_tasks(repo_root)}
     result, _code = lint.run_lint(
         repo_root, sheets, all_known_ids=known, id_prefix=cfg.id_prefix,
+        lang=config.resolve_lang(getattr(args, "lang", None), cfg),
     )
     findings = result.get("findings", [])
     if findings:
@@ -918,7 +912,7 @@ def _start_task(
 
 
 def cmd_start(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
@@ -987,6 +981,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     sheet = _load_task(repo_root, args.id)
     if not sheet.branch:
         raise AtbError(f"task {args.id} has no branch; run 'atb start {args.id}' first")
@@ -1001,7 +996,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     except gitops.GitError:
         behind = 0
     if behind > 0:
-        if args.lang == "en":
+        if lang == "en":
             sync_hint = (
                 f"Your branch is {behind} commit(s) behind {cfg.target}: run "
                 f"`atb sync {sheet.id}` before starting."
@@ -1011,7 +1006,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
                 f"分支落后目标分支 {behind} 个提交：开工前先运行 `atb sync {sheet.id}`。"
             )
     text = prompts.render_prompt(
-        sheet, str(worktree), sheet.branch, test_cmd, lang=args.lang,
+        sheet, str(worktree), sheet.branch, test_cmd, lang=lang,
         sync_hint=sync_hint,
     )
 
@@ -1027,7 +1022,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     if getattr(args, "copy", False):
         confirm = (
             f"Copied prompt for {sheet.id} ({len(output):,} chars)"
-            if args.lang == "en"
+            if lang == "en"
             else f"已复制 {sheet.id} 的提示词（{len(output):,} 字）"
         )
 
@@ -1035,7 +1030,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
             when = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
             note_text = (
                 f"Prompt copied ({when})"
-                if args.lang == "en"
+                if lang == "en"
                 else f"提示词已复制（{when}）"
             )
             try:
@@ -1046,7 +1041,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
         _copy_or_print(
             output,
             confirm_msg=confirm,
-            lang=args.lang,
+            lang=lang,
             on_copied=_record_copy_note,
         )
     else:
@@ -1059,7 +1054,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def _sync_task(
-    repo_root: Path, cfg: config.Config, sheet: Sheet, *, mode: str, dry_run: bool,
+    repo_root: Path, cfg: config.Config, sheet: Sheet, *, mode: str, dry_run: bool, lang: str = "zh",
 ) -> dict:
     if not sheet.branch:
         raise AtbError(f"task {sheet.id} has no branch; run 'atb start {sheet.id}' first")
@@ -1096,6 +1091,11 @@ def _sync_task(
 
     uncommitted = gitops.uncommitted_files(worktree)
     if uncommitted:
+        if lang == "en":
+            raise AtbError(
+                f"uncommitted changes in worktree ({', '.join(uncommitted)}). "
+                "Commit or git stash before running atb sync."
+            )
         raise AtbError(
             f"worktree 有未提交改动（{', '.join(uncommitted)}）；"
             "先提交或 git stash，再运行 atb sync"
@@ -1128,6 +1128,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
+    en = lang == "en"
     mode = "merge" if args.merge else "rebase"
 
     if getattr(args, "all", False):
@@ -1141,7 +1143,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         any_failed = False
         for sheet in active:
             try:
-                payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=args.dry_run)
+                payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=args.dry_run, lang=lang)
                 ok = payload["clean"]
                 if not ok:
                     any_failed = True
@@ -1158,62 +1160,71 @@ def cmd_sync(args: argparse.Namespace) -> int:
                 )
             )
         elif not results:
-            print("没有需要同步的活跃任务分支")
+            print("No active branches to sync" if en else "没有需要同步的活跃任务分支")
         else:
             for item in results:
                 tid = item.get("id", "?")
                 if item.get("error"):
                     print(f"✗ {tid}: {item['error']}")
                 elif item.get("up_to_date"):
-                    print(f"✓ {tid}: 已同步")
+                    print(f"✓ {tid}: up to date" if en else f"✓ {tid}: 已同步")
                 elif item.get("dry_run"):
                     if item.get("clean"):
-                        print(f"✓ {tid}: 预测可干净 {mode}（落后 {item.get('behind', 0)} 个提交）")
+                        print(f"✓ {tid}: clean {mode} expected ({item['behind']} behind)" if en else
+                              f"✓ {tid}: 预测可干净 {mode}（落后 {item.get('behind', 0)} 个提交）")
                     else:
-                        print(f"✗ {tid}: 预测冲突 — {', '.join(item.get('conflicts') or [])}")
+                        print(f"✗ {tid}: " + ("conflicts expected" if en else "预测冲突")
+                              + " — " + ", ".join(item.get("conflicts") or []))
                 else:
-                    print(f"✓ {tid}: 已 {mode} {item.get('behind', 0)} 个提交（{item.get('before')} → {item.get('after')}）")
+                    print(f"✓ {tid}: {mode} synced {item['behind']} commits ({item['before']} → {item['after']})"
+                          if en else f"✓ {tid}: 已 {mode} {item.get('behind', 0)} 个提交（{item.get('before')} → {item.get('after')}）")
         return 1 if any_failed else 0
 
     if not args.id:
         raise AtbError("atb sync requires a task id (or pass --all)")
 
     sheet = _load_task(repo_root, args.id)
-    payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=args.dry_run)
+    payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=args.dry_run, lang=lang)
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if payload["clean"] else 1
 
     behind = payload["behind"]
     if payload["up_to_date"]:
-        print(f"{sheet.id}: 分支 {sheet.branch} 已与 {cfg.target} 同步，无需 sync")
+        print(f"{sheet.id}: {sheet.branch} is up to date with {cfg.target}" if en else
+              f"{sheet.id}: 分支 {sheet.branch} 已与 {cfg.target} 同步，无需 sync")
         return 0
 
     conflicts = payload["conflicts"]
     if args.dry_run:
         if conflicts:
-            print(f"预测：{mode} 会与 {cfg.target} 冲突（未做任何改动），冲突文件：")
+            print(f"Dry run: {mode} with {cfg.target} would conflict in these files:" if en else
+                  f"预测：{mode} 会与 {cfg.target} 冲突（未做任何改动），冲突文件：")
             for path in conflicts:
                 print(f"  - {path}")
             return 1
-        print(f"预测：{mode} 可以干净完成（落后 {behind} 个提交），未做任何改动")
+        print(f"Dry run: clean {mode} expected ({behind} commits behind), no changes made" if en else
+              f"预测：{mode} 可以干净完成（落后 {behind} 个提交），未做任何改动")
         return 0
 
     worktree = checks.resolve_worktree(cfg, sheet)
     if not payload["clean"]:
-        lines = [f"sync 失败：{mode} {cfg.target} 进 {sheet.branch!r} 时冲突"]
+        lines = [payload["error"] if en else f"sync 失败：{mode} {cfg.target} 进 {sheet.branch!r} 时冲突"]
         if payload["restored"]:
-            lines[0] += "，已恢复原状"
+            lines[0] += ", original HEAD restored" if en else "，已恢复原状"
         else:
-            lines.append(f"warning: HEAD 现为 {gitops.rev_parse('HEAD', cwd=worktree)[:12]}")
+            lines.append(("warning: HEAD is now " if en else "warning: HEAD 现为 ")
+                         + gitops.rev_parse("HEAD", cwd=worktree)[:12])
         if conflicts:
-            lines.append("冲突文件：")
+            lines.append("Conflicting files:" if en else "冲突文件：")
             lines.extend(f"  - {path}" for path in conflicts)
         if payload["detail"]:
-            lines.append(f"git 输出：{payload['detail']}")
+            lines.append(("Git output: " if en else "git 输出：") + payload["detail"])
         raise CheckError("\n".join(lines))
 
     print(
+        f"Synced {behind} commits from {cfg.target} into {sheet.branch!r} via {mode} "
+        f"({payload['before']} → {payload['after']})" if en else
         f"已把 {cfg.target} 的 {behind} 个提交 {mode} 进 {sheet.branch!r}"
         f"（{payload['before']} → {payload['after']}）"
     )
@@ -1224,6 +1235,8 @@ def cmd_sync(args: argparse.Namespace) -> int:
         )
         if remote_ref:
             print(
+                f"Remote branch {remote_ref} exists. After rebasing, the agent must use "
+                "git push --force-with-lease" if en else
                 f"分支已在远端（{remote_ref}），rebase 后需要由 agent 执行 "
                 "force-with-lease：git push --force-with-lease"
             )
@@ -1321,6 +1334,7 @@ def _split_test_command(
     return _split_windows_command(command)
 
 
+@gitops.per_worktree()
 def _run_test(
     command: str, worktree: Path, timeout: int, env: dict | None = None
 ) -> dict:
@@ -1331,7 +1345,7 @@ def _run_test(
     if (worktree / ".git").exists():
         head = gitops.rev_parse("HEAD", cwd=worktree)
         dirty = bool(gitops.uncommitted_files(worktree))
-    result = _execute_test(command, worktree, timeout, env)
+    result = _execute_test(command, worktree, timeout, gitops.worktree_env(env))
     result.update(head_sha=head, dirty=dirty)
     return result
 
@@ -1456,8 +1470,7 @@ def _run_test_isolated(
 
 
 def _append_run(repo_root: Path, task_id: str, command: str, result: dict) -> None:
-    runs_dir = repo_root / ".taskboard" / "runs"
-    runs_dir.mkdir(parents=True, exist_ok=True)
+    validate_task_id(task_id)
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "head_sha": result.get("head_sha"),
@@ -1474,21 +1487,31 @@ def _append_run(repo_root: Path, task_id: str, command: str, result: dict) -> No
         record["home_files"] = result.get("home_files", [])
         if result.get("home_files_more"):
             record["home_files_more"] = result["home_files_more"]
-    path = runs_dir / f"{task_id}.jsonl"
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        with _fingerprint.board_directory(repo_root / ".taskboard") as board:
+            if board.info("runs") is None:
+                try:
+                    os.mkdir("runs" if board.fd is not None else board.path / "runs", dir_fd=board.fd)
+                except FileExistsError:
+                    pass  # A concurrent writer may have just initialized it.
+            with _fingerprint.board_directory(board.path / "runs", board) as runs:
+                runs.append_regular(f"{task_id}.jsonl", data)
+    except (OSError, ValueError) as exc:
+        raise AtbError(f"cannot record test history: {exc}") from exc
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     sheet = _load_task(repo_root, args.id)
-    data = report.build_report(repo_root, cfg, sheet)
+    data = report.build_report(repo_root, cfg, sheet, lang=lang)
     if args.json:
         text = json.dumps(data, ensure_ascii=False, indent=2)
     else:
-        text = report.render_markdown(data)
+        text = report.render_report(data, lang=lang)
     if args.output:
         path = Path(args.output).expanduser()
         try:
@@ -1501,6 +1524,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+@gitops.per_worktree()
 def _check_task(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *, run_tests: bool, strict: bool = False,
     ci_report: bool = False,
@@ -1610,12 +1634,14 @@ def cmd_check(args: argparse.Namespace) -> int:
     return _run_report_command(args, "check", _check)
 
 
+@gitops.per_worktree()
 def _check(args: argparse.Namespace, fmt: str) -> int:
     ci_report = fmt in ("github", "sarif")
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     if args.isolate_home is not None:
         cfg.isolate_home = bool(args.isolate_home)
 
@@ -1644,7 +1670,7 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
         if fmt != "text":
             _print_report("check", fmt, {"tasks": results, "ok": not any_failed})
         elif not results:
-            print("没有活跃任务可检查")
+            print("No active tasks to check" if lang == "en" else "没有活跃任务可检查")
         else:
             for item in results:
                 mark = "✓" if item.get("ok") else "✗"
@@ -1713,12 +1739,12 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
         if test_result is not None:
             print(f"test: exit {test_result['exit_code']} in {test_result['duration']}s")
             if test_result.get("home_writes"):
-                print("home: 测试写入了 HOME")
+                print("home: tests wrote to HOME" if lang == "en" else "home: 测试写入了 HOME")
                 for name in test_result.get("home_files", []):
                     print(f"  - {name}")
                 more = test_result.get("home_files_more", 0)
                 if more:
-                    print(f"  (另有 {more} 个)")
+                    print(f"  ({more} more)" if lang == "en" else f"  (另有 {more} 个)")
 
     if uncommitted and not args.strict and fmt in ("text", "json"):
         print("warning: uncommitted changes present (use --strict to fail)", file=sys.stderr)
@@ -1845,7 +1871,7 @@ def _session_activity_by_task(cfg: config.Config, repo_root: Path, sheets: list[
         roots = _evidence_roots([repo_root, *[path for path, _id in worktrees]])
         return _task_session_activity(
             collected, worktrees, branches, windows, known,
-            allowed_roots=roots,
+            repo_root=repo_root, allowed_roots=roots,
         )
     except (gitops.GitError, OSError, ValueError):
         return {}
@@ -2076,8 +2102,8 @@ def _render_columns(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> st
     return "\n".join(lines)
 
 
-def _status_cells(row: dict) -> tuple[str, ...]:
-    branch = "missing" if row["missing"] else (row["branch"] or "—")
+def _status_cells(row: dict, lang: str = "en") -> tuple[str, ...]:
+    branch = ("缺失" if lang == "zh" else "missing") if row["missing"] else (row["branch"] or "—")
     if row["ahead"] is None:
         ahead_behind = "—"
     else:
@@ -2089,7 +2115,7 @@ def _status_cells(row: dict) -> tuple[str, ...]:
     if row.get("stale"):
         reason = row.get("stale_reason")
         idle = f"⚠ {idle} ({reason})" if reason else f"⚠ {idle}"
-    test = {"ok": "✓", "fail": "✗", "stale": "stale"}.get(row["test"], "—")
+    test = {"ok": "✓", "fail": "✗", "stale": "已过期" if lang == "zh" else "stale"}.get(row["test"], "—")
     ready_val = row.get("ready")
     if ready_val is True:
         ready = "✓"
@@ -2097,6 +2123,8 @@ def _status_cells(row: dict) -> tuple[str, ...]:
         blockers = row.get("blockers") or []
         first_code = blockers[0]["code"] if blockers else "blocked"
         ready = f"✗ {first_code}"
+        if lang == "zh" and blockers:
+            ready += " " + blockers[0]["message"]
     else:
         ready = "—"
     return (
@@ -2146,8 +2174,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    # Historically the table defaults to English and the sync hint to Chinese.
+    lang = config.resolve_lang(args.lang, cfg, default="")
     sheets = _load_tasks(repo_root)
-    rows, _ = _build_board_rows(sheets, cfg, repo_root, lang="en")
+    rows, _ = _build_board_rows(sheets, cfg, repo_root, lang="en" if args.json else lang or "en")
     if getattr(args, "stale", False):
         rows = [row for row in rows if row.get("stale")]
     upstream = gitops.upstream_status(cfg.target, cwd=repo_root)
@@ -2164,20 +2194,27 @@ def cmd_status(args: argparse.Namespace) -> int:
             ensure_ascii=False, indent=2,
         ))
     else:
-        print(_format_upstream(upstream))
+        print(_format_upstream(upstream, lang=lang or "en"))
         headers = ("ID", "STATUS", "AGENT", "TITLE", "BRANCH", "AHEAD/BEHIND", "FILES", "DIRTY", "VIOL", "IDLE", "TEST", "READY")
-        print(_render_columns(headers, [_status_cells(row) for row in rows]))
+        if lang == "zh":
+            headers = ("ID", "状态", "代理", "标题", "分支", "领先/落后", "文件", "未提交", "违规", "空闲", "测试", "就绪")
+        print(_render_columns(headers, [_status_cells(row, lang) for row in rows]))
         print("  ".join(f"{status}: {summary[status]}" for status in STATUSES))
-        _print_sync_hint(rows)
+        _print_sync_hint(rows, lang=lang)
     return 0
 
 
-def _print_sync_hint(rows: list[dict]) -> None:
+def _print_sync_hint(rows: list[dict], lang: str = "zh") -> None:
     """Suggest `atb sync` for the first three tasks behind the target."""
     behind = [row for row in rows if (row.get("behind") or 0) > 0]
     if not behind:
         return
     shown = behind[:3]
+    if lang == "en":
+        ids = ", ".join(row["id"] for row in shown)
+        note = f" ({len(behind)} total)" if len(behind) > len(shown) else ""
+        print(f"Behind target{note}: {ids}. Run atb sync <ID> to update.")
+        return
     ids = "、".join(row["id"] for row in shown)
     note = f"（共 {len(behind)} 个）" if len(behind) > len(shown) else ""
     print(f"sync 建议{note}：{ids}（分支落后目标，运行 atb sync <ID> 更新）")
@@ -2187,13 +2224,14 @@ def _print_sync_hint(rows: list[dict]) -> None:
 # conflicts
 # --------------------------------------------------------------------------- #
 
-def _print_conflicts(result: dict) -> None:
+def _print_conflicts(result: dict, lang: str = "zh") -> None:
+    en = lang == "en"
     sections = (
-        ("真实冲突:", result["conflicts"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
-        ("未提交重叠（提交后复查）:", result["pending"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
-        ("同文件但能自动合并:", result["mergeable"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
-        ("基线漂移:", result["drift"], lambda e: f"{e['task']}: {', '.join(e['files'])}"),
-        ("无法判断:", result["errors"], lambda e: f"{' <-> '.join(e['tasks'])}: {e['message']}"),
+        ("Conflicts:" if en else "真实冲突:", result["conflicts"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
+        ("Uncommitted overlaps (recheck after commit):" if en else "未提交重叠（提交后复查）:", result["pending"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
+        ("Automatically mergeable overlaps:" if en else "同文件但能自动合并:", result["mergeable"], lambda e: f"{e['a']} <-> {e['b']}: {', '.join(e['files'])}"),
+        ("Base drift:" if en else "基线漂移:", result["drift"], lambda e: f"{e['task']}: {', '.join(e['files'])}"),
+        ("Unknown:" if en else "无法判断:", result["errors"], lambda e: f"{' <-> '.join(e['tasks'])}: {e['message']}"),
     )
     for title, entries, fmt in sections:
         print(title)
@@ -2204,7 +2242,21 @@ def _print_conflicts(result: dict) -> None:
             print("  " + fmt(entry))
 
 
+def _optional_board_lang(explicit: str | None, *, default: str) -> str:
+    """Commands that also work outside a board must not require one."""
+    lang = config.resolve_lang(explicit, default="")
+    if lang:
+        return lang
+    try:
+        root = config.find_board_root()
+        return config.resolve_lang(cfg=config.load_config(root), default=default)
+    except AtbError:
+        # A board is optional here and only contributes a language preference.
+        return default
+
+
 def cmd_scan(args: argparse.Namespace) -> int:
+    args.lang = _optional_board_lang(args.lang, default="en")
     from .scan import run_scan
 
     if args.demo:
@@ -2216,10 +2268,11 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 
 def cmd_conflicts(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     sheets = _load_tasks(repo_root)
     active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
     result = checks.compute_conflicts(active, cfg, repo_root)
@@ -2234,7 +2287,7 @@ def cmd_conflicts(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        _print_conflicts(result)
+        _print_conflicts(result, lang=lang)
     return exit_code
 
 
@@ -2254,12 +2307,7 @@ def _conflicts_for(sheet_id: str, result: dict) -> tuple[list, list, list]:
 
 
 def _acceptance_text(body: str) -> str:
-    """Return the ``## 验收`` section content without its heading line."""
-    acceptance = extract_section(body, "## 验收")
-    lines = acceptance.split("\n")
-    if lines and (lines[0] == "## 验收" or lines[0].startswith("## 验收 ")):
-        lines = lines[1:]
-    return "\n".join(lines).strip()
+    return acceptance_text(body)
 
 
 def _task_doctor_fails(repo_root: Path, task_id: str) -> list[str]:
@@ -2476,6 +2524,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
 
     if args.peer:
         if args.json:
@@ -2488,7 +2537,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         rows_by_id: dict[str, dict] | None = None
         if args.all_review:
             all_sheets = _load_tasks(repo_root)
-            rows, _ = _build_board_rows(all_sheets, cfg, repo_root, lang=args.lang)
+            rows, _ = _build_board_rows(all_sheets, cfg, repo_root, lang=lang)
             rows_by_id = {row["id"]: row for row in rows}
             wanted = set(peer_review.select_reviewable_ids(rows))
             sheets = [s for s in all_sheets if s.id in wanted]
@@ -2502,7 +2551,7 @@ def cmd_review(args: argparse.Namespace) -> int:
             repo_root,
             spec=args.spec,
             result=args.result,
-            lang=args.lang,
+            lang=lang,
             rows_by_id=rows_by_id,
         )
         if args.out:
@@ -2539,9 +2588,9 @@ def cmd_review(args: argparse.Namespace) -> int:
         sheet.status = "review"
 
     if args.json:
-        output_text = _build_review_json(sheet, cfg, repo_root, lang=args.lang)
+        output_text = _build_review_json(sheet, cfg, repo_root, lang=lang)
     else:
-        output_text = _build_review_markdown(sheet, cfg, repo_root, lang=args.lang)
+        output_text = _build_review_markdown(sheet, cfg, repo_root, lang=lang)
 
     if changed:
         path = _tasks_dir(repo_root) / f"{sheet.id}.md"
@@ -2560,8 +2609,10 @@ def cmd_review(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_rework(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     sheet, expected_revision = _load_task_with_revision(repo_root, args.id)
     if sheet.status not in ("doing", "review", "rework"):
         raise AtbError(
@@ -2578,7 +2629,7 @@ def cmd_rework(args: argparse.Namespace) -> int:
 
     timestamp = datetime.now(timezone.utc).isoformat()
     sheet.status = "rework"
-    sheet.body = append_rework_note(sheet.body, note, timestamp)
+    sheet.body = append_rework_note(sheet.body, note, timestamp, lang=lang)
     path = _tasks_dir(repo_root) / f"{sheet.id}.md"
     storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
     print(f"rework {sheet.id}: note appended")
@@ -2617,7 +2668,7 @@ def _done_blockers(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[st
 
 
 def _done_readiness(
-    sheet: Sheet, cfg: config.Config, repo_root: Path
+    sheet: Sheet, cfg: config.Config, repo_root: Path, *, lang: str = "zh"
 ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Readiness ``(blockers, warnings)`` for ``done --merge``.
 
@@ -2627,7 +2678,7 @@ def _done_readiness(
     overlaps with other active tasks are warnings.
     """
     _, blockers, warnings = render.readiness_from_info(
-        _review_info_with_target(sheet, cfg, repo_root)
+        _review_info_with_target(sheet, cfg, repo_root), lang=lang
     )
     return blockers, warnings
 
@@ -2637,15 +2688,20 @@ def _format_blockers(blockers: list[dict[str, str]]) -> list[str]:
 
 
 def _test_config_hint(
-    repo_root: Path, sheet: Sheet, blockers: list[dict[str, str]]
+    repo_root: Path, sheet: Sheet, blockers: list[dict[str, str]], *, lang: str = "zh"
 ) -> str | None:
     """Explain ``test_not_passed`` when the repo may have no test command."""
     if not any(item["code"] == "test_not_passed" for item in blockers):
         return None
     if sheet.test:
         return None
-    if (repo_root / ".taskboard" / "runs" / f"{sheet.id}.jsonl").exists():
+    if checks.last_test_record(repo_root, sheet.id) is not None:
         return None
+    if lang == "en":
+        return (
+            f"{sheet.id} has no test override or recorded test run. "
+            f"Run 'atb check {sheet.id} --test' or set test in the task sheet."
+        )
     return (
         f"{sheet.id} 的 test 字段为空且从未跑过测试：先运行 "
         f"'atb check {sheet.id} --test'，或在任务单的 test 字段里填写测试命令"
@@ -2658,16 +2714,18 @@ def _report_merge_blockers(
     blockers: list[dict[str, str]],
     *,
     header: str,
+    lang: str = "zh",
 ) -> None:
     """Print a blocker list (warnings only; the merge itself is not stopped)."""
     print(header, file=sys.stderr)
     for line in _format_blockers(blockers):
         print(f"  - {line}", file=sys.stderr)
-    hint = _test_config_hint(repo_root, sheet, blockers)
+    hint = _test_config_hint(repo_root, sheet, blockers, lang=lang)
     if hint:
-        print(f"  提示：{hint}", file=sys.stderr)
+        print(f"  Hint: {hint}" if lang == "en" else f"  提示：{hint}", file=sys.stderr)
 
 
+@gitops.per_worktree()
 def cmd_done(args: argparse.Namespace) -> int:
     if args.reviewed is not None and args.force:
         raise AtbError(
@@ -2681,17 +2739,18 @@ def cmd_done(args: argparse.Namespace) -> int:
     if args.push and not args.merge:
         raise AtbError("--push can only be used together with --merge")
 
-    repo_root = config.find_repo_root()
-    _require_initialized(repo_root)
-    _require_commits(repo_root)
-    cfg = config.load_config(repo_root)
+    board_root = config.find_board_root()
+    _require_initialized(board_root)
+    _require_commits(board_root)
+    cfg = config.load_config(board_root)
+    lang = config.resolve_lang(args.lang, cfg)
     if "push_after_done" in cfg.extra:
         print(
             "warning: push_after_done in .taskboard/config.toml is deprecated and ignored; "
             "pass --push explicitly",
             file=sys.stderr,
         )
-    sheet, expected_revision = _load_task_with_revision(repo_root, args.id)
+    sheet, expected_revision = _load_task_with_revision(board_root, args.id)
 
     reviewed_ref: str | None = None
     if args.reviewed is not None:
@@ -2738,29 +2797,43 @@ def cmd_done(args: argparse.Namespace) -> int:
         raise AtbError(f"task {args.id} not started (no base/branch)")
 
     if not args.merge:
-        blockers = _done_blockers(sheet, cfg, repo_root)
+        blockers = _done_blockers(sheet, cfg, board_root)
         if blockers:
             raise CheckError("cannot mark done: " + "; ".join(blockers))
         if reviewed_ref is not None:
             sheet.reviewed = reviewed_ref
-        _write_status(repo_root, sheet, "done", expected_revision=expected_revision)
+        _write_status(board_root, sheet, "done", expected_revision=expected_revision)
         print(f"marked {sheet.id} done; merge branch {sheet.branch!r} yourself (never pushed)")
         print(f"task sheet updated; commit it yourself (not auto-committed)")
         return 0
+
+    checkout_root = config.find_repo_root()
+    try:
+        same_as_board = os.path.samefile(checkout_root, board_root)
+    except OSError:
+        same_as_board = False
+    if not gitops.is_main_worktree(checkout_root) or not same_as_board:
+        raise AtbError("--merge must be run from the main worktree")
+    if args.clean:
+        worktree = checks.resolve_worktree(cfg, sheet)
+        if not worktree.exists():
+            raise AtbError(f"cannot clean {sheet.id}: worktree does not exist ({worktree})")
+        if _same_directory(checkout_root, worktree):
+            raise AtbError("refusing to remove the invoking checkout")
 
     # --merge readiness: same evaluate_readiness as `review --json`.
     # Nothing is written or merged when the task is blocked; --force overrides
     # (and lists what it ignored), and require_ready_for_done = false downgrades
     # the refusal to a warning.
-    task_head = gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=repo_root)
-    merge_blockers, merge_warnings = _done_readiness(sheet, cfg, repo_root)
+    task_head = gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=checkout_root)
+    merge_blockers, merge_warnings = _done_readiness(sheet, cfg, board_root, lang=lang)
     for warning in merge_warnings:
-        print(f"提示：{warning['message']}", file=sys.stderr)
+        print(("Warning: " if lang == "en" else "提示：") + warning["message"], file=sys.stderr)
     if merge_blockers:
         if args.force:
             _report_merge_blockers(
-                repo_root, sheet, merge_blockers,
-                header="已忽略的 blocker（--force）：",
+                board_root, sheet, merge_blockers, lang=lang,
+                header="Ignored blockers (--force):" if lang == "en" else "已忽略的 blocker（--force）：",
             )
         elif cfg.require_ready_for_done or reviewed_ref is not None:
             lines = "\n".join(
@@ -2770,30 +2843,28 @@ def cmd_done(args: argparse.Namespace) -> int:
                 f"task {args.id} is not ready; refusing to merge "
                 f"(--force ignores this):\n{lines}"
             )
-            hint = _test_config_hint(repo_root, sheet, merge_blockers)
+            hint = _test_config_hint(board_root, sheet, merge_blockers, lang=lang)
             if hint:
-                message += f"\n  提示：{hint}"
+                message += f"\n  Hint: {hint}" if lang == "en" else f"\n  提示：{hint}"
             raise CheckError(message)
         else:
             _report_merge_blockers(
-                repo_root, sheet, merge_blockers,
+                board_root, sheet, merge_blockers, lang=lang,
                 header="warning: task is not ready "
                        "(require_ready_for_done = false); merging anyway:",
             )
 
     # --merge preconditions
-    if not gitops.is_main_worktree(repo_root):
-        raise AtbError("--merge must be run from the main worktree")
-    current = gitops.current_branch(cwd=repo_root)
+    current = gitops.current_branch(cwd=checkout_root)
     if current != cfg.target:
         raise AtbError(
             f"--merge requires the current branch to be {cfg.target!r} "
             f"(currently on {current!r})"
         )
 
-    target_head = gitops.rev_parse(cfg.target, cwd=repo_root)
-    merge_files = gitops.changed_files(target_head, task_head, cwd=repo_root)
-    dirty = gitops.uncommitted_files(repo_root)
+    target_head = gitops.rev_parse(cfg.target, cwd=checkout_root)
+    merge_files = gitops.changed_files(target_head, task_head, cwd=checkout_root)
+    dirty = gitops.uncommitted_files(checkout_root)
     overlap = sorted(set(merge_files) & set(dirty))
     if overlap:
         raise AtbError(
@@ -2805,15 +2876,15 @@ def cmd_done(args: argparse.Namespace) -> int:
     )
     # Only previously reported blockers can have been explicitly overridden.
     # Merge the checked object, so a racing branch update cannot slip through.
-    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet)
+    evidence = checks.evaluate_test_evidence(board_root, cfg, sheet)
     if evidence["current_head"] != task_head:
         raise CheckError(f"task HEAD changed during readiness checks. Run atb check {sheet.id} --test")
     if not evidence["passed"] and not any(b["code"] == "test_not_passed" for b in merge_blockers):
         raise CheckError(f"cannot merge: {evidence['reason']}. Run {evidence['next_step']}")
-    _check_task_revision(repo_root, sheet.id, expected_revision)
-    proc = gitops.merge_no_ff(task_head, message, cwd=repo_root)
+    _check_task_revision(board_root, sheet.id, expected_revision)
+    proc = gitops.merge_no_ff(task_head, message, cwd=checkout_root)
     if proc.returncode != 0:
-        gitops.merge_abort(cwd=repo_root)
+        gitops.merge_abort(cwd=checkout_root)
         raise CheckError(
             f"merge of {sheet.branch!r} into {cfg.target!r} failed (conflict?); aborted"
         )
@@ -2821,15 +2892,15 @@ def cmd_done(args: argparse.Namespace) -> int:
     push_enabled = bool(args.push) and not bool(args.no_push)
     pushed = False
     if push_enabled:
-        upstream = gitops.upstream_name(cfg.target, cwd=repo_root)
+        upstream = gitops.upstream_name(cfg.target, cwd=checkout_root)
         remote = upstream.split("/", 1)[0] if upstream else "origin"
-        if not gitops.remote_exists(remote, cwd=repo_root):
+        if not gitops.remote_exists(remote, cwd=checkout_root):
             raise AtbError(
                 f"cannot push {cfg.target!r}: remote {remote!r} does not exist; "
                 "merge kept — push manually"
             )
-        _check_task_revision(repo_root, sheet.id, expected_revision)
-        push_proc = gitops.push(remote, cfg.target, cwd=repo_root)
+        _check_task_revision(board_root, sheet.id, expected_revision)
+        push_proc = gitops.push(remote, cfg.target, cwd=checkout_root)
         if push_proc.returncode != 0:
             detail = push_proc.stderr.strip() or "push rejected"
             raise CheckError(
@@ -2840,14 +2911,17 @@ def cmd_done(args: argparse.Namespace) -> int:
         pushed = True
 
     if args.clean:
-        _check_task_revision(repo_root, sheet.id, expected_revision)
-        worktree = checks.resolve_worktree(cfg, sheet)
-        gitops.worktree_remove(worktree, cwd=repo_root)  # refuses when dirty
-        gitops.branch_delete(sheet.branch, cwd=repo_root)  # -d only
+        _check_task_revision(board_root, sheet.id, expected_revision)
+        if not worktree.exists():
+            raise AtbError(f"cannot clean {sheet.id}: worktree does not exist ({worktree})")
+        if _same_directory(checkout_root, worktree):
+            raise AtbError("refusing to remove the invoking checkout")
+        gitops.worktree_remove(worktree, cwd=checkout_root)  # refuses when dirty
+        gitops.branch_delete(sheet.branch, cwd=checkout_root)  # -d only
 
     if reviewed_ref is not None:
         sheet.reviewed = reviewed_ref
-    _write_status(repo_root, sheet, "done", expected_revision=expected_revision)
+    _write_status(board_root, sheet, "done", expected_revision=expected_revision)
     print(f"merged {sheet.branch!r} into {cfg.target} with --no-ff")
     if pushed:
         print(f"pushed {cfg.target!r}; marked {sheet.id} done")
@@ -2863,14 +2937,15 @@ def cmd_done(args: argparse.Namespace) -> int:
 def cmd_board(args: argparse.Namespace) -> int:
     if args.stall < 1:
         raise AtbError("--stall must be at least 1 minute")
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     sheets = _load_tasks(repo_root)
     active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
     conflicts = checks.compute_conflicts(active, cfg, repo_root)
     rows, _ = _build_board_rows(
-        sheets, cfg, repo_root, lang=args.lang, conflicts=conflicts
+        sheets, cfg, repo_root, lang=lang, conflicts=conflicts
     )
     for row in rows:
         row["idle_text"] = (
@@ -2885,11 +2960,11 @@ def cmd_board(args: argparse.Namespace) -> int:
             summary[row["status"]] += 1
 
     upstream_text = _format_upstream(
-        gitops.upstream_status(cfg.target, cwd=repo_root), lang=args.lang
+        gitops.upstream_status(cfg.target, cwd=repo_root), lang=lang
     )
 
     html_text = render.render_board_html(
-        rows, summary, conflicts, stall_minutes=args.stall, lang=args.lang,
+        rows, summary, conflicts, stall_minutes=args.stall, lang=lang,
         upstream_text=upstream_text,
     )
     try:
@@ -2908,51 +2983,50 @@ DISPATCH_STATUSES = ("todo", "doing", "rework")
 
 
 def _dispatch_message(repo_root: Path, sheet: Sheet, lang: str) -> str:
-    repo = str(repo_root)
+    repo = prompts.inline_code(prompts.location(str(repo_root)))
     if lang == "en":
         if sheet.status == "rework":
             return (
-                f"{sheet.id} was sent back. In {repo}, run "
-                f"`PYTHONPATH=src python3 -m agent_taskboard prompt {sheet.id}`; "
+                f"{sheet.id} was sent back. Run {repo}, then "
+                f"`atb prompt {sheet.id}`; "
                 f'the "Rework" section at the top is what to change. '
                 f"Reply in English; do not push or merge when done."
             )
         if sheet.status == "todo":
             return (
-                f"In {repo}, first run `PYTHONPATH=src python3 -m agent_taskboard "
-                f"start {sheet.id}`, then run `PYTHONPATH=src python3 -m "
-                f"agent_taskboard prompt {sheet.id}` and follow the handoff. "
+                f"Run {repo}, then `atb start {sheet.id}`, "
+                f"then run `atb prompt {sheet.id}` and follow the handoff. "
                 f"Reply in English; do not push or merge when done."
             )
         return (
-            f"In {repo}, run `PYTHONPATH=src python3 -m agent_taskboard prompt "
-            f"{sheet.id}` and follow the handoff. Reply in English; do not push "
-            f"or merge when done."
+            f"Run {repo}, then `atb prompt {sheet.id}` and follow the handoff. "
+            "Reply in English; do not push or merge when done."
         )
     if sheet.status == "rework":
         return (
-            f'{sheet.id} 被打回了，请在 {repo} 运行 '
-            f'PYTHONPATH=src python3 -m agent_taskboard prompt {sheet.id}，'
+            f'{sheet.id} 被打回了，请执行 {repo}，再运行 '
+            f'atb prompt {sheet.id}，'
             f'最前面的"返工"小节就是要改的内容。全程中文，完成后不要 push、不要合并。'
         )
     if sheet.status == "todo":
         return (
-            f"请在 {repo} 先运行 PYTHONPATH=src python3 -m agent_taskboard start "
-            f"{sheet.id}，再运行 PYTHONPATH=src python3 -m agent_taskboard prompt "
+            f"请执行 {repo}，再运行 atb start "
+            f"{sheet.id}，再运行 atb prompt "
             f"{sheet.id}，按交接文本执行。全程中文，完成后不要 push、不要合并。"
         )
     return (
-        f"请在 {repo} 运行 PYTHONPATH=src python3 -m agent_taskboard prompt "
+        f"请执行 {repo}，再运行 atb prompt "
         f"{sheet.id}，按交接文本执行。全程中文，完成后不要 push、不要合并。"
     )
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     sheets = _load_tasks(repo_root)
     active = [s for s in sheets if s.status in DISPATCH_STATUSES]
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     lint_result, lint_blocked = _preflight_lint(repo_root, cfg, active, args)
     if lint_blocked:
         return 1
@@ -2966,7 +3040,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             "agent": sheet.agent,
             "status": sheet.status,
             "window": sheet.window,
-            "message": _dispatch_message(repo_root, sheet, args.lang),
+            "message": _dispatch_message(repo_root, sheet, lang),
         })
 
     groups = [{"name": name, "tasks": grouped[name]} for name in sorted(grouped)]
@@ -2978,15 +3052,15 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             ensure_ascii=False, indent=2,
         )
     else:
-        output = render.render_dispatch(project, groups, lang=args.lang)
+        output = render.render_dispatch(project, groups, lang=lang)
 
     if getattr(args, "copy", False):
         confirm = (
             f"Copied dispatch checklist ({len(output):,} chars)"
-            if args.lang == "en"
+            if lang == "en"
             else f"已复制派活清单（{len(output):,} 字）"
         )
-        _copy_or_print(output, confirm_msg=confirm, lang=args.lang)
+        _copy_or_print(output, confirm_msg=confirm, lang=lang)
     else:
         print(output)
     return 0
@@ -2996,6 +3070,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
 # gc
 # --------------------------------------------------------------------------- #
 
+@gitops.per_worktree()
 def cmd_gc(args: argparse.Namespace) -> int:
     if args.foreign:
         if args.ids:
@@ -3045,17 +3120,19 @@ def cmd_gc(args: argparse.Namespace) -> int:
             print(gc.render_foreign_gc(result))
         return exit_code
 
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
     for task_id in args.ids:
         _load_task(repo_root, task_id)
     sheets = _load_tasks(repo_root)
+    checkout_root = config.find_repo_root()
     result, exit_code = gc.run_gc(
         repo_root,
         cfg,
         sheets,
+        invoking_root=checkout_root,
         task_ids=args.ids or None,
         apply=args.apply,
         include_unmerged=args.include_unmerged,
@@ -3181,6 +3258,7 @@ def _stall_changes(
     reported: set[str],
     *,
     skip_ids: set[str] | None = None,
+    lang: str = "zh",
 ) -> list[dict]:
     if stall_seconds is None:
         return []
@@ -3199,6 +3277,8 @@ def _stall_changes(
         minutes = stall_seconds / 60
         changes.append(_change(
             task_id, "stall",
+            f"{task_id} idle for {format_idle(state['idle'])} "
+            f"(threshold {minutes:g} min, {dirty} uncommitted files)" if lang == "en" else
             f"{task_id} 已 {format_idle(state['idle'])} 无活动"
             f"（阈值 {minutes:g} 分钟，未提交 {dirty} 个文件）",
             target=state["idle"],
@@ -3231,7 +3311,9 @@ def _watch_changes(
     pending_ready: dict[str, str] | None = None,
     reported_test_fail: set[tuple[str, str]] | None = None,
     failed_ids: set[str] | None = None,
+    lang: str = "zh",
 ) -> list[dict]:
+    en = lang == "en"
     changes: list[dict] = []
     if pending_ready is not None:
         for task_id, tip in list(pending_ready.items()):
@@ -3239,7 +3321,7 @@ def _watch_changes(
                 del pending_ready[task_id]
     for task_id in sorted(set(new) - set(old) - (known_ids or set())):
         changes.append(_change(
-            task_id, "new_task", f"{task_id} 新增任务",
+            task_id, "new_task", f"{task_id} new task" if en else f"{task_id} 新增任务",
             target=new[task_id]["status"],
         ))
     for task_id in sorted(set(old) & set(new)):
@@ -3270,18 +3352,20 @@ def _watch_changes(
                     has_new_commit = True
                     changes.append(_change(
                         task_id, "commits",
+                        f"{task_id} {count} new commits ({after['tip'][:7]})" if en else
                         f"{task_id} 新提交 {count} 个（{after['tip'][:7]}）",
                         source=before["tip"], target=after["tip"],
                     ))
             else:
                 changes.append(_change(
                     task_id, "branch_rewritten",
+                    f"{task_id} branch rewritten ({before['tip'][:7]} → {after['tip'][:7]})" if en else
                     f"{task_id} 分支被改写（{before['tip'][:7]} → {after['tip'][:7]}）",
                     source=before["tip"], target=after["tip"],
                 ))
         elif before["tip"] and not after["tip"]:
             changes.append(_change(
-                task_id, "branch_deleted", f"{task_id} 分支已删除",
+                task_id, "branch_deleted", f"{task_id} branch deleted" if en else f"{task_id} 分支已删除",
                 source=before["tip"],
             ))
         has_pending_commit = (
@@ -3295,11 +3379,11 @@ def _watch_changes(
         if awaiting_ready and after["dirty"] == 0:
             subject = watch.commit_subject(after["tip"], repo_root)
             ready_detail = (
-                f"{after['tip'][:7]}：{subject}" if subject else after["tip"][:7]
+                after["tip"][:7] + (": " if en else "：") + subject if subject else after["tip"][:7]
             )
             changes.append(_change(
                 task_id, "ready",
-                f"{task_id} 可审（{ready_detail}）",
+                f"{task_id} ready for review ({ready_detail})" if en else f"{task_id} 可审（{ready_detail}）",
                 source=before["tip"], target=after["tip"],
             ))
             if reported_ready is not None:
@@ -3316,6 +3400,7 @@ def _watch_changes(
         ):
             changes.append(_change(
                 task_id, "activity",
+                f"{task_id} uncommitted changes {before['dirty']} → {after['dirty']}" if en else
                 f"{task_id} 未提交改动 {before['dirty']} → {after['dirty']}",
                 source=before["dirty"], target=after["dirty"],
             ))
@@ -3330,14 +3415,14 @@ def _watch_changes(
         ):
             changes.append(_change(
                 task_id, "test_fail",
-                f"{task_id} 测试失败（exit {after_test[1]}）",
+                f"{task_id} tests failed (exit {after_test[1]})" if en else f"{task_id} 测试失败（exit {after_test[1]}）",
                 source=before_test[1] if before_test else None,
                 target=after_test[1],
             ))
             if reported_test_fail is not None:
                 reported_test_fail.add((task_id, after_test[0]))
     changes.extend(
-        _stall_changes(new, stall_seconds, reported_stall, skip_ids=failed_ids)
+        _stall_changes(new, stall_seconds, reported_stall, skip_ids=failed_ids, lang=lang)
     )
     return changes
 
@@ -3383,14 +3468,15 @@ def _watch_timeout(args: argparse.Namespace, *, streaming: bool = False) -> int:
             ensure_ascii=False, indent=None if streaming else 2,
         ), flush=True)
     else:
-        print("无变化")
+        print("No changes" if getattr(args, "lang", None) == "en" else "无变化")
     return 3
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = _fingerprint.safe_load_config(repo_root)
+    explicit_lang = args.lang
     notify_on = watch.parse_notify_on(getattr(args, "notify_on", watch.DEFAULT_NOTIFY_ON))
     interval = args.interval
     loop_mode = bool(getattr(args, "loop", False))
@@ -3412,6 +3498,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     cfg, last_fp, _ = _fingerprint.reload_after_sample(
         repo_root, cfg, sample(cfg), sample, _fingerprint.safe_load_config,
     )
+    args.lang = config.resolve_lang(explicit_lang, cfg)
     baseline, failed = _watch_scan(repo_root, cfg)
     last_full_scan = time.monotonic()
     failure_counts = {task_id: 1 for task_id in failed}
@@ -3425,7 +3512,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
     any_reported = False
 
     # Report tasks that are already stalled when the watch starts (immediately).
-    immediate = _stall_changes(baseline, stall_seconds, reported_stall)
+    immediate = _stall_changes(baseline, stall_seconds, reported_stall, lang=args.lang)
     if immediate:
         _watch_report(
             args, immediate,
@@ -3481,6 +3568,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             cfg, fp_before, _ = _fingerprint.reload_after_sample(
                 repo_root, cfg, fp_before, sample, _fingerprint.safe_load_config,
             )
+            args.lang = config.resolve_lang(explicit_lang, cfg)
             current, failed = _watch_scan(repo_root, cfg)
             last_fp = fp_before
             last_full_scan = time.monotonic()
@@ -3504,13 +3592,14 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 reported_ready=reported_ready,
                 pending_ready=pending_ready,
                 reported_test_fail=reported_test_fail,
-                failed_ids=failed,
+                failed_ids=failed, lang=args.lang,
             )
             known_ids.update(current)
             for task_id in sorted(failed):
                 if failure_counts.get(task_id, 0) >= 3 and task_id not in reported_error:
                     changes.append(_change(
-                        task_id, "sheet_error", f"{task_id} 任务单无法解析",
+                        task_id, "sheet_error",
+                        f"{task_id} cannot parse task sheet" if args.lang == "en" else f"{task_id} 任务单无法解析",
                     ))
                     reported_error.add(task_id)
 
@@ -3535,7 +3624,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     result, exit_code = doctor.run_doctor(repo_root, include_perf=getattr(args, "perf", False))
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -3553,7 +3642,7 @@ def cmd_lint(args: argparse.Namespace) -> int:
 
 
 def _lint(args: argparse.Namespace, fmt: str) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     if args.ids:
@@ -3565,7 +3654,7 @@ def _lint(args: argparse.Namespace, fmt: str) -> int:
         repo_root,
         sheets,
         all_known_ids=all_known_ids,
-        id_prefix=cfg.id_prefix,
+        id_prefix=cfg.id_prefix, lang=config.resolve_lang(args.lang, cfg),
     )
     if fmt != "text":
         _print_report("lint", fmt, result)
@@ -3579,18 +3668,19 @@ def _lint(args: argparse.Namespace, fmt: str) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_log(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     sheet = _load_task(repo_root, args.id)
     payload = history.collect_task_history(
-        repo_root, cfg, sheet, verbose=args.verbose
+        repo_root, cfg, sheet, verbose=args.verbose, lang=lang
     )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(history.render_task_history(payload, verbose=args.verbose))
+        print(history.render_task_history(payload, verbose=args.verbose, lang=lang))
     return 0
 
 
@@ -3619,13 +3709,12 @@ def _render_note_line(note: dict[str, str], lang: str) -> str:
 def cmd_note(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
-    # notes always belong to the MAIN worktree: an agent runs this from its
-    # linked task worktree, and the sheet may not even exist in that checkout
-    board_root = notes.storage_root(repo_root)
-    sheet = _load_task(board_root, args.id)  # missing task -> AtbError
+    cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
+    sheet = _load_task(repo_root, args.id)  # missing task -> AtbError
 
     if args.text is None:
-        stored = notes.load_notes(board_root, sheet.id)
+        stored = notes.load_notes(repo_root, sheet.id)
         if args.json:
             print(json.dumps(
                 {"id": sheet.id, "notes": stored},
@@ -3633,21 +3722,21 @@ def cmd_note(args: argparse.Namespace) -> int:
             ))
             return 0
         if not stored:
-            print("（无备注）" if args.lang != "en" else "(no notes)")
+            print("（无备注）" if lang != "en" else "(no notes)")
             return 0
-        print("\n".join(_render_note_line(note, args.lang) for note in stored))
+        print("\n".join(_render_note_line(note, lang) for note in stored))
         return 0
 
     text = args.text
     if text.startswith("@"):
         text = _read_body_argument(text)
     by = args.by or sheet.agent or "unknown"
-    record = notes.append_note(board_root, sheet.id, text, by)
+    record = notes.append_note(repo_root, sheet.id, text, by)
     if args.json:
         print(json.dumps(
             {"id": sheet.id, **record}, ensure_ascii=False, indent=2
         ))
-    elif args.lang == "en":
+    elif lang == "en":
         print(f"noted {sheet.id} ({record['by']})")
     else:
         print(f"已记录 {sheet.id} 的备注（{record['by']}）")
@@ -3670,11 +3759,12 @@ def _parse_since(value: str) -> float:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     sheets = _load_tasks(repo_root)
     since = _parse_since(args.since) if args.since else None
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     summary = stats.summarize(
         repo_root, sheets, since=since, agent=args.agent, cfg=cfg,
     )
@@ -3683,8 +3773,8 @@ def cmd_stats(args: argparse.Namespace) -> int:
         summary["budgets"] = budget_entries
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        print(stats.render_stats(summary, lang=args.lang))
-        section = stats.render_budgets(budget_entries, lang=args.lang)
+        print(stats.render_stats(summary, lang=lang))
+        section = stats.render_budgets(budget_entries, lang=lang)
         if section:
             print()
             print(section)
@@ -3701,7 +3791,7 @@ def cmd_export(args: argparse.Namespace) -> int:
             "usage: atb export --json [--since YYYY-MM-DD] [--max-days N] "
             "[--no-cache] (the export only prints JSON)"
         )
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     sheets = _load_tasks(repo_root)
@@ -3886,7 +3976,7 @@ def _render_sessions(
         unmapped = sum(1 for row in rows if not row["mapped"])
         if unmapped:
             lines.append(texts["unmapped"].format(count=unmapped))
-        offrepo = sum(1 for row in rows if row.get("off_repo_evidence"))
+        offrepo = sum(1 for row in rows if row.get("off_repo_evidence") or row.get("foreign_cwd"))
         if offrepo:
             lines.append(texts["offrepo"].format(count=offrepo))
     for entry in adapter_entries:
@@ -3902,19 +3992,17 @@ def _render_sessions(
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg)
     since, spec = _parse_sessions_since(args.since)
 
     sessions, adapter_entries = _collect_sessions(since, args.adapter)
     sheets = _load_tasks(repo_root)
     worktrees, branches = _session_task_maps(cfg, sheets)
 
-    allowed_roots = _evidence_roots(
-        [repo_root, gitops.main_worktree_root(repo_root)]
-        + [path for path, _id in worktrees]
-    )
+    allowed_roots = _evidence_roots([repo_root, *(path for path, _ in worktrees)])
     path_cache: dict[str, bool | None] = {}
     rows = []
     for session in sorted(
@@ -3922,10 +4010,9 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         key=lambda item: item.last_active_at or item.started_at or _EPOCH,
         reverse=True,
     ):
-        row = _session_to_row(
-            session, _map_session_to_task(session, worktrees, branches),
-            args.redact,
-        )
+        task_id, foreign = _sessions.session_mapping(session, worktrees, branches, repo_root)
+        row = _session_to_row(session, task_id, args.redact)
+        row["foreign_cwd"] = foreign
         row["off_repo_evidence"] = _has_off_repo_evidence(
             session, allowed_roots, path_cache
         )
@@ -3939,6 +4026,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
             "adapters": adapter_entries,
             "sessions": rows,
             "unmapped": sum(1 for row in rows if not row["mapped"]),
+            "foreign_cwd": sum(row["foreign_cwd"] for row in rows),
             "off_repo_evidence": sum(
                 1 for row in rows if row["off_repo_evidence"]),
         }
@@ -3946,7 +4034,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     else:
         print(
             _render_sessions(
-                rows, adapter_entries, lang=args.lang, spec=spec,
+                rows, adapter_entries, lang=lang, spec=spec,
                 redact=args.redact,
             )
         )
@@ -3961,6 +4049,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from contextlib import nullcontext
 
     observe = bool(args.observe)
+    read_only = bool(args.read_only)
+    checkout_root = None
     use_demo = bool(getattr(args, "demo", False))
     ws_arg = getattr(args, "workspace", None)
     open_browser = bool(getattr(args, "open", False))
@@ -3983,6 +4073,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 saved_env[key] = os.environ.get(key)
                 os.environ[key] = value
         elif ws_arg:
+            try:
+                checkout_root = config.find_repo_root()
+            except ConfigError:
+                pass  # Explicit workspaces can be opened from outside Git.
             ws_repos = workspace.load_workspace(ws_arg)
             picked = workspace.resolve_repo(ws_repos, None)
             repo_root = picked.path if (picked and picked.available) else None
@@ -3990,7 +4084,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 raise AtbError("no available repositories in workspace file")
         elif not observe:
             try:
-                candidate = config.find_repo_root()
+                checkout_root = config.find_repo_root()
             except ConfigError as exc:
                 print(
                     f"hint: {exc}; starting in observe mode (local agent sessions "
@@ -3999,7 +4093,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 )
                 observe = True
             else:
-                if (candidate / ".taskboard" / "config.toml").exists():
+                candidate = config.find_board_root(checkout_root)
+                if config.read_board_config(candidate) is not None:
                     repo_root = candidate
                 else:
                     print(
@@ -4010,6 +4105,18 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     )
                     observe = True
 
+        if repo_root is not None and checkout_root is not None and not read_only:
+            with gitops.per_worktree():
+                linked = (not gitops.is_main_worktree(checkout_root)
+                          or (not ws_arg and not _same_directory(checkout_root, repo_root)))
+            if linked:
+                read_only = True
+                lang = _optional_board_lang(args.lang, default="en")
+                print("从关联工作树启动的控制台默认只读。请在主工作树启动以执行写操作。"
+                      if lang == "zh" else
+                      "Console started from a linked worktree defaults to read-only. "
+                      "Start it in the main worktree for write access.", file=sys.stderr)
+
         # Keep repository overrides out of the running demo as well as setup.
         with demo.isolated_git_environment() if use_demo else nullcontext():
             options = {}
@@ -4018,7 +4125,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                     raise AtbError("--low-resource requires a task board, not observe mode")
                 options["low_resource"] = True
             if args.enable_antigravity:
-                if use_demo or observe or ws_repos or args.read_only:
+                if use_demo or observe or ws_repos or read_only:
                     raise AtbError("--enable-antigravity requires one writable local repository")
                 options["enable_antigravity"] = True
             return serve.run(
@@ -4026,7 +4133,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 host=args.host,
                 port=args.port,
                 poll=args.poll,
-                read_only=bool(args.read_only),
+                read_only=read_only,
                 observe=observe,
                 redact=args.redact,
                 open_browser=open_browser,
@@ -4081,7 +4188,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         if repo_root is None and (not args.demo or (install_client and args.target is None)):
             try:
                 with gitops.per_worktree():
-                    repo_root = config.find_repo_root()
+                    repo_root = config.find_repo_root() if args.scan_only else config.find_board_root()
             except AtbError:
                 repo_root = None
         if install_client:
@@ -4100,10 +4207,12 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         with demo.scan_repository() as repo:
             return mcp_server.serve_stdio(repo, sample=True)
     with gitops.per_worktree():
-        repo_root = config.find_repo_root(start)
-    return mcp_server.serve_stdio(
-        repo_root, read_only=bool(args.read_only), scan_only=bool(args.scan_only)
-    )
+        checkout_root = config.find_repo_root(start)
+        board_root = checkout_root if start is not None or args.scan_only else config.find_board_root(checkout_root)
+        return mcp_server.serve_stdio(
+            board_root, read_only=bool(args.read_only), scan_only=bool(args.scan_only),
+            checkout_root=checkout_root,
+        )
 
 
 def _run_control(repo_root: Path, task_id: str, args: argparse.Namespace) -> int:
@@ -4163,7 +4272,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         return _run_control(repo_root, sheet.id, args)
 
     cfg = config.load_config(repo_root)
-    options = dict(cmd_override=args.cmd, preset=args.preset, lang=args.lang, timeout=args.timeout)
+    lang = config.resolve_lang(args.lang, cfg, default="en")
+    options = dict(cmd_override=args.cmd, preset=args.preset, lang=lang, timeout=args.timeout)
     started_now = False
     if args.dry_run:
         result = runner.plan_run(repo_root, cfg, sheet, **options)
@@ -4251,13 +4361,14 @@ def cmd_pr(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg, default="en")
     sheet = _load_task(repo_root, args.id)
     payload = pr.build_pr(
         repo_root,
         cfg,
         sheet,
         include_notes=not bool(args.no_notes),
-        lang=args.lang,
+        lang=lang,
     )
     markdown = payload["markdown"]
 
@@ -4279,6 +4390,7 @@ def cmd_pr(args: argparse.Namespace) -> int:
     return 0
 
 
+@gitops.per_worktree()
 def cmd_hooks(args: argparse.Namespace) -> int:
     action = args.action
     if action == "run":
@@ -4290,7 +4402,7 @@ def cmd_hooks(args: argparse.Namespace) -> int:
         return rc
 
     repo_root = config.find_repo_root()
-    _require_initialized(repo_root)
+    _require_initialized(config.find_board_root(repo_root))
     if action == "status":
         status = hooks.hooks_status(repo_root)
         if args.json:
@@ -4338,14 +4450,15 @@ def cmd_hooks(args: argparse.Namespace) -> int:
 
 
 def cmd_top(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg, default="en")
     return top_tui.run_top(
         repo_root,
         cfg,
         interval=args.interval,
-        lang=args.lang,
+        lang=lang,
         once=bool(args.once),
         stale_only=bool(args.stale_only),
         color=(False if args.no_color else None),
@@ -4353,8 +4466,10 @@ def cmd_top(args: argparse.Namespace) -> int:
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
+    cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg, default="en")
 
     if args.list and args.restore:
         raise AtbError("cannot combine --list and --restore")
@@ -4364,21 +4479,20 @@ def cmd_archive(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps({"archived": items, "count": len(items)}, ensure_ascii=False, indent=2))
         else:
-            print(archive.render_archived_list(items, lang=args.lang))
+            print(archive.render_archived_list(items, lang=lang))
         return 0
 
     if args.restore:
         res = archive.restore_archived(repo_root, args.restore)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif args.lang == "zh":
+        elif lang == "zh":
             print(f"已恢复 {res['id']} -> .taskboard/tasks/{res['id']}.md")
         else:
             print(f"Restored {res['id']} -> .taskboard/tasks/{res['id']}.md")
         return 0
 
     before_dt = archive.parse_before_date(args.before) if args.before else None
-    cfg = config.load_config(repo_root)
     sheets = _load_tasks(repo_root)
     res = archive.apply_archive(
         repo_root,
@@ -4393,11 +4507,12 @@ def cmd_archive(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        print(archive.render_archive(res, lang=args.lang))
+        print(archive.render_archive(res, lang=lang))
     return 1 if res.get("errors") else 0
 
 
 def cmd_workspace(args: argparse.Namespace) -> int:
+    args.lang = _optional_board_lang(args.lang, default="en")
     action = args.action
     zh = args.lang == "zh"
 
@@ -4423,7 +4538,7 @@ def cmd_workspace(args: argparse.Namespace) -> int:
                 print(toml_text, end="")
             return 0
 
-        target = Path(args.out).expanduser() if args.out else workspace.default_workspace_path()
+        target = workspace.expand_path(args.out) if args.out else workspace.default_workspace_path()
         if target.exists() and not args.force:
             raise AtbError(
                 f"workspace file already exists: {target} (re-run with --force to overwrite)"
@@ -4447,7 +4562,7 @@ def cmd_workspace(args: argparse.Namespace) -> int:
         return 0
 
     if action == "status":
-        ws_path = Path(args.file).expanduser() if args.file else workspace.default_workspace_path()
+        ws_path = Path(args.file) if args.file else workspace.default_workspace_path()
         repos = workspace.load_workspace(ws_path)
         summary = workspace.collect_workspace_summary(repos)
         if args.json:
@@ -4460,9 +4575,10 @@ def cmd_workspace(args: argparse.Namespace) -> int:
 
 
 def cmd_standup(args: argparse.Namespace) -> int:
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    lang = config.resolve_lang(args.lang, cfg, default="en")
     sheets = _load_tasks(repo_root)
     payload = standup.collect_standup(
         repo_root,
@@ -4471,8 +4587,8 @@ def cmd_standup(args: argparse.Namespace) -> int:
         since=args.since,
         agent=args.agent,
     )
-    rendered_md = standup.render_standup(payload, lang=args.lang, fmt="markdown")
-    rendered_txt = standup.render_standup(payload, lang=args.lang, fmt="text")
+    rendered_md = standup.render_standup(payload, lang=lang, fmt="markdown")
+    rendered_txt = standup.render_standup(payload, lang=lang, fmt="text")
     chosen_output = rendered_md if args.format == "markdown" else rendered_txt
 
     if args.copy:
@@ -4497,6 +4613,7 @@ def cmd_standup(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 def cmd_ci(args: argparse.Namespace) -> int:
+    args.lang = _optional_board_lang(args.lang, default="zh")
     return ci.cmd_ci(args)
 
 
@@ -4540,6 +4657,13 @@ def _add_report_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_lang(parser: argparse.ArgumentParser, help_text: str = "output language") -> None:
+    parser.add_argument(
+        "--lang", type=config.normalize_lang, choices=("zh", "en"), default=None,
+        help=f"{help_text}. Overrides ATB_LANG and config.toml lang",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atb",
@@ -4553,7 +4677,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="check existing Git worktrees for collisions without atb init")
     p_scan.add_argument("--demo", action="store_true", help="try line hints on five disposable sample worktrees")
     p_scan.add_argument("--target", type=_nonempty_arg, help="local comparison ref (default: main, master or primary checkout)")
-    p_scan.add_argument("--lang", choices=("en", "zh"), default="en")
+    _add_lang(p_scan)
     p_scan.add_argument("--json", action="store_true", help="emit machine-readable results")
     p_scan.add_argument("--summary", "--share", action="store_true", help="only show counts, without names, paths or commit IDs")
     p_scan.add_argument("--lines", action="store_true", help="compare changed line ranges on a common base")
@@ -4619,6 +4743,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip automatic lint check after creating the task sheet",
     )
     p_new.add_argument("--json", action="store_true")
+    _add_lang(p_new)
     p_new.set_defaults(func=cmd_new)
 
     p_adopt = sub.add_parser("adopt", help="attach an existing linked worktree to a new task")
@@ -4636,7 +4761,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--depends", action="extend", nargs="+", metavar="ID", help="dependency task ids (repeatable)",
     )
     p_adopt.add_argument("--dry-run", action="store_true", help="preview adoption without writing a task")
-    p_adopt.add_argument("--lang", choices=["en", "zh"], default="en")
+    _add_lang(p_adopt)
     p_adopt.add_argument("--json", action="store_true")
     p_adopt.set_defaults(func=cmd_adopt)
 
@@ -4690,11 +4815,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_start_lint.add_argument("--strict", action="store_true", help="refuse to start if lint reports any issue")
     p_start_lint.add_argument("--no-lint", action="store_true", help="skip the pre-start lint check")
     p_start.add_argument("--json", action="store_true")
+    _add_lang(p_start)
     p_start.set_defaults(func=cmd_start)
 
     p_prompt = sub.add_parser("prompt", help="print the agent handoff prompt")
     p_prompt.add_argument("id", help="task id, e.g. T001")
-    p_prompt.add_argument("--lang", choices=["zh", "en"], default="zh", help="prompt language")
+    _add_lang(p_prompt, "prompt language")
     p_prompt.add_argument(
         "--copy", action="store_true",
         help="copy the prompt to the clipboard instead of printing",
@@ -4721,6 +4847,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="predict conflicts with git merge-tree; change nothing",
     )
     p_sync.add_argument("--json", action="store_true")
+    _add_lang(p_sync)
     p_sync.set_defaults(func=cmd_sync)
 
     p_check = sub.add_parser("check", help="scope-check a task's changes")
@@ -4735,11 +4862,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="run tests with a throwaway HOME and flag files they write there",
     )
     _add_report_options(p_check)
+    _add_lang(p_check)
     p_check.set_defaults(func=cmd_check)
 
     p_status = sub.add_parser("status", help="show the task board")
     p_status.add_argument("--json", action="store_true")
     p_status.add_argument("--stale", action="store_true", help="only list doing tasks that look stuck")
+    _add_lang(p_status)
     p_status.set_defaults(func=cmd_status)
 
     p_next = sub.add_parser(
@@ -4748,10 +4877,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_next.add_argument("--agent", type=_nonempty_arg, help="only show tasks for this agent")
     p_next.add_argument("--json", action="store_true")
+    _add_lang(p_next)
     p_next.set_defaults(func=lambda args: next_cmd.cmd_next(args))
 
     p_conflicts = sub.add_parser("conflicts", help="detect cross-task conflicts and drift")
     p_conflicts.add_argument("--json", action="store_true")
+    _add_lang(p_conflicts)
     p_conflicts.set_defaults(func=cmd_conflicts)
 
     p_review = sub.add_parser("review", help="generate a review sheet for a task (or --peer for several)")
@@ -4777,13 +4908,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --peer, file path where the reviewer should write conclusions",
     )
     p_review.add_argument("--out", help="write the review to FILE instead of stdout")
-    p_review.add_argument("--lang", choices=["zh", "en"], default="zh", help="review language")
+    _add_lang(p_review, "review language")
     p_review.add_argument("--json", action="store_true", help="print a structured JSON review with ready/blockers")
     p_review.set_defaults(func=cmd_review)
 
     p_rework = sub.add_parser("rework", help="send a task back for rework")
     p_rework.add_argument("id", help="task id, e.g. T001")
     p_rework.add_argument("--note", required=True, help="rework note, or @file to read from a file")
+    _add_lang(p_rework)
     p_rework.set_defaults(func=cmd_rework)
 
     p_done = sub.add_parser("done", allow_abbrev=False, help="verify and finish a task")
@@ -4806,6 +4938,7 @@ def build_parser() -> argparse.ArgumentParser:
     push_group = p_done.add_mutually_exclusive_group()
     push_group.add_argument("--push", action="store_true", help="push the target branch after merging (needs --merge)")
     push_group.add_argument("--no-push", action="store_true", help="keep the merge local (default)")
+    _add_lang(p_done)
     p_done.set_defaults(func=cmd_done)
 
     p_board = sub.add_parser("board", help="write a standalone static HTML board")
@@ -4817,12 +4950,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="MINUTES",
         help="highlight doing/rework tasks idle >= MINUTES (default: 120)",
     )
-    p_board.add_argument("--lang", choices=["zh", "en"], default="zh", help="board language")
+    _add_lang(p_board, "board language")
     p_board.set_defaults(func=cmd_board)
 
     p_dispatch = sub.add_parser("dispatch", help="print a per-window dispatch checklist")
     p_dispatch.add_argument("--json", action="store_true")
-    p_dispatch.add_argument("--lang", choices=["zh", "en"], default="zh", help="checklist language")
+    _add_lang(p_dispatch, "checklist language")
     p_dispatch.add_argument(
         "--copy", action="store_true",
         help="copy the checklist to the clipboard instead of printing",
@@ -4836,6 +4969,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("id", help="task id, e.g. T001")
     p_report.add_argument("--json", action="store_true")
     p_report.add_argument("--output", metavar="FILE", help="write the skeleton to FILE")
+    _add_lang(p_report)
     p_report.set_defaults(func=cmd_report)
 
     p_gc = sub.add_parser("gc", help="clean up leftover worktrees and branches for done/dropped tasks")
@@ -4860,7 +4994,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--notify-on", default="ready",
         help="comma-separated events to notify on: ready, review, stall, test_fail, activity, or all (default: ready)",
     )
-    p_watch.add_argument("--lang", choices=["zh", "en"], default="zh", help="desktop notification language (default: zh)")
+    _add_lang(p_watch, "event and notification language (default: zh)")
     p_watch.add_argument("--json", action="store_true")
     p_watch.set_defaults(func=cmd_watch)
 
@@ -4874,11 +5008,13 @@ def build_parser() -> argparse.ArgumentParser:
         "ids", nargs="*", help="optional task ids to check (default: all todo tasks)"
     )
     _add_report_options(p_lint)
+    _add_lang(p_lint)
     p_lint.set_defaults(func=cmd_lint)
     p_log = sub.add_parser("log", help="show chronological history for a task")
     p_log.add_argument("id", help="task id, e.g. T001")
     p_log.add_argument("--json", action="store_true")
     p_log.add_argument("--verbose", action="store_true", help="include the last 5 lines of each test run output")
+    _add_lang(p_log)
     p_log.set_defaults(func=cmd_log)
 
     p_note = sub.add_parser(
@@ -4893,7 +5029,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--by", help="author name (default: the task sheet's agent)"
     )
     p_note.add_argument("--json", action="store_true")
-    p_note.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
+    _add_lang(p_note, "output language")
     p_note.set_defaults(func=cmd_note)
 
     p_stats = sub.add_parser(
@@ -4905,7 +5041,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_stats.add_argument("--agent", type=_nonempty_arg, help="only show this agent")
     p_stats.add_argument("--json", action="store_true")
-    p_stats.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
+    _add_lang(p_stats, "output language")
     p_stats.set_defaults(func=cmd_stats)
     p_export = sub.add_parser(
         "export", help="stable read-only JSON export for other tools"
@@ -4946,7 +5082,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="hide message summaries entirely",
     )
     p_sessions.add_argument("--json", action="store_true")
-    p_sessions.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
+    _add_lang(p_sessions, "output language")
     p_sessions.set_defaults(func=cmd_sessions)
 
     p_serve = sub.add_parser(
@@ -4998,6 +5134,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--workspace", metavar="FILE",
         help="TOML workspace file listing multiple repositories to serve on one console",
     )
+    _add_lang(p_serve, "startup message language")
     p_serve.set_defaults(func=cmd_serve)
 
     p_ci = sub.add_parser(
@@ -5022,7 +5159,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="number of recent runs to inspect (default: 10)",
     )
     p_ci.add_argument("--json", action="store_true")
-    p_ci.add_argument("--lang", choices=["zh", "en"], default="zh", help="output language")
+    _add_lang(p_ci, "output language")
     p_ci.set_defaults(func=cmd_ci)
 
     p_mcp = sub.add_parser(
@@ -5104,12 +5241,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run 'atb check --test' automatically after the agent exits",
     )
-    p_run.add_argument(
-        "--lang",
-        choices=["zh", "en"],
-        default="en",
-        help="handoff prompt language written to {prompt_file} (default: en)",
-    )
+    _add_lang(p_run, "handoff prompt language written to {prompt_file} (default: en)")
     p_run.add_argument(
         "--timeout",
         type=int,
@@ -5153,7 +5285,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="generate an evidence-backed GitHub PR Markdown description (read-only)",
     )
     p_pr.add_argument("id", help="task id, e.g. T001")
-    p_pr.add_argument("--lang", choices=["en", "zh"], default="en", help="PR description language (default: en)")
+    _add_lang(p_pr, "PR description language (default: en)")
     p_pr.add_argument("--copy", action="store_true", help="copy generated PR Markdown to clipboard")
     p_pr.add_argument("--out", metavar="FILE", help="write generated PR Markdown to FILE")
     p_pr.add_argument("--no-notes", action="store_true", help="omit the collapsible progress notes section")
@@ -5184,12 +5316,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="refresh interval in seconds (default: 2.0)",
     )
-    p_top.add_argument(
-        "--lang",
-        choices=["en", "zh"],
-        default="en",
-        help="dashboard language (default: en)",
-    )
+    _add_lang(p_top, "dashboard language (default: en)")
     p_top.add_argument(
         "--once",
         action="store_true",
@@ -5251,12 +5378,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="restore an archived task sheet back to .taskboard/tasks/",
     )
-    p_archive.add_argument(
-        "--lang",
-        choices=["en", "zh"],
-        default="en",
-        help="output language (default: en)",
-    )
+    _add_lang(p_archive, "output language (default: en)")
     p_archive.add_argument("--json", action="store_true")
     p_archive.set_defaults(func=cmd_archive)
 
@@ -5297,12 +5419,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="overwrite an existing workspace file on 'init'",
     )
-    p_workspace.add_argument(
-        "--lang",
-        choices=["en", "zh"],
-        default="en",
-        help="output language (default: en)",
-    )
+    _add_lang(p_workspace, "output language (default: en)")
     p_workspace.add_argument("--json", action="store_true")
     p_workspace.set_defaults(func=cmd_workspace)
 
@@ -5321,12 +5438,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=_nonempty_arg,
         help="only include tasks assigned to this agent",
     )
-    p_standup.add_argument(
-        "--lang",
-        choices=["en", "zh"],
-        default="en",
-        help="digest language (default: en)",
-    )
+    _add_lang(p_standup, "digest language (default: en)")
     p_standup.add_argument(
         "--format",
         choices=["text", "markdown"],
@@ -5343,11 +5455,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_completion = sub.add_parser(
         "completion",
-        help="print shell completion script (zsh, bash, fish)",
+        help="print shell completion script (zsh, bash, fish, powershell)",
     )
     p_completion.add_argument(
         "shell",
-        choices=["zsh", "bash", "fish"],
+        choices=["zsh", "bash", "fish", "powershell"],
         help="target shell",
     )
     p_completion.set_defaults(func=cmd_completion)
@@ -5393,6 +5505,12 @@ def _sniff_ci_report(raw_argv: list[str]) -> tuple[str, str] | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from ._stdout import deliver
+
+    return deliver(_main, argv)
+
+
+def _main(argv: list[str] | None) -> int:
     _force_utf8_stdio()
     raw_argv = sys.argv[1:] if argv is None else list(argv)
     if raw_argv and raw_argv[0] == "__complete-ids":

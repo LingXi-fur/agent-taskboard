@@ -30,7 +30,7 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .errors import SheetError
 
@@ -83,6 +83,18 @@ TEMPLATE_BODY = (
     "\n"
     "做完运行 `atb report <ID>`，按骨架填写回报。\n"
 )
+
+
+def render_new_sheet(lang: str = "zh") -> str:
+    """Return the default Markdown body, leaving custom templates untouched."""
+    if lang != "en":
+        return TEMPLATE_BODY
+    return (
+        "\n## Goal\n\nDescribe the desired outcome.\n"
+        "\n## Scope\n\nList the changes to make.\n"
+        "\n## Acceptance\n\n- [ ] \n- [ ] \n"
+        "\n## Notes\n\nWhen finished, run `atb report <ID>` and fill in the report.\n"
+    )
 
 
 @dataclass
@@ -394,63 +406,229 @@ def normalize_body(body: str) -> str:
     return "\n" + "\n".join(lines) + "\n"
 
 
-def extract_section(body: str, heading: str) -> str:
-    """Return the Markdown section starting at ``heading`` (e.g. ``## 验收``).
-
-    The section runs from the heading line up to (but not including) the next
-    ``## `` heading.  Returns ``""`` when the heading is absent.
-    """
-    lines = body.split("\n")
-    start: int | None = None
-    for index, line in enumerate(lines):
-        if line == heading or line.startswith(heading + " "):
-            start = index
-            break
-    if start is None:
-        return ""
-    end = len(lines)
-    for index in range(start + 1, len(lines)):
-        if lines[index].startswith("## "):
-            end = index
-            break
-    return "\n".join(lines[start:end])
+_ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|$)")
+_FENCE = re.compile(r"^ {0,3}(~{3,}|`{3,})(.*)$")
+_BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
+_BOX = re.compile(r"^\[([ xX])\](?:\s+(.*))?$")
+_REWORK_ENTRY = re.compile(r"^\s*[-*+]\s+\[\d{4}-\d{2}-\d{2}T[^\]]+\]")
 
 
-def _find_heading(lines: list[str], heading: str) -> int | None:
-    for index, line in enumerate(lines):
-        if line == heading or line.startswith(heading + " "):
-            return index
+def _section_name(title: str) -> str:
+    title = re.sub(r"[ \t]+#+$", "", title.rstrip()).strip().casefold()
+    if "返工" in title or re.search(r"\brework\b", title):
+        return "rework"
+    if "验收" in title or re.search(r"\bacceptance\b", title):
+        return "acceptance"
+    if title.startswith(("规则", "只改以下文件")) or re.match(r"rules?\b", title):
+        return "rules"
+    if title.startswith("背景") or re.match(r"background\b", title):
+        return "background"
+    return title
+
+
+@dataclass(frozen=True)
+class MarkdownLine:
+    text: str
+    level: int
+    section: str
+    fenced: bool
+    open_fence: str = ""
+
+
+def scan_markdown(body: str) -> Iterator[MarkdownLine]:
+    """Track active ATX sections. Nested headings cannot expose private rework."""
+    fence = ""
+    list_indent = 0
+    stack: list[tuple[int, str]] = []
+    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        level = 0
+        fenced = bool(fence)
+        expanded = line.expandtabs(4)
+        indent = len(expanded) - len(expanded.lstrip(" "))
+        if not fence and line.strip() and indent < list_indent:
+            list_indent = 0
+        continuation = bool(list_indent and indent >= list_indent)
+        fence_candidate = (
+            expanded[list_indent:]
+            if continuation and indent <= list_indent + 3
+            else expanded
+        )
+        marker = _FENCE.match(fence_candidate) or _FENCE.match(expanded)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+        elif indent >= list_indent + 4:
+            # Indented code is literal, including tabs and code nested in lists.
+            fenced = True
+        elif marker and not (marker[1][0] == "`" and "`" in marker[2]):
+            fence = marker[1]
+            fenced = True
+        elif heading := _ATX.match(line):
+            name = _section_name(heading[2] or "")
+            # An indented heading in a note is its content, even after a
+            # blank line. Always err toward hiding a new private section.
+            if not continuation or name == "rework":
+                level = len(heading[1])
+                while stack and stack[-1][0] >= level:
+                    stack.pop()
+                stack.append((level, name))
+        elif not continuation and (bullet := _BULLET.match(line)):
+            list_indent = len(line[:bullet.start(1)].expandtabs(4))
+            bullet_fence = _FENCE.match(bullet[1])
+            if bullet_fence and not (bullet_fence[1][0] == "`" and "`" in bullet_fence[2]):
+                fence = bullet_fence[1]
+                fenced = True
+        names = [name for _, name in stack]
+        section = next((name for name in ("rework", "acceptance", "rules", "background")
+                        if name in names), names[-1] if names else "")
+        yield MarkdownLine(line, level, section, fenced, fence)
+
+
+def unclosed_fence(rows: list[MarkdownLine]) -> int | None:
+    """Index of the opening marker still active at EOF, if any."""
+    if not rows or not rows[-1].open_fence:
+        return None
+    start = len(rows) - 1
+    while start and rows[start - 1].open_fence:
+        start -= 1
+    return start
+
+
+def _trapped_rework_heading(rows: list[MarkdownLine], limit: int | None = None) -> int | None:
+    """Locate a timestamped rework heading trapped inside an enclosing fence."""
+    stop = len(rows) if limit is None else limit
+    for idx in range(stop):
+        if not rows[idx].open_fence or not matches_heading(rows[idx].text, "## Rework"):
+            continue
+        for nxt in range(idx + 1, len(rows)):
+            if not rows[nxt].open_fence:
+                break
+            if _REWORK_ENTRY.match(rows[nxt].text):
+                return idx
+            heading = _ATX.match(rows[nxt].text)
+            if heading and len(heading[1]) <= 2 and _section_name(heading[2] or "") != "rework":
+                break
     return None
+
+
+def unclosed_fence_cutoff(rows: list[MarkdownLine]) -> int | None:
+    """Earliest unsafe line when an unclosed or trapped-rework fence exists."""
+    start = unclosed_fence(rows)
+    trapped = _trapped_rework_heading(rows)
+    if trapped is not None and (start is None or trapped < start):
+        return trapped
+    return start
+
+
+def matches_heading(line: str, heading: str) -> bool:
+    """Compare an isolated ATX heading using the scanner's aliases."""
+    row = next(scan_markdown(line))
+    return row.level == 2 and row.section == _section_name(heading.lstrip("# "))
+
+
+def extract_section(body: str, heading: str) -> str:
+    """Return all matching sections, including their original headings."""
+    name = _section_name(heading.lstrip("# "))
+    return "\n".join(row.text for row in scan_markdown(body) if row.section == name)
+
+
+def section_ranges(lines: list[str], heading: str) -> Iterator[tuple[int, int]]:
+    """Yield successive matching spans, including headings and fenced contents."""
+    name = _section_name(heading.lstrip("# "))
+    start = None
+    for index, row in enumerate(scan_markdown("\n".join(lines))):
+        if row.section == name:
+            if start is None:
+                start = index
+        elif start is not None:
+            yield start, index
+            start = None
+    if start is not None:
+        yield start, len(lines)
+
+
+def section_lines(body: str, name: str) -> Iterator[str]:
+    rows = list(scan_markdown(body))
+    if name != "rework":
+        cutoff = unclosed_fence_cutoff(rows)
+        if cutoff is not None:
+            rows = rows[:cutoff]
+    for row in rows:
+        if row.section == name and not row.fenced and not row.level:
+            yield row.text
+
+
+def acceptance_items(body: str) -> list[dict[str, Any]]:
+    """Only bullets within acceptance sections belong on public checklists."""
+    items = {}
+    for line in section_lines(body, "acceptance"):
+        if bullet := _BULLET.match(line):
+            text = bullet[1].strip()
+            box = _BOX.match(text)
+            if box:
+                text = (box[2] or "").strip()
+            if text:
+                items.setdefault(text, {"text": text, "checked": bool(box and box[1].lower() == "x")})
+    return list(items.values())
+
+
+def acceptance_text(body: str) -> str:
+    return "\n".join(("- [x] " if item["checked"] else "- [ ] ") + item["text"]
+                     for item in acceptance_items(body))
 
 
 def _note_lines(timestamp: str, note: str) -> list[str]:
     """Render a rework note as a Markdown list item (multi-line friendly)."""
-    text_lines = note.split("\n")
+    text_lines = note.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out = [f"- [{timestamp}] {text_lines[0]}"]
     for line in text_lines[1:]:
         out.append(f"  {line}" if line.strip() else "")
     return out
 
 
-def append_rework_note(body: str, note: str, timestamp: str) -> str:
+def append_rework_note(body: str, note: str, timestamp: str, *, lang: str = "zh") -> str:
     """Append a timestamped note to the ``## 返工`` section, creating it if needed.
 
     The section is kept at the end of the body so the prompt (which hoists it to
     the top) keeps working; repeated calls accumulate notes in order.
     """
-    heading = "## 返工"
-    lines = body.split("\n")
-    heading_index = _find_heading(lines, heading)
-
-    if heading_index is None:
+    heading = "## Rework" if lang == "en" else "## 返工"
+    rows = list(scan_markdown(body))
+    lines = [row.text for row in rows]
+    trapped = _trapped_rework_heading(rows)
+    if trapped is not None:
+        # Older sheets may have a timestamped rework section trapped inside an
+        # earlier unfinished fence (even if a fenced block inside the rework
+        # note later closed it). Close *before* that trapped heading, never after,
+        # and demote any trailing level-1/2 headings inside the trapped rework
+        # tail to level-3 subheadings so they stay inside the rework section.
+        opener = trapped
+        while opener and rows[opener - 1].open_fence:
+            opener -= 1
+        lines.insert(trapped, rows[opener].open_fence)
+        tail_rows = list(scan_markdown("\n".join(lines)))
+        for idx in range(trapped + 2, len(tail_rows)):
+            row = tail_rows[idx]
+            if not row.fenced and row.level in (1, 2) and row.section != "rework":
+                heading_match = _ATX.match(lines[idx])
+                if heading_match:
+                    title = (heading_match[2] or "").strip()
+                    lines[idx] = f"### {title}" if title else "###"
+        body = "\n".join(lines)
+        rows = list(scan_markdown(body))
+        lines = [row.text for row in rows]
+    start = unclosed_fence(rows)
+    if start is not None:
+        end = next((i for i in range(start + 1, len(lines))
+                    if matches_heading(lines[i], heading)), len(lines))
+        lines.insert(end, rows[start].open_fence)
+        body = "\n".join(lines)
+    bounds = next(reversed(list(section_ranges(lines, heading))), None)
+    if bounds is None:
         block = [heading, ""] + _note_lines(timestamp, note)
         return body.rstrip("\n") + "\n\n" + "\n".join(block) + "\n"
 
-    end = len(lines)
-    for index in range(heading_index + 1, len(lines)):
-        if lines[index].startswith("## "):
-            end = index
-            break
+    heading_index, end = bounds
     last_content = heading_index
     for index in range(heading_index + 1, end):
         if lines[index].strip():

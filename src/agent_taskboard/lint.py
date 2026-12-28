@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import gitops, scope
 from .errors import AtbError
-from .sheet import Sheet, parse
+from .sheet import Sheet, acceptance_items, parse, scan_markdown
 
 #: File extensions recognized for root-level paths without a ``/``.
 _KNOWN_EXTENSIONS = frozenset({
@@ -43,11 +43,6 @@ _NEGATION_RE = re.compile(
 
 #: Explicit "modify existing" verbs used to avoid over-broad "new file" suppression.
 _EDIT_ONLY_RE = re.compile(r"(?:修改|改动|更新)")
-
-#: Non-empty list item or checkbox inside an acceptance section.
-_ACCEPTANCE_ITEM_RE = re.compile(
-    r"^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)(?!\[[ xX]\]\s*$)\S"
-)
 
 _ID_PREFIX_RE = re.compile(r"^([A-Za-z]+)\d+$")
 
@@ -128,25 +123,8 @@ def _sheet_prefix(sheet_id: str, fallback: str = "T") -> str:
 
 def _strip_background_sections(body: str) -> str:
     """Drop ``## 背景`` / ``## Background`` sections (historical narrative)."""
-    kept: list[str] = []
-    skipping = False
-    for line in body.splitlines():
-        if line.startswith("## "):
-            title = line[3:].strip()
-            low = title.lower()
-            skipping = (
-                title == "背景"
-                or title.startswith("背景")
-                or low == "background"
-                or low.startswith("background ")
-                or low.startswith("background:")
-            )
-            if not skipping:
-                kept.append(line)
-            continue
-        if not skipping:
-            kept.append(line)
-    return "\n".join(kept)
+    return "\n".join(row.text for row in scan_markdown(body)
+                     if row.section != "background" and not row.fenced)
 
 
 def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
@@ -291,60 +269,28 @@ def _looks_like_repo_path(
 
 def _extract_rule_chunks(body: str) -> list[str]:
     """Collect lines from '规则'/'Rules' sections and '只改以下文件' blocks."""
-    lines = body.splitlines()
-    chunks: list[str] = []
-    covered_ranges: list[tuple[int, int]] = []
-
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith("## "):
-            title = line[3:].strip()
-            low = title.lower()
-            if (
-                title.startswith("规则")
-                or title.startswith("只改以下文件")
-                or low == "rules"
-                or low.startswith("rules ")
-                or low.startswith("rules:")
-                or low.startswith("rules(")
-            ):
-                end = index + 1
-                while end < len(lines) and not lines[end].startswith("## "):
-                    end += 1
-                chunks.append("\n".join(lines[index + 1:end]))
-                covered_ranges.append((index, end))
-                index = end
-                continue
-        index += 1
-
-    def _in_covered(line_idx: int) -> bool:
-        return any(start <= line_idx < end for start, end in covered_ranges)
-
-    for line_idx, line in enumerate(lines):
-        if _in_covered(line_idx) or "只改以下文件" not in line:
+    rows = list(scan_markdown(body))
+    chunks = []
+    current = []
+    for index, row in enumerate(rows):
+        if row.fenced:
             continue
-        if line.startswith("#"):
-            level = len(line) - len(line.lstrip("#"))
-            end = line_idx + 1
-            while end < len(lines):
-                nxt = lines[end]
-                if nxt.startswith("#") and (len(nxt) - len(nxt.lstrip("#"))) <= level:
+        if row.section == "rules" and not row.level:
+            current.append(row.text)
+            continue
+        if current:
+            chunks.append("\n".join(current))
+            current = []
+        if not row.level and "只改以下文件" in row.text:
+            block = [row.text]
+            base = len(row.text) - len(row.text.lstrip())
+            for child in rows[index + 1:]:
+                if child.fenced or child.level or len(child.text) - len(child.text.lstrip()) <= base:
                     break
-                end += 1
-            chunks.append("\n".join(lines[line_idx + 1:end]))
-        else:
-            block = [line]
-            base_indent = len(line) - len(line.lstrip(" "))
-            for nxt in lines[line_idx + 1:]:
-                if not nxt.strip() or nxt.startswith("#"):
-                    break
-                indent = len(nxt) - len(nxt.lstrip(" "))
-                if indent > base_indent:
-                    block.append(nxt)
-                else:
-                    break
+                block.append(child.text)
             chunks.append("\n".join(block))
+    if current:
+        chunks.append("\n".join(current))
     return chunks
 
 
@@ -354,14 +300,10 @@ def _extract_rule_paths(
     """Extract backticked paths to be edited from rule / only-edit sections."""
     paths: list[str] = []
     for chunk in _extract_rule_chunks(body):
-        in_fence = False
         negated_indent: int | None = None
         for line in chunk.splitlines():
             stripped = line.strip()
-            if stripped.startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence or not stripped or stripped.startswith("#"):
+            if not stripped or stripped.startswith("#"):
                 continue
             indent = len(line) - len(line.lstrip(" "))
             if negated_indent is not None:
@@ -463,44 +405,20 @@ def _check_allow_deny_overlap(sheet: Sheet) -> list[Finding]:
     return findings
 
 
-def _check_no_acceptance(sheet: Sheet) -> list[Finding]:
+def _check_no_acceptance(sheet: Sheet, *, lang: str = "zh") -> list[Finding]:
     """Warn when there is no acceptance section or it has no checklist/list items."""
-    lines = sheet.body.splitlines()
-    acc_sections: list[list[str]] = []
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith("## "):
-            title = line[3:].strip()
-            if "验收" in title or "acceptance" in title.lower():
-                end = index + 1
-                while end < len(lines) and not lines[end].startswith("## "):
-                    end += 1
-                acc_sections.append(lines[index + 1:end])
-                index = end
-                continue
-        index += 1
-
-    if not acc_sections:
+    if not any(row.section == "acceptance" for row in scan_markdown(sheet.body)):
         return [
             Finding(
                 level="warn",
                 id=sheet.id,
                 rule="no-acceptance",
-                message="missing acceptance section (## 验收)",
+                message="missing acceptance section (## Acceptance)" if lang == "en" else "missing acceptance section (## 验收)",
             )
         ]
 
-    for section_lines in acc_sections:
-        in_fence = False
-        for line in section_lines:
-            if line.strip().startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            if _ACCEPTANCE_ITEM_RE.match(line):
-                return []
+    if acceptance_items(sheet.body):
+        return []
 
     return [
         Finding(
@@ -552,6 +470,7 @@ def lint_sheet(
     *,
     known_ids: set[str] | None = None,
     id_prefix: str = "T",
+    lang: str = "zh",
     tree_cache: dict[str, tuple[set[str], set[str]] | None] | None = None,
 ) -> list[Finding]:
     """Run all lint rules on one :class:`Sheet` and return its findings."""
@@ -574,7 +493,7 @@ def lint_sheet(
     findings.extend(_check_allow_missing_path(sheet, tree, ref_label))
     findings.extend(_check_body_path_not_allowed(sheet, tree))
     findings.extend(_check_allow_deny_overlap(sheet))
-    findings.extend(_check_no_acceptance(sheet))
+    findings.extend(_check_no_acceptance(sheet, lang=lang))
     findings.extend(_check_depends_missing(sheet, known_ids))
     findings.extend(_check_empty_allow(sheet))
     return findings
@@ -586,6 +505,7 @@ def run_lint(
     *,
     all_known_ids: set[str] | None = None,
     id_prefix: str = "T",
+    lang: str = "zh",
 ) -> tuple[dict[str, Any], int]:
     """Lint ``sheets`` and return ``(payload, exit_code)``."""
     target_sheets = list(sheets)
@@ -609,7 +529,7 @@ def run_lint(
                 repo_root,
                 known_ids=all_known_ids,
                 id_prefix=id_prefix,
-                tree_cache=tree_cache,
+                tree_cache=tree_cache, lang=lang,
             )
         )
 

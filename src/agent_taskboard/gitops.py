@@ -39,6 +39,32 @@ def per_worktree() -> Iterator[None]:
         _PER_WORKTREE.reset(token)
 
 
+def _same_directory(a: Path, b: Path) -> bool:
+    """Treat uncertain filesystem identity as a match for removal guards."""
+    try:
+        return os.path.samefile(a, b)
+    except FileNotFoundError:
+        try:
+            # Only fall back to string comparison when target b is genuinely
+            # absent. If invoking path a is missing or b still exists despite
+            # samefile() failing, fail closed so removal never proceeds.
+            if not a.exists() or b.exists():
+                return True
+            return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+        except (OSError, RuntimeError, ValueError):
+            return True
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
+def worktree_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Copy the caller's environment without redirects to another checkout."""
+    result = (os.environ if env is None else env).copy()
+    for key in _REPO_OVERRIDES:
+        result.pop(key, None)
+    return result
+
+
 def git_env() -> dict[str, str]:
     """Environment for every git call atb makes.
 
@@ -48,9 +74,9 @@ def git_env() -> dict[str, str]:
     ``git commit`` can fail with "Unable to create index.lock".  Real writes
     (commit, merge, worktree add) still take their locks as usual.
     """
-    env = os.environ.copy()
+    env = worktree_env() if _PER_WORKTREE.get() else os.environ.copy()
     if _PER_WORKTREE.get():
-        for key in (*_REPO_OVERRIDES, "GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF",
+        for key in ("GIT_DIFF_OPTS", "GIT_EXTERNAL_DIFF",
                     "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS",
                     "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"):
             env.pop(key, None)
@@ -451,34 +477,20 @@ def require_sync_branch(worktree: Path, expected: str) -> None:
         )
 
 
-def main_worktree_root(cwd: str | Path | None = None) -> Path:
-    """Return the MAIN worktree's root, from either the main repo or a link.
-
-    Linked worktrees keep their own ``.git`` file but share one common git
-    directory (``git rev-parse --git-common-dir``). Local state that must be
-    visible everywhere — ``.taskboard/notes`` — is stored in the main
-    worktree. Falls back to the first ``git worktree list`` entry when the
-    common directory is not a plain ``.git`` inside the worktree root.
-    """
-    proc = _run(["rev-parse", "--git-common-dir"], cwd=cwd, check=False)
-    raw = proc.stdout.strip()
-    if proc.returncode == 0 and raw:
-        common = Path(raw)
-        if not common.is_absolute():
-            base = Path(cwd) if cwd is not None else Path.cwd()
-            common = (base / common).resolve()
-        if common.name == ".git" and common.parent.is_dir():
-            return common.parent
+def main_worktree_root(cwd: str | Path | None = None) -> Path | None:
+    """The first porcelain record is the coordinator, or bare Git storage."""
     entries = worktree_list(cwd=cwd)
-    if entries and entries[0].get("path"):
-        return Path(entries[0]["path"]).resolve()
-    raise GitError("cannot locate the main worktree")
+    if not entries or not entries[0].get("path"):
+        raise GitError("cannot locate the main worktree")
+    if entries[0].get("bare"):
+        return None
+    return Path(entries[0]["path"]).resolve()
 
 
 def is_main_worktree(cwd: str | Path | None = None) -> bool:
     """Return whether ``cwd`` is the main worktree (not a linked one)."""
     entries = worktree_list(cwd=cwd)
-    if not entries:
+    if not entries or entries[0].get("bare"):
         return False
     main_path = Path(entries[0]["path"]).resolve()
     top = Path(_run(["rev-parse", "--show-toplevel"], cwd=cwd).stdout.strip()).resolve()

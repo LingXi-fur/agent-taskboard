@@ -1,11 +1,11 @@
 """Dynamic shell completion generation and fast task-ID lookup.
 
-Completion scripts for zsh, bash, and fish are generated directly from the
+Completion scripts for zsh, bash, fish and PowerShell are generated directly from the
 live ``argparse.ArgumentParser`` so newly added subcommands and flags appear
 automatically without maintaining a hand-written list. For example,
 ``doctor --perf`` is emitted as ``--perf`` in zsh/bash and ``-l perf`` in fish
 without importing the doctor module or running any of its probes.
-All three shells take the values for ``lint --format`` and ``check --format``
+All four shells take the values for ``lint --format`` and ``check --format``
 from the parser's choices without importing the CI renderers.
 MCP install/uninstall clients and scopes use the same choice handling.
 The MCP --target FILE metavar requests path completion in all three shells.
@@ -14,16 +14,17 @@ Task-ID completion runs through the hidden ``atb __complete-ids`` fast path,
 which walks up from the current working directory to find ``.taskboard/tasks/``
 and parses only the TOML header (between the ``+++`` fences) of each task
 sheet—no git subprocesses and no session-store scans.  The hot path imports
-only ``os`` and ``sys`` so a single invocation stays well under 100 ms.
+only os, stat and sys so a single invocation stays well under 100 ms.
 """
 
 from __future__ import annotations
 
 import os
+import stat
 import sys
 
 #: Shells supported by ``atb completion <shell>``.
-SUPPORTED_SHELLS: tuple[str, ...] = ("zsh", "bash", "fish")
+SUPPORTED_SHELLS: tuple[str, ...] = ("zsh", "bash", "fish", "powershell")
 
 #: Known task statuses (kept in sync with ``sheet.STATUSES``).
 _STATUSES: tuple[str, ...] = (
@@ -64,32 +65,135 @@ _MAX_HEADER_BYTES = 16384
 
 
 # --------------------------------------------------------------------------- #
-# Fast task-ID completion (__complete-ids) — stdlib os/sys only on hot path
+# Fast task-ID completion (__complete-ids) — stdlib os/stat/sys only on hot path
 # --------------------------------------------------------------------------- #
 
-def find_tasks_dir(start: str | os.PathLike[str] | None = None) -> str | None:
-    """Locate ``.taskboard/tasks`` by walking up from ``start`` without git.
-
-    Stops walking if a ``.git`` entry is encountered without a sibling
-    ``.taskboard/tasks`` directory so an unrelated nested repository never
-    inherits a parent directory's board.
-    """
+def _plain(path: str, kind) -> bool:
     try:
-        current = os.path.abspath(os.fspath(start)) if start is not None else os.getcwd()
-    except OSError:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return (kind(info.st_mode) and not getattr(info, "st_reparse_tag", 0)
+            and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _pointer(path: str) -> str:
+    if not _plain(path, stat.S_ISREG):
+        raise ValueError("expected regular Git pointer")
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_BINARY", 0))
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 4096:
+            raise ValueError("invalid Git pointer size")
+        raw = os.read(fd, info.st_size + 1)
+        if len(raw) != info.st_size or not os.path.samestat(info, os.lstat(path)):
+            raise ValueError("Git pointer changed")
+    finally:
+        os.close(fd)
+    line = os.fsdecode(raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n"))
+    if not line.strip() or len(line.splitlines()) != 1 or any(c in line for c in "\r\n\0"):
+        raise ValueError("expected a single Git pointer")
+    return line
+
+
+def _pointer_target(base: str, raw: str, *, file: bool = False) -> str:
+    """Walk the original components before allowing '..' to cancel a step."""
+    path = os.path.join(base, raw)
+    if os.altsep:
+        path = path.replace(os.altsep, os.sep)
+    drive, tail = os.path.splitdrive(path)
+    if not tail.startswith(os.sep):
+        raise ValueError("expected absolute Git pointer")
+    current = drive + os.sep
+    parts = tail.split(os.sep)
+    for index, part in enumerate(parts):
+        if file and index == len(parts) - 1:
+            if not part or part in (".", ".."):
+                raise ValueError("expected a file pointer")
+            current = os.path.join(current, part)
+            if not _plain(current, stat.S_ISREG):
+                raise ValueError("unsafe Git backlink")
+        elif part == "..":
+            current = os.path.dirname(current)
+        elif part not in ("", "."):
+            current = os.path.join(current, part)
+            if not _plain(current, stat.S_ISDIR):
+                raise ValueError("unsafe Git directory")
+    return current
+
+
+def _linked_board(root: str, marker: str) -> str | None:
+    """Require reciprocal Git registration without spawning Git on Tab."""
+    try:
+        pointer = _pointer(marker)
+        if not pointer.startswith("gitdir: ") or not pointer[8:].strip():
+            return None
+        gitdir = _pointer_target(root, pointer[8:])
+        registry = os.path.dirname(gitdir)
+        common = os.path.dirname(registry)
+        if (os.path.normcase(os.path.realpath(gitdir)) != os.path.normcase(gitdir)
+                or os.path.basename(registry) != "worktrees"
+                or not all(_plain(p, stat.S_ISDIR) for p in (common, registry, gitdir))):
+            return None
+        for name, expected in (("commondir", common), ("gitdir", marker)):
+            raw = _pointer(os.path.join(gitdir, name))
+            target = _pointer_target(gitdir, raw, file=name == "gitdir")
+            if os.path.normcase(target) != os.path.normcase(expected):
+                return None
+        if os.path.basename(common) != ".git":
+            # A registered checkout backed by bare storage has no coordinator
+            # directory. Never treat the storage parent as a board owner.
+            if not (_plain(os.path.join(common, "HEAD"), stat.S_ISREG)
+                    and _plain(os.path.join(common, "objects"), stat.S_ISDIR)
+                    and _plain(os.path.join(common, "refs"), stat.S_ISDIR)):
+                return None
+            return os.path.join(root, ".taskboard")
+        return os.path.join(os.path.dirname(common), ".taskboard")
+    except (OSError, ValueError):
         return None
-    if os.path.isfile(current):
-        current = os.path.dirname(current)
-    while True:
-        tasks_dir = os.path.join(current, ".taskboard", "tasks")
-        if os.path.isdir(tasks_dir):
-            return tasks_dir
-        if os.path.exists(os.path.join(current, ".git")):
-            return None
-        parent = os.path.dirname(current)
-        if parent == current:
-            return None
-        current = parent
+
+
+def find_tasks_dir(start: str | os.PathLike[str] | None = None) -> str | None:
+    """Only use a nested board if there is no enclosing Git checkout."""
+    try:
+        current = os.path.realpath(os.fspath(start) if start is not None else os.getcwd())
+        if os.path.isfile(current):
+            current = os.path.dirname(current)
+        fallback = None
+        while True:
+            marker = os.path.join(current, ".git")
+            board = os.path.join(current, ".taskboard")
+            if os.path.lexists(marker):
+                if not _plain(marker, stat.S_ISDIR):
+                    if not _plain(marker, stat.S_ISREG):
+                        return None
+                    main = _linked_board(current, marker)
+                    if main is None:
+                        return None
+                    if _configured(main) or not _configured(board):
+                        board = main
+                return _tasks(board)
+            if fallback is None:
+                fallback = _tasks(board)
+            parent = os.path.dirname(current)
+            if parent == current:
+                return fallback
+            current = parent
+    except (OSError, ValueError):
+        return None
+
+
+def _tasks(board: str) -> str | None:
+    tasks = os.path.join(board, "tasks")
+    if _plain(board, stat.S_ISDIR) and _plain(tasks, stat.S_ISDIR):
+        return tasks
+    return None
+
+
+def _configured(board: str) -> bool:
+    return _plain(board, stat.S_ISDIR) and _plain(os.path.join(board, "config.toml"), stat.S_ISREG)
 
 
 def _extract_header_text(path: str) -> str | None:
@@ -181,7 +285,7 @@ def _parse_simple_toml_header(header_text: str) -> tuple[str, str, str] | None |
     return task_id, status, title
 
 
-def _read_header_fields(path: str) -> tuple[str, str, str] | None:
+def _parse_header_fields(path: str) -> tuple[str, str, str] | None:
     """Read ``(id, status, title)`` from a task sheet's TOML header only."""
     header_text = _extract_header_text(path)
     if header_text is None:
@@ -195,7 +299,7 @@ def _read_header_fields(path: str) -> tuple[str, str, str] | None:
 
     try:
         data = tomllib.loads(header_text)
-    except tomllib.TOMLDecodeError:
+    except (ValueError, RecursionError):
         return None
 
     if not isinstance(data, dict):
@@ -212,12 +316,25 @@ def _read_header_fields(path: str) -> tuple[str, str, str] | None:
     return task_id, status, " ".join(title.split())
 
 
+def _read_header_fields(path: str) -> tuple[str, str, str] | None:
+    fields = _parse_header_fields(path)
+    if fields:
+        tid = fields[0]
+        # Mirror sheet.validate_task_id without importing sheet on Tab.
+        if (0 < len(tid) <= 128 and tid.isascii() and tid[0].isalnum()
+                and all(c.isalnum() or c in "_-" for c in tid)
+                and tid == os.path.splitext(os.path.basename(path))[0]):
+            title = "".join(c for c in fields[2] if c.isprintable())
+            return tid, fields[1], title
+    return None
+
+
 def _task_id_sort_key(task_id: str) -> tuple[int, str, int, str]:
     idx = 0
     length = len(task_id)
     while idx < length and task_id[idx].isalpha():
         idx += 1
-    if idx < length and task_id[idx:].isdigit():
+    if idx < length <= 128 and task_id.isascii() and task_id[idx:].isdigit():
         return (0, task_id[:idx], int(task_id[idx:]), task_id)
     return (1, task_id, 0, task_id)
 
@@ -259,7 +376,7 @@ def complete_task_ids(
                 if not entry.name.endswith(".md"):
                     continue
                 try:
-                    if not entry.is_file():
+                    if not _plain(entry.path, stat.S_ISREG):
                         continue
                 except OSError:
                     continue
@@ -685,11 +802,17 @@ def _render_zsh(spec: _CliSpec) -> str:
         "",
         f"{ids_fn}() {{",
         "  local -a _items",
-        "  local _id _title _escaped_id _escaped_title _output",
+        "  local _id _title _escaped_id _escaped_title _output _line",
         f'  local _cmd="${{_atb_bin:-{prog}}}"',
         '  _output="$("$_cmd" __complete-ids "$@" 2>/dev/null)" || return 0',
         '  [[ -z "$_output" ]] && return 0',
-        "  while IFS=$'\\t' read -r _id _title; do",
+        "  _output+=$'\\n'",
+        '  while [[ -n "$_output" ]]; do',
+        "    _line=\"${_output%%$'\\n'*}\"",
+        "    _output=\"${_output#*$'\\n'}\"",
+        "    _id=\"${_line%%$'\\t'*}\"",
+        '    _title=""',
+        "    if [[ $_line == *$'\\t'* ]]; then _title=\"${_line#*$'\\t'}\"; fi",
         '    [[ -z "$_id" ]] && continue',
         '    _escaped_id="${_id//:/\\\\:}"',
         '    if [[ -n "$_title" ]]; then',
@@ -698,7 +821,7 @@ def _render_zsh(spec: _CliSpec) -> str:
         "    else",
         '      _items+=("${_escaped_id}")',
         "    fi",
-        '  done <<< "$_output"',
+        "  done",
         "  (( ${#_items[@]} > 0 )) && _describe -V -t tasks 'task id' _items",
         "}",
         "",
@@ -804,9 +927,16 @@ def _render_bash(spec: _CliSpec) -> str:
         f"{ids_fn}() {{",
         '    local cur="$1"',
         "    shift",
-        "    local ids",
+        "    local ids item",
         f'    ids="$("${{COMP_WORDS[0]:-{prog}}}" __complete-ids --plain "$@" 2>/dev/null)" || return 0',
-        '    COMPREPLY=( $(compgen -W "$ids" -- "$cur") )',
+        '    COMPREPLY=()',
+        "    ids+=$'\\n'",
+        '    while [[ -n "$ids" ]]; do',
+        "        item=\"${ids%%$'\\n'*}\"",
+        "        ids=\"${ids#*$'\\n'}\"",
+        '        [[ -n "$item" && "$item" == "$cur"* ]] && COMPREPLY+=("$item")',
+        "    done",
+        '    return 0',
         "}",
         "",
         f"{fn}() {{",
@@ -1103,6 +1233,98 @@ def _render_fish(spec: _CliSpec) -> str:
 # Public API
 # --------------------------------------------------------------------------- #
 
+def _render_powershell(spec: _CliSpec) -> str:
+    def quote(value):
+        return "'" + value.replace("'", "''") + "'"
+
+    def words(values):
+        return "@(" + ", ".join(map(quote, values)) + ")"
+
+    def table(entries):
+        rows = (f"        {quote(key)} = {value}" for key, value in entries.items())
+        return "@{\n" + "\n".join(rows) + "\n    }"
+
+    options, choices, tasks, repeats = {}, {}, {}, {}
+
+    def slot(key, arg):
+        if arg.value_kind == "task_id":
+            task_filter = getattr(arg, "task_filter", None)
+            args = []
+            if task_filter:
+                statuses, fallback = task_filter
+                args = ["--status", statuses] + (["--fallback"] if fallback else [])
+            tasks[key] = words(args)
+        else:
+            # Even free-form values consume a token, never a task position.
+            choices[key] = words(arg.choices)
+
+    def flags(name, opts):
+        options[name] = words(flag for opt in opts for flag in opt.flags)
+        for opt in opts:
+            if opt.takes_value:
+                for flag in opt.flags:
+                    slot(f"{name} {flag}", opt)
+
+    flags("", spec.global_options)
+    for sub in spec.subcommands:
+        flags(sub.name, sub.options)
+        for index, pos in enumerate(sub.positionals):
+            slot(f"{sub.name} {index}", pos)
+            if pos.repeatable:
+                repeats[sub.name] = index
+
+    return f"""# PowerShell native completion for atb
+Register-ArgumentCompleter -Native -CommandName {quote(spec.prog)} -ScriptBlock {{
+    param([string]$wordToComplete, $commandAst, $cursorPosition)
+    $options = {table(options)}
+    $choices = {table(choices)}
+    $tasks = {table(tasks)}
+    $repeatAt = {table(repeats)}
+    $cmd = ''
+    $position = 0
+    $pending = $null
+    $literal = $false
+    $elements = $commandAst.CommandElements
+    for ($i = 1; $i -lt $elements.Count; $i++) {{
+        if ($elements[$i].Extent.StartOffset -ge ($cursorPosition - $wordToComplete.Length)) {{ break }}
+        $token = $elements[$i].Extent.Text
+        if ($pending) {{ $pending = $null; continue }}
+        if ($token -eq '--') {{ $literal = $true; continue }}
+        if (!$literal -and $token.StartsWith('-')) {{
+            $key = "$cmd $token"
+            if ($choices.ContainsKey($key) -or $tasks.ContainsKey($key)) {{ $pending = $key }}
+        }} elseif (!$cmd) {{
+            $cmd = $token
+        }} else {{
+            $position++
+        }}
+    }}
+    $items = @()
+    if (!$pending -and !$literal -and $wordToComplete.StartsWith('-')) {{
+        $items = $options[$cmd]
+    }} elseif (!$pending -and !$cmd) {{
+        $items = {words(sub.name for sub in spec.subcommands)}
+    }} else {{
+        if ($repeatAt.ContainsKey($cmd) -and $position -gt $repeatAt[$cmd]) {{
+            $position = $repeatAt[$cmd]
+        }}
+        $key = if ($pending) {{ $pending }} else {{ "$cmd $position" }}
+        if ($tasks.ContainsKey($key)) {{
+            $filterArgs = $tasks[$key]
+            $items = & {quote(spec.prog)} __complete-ids --plain @filterArgs 2>$null
+        }} else {{
+            $items = $choices[$key]
+        }}
+    }}
+    foreach ($item in $items) {{
+        if ($item.StartsWith($wordToComplete, [System.StringComparison]::Ordinal)) {{
+            [System.Management.Automation.CompletionResult]::new($item, $item, 'ParameterValue', $item)
+        }}
+    }}
+}}
+"""
+
+
 def generate_completion(shell: str, parser) -> str:
     """Generate a shell completion script from ``parser`` for ``shell``."""
     spec = _extract_spec(parser)
@@ -1110,6 +1332,8 @@ def generate_completion(shell: str, parser) -> str:
         return _render_zsh(spec)
     if shell == "bash":
         return _render_bash(spec)
+    if shell == "powershell":
+        return _render_powershell(spec)
     if shell == "fish":
         return _render_fish(spec)
     raise ValueError(

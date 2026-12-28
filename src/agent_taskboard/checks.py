@@ -16,9 +16,54 @@ from typing import Any
 
 from . import config, gitops, scope
 from .records import last_json_object
-from .sheet import Sheet
+from .sheet import TASK_ID_RE, Sheet
 
 ACTIVE_STATUSES = ("doing", "review", "rework")
+
+
+class RegisteredWorktrees:
+    """One lazy Git registry snapshot per session collection."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.paths: set[Path] | None = None
+        self.common: dict[Path, Path] = {}
+        self.unversioned = False
+
+    def _common(self, path: Path) -> Path:
+        if path not in self.common:
+            value = gitops._run(["rev-parse", "--git-common-dir"], cwd=path).stdout
+            self.common[path] = (path / value.removesuffix("\n")).resolve(strict=True)
+        return self.common[path]
+
+    @gitops.per_worktree()
+    def contains(self, path: Path) -> bool:
+        try:
+            if self.paths is None:
+                self.paths = set()
+                try:
+                    entries = gitops.worktree_list(cwd=self.root)
+                except (gitops.GitError, OSError):
+                    entries = []
+                if not entries:
+                    # Plain, unversioned boards can describe in-tree paths.
+                    # Never downgrade a damaged or inaccessible Git registry.
+                    try:
+                        (self.root / ".git").lstat()
+                    except FileNotFoundError:
+                        self.unversioned = True
+                else:
+                    self.paths = {
+                        Path(entry["path"]).resolve()
+                        for entry in entries
+                        if not entry.get("bare") and not entry.get("prunable")
+                    }
+            if self.unversioned:
+                return path.is_relative_to(self.root)
+            return (path in self.paths and (path / ".git").exists()
+                    and self._common(path) == self._common(self.root))
+        except (gitops.GitError, OSError, RuntimeError, ValueError):
+            return False
 
 
 def resolve_worktree(cfg: config.Config, sheet: Sheet) -> Path:
@@ -100,6 +145,7 @@ def task_ahead_behind(
     return gitops.rev_list_count(base, f"refs/heads/{sheet.branch}", cwd=repo_root)
 
 
+@gitops.per_worktree()
 def task_uncommitted(sheet: Sheet, cfg: config.Config) -> list[str]:
     worktree = resolve_worktree(cfg, sheet)
     if not worktree.exists():
@@ -126,6 +172,8 @@ def classify_violations(
 
 def last_test_record(repo_root: Path, task_id: str) -> dict | None:
     """Return the last ``check --test`` record, or ``None`` when absent."""
+    if not TASK_ID_RE.fullmatch(task_id):
+        return None
     path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
     return last_json_object(path)
 
@@ -146,6 +194,7 @@ def last_test_result(repo_root: Path, task_id: str) -> str | None:
     return "fail" if _failure_reason(record) else "ok"
 
 
+@gitops.per_worktree()
 def evaluate_test_evidence(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *,
     current_head: str | None = None, uncommitted: list[str] | None = None,

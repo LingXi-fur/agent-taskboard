@@ -79,11 +79,11 @@ def _action(row: dict) -> str:
 
 def add_reviews(
     data: dict, root: Path, entries: list[dict], statuses: dict, blocked: set, unresolved: set,
-    *, with_tasks: bool,
+    *, with_tasks: bool, board_root: Path | None = None,
 ) -> None:
     """Preserve all original Git verdicts, including files outside the detail budget."""
     rows = data["worktrees"]
-    tasks = _tasks(root, rows) if with_tasks else {}
+    tasks = _tasks(board_root or root, rows) if with_tasks else {}
     if with_tasks:
         data["with_tasks"] = True
         if "file" in data:

@@ -109,7 +109,7 @@ def task_usage(
     worktrees, branches = sessions.session_task_maps(cfg, sheets)
     groups: dict[str, list] = {}
     for session in collected:
-        mapped = sessions.map_session_to_task(session, worktrees, branches)
+        mapped = sessions.map_session_to_task(session, worktrees, branches, repo_root=repo_root)
         if mapped is None:
             continue
         groups.setdefault(mapped, []).append(session)

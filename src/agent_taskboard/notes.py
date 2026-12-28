@@ -16,7 +16,7 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import gitops, storage
+from . import storage
 from .errors import AtbError
 from .paths import local_record
 from .sheet import validate_task_id
@@ -26,28 +26,14 @@ NOTE_LIMIT = 4000
 
 
 def storage_root(repo_root: Path) -> Path:
-    """The repository whose ``.taskboard/notes`` holds every note.
-
-    Notes are written from wherever an agent works — usually a linked task
-    worktree — but they must be visible in the main repository (`atb log`,
-    `atb review`, `atb serve`). So the storage root is always the MAIN
-    worktree, found through the shared git directory, never the current
-    checkout.
-    """
-    try:
-        # Ignore GIT_DIR etc. inherited from a hook in a different checkout.
-        with gitops.per_worktree():
-            return gitops.main_worktree_root(repo_root)
-    except (gitops.GitError, OSError) as exc:
-        if (repo_root / ".git").is_file():
-            raise AtbError("cannot locate the main worktree for task notes") from exc
-        return Path(repo_root)
+    """Compatibility for console callers that already pass the board root."""
+    return repo_root
 
 
 def notes_path(repo_root: Path, task_id: str) -> Path:
     """Return the JSONL file that stores ``task_id``'s notes."""
     validate_task_id(task_id)
-    return storage_root(repo_root) / ".taskboard" / "notes" / f"{task_id}.jsonl"
+    return repo_root / ".taskboard" / "notes" / f"{task_id}.jsonl"
 
 
 def validate_text(text: str) -> str:

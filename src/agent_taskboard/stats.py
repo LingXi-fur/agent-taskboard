@@ -18,7 +18,6 @@ are. A missing metric prints ``—`` instead of failing.
 
 from __future__ import annotations
 
-import json
 import math
 import re
 import subprocess
@@ -26,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import gitops, usage
+from . import checks, gitops, usage
 from .history import rework_count
 from .sheet import STATUSES, Sheet
 
@@ -129,18 +128,7 @@ def _created_ts(sheet: Sheet) -> float | None:
 
 def _last_test(repo_root: Path, task_id: str) -> tuple[float | None, int | None]:
     """Return ``(timestamp, exit_code)`` of the last recorded test run."""
-    path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
-    if not path.exists():
-        return None, None
-    last: dict[str, Any] | None = None
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            last = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    last = checks.last_test_record(repo_root, task_id)
     if last is None:
         return None, None
     exit_code = last.get("exit_code")

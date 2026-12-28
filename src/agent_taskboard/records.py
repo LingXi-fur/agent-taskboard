@@ -3,9 +3,59 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import contextmanager
 from pathlib import Path
+from typing import BinaryIO, Iterator
 
 from .paths import local_record
+
+
+_MAX_RECORD = 1024 * 1024
+
+
+@contextmanager
+def _open_record(path: Path) -> Iterator[BinaryIO]:
+    """Walk .taskboard and the store without following links, then pin the file."""
+    from ._fingerprint import board_directory
+
+    with board_directory(path.parent) as store:
+        with store.open_regular(path.name) as (fd, info):
+            if info.st_nlink != 1:
+                raise ValueError("linked record")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                yield handle
+
+
+def run_history(repo_root: Path, task_id: str) -> Iterator[dict]:
+    """Stream a fixed snapshot, skipping malformed or oversized individual lines."""
+    from .sheet import TASK_ID_RE
+
+    if not TASK_ID_RE.fullmatch(task_id):
+        return
+    try:
+        with _open_record(repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl") as handle:
+            remaining = os.fstat(handle.fileno()).st_size
+            while remaining:
+                line = handle.readline(min(remaining, _MAX_RECORD + 1))
+                if not line:
+                    return
+                remaining -= len(line)
+                if len(line) > _MAX_RECORD:
+                    while remaining and not line.endswith(b"\n"):
+                        line = handle.readline(min(remaining, _MAX_RECORD))
+                        if not line:
+                            return
+                        remaining -= len(line)
+                    continue
+                try:
+                    record = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except (OSError, ValueError):
+        return
 
 
 def last_json_object(path: Path) -> dict | None:
@@ -13,14 +63,15 @@ def last_json_object(path: Path) -> dict | None:
 
     A partial write must never make an older passing test appear current.
     """
-    if not local_record(path):
-        return None
     parts = []
     try:
-        with path.open("rb") as handle:
+        with _open_record(path) as handle:
             end = handle.seek(0, 2)
+            limit = max(0, end - _MAX_RECORD)
             while end:
-                start = max(0, end - 8192)
+                if end <= limit:
+                    return None
+                start = max(limit, end - 8192)
                 handle.seek(start)
                 block = handle.read(end - start)
                 if len(block) != end - start:

@@ -202,13 +202,14 @@ def _page(data: dict, offset: int, result: dict) -> None:
     result["errors"] = sorted({e["code"] for e in data["errors"]})
 
 
-def call(root: Path, name: str, args: dict, *, scan_only: bool, sample: bool = False) -> dict:
+def call(root: Path, name: str, args: dict, *, scan_only: bool, sample: bool = False,
+         board_root: Path | None = None) -> dict:
     _check(name, args, scan_only)
     details = name == "atb_handoff" or args.get("details", False)
     try:
         data = scan.collect_scan(
             root, lines=details, file=args.get("file"), current_only=args.get("current_only", False),
-            with_tasks=args.get("with_tasks", False), sample=sample,
+            with_tasks=args.get("with_tasks", False), sample=sample, board_root=board_root,
         )
     except (AtbError, OSError, ValueError) as exc:
         # Include no Git stderr, file contents, directory names or refs even on failure.

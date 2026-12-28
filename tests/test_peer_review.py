@@ -262,8 +262,8 @@ class PeerReviewCliTests(unittest.TestCase):
             self.assertIn(str(repo.resolve()), text)
             self.assertIn("`main`", text)
             self.assertIn("不要 push、不要合并、不加 co-author 行", text)
-            self.assertIn("TZ=UTC", text)
-            self.assertIn("TZ=Asia/Shanghai", text)
+            for tz in ("UTC", "Asia/Shanghai"):
+                self.assertIn(f"$env:TZ='{tz}'" if os.name == "nt" else f"TZ={tz}", text)
             self.assertIn("bash examples/walkthrough.sh", text)
             self.assertIn(f"先读 `{spec_path}`，严格照做", text)
             self.assertIn(f"结论写到 `{result_path}`", text)

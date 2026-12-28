@@ -7,7 +7,9 @@ never writes anything: adapters are read-only observers.
 
 from __future__ import annotations
 
+import ntpath
 import os
+import posixpath
 import re
 import sys
 import tempfile
@@ -89,41 +91,104 @@ def collect_sessions(
     return collected, entries
 
 
+class _Worktrees(list):
+    """A list for legacy three-argument consumers, including the HTTP console."""
+
+    def __init__(self, root: Path):
+        from .checks import RegisteredWorktrees
+
+        super().__init__()
+        self.repo_root = root.resolve()
+        self.registry = RegisteredWorktrees(self.repo_root)
+        self.by_id: dict[str, Path] = {}
+        self.verified: dict[str, bool] = {}
+        self.cwd_cache: dict[str, Path] = {}
+
+    def canonical_cwd(self, value: str) -> Path:
+        if value not in self.cwd_cache:
+            self.cwd_cache[value] = Path(value).resolve()
+        return self.cwd_cache[value]
+
+    def registered(self, task_id: str) -> bool:
+        if task_id not in self.verified:
+            self.verified[task_id] = self.registry.contains(self.by_id[task_id])
+        return self.verified[task_id]
+
+
+def _with_root(worktrees, repo_root):
+    """Also verify path evidence for callers supplying an ordinary list."""
+    if isinstance(worktrees, _Worktrees) or repo_root is None:
+        return worktrees
+    prepared = _Worktrees(repo_root)
+    for path, task_id in worktrees:
+        prepared.by_id[task_id] = path.resolve()
+        if prepared.registered(task_id):
+            prepared.append((prepared.by_id[task_id], task_id))
+    return prepared
+
+
 def session_task_maps(
     cfg: config.Config, sheets: list[Sheet]
 ) -> tuple[list[tuple[Path, str]], dict[str, str]]:
     """Worktree paths and branches of started tasks, for session mapping."""
     from . import checks
 
-    worktrees: list[tuple[Path, str]] = []
+    worktrees = _Worktrees(cfg.repo_root)
     branches: dict[str, str] = {}
     for sheet in sheets:
         if not sheet.branch:
             continue
-        worktrees.append((checks.resolve_worktree(cfg, sheet).resolve(), sheet.id))
+        try:
+            path = checks.resolve_worktree(cfg, sheet).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        worktrees.by_id[sheet.id] = path
+        if worktrees.registered(sheet.id):
+            worktrees.append((path, sheet.id))
         branches.setdefault(sheet.branch, sheet.id)
-    worktrees.sort(key=lambda item: item[1])
+    worktrees.sort(key=lambda item: (-len(item[0].parts), item[1]))
     return worktrees, branches
 
 
+def _locality(session, worktrees, repo_root) -> tuple[str, str | None]:
+    """Return the cwd locality and any direct worktree match, independent of branch."""
+    if not session.cwd:
+        return "unknown", None
+    prepared = isinstance(worktrees, _Worktrees)
+    try:
+        if is_host_abs(session.cwd):
+            cwd = worktrees.canonical_cwd(session.cwd) if prepared else Path(session.cwd).resolve()
+            for path, task_id in worktrees:
+                if cwd.is_relative_to(path if prepared else path.resolve()):
+                    return "local", task_id
+            if prepared and any(cwd.is_relative_to(path) and not worktrees.registered(tid)
+                                for tid, path in worktrees.by_id.items()):
+                return "foreign", None
+            root = worktrees.repo_root if prepared else repo_root
+            if root is None:
+                return "unknown", None
+            if cwd.is_relative_to(root if prepared else root.resolve()):
+                return "local", None
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return ("foreign" if prepared or repo_root is not None else "unknown"), None
+
+
+def session_mapping(session, worktrees, branches, repo_root=None) -> tuple[str | None, bool]:
+    """Return a direct task match and whether the session has a foreign cwd."""
+    worktrees = _with_root(worktrees, repo_root)
+    locality, task = _locality(session, worktrees, repo_root)
+    if locality == "foreign":
+        return None, True
+    return task or (branches.get(session.branch) if session.branch else None), False
+
+
 def map_session_to_task(
-    session, worktrees: list[tuple[Path, str]], branches: dict[str, str]
+    session, worktrees: list[tuple[Path, str]], branches: dict[str, str],
+    *, repo_root: Path | None = None,
 ) -> str | None:
-    """Map a session to a task: worktree cwd first, then branch name."""
-    if session.cwd and is_host_abs(session.cwd):
-        try:
-            cwd = Path(session.cwd).resolve()
-        except OSError:
-            cwd = None
-        if cwd is not None:
-            for worktree, task_id in worktrees:
-                if cwd == worktree or worktree in cwd.parents:
-                    return task_id
-    if session.branch:
-        task_id = branches.get(session.branch)
-        if task_id is not None:
-            return task_id
-    return None
+    """Prefer a task checkout. Only trust branch names within this repository."""
+    return session_mapping(session, worktrees, branches, repo_root)[0]
 
 
 def sessions_for_task(
@@ -140,7 +205,7 @@ def sessions_for_task(
     return [
         session
         for session in collected
-        if map_session_to_task(session, worktrees, branches) == task_id
+        if map_session_to_task(session, worktrees, branches, repo_root=repo_root) == task_id
     ]
 
 
@@ -242,7 +307,10 @@ def ignored_evidence_roots(allowed_roots: list[Path] = ()) -> list[Path]:
         else adapters._paths.antigravity_data_dir(get_home=adapters.base.home)
     )
     roots = evidence_roots([data_dir])
-    temp_candidates = [tempfile.gettempdir()]
+    try:
+        temp_candidates = [tempfile.gettempdir()]
+    except OSError:
+        temp_candidates = []
     if os.name != "nt":
         temp_candidates.extend(_MACOS_TEMP_PREFIXES)
     for root in evidence_roots(temp_candidates):
@@ -316,57 +384,81 @@ class SessionSegment:
 class _WorktreeMatchers:
     """Precomputed worktree path strings sorted longest-first (ties keep order)."""
 
-    pairs: tuple[tuple[str, str], ...]
-    prefix: str
+    # Map a complete normalized root to its longest-first rank and task.
+    roots: dict[str, tuple[int, str]]
+    max_length: int
 
 
-def _prepare_worktrees(
-    worktrees: list[tuple[Path, str]]
-) -> _WorktreeMatchers:
-    """Build reusable substring matchers once for all worktree paths."""
-    pairs: list[tuple[str, str]] = []
+# Start at a token boundary, never in the middle of another absolute path.
+_PATH_TOKEN = re.compile(
+    r"""(?:^|[\s=(\[{,])(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:[a-zA-Z]:[\\/]|/|\\\\)[^\s"'<>,;|)\]}]+))"""
+)
+
+
+def _path_key(raw: str) -> str:
+    if ntpath.splitdrive(raw)[0]:
+        return ntpath.normcase(ntpath.normpath(raw)).replace("\\", "/")
+    path = posixpath.normpath(raw.replace("\\", "/"))
+    if sys.platform == "darwin" and (path in ("/var", "/tmp") or path.startswith(("/var/", "/tmp/"))):
+        path = "/private" + path
+    return path
+
+
+def _prepare_worktrees(worktrees: list[tuple[Path, str]]) -> _WorktreeMatchers:
+    pairs = []
     for path, task_id in worktrees:
-        forms: list[str] = []
-        native = str(path)
-        posix = path.as_posix()
-        if native:
-            forms.append(native)
-        if posix and posix != native:
-            forms.append(posix)
-        for form in list(forms):
-            if len(form) >= 2 and form[1] == ":" and form[0].isalpha():
-                swapped = form[0].swapcase() + form[1:]
-                if swapped not in forms:
-                    forms.append(swapped)
-        for form in forms:
-            pairs.append((form, task_id))
-    # Timsort is stable: longest path comes first, equal-length ties preserve
-    # the earlier entry in ``worktrees``.
+        raw = path.as_posix()
+        if isinstance(path, Path) and path.is_absolute() and not isinstance(worktrees, _Worktrees):
+            raw = path.resolve().as_posix()
+        pairs.append((_path_key(raw), task_id))
     pairs.sort(key=lambda item: -len(item[0]))
-    prefix = (
-        os.path.commonprefix([form for form, _ in pairs])
-        if len(pairs) >= 2
-        else ""
-    )
-    return _WorktreeMatchers(tuple(pairs), prefix)
+    roots = {}
+    for rank, (key, task_id) in enumerate(pairs):
+        roots.setdefault(key, (rank, task_id))
+    return _WorktreeMatchers(roots, len(pairs[0][0]) if pairs else 0)
 
 
 def _worktree_hit(
     text: str,
     worktrees: list[tuple[Path, str]] | _WorktreeMatchers,
 ) -> str | None:
-    """Return the task whose worktree path appears in ``text`` (longest wins)."""
-    matchers = (
-        worktrees
-        if isinstance(worktrees, _WorktreeMatchers)
-        else _prepare_worktrees(worktrees)
-    )
-    if matchers.prefix and matchers.prefix not in text:
+    """Normalize complete path tokens before longest-first matching."""
+    matchers = worktrees if isinstance(worktrees, _WorktreeMatchers) else _prepare_worktrees(worktrees)
+    if not matchers.roots or ("/" not in text and "\\" not in text):
         return None
-    for form, task_id in matchers.pairs:
-        if form in text:
-            return task_id
-    return None
+    candidates = set()
+    for match in _PATH_TOKEN.finditer(text):
+        raw = match[1] or match[2] or match[3]
+        if not match[3] and re.match(r"[\w./\\-]", text[match.end():match.end() + 1]):
+            continue  # Only part of a path was quoted.
+        if match[3]:
+            after = text[match.end():]
+            # A bare word after whitespace (or ",part/..." / " - part/...") may
+            # extend a directory name containing spaces, hyphens, or commas.
+            if re.match(r"[ \t]+(?![A-Za-z]:[/\\])[^\s/\\|;&<>,)\]}\"'-]", after):
+                continue
+            if re.match(
+                r"(?:,(?![ \t]*(?:[A-Za-z]:[/\\]|[/\\]))[^\r\n\"'<>|;)\]}/\\=][^\"'<>|;)\]}\r\n=]*[/\\]"
+                r"|[ \t]+-[ \t]+(?![A-Za-z]:[/\\]|[/\\])[^\r\n\"'<>|;)\]}/\\=][^\"'<>|;)\]}\r\n=]*[/\\])",
+                after,
+            ):
+                continue
+            raw = re.sub(r":\d+(?::\d+)?$", "", raw)
+        candidates.add(_path_key(raw))
+    # Walk whole ancestors only. Lookup cost depends on path depth instead
+    # of the number of worktrees multiplied by the number of path tokens.
+    best = None
+    for candidate in candidates:
+        if len(candidate) > matchers.max_length:
+            candidate = candidate[:matchers.max_length + 1].rpartition("/")[0]
+        while candidate:
+            hit = matchers.roots.get(candidate)
+            if hit is not None:
+                if best is None or hit < best:
+                    best = hit
+                break
+            candidate = candidate.rpartition("/")[0]
+    return best[1] if best else None
 
 
 def _segment_usage(totals: dict[str, int], present: set[str]):
@@ -385,6 +477,8 @@ def _segment_session(
     known_ids: set[str],
     *,
     blocked_time_window: bool,
+    foreign: bool = False,
+    verify=None,
 ) -> list["SessionSegment"]:
     """Apply the evidence rules to one already-mapped session."""
     events = session.resolved_events()
@@ -412,15 +506,21 @@ def _segment_session(
         basis: str | None = None
         if event.evidence:
             task_id = _worktree_hit(event.evidence, matchers)
+            if task_id and verify and not verify(task_id):
+                task_id = None
             if task_id is not None:
                 basis = BASIS_WORKTREE
-            else:
+            elif not foreign:
                 match = ATB_COMMAND_RE.search(event.evidence)
                 if match is not None:
                     candidate = match.group("id")
                     if candidate in known_ids:
                         task_id = candidate
                         basis = BASIS_COMMAND
+        if foreign and task_id is None and event.evidence:
+            close(stamp)
+            current = None
+            continue
         if task_id is None and stamp is not None:
             moment = stamp.timestamp()
             candidates = [
@@ -483,6 +583,7 @@ def segment_session(
     known_ids: set[str],
     *,
     worktree_matchers: _WorktreeMatchers | None = None,
+    repo_root: Path | None = None,
     allowed_roots: list[Path] | None = None,
     path_cache: dict[str, bool | None] | None = None,
     ignored_roots: list[Path] | None = None,
@@ -496,7 +597,8 @@ def segment_session(
     ``allowed_roots`` (the repository and its task worktrees). Evidence-free
     stretches before any attribution stay unattributed — nothing is guessed.
     """
-    mapped = map_session_to_task(session, worktrees, branches)
+    worktrees = _with_root(worktrees, repo_root)
+    mapped, foreign = session_mapping(session, worktrees, branches, repo_root)
     if mapped is not None:
         return [SessionSegment(
             session, mapped, session.started_at, session.last_active_at,
@@ -521,7 +623,8 @@ def segment_session(
     )
     return _segment_session(
         session, matchers, windows, known_ids,
-        blocked_time_window=blocked,
+        blocked_time_window=blocked or foreign, foreign=foreign,
+        verify=worktrees.registered if isinstance(worktrees, _Worktrees) else None,
     )
 
 
@@ -536,31 +639,29 @@ def off_repo_time_window_exclusions(
 ) -> dict:
     """Summarize time-window segments the off-repo guard removed.
 
-    Runs the old (unguarded) rules for each no-cwd session whose evidence
-    points outside this repository, then counts what would have been
-    attributed by time window and how many tokens that would have been.
+    Count time-only guesses for off-repo evidence and, for known foreign
+    directories, rejected task-ID commands in the same legacy summary.
     """
     matchers = _prepare_worktrees(worktrees)
     cache = path_cache if path_cache is not None else {}
-    ignored = ignored_evidence_roots(allowed_roots)
+    ignored = ignored_evidence_roots(allowed_roots) if any(not s.cwd for s in collected) else []
     excluded_sessions = 0
     excluded_segments = 0
     totals: dict[str, int] = {}
     present: set[str] = set()
     for session in collected:
-        if session.cwd:
-            continue
-        if not session.resolved_events():
-            continue
-        if not has_off_repo_evidence(
+        locality, _ = _locality(session, worktrees, allowed_roots[0] if allowed_roots else None)
+        foreign = locality == "foreign"
+        if not foreign and (session.cwd or not has_off_repo_evidence(
             session, allowed_roots, cache, ignored_roots=ignored
-        ):
+        )):
             continue
         potential = _segment_session(
             session, matchers, windows, known_ids,
             blocked_time_window=False,
         )
-        time_segments = [s for s in potential if s.basis == BASIS_TIME_WINDOW]
+        time_segments = [s for s in potential if s.basis == BASIS_TIME_WINDOW
+                         or (foreign and s.basis == BASIS_COMMAND)]
         if not time_segments:
             continue
         excluded_sessions += 1
@@ -591,6 +692,7 @@ def task_segments(
     windows: dict[str, tuple[float, float | None]],
     known_ids: set[str],
     *,
+    repo_root: Path | None = None,
     allowed_roots: list[Path] | None = None,
     path_cache: dict[str, bool | None] | None = None,
 ) -> dict[str, list[SessionSegment]]:
@@ -600,6 +702,9 @@ def task_segments(
     (the repository root and its task worktrees); ``None`` keeps the old
     behaviour for callers that have not resolved the roots.
     """
+    if not collected:
+        return {}
+    worktrees = _with_root(worktrees, repo_root)
     matchers = _prepare_worktrees(worktrees)
     cache = (
         path_cache
@@ -608,7 +713,7 @@ def task_segments(
     )
     ignored = (
         ignored_evidence_roots(allowed_roots)
-        if allowed_roots is not None
+        if allowed_roots is not None and any(not s.cwd for s in collected)
         else None
     )
     grouped: dict[str, list[SessionSegment]] = {}
@@ -619,6 +724,7 @@ def task_segments(
             branches,
             windows,
             known_ids,
+            repo_root=repo_root,
             worktree_matchers=matchers,
             allowed_roots=allowed_roots,
             path_cache=cache,
@@ -635,6 +741,7 @@ def task_session_activity(
     windows: dict[str, tuple[float, float | None]],
     known_ids: set[str],
     *,
+    repo_root: Path | None = None,
     allowed_roots: list[Path] | None = None,
     path_cache: dict[str, bool | None] | None = None,
 ) -> dict[str, dict]:
@@ -646,7 +753,7 @@ def task_session_activity(
     """
     grouped = task_segments(
         collected, worktrees, branches, windows, known_ids,
-        allowed_roots=allowed_roots, path_cache=path_cache,
+        repo_root=repo_root, allowed_roots=allowed_roots, path_cache=path_cache,
     )
     result: dict[str, dict] = {}
     for task_id, segments in grouped.items():

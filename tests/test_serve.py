@@ -178,7 +178,8 @@ class ServeTests(unittest.TestCase):
                     return response.status, json.loads(body), content_type
                 return response.status, body, content_type
         except urllib.error.HTTPError as error:
-            body = error.read().decode("utf-8")
+            with error:
+                body = error.read().decode("utf-8")
             try:
                 return error.code, json.loads(body), error.headers.get("Content-Type", "")
             except json.JSONDecodeError:

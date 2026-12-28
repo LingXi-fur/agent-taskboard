@@ -475,7 +475,8 @@ class ExportSegmentsTests(unittest.TestCase):
             base_ms = int(T0.timestamp() * 1000)
             connection.execute(
                 "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                ("ses-long", "/elsewhere", "long", '{"id":"glm-5.3"}',
+                # Command and time-window attribution require a local or empty cwd.
+                ("ses-long", str(worktrees["T001"].parent.parent / "repo"), "long", '{"id":"glm-5.3"}',
                  base_ms, base_ms + 3_700_000, base_ms + 3_700_000, base_ms + 3_700_000,
                  None, 600, 60, 0, 0),
             )

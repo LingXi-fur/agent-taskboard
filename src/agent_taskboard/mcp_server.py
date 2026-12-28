@@ -479,11 +479,12 @@ class McpServer:
 
     def __init__(
         self, repo_root: Path, *, read_only: bool = False, scan_only: bool = False,
-        sample: bool = False,
+        sample: bool = False, checkout_root: Path | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
+        self.checkout_root = checkout_root or self.repo_root
         self.sample = sample
-        self.scan_only = sample or scan_only or not (self.repo_root / ".taskboard" / "config.toml").is_file()
+        self.scan_only = sample or scan_only or config.read_board_config(self.repo_root) is None
         self.read_only = read_only or self.scan_only
 
     def _tools(self) -> list[dict[str, Any]]:
@@ -502,7 +503,8 @@ class McpServer:
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> Any:
         if name in ("atb_scan", "atb_handoff"):
-            return mcp_scan.call(self.repo_root, name, args, scan_only=self.scan_only, sample=self.sample)
+            return mcp_scan.call(self.checkout_root, name, args, scan_only=self.scan_only,
+                                 sample=self.sample, board_root=self.repo_root)
         if self.scan_only:
             raise AtbError("Only atb_scan and atb_handoff are available in read-only scan mode.")
         cli = _cli()
@@ -549,7 +551,8 @@ class McpServer:
             for task in targets:
                 lint_issues.extend(
                     lint.lint_sheet(
-                        task, self.repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix
+                        task, self.repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix,
+                        lang=config.resolve_lang(cfg=cfg)
                     )
                 )
             return {
@@ -1125,11 +1128,13 @@ def serve_stdio(
     read_only: bool = False,
     scan_only: bool = False,
     sample: bool = False,
+    checkout_root: Path | None = None,
     stdin: BinaryIO | None = None,
     stdout: BinaryIO | None = None,
 ) -> int:
     """Run the MCP JSON-RPC loop over stdio until EOF."""
-    server = McpServer(repo_root, read_only=read_only, scan_only=scan_only, sample=sample)
+    server = McpServer(repo_root, read_only=read_only, scan_only=scan_only, sample=sample,
+                       checkout_root=checkout_root)
     in_stream = stdin if stdin is not None else sys.stdin.buffer
     out_stream = stdout if stdout is not None else sys.stdout.buffer
     while True:

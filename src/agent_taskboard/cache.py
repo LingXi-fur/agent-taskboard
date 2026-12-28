@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .adapters.base import SessionEvent, TranscriptRead, home
+from .adapters.base import SessionEvent, TranscriptRead
 
 #: Bump this integer whenever any adapter's parsing logic or the cached
 #: record format changes. Entries written by an older version are ignored
@@ -47,7 +47,7 @@ def is_disabled() -> bool:
     return raw in _DISABLE_VALUES
 
 
-def cache_dir() -> Path:
+def cache_dir() -> Path | None:
     """Resolve the parse cache directory from env vars or ``~/.cache``."""
     override = os.environ.get("ATB_CACHE_DIR")
     if override:
@@ -55,7 +55,10 @@ def cache_dir() -> Path:
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
         return Path(xdg) / "agent-taskboard"
-    return home() / ".cache" / "agent-taskboard"
+    try:
+        return Path(os.environ.get("HOME") or Path.home()) / ".cache" / "agent-taskboard"
+    except RuntimeError:
+        return None
 
 
 def open_cache(
@@ -64,7 +67,9 @@ def open_cache(
     """Return a :class:`ParseCache` when caching is enabled, else ``None``."""
     if not enabled or is_disabled():
         return None
-    return ParseCache(directory if directory is not None else cache_dir(), read_only=read_only)
+    if directory is None:
+        directory = cache_dir()
+    return ParseCache(directory, read_only=read_only) if directory is not None else None
 
 
 def _safe_adapter(adapter: str) -> str:

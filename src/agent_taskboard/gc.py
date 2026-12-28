@@ -11,6 +11,7 @@ from typing import Any
 
 from . import checks, config, gitops, sheet as sheet_mod
 from .errors import ConfigError, SheetError
+from .gitops import _same_directory
 from .sheet import Sheet
 
 GC_STATUSES = ("done", "dropped")
@@ -250,6 +251,7 @@ def _check_worktree_ancestry(
     repo_root: str | Path,
     *,
     sheet_branch: str | None = None,
+    require_branch_match: bool = False,
 ) -> str | None:
     """Re-verify branch and checked-out HEAD ancestry right before removal."""
     if error := _check_merged(branch, target, repo_root):
@@ -265,6 +267,8 @@ def _check_worktree_ancestry(
         live_branch = gitops.current_branch(cwd=worktree)
     except (gitops.GitError, OSError) as exc:
         return f"cannot inspect worktree branch: {exc}"
+    if require_branch_match and branch and live_branch != branch:
+        return f"worktree branch changed from {branch!r} to {live_branch!r}"
     if live_branch and live_branch != "HEAD":
         if live_branch != branch:
             if error := _check_merged(live_branch, target, repo_root):
@@ -298,6 +302,7 @@ def apply_candidate(
     *,
     target: str | None = None,
     sheet_branch: str | None = None,
+    invoking_root: Path | None = None,
 ) -> str | None:
     """Execute cleanup for one actionable candidate; return error message or None."""
     action = candidate["action"]
@@ -329,6 +334,8 @@ def apply_candidate(
                     pass
     worktree = candidate.get("worktree")
     if worktree:
+        if _same_directory(Path(worktree), invoking_root or repo_root):
+            return "refusing to remove the invoking checkout"
         try:
             if gitops.uncommitted_files(worktree):
                 return f"worktree {worktree!r} has uncommitted changes"
@@ -339,6 +346,8 @@ def apply_candidate(
                 worktree, branch, effective_target, repo_root, sheet_branch=sheet_branch
             ):
                 return error
+        if _same_directory(Path(worktree), invoking_root or repo_root):
+            return "refusing to remove the invoking checkout"
         try:
             gitops.worktree_remove(worktree, cwd=repo_root)
         except (gitops.GitError, OSError) as exc:
@@ -355,6 +364,7 @@ def run_gc(
     task_ids: list[str] | None = None,
     apply: bool = False,
     include_unmerged: bool = False,
+    invoking_root: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Evaluate (and optionally apply) garbage collection across task sheets."""
     candidates = collect_candidates(
@@ -376,6 +386,7 @@ def run_gc(
                 item,
                 repo_root,
                 target=cfg.target,
+                invoking_root=invoking_root,
                 sheet_branch=(sheet.branch if sheet is not None else None),
             )
             if err is not None:
@@ -498,6 +509,13 @@ def _ignored_untracked(path: str, patterns: list[str]) -> bool:
     return False
 
 
+def _contains_cwd(path: Path, cwd: Path) -> bool:
+    # --repo may point elsewhere and cwd may be nested below a checkout.
+    # Pass the existing cwd ancestor first so missing candidates do not trigger
+    # the missing-invoker fail-closed branch in _same_directory().
+    return any(_same_directory(parent, path) for parent in (cwd, *cwd.parents))
+
+
 def _foreign_entry(
     entry: dict[str, str],
     *,
@@ -548,14 +566,14 @@ def _foreign_entry(
         classification = "main"
         action = "skip: main"
         reason = "main worktree is never removed"
-    elif path == current_path or path in current_path.parents:
-        classification = "current"
-        action = "skip: current"
-        reason = "current worktree is never removed"
     elif prunable:
         classification = "prunable"
         action = "skip: prunable"
         reason = "worktree directory is missing (prunable)"
+    elif _contains_cwd(path, current_path):
+        classification = "current"
+        action = "skip: current"
+        reason = "current worktree is never removed"
     elif locked:
         classification = "locked"
         action = "skip: locked"
@@ -607,19 +625,21 @@ def _foreign_entry(
     return item
 
 
-def _atb_managed_worktrees(main_path: Path) -> tuple[set[Path], set[str]]:
+def _atb_managed_worktrees(board_root: Path) -> tuple[set[Path], set[str]]:
     """Return ``(paths, branches)`` managed by ``.taskboard`` sheets, if any."""
-    taskboard = main_path / ".taskboard"
+    taskboard = board_root / ".taskboard"
     tasks_dir = taskboard / "tasks"
-    if not (taskboard / "config.toml").is_file() or not tasks_dir.is_dir():
+    if config.read_board_config(board_root) is None or tasks_dir.is_symlink() or not tasks_dir.is_dir():
         return set(), set()
     try:
-        cfg = config.load_config(main_path)
+        cfg = config.load_config(board_root)
     except (ConfigError, OSError):
         return set(), set()
     managed_paths: set[Path] = set()
     managed_branches: set[str] = set()
     for sheet_path in sorted(tasks_dir.glob("*.md")):
+        if sheet_path.is_symlink():
+            continue
         try:
             task = sheet_mod.parse(sheet_path.read_text(encoding="utf-8"))
         except (SheetError, OSError):
@@ -628,6 +648,37 @@ def _atb_managed_worktrees(main_path: Path) -> tuple[set[Path], set[str]]:
         if task.branch:
             managed_branches.add(task.branch)
     return managed_paths, managed_branches
+
+
+def _all_managed_worktrees(
+    repo_root: Path, entries: list[dict[str, str]],
+) -> tuple[set[Path], set[str]]:
+    """Collect managed paths/branches from the main board and any standalone linked board."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    candidates = [Path(entries[0]["path"]).resolve(), repo_root.resolve()]
+    candidates.extend(Path(entry["path"]).resolve() for entry in entries[1:])
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if config.read_board_config(candidate) is not None:
+            roots.append(candidate)
+    managed_paths: set[Path] = set()
+    managed_branches: set[str] = set()
+    for board_root in roots:
+        paths, branches = _atb_managed_worktrees(board_root)
+        managed_paths.update(paths)
+        managed_branches.update(branches)
+    return managed_paths, managed_branches
+
+
+def _same_managed_path(a: Path, b: Path) -> bool:
+    if a == b:
+        return True
+    if a.exists() and b.exists():
+        return _same_directory(a, b)
+    return False
 
 
 def collect_foreign_worktrees(
@@ -643,7 +694,7 @@ def collect_foreign_worktrees(
         return []
     main_path = Path(entries[0]["path"]).resolve()
     current_path = Path(os.getcwd()).resolve()
-    managed_paths, managed_branches = _atb_managed_worktrees(main_path)
+    managed_paths, managed_branches = _all_managed_worktrees(repo_root, entries)
     merged_branches = gitops.merged_branches(target, cwd=repo_root)
     patterns = list(ignore_untracked or [])
     items: list[dict[str, Any]] = []
@@ -651,7 +702,7 @@ def collect_foreign_worktrees(
         entry_path = Path(entry["path"]).resolve()
         branch = entry.get("branch")
         if entry_path != main_path and (
-            entry_path in managed_paths
+            any(_same_managed_path(entry_path, managed) for managed in managed_paths)
             or (branch and branch in managed_branches)
         ):
             continue
@@ -723,18 +774,52 @@ def apply_foreign_worktree(
     branch = item.get("branch")
     effective_target = _resolve_apply_target(target, repo_root, prefer_config=False)
     patterns = list(ignore_untracked or [])
+    def _check_fresh_ownership() -> str | None:
+        if _contains_cwd(Path(path), Path.cwd()):
+            return "refusing to remove the invoking checkout"
+        entries = gitops.worktree_list(cwd=repo_root)
+        if not entries:
+            return "cannot verify registered worktrees"
+        target_path = Path(path).resolve()
+        fresh = next(
+            (e for e in entries if _same_managed_path(target_path, Path(e["path"]).resolve())),
+            None,
+        )
+        if fresh is None:
+            return "worktree is no longer registered"
+        live_branch = fresh.get("branch")
+        if branch and live_branch != branch:
+            return f"worktree branch changed from {branch!r} to {live_branch!r}"
+        managed_paths, managed_branches = _all_managed_worktrees(Path(repo_root), entries)
+        if (
+            any(_same_managed_path(target_path, managed) for managed in managed_paths)
+            or (branch and branch in managed_branches)
+            or (live_branch and live_branch in managed_branches)
+        ):
+            return "worktree is managed by an atb task sheet"
+        return None
+
+    if err := _check_fresh_ownership():
+        return err
     err, deleted = _discard_ignored_untracked(
         path,
         patterns,
-        before_delete=lambda: _check_worktree_ancestry(
-            path, branch, effective_target, repo_root
+        before_delete=lambda: (
+            _check_worktree_ancestry(
+                path, branch, effective_target, repo_root, require_branch_match=True
+            )
+            or _check_fresh_ownership()
         ),
     )
     if err is not None:
         return err
     if deleted:
-        if error := _check_worktree_ancestry(path, branch, effective_target, repo_root):
+        if error := _check_worktree_ancestry(
+            path, branch, effective_target, repo_root, require_branch_match=True
+        ):
             return error
+    if err := _check_fresh_ownership():
+        return err
     try:
         gitops.worktree_remove(path, cwd=repo_root)
     except (gitops.GitError, OSError) as exc:

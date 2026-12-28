@@ -210,6 +210,7 @@ class WatchTests(BoardFixture):
         self.git("worktree", "add", "-q", "-b", "feature", str(linked))
         (linked / ".taskboard/tasks").mkdir(parents=True)
         (linked / ".taskboard/config.toml").write_bytes(self.cfg.read_bytes())
+        self.cfg.unlink()  # Isolate the linked board so it owns the watched Git metadata.
         self.repo = linked
         with chdir(linked), patch.object(gitops, "_run", wraps=gitops._run) as calls:
             self.drive()

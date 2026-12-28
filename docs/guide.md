@@ -63,7 +63,7 @@ atb scan --file src/cart.ts --with-tasks --handoff ID --owner W2
 
 Replace `ID` and `W2` with the finding ID and an eligible worktree from the first scan. Omit `--owner` for joint review. In a plain Git repository omit `--with-tasks` from both commands. Add `--lang zh` for a Chinese draft. For the sample, use `--demo` on both calls. Keep any `--target`, `--current` and task settings the same.
 
-`--with-tasks` uses the board in the current checkout. A unique active task (`doing`, `review` or `rework`) must match the checkout branch. Denied or out-of-scope matches are excluded from the lead choices. A suggestion appears only if both sides match and just one is in scope. If neither task covers the file, pause edits and review the scope together. Only a joint draft is available when the scan permits one. Missing or ambiguous matches never establish ownership. Check branch names and task assignments yourself.
+`--with-tasks` prefers the coordinator board configured in the main worktree, even if the linked checkout has a copy. If the main worktree has no board configuration, the scan uses the linked checkout’s own configured board. A unique active task (`doing`, `review` or `rework`) must match the checkout branch. Denied or out-of-scope matches are excluded from the lead choices. A suggestion appears only if both sides match and just one is in scope. If neither task covers the file, pause edits and review the scope together. Only a joint draft is available when the scan permits one. Missing or ambiguous matches never establish ownership. Check branch names and task assignments yourself.
 
 `--handoff` rescans before drafting. Changed evidence, an incomplete scan or an ineligible lead can invalidate the request. Scan again for a fresh ID. Unresolved indexes and uncertain pending positions have no draft. Use the original exit policy, including exit 1 for a successful draft about a confirmed conflict. A draft never sends messages, assigns tasks, runs tests or edits code. The offline report only previews the original snapshot. Recheck before sharing it.
 
@@ -689,7 +689,7 @@ atb note T002              # list notes
 atb note T002 --json --lang en
 ```
 
-Notes are stored in the main worktree's `.taskboard/notes/<ID>.jsonl` (even when run from a task worktree). `--by` sets the author (default: the sheet's `agent`); `@FILE` reads the text from a UTF-8 file. Notes show up in `atb log`'s timeline and the last three appear in `atb review`.
+Notes are stored under the board root in `.taskboard/notes/<ID>.jsonl`. A configured coordinator board in the main worktree takes precedence for all linked checkouts. If the main worktree has no board configuration, a standalone linked board keeps its own notes. `--by` sets the author (default: the sheet's `agent`); `@FILE` reads the text from a UTF-8 file. Notes show up in `atb log`'s timeline and the last three appear in `atb review`.
 
 ### 11. Check whether CI is really red (`atb ci`)
 
@@ -802,7 +802,7 @@ Notes:
 | `atb board (--html FILE \| --out FILE) [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | Serve the local interactive console (Liquid Glass topbar with Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview batch controls, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, Daily Standup modal via `s` / `⌘K`, inline diff, DAG, upgraded `--demo` showcase, responsive layout) and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only; `--redact` hides session message summaries. |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
-| `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
+| `atb completion zsh\|bash\|fish\|powershell` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 
 All commands accept `--help`. Run `atb --version` to check the installed version.
 
@@ -871,7 +871,7 @@ All commands accept `--help`. Run `atb --version` to check the installed version
 
 ## Shell completion
 
-`atb completion zsh|bash|fish` generates completion scripts directly from the live CLI parser, so newly added subcommands and flags are always included automatically.
+`atb completion zsh|bash|fish|powershell` generates completion scripts directly from the live CLI parser, so newly added subcommands and flags are always included automatically.
 
 Task-ID arguments (such as `T047`) are completed live from `.taskboard/tasks/` by reading only task-sheet headers (no git calls, no session scans):
 
@@ -921,6 +921,15 @@ Write directly to Fish's completions directory (loaded automatically in new shel
 ```fish
 mkdir -p ~/.config/fish/completions
 atb completion fish > ~/.config/fish/completions/atb.fish
+```
+
+### PowerShell
+
+Save the generated script and dot-source it in PowerShell. Task IDs are matched as literal prefixes.
+
+```powershell
+atb completion powershell | Set-Content -Encoding utf8 ./atb-completion.ps1
+. ./atb-completion.ps1
 ```
 
 ## Linting task sheets before dispatch (`atb lint`)
@@ -1006,7 +1015,7 @@ To link a review, add `pr_url = "https://github.com/owner/repo/pull/123"` in the
 
 After signing in to Antigravity locally, run `atb serve --enable-antigravity --open` to enable `agy` for one writable repository on loopback. An existing runner with the same name takes precedence. Choose **Antigravity (agy)** when creating a task. Click **Preview runner** and expand the handoff text. Preview runs locally. Preview again after edits since **Run agent** sends the latest sheet.
 
-- On loopback (`127.0.0.1`, `localhost`, `[::1]`), `atb serve` enables CSRF-protected interactive task actions (create/edit task sheet — including the **GitHub Issue quick-import bar** inside the `+ New task` modal powered by read-only `POST /api/v1/issues/preview` / `gh issue view`, accepting `#42`, `owner/repo#42`, or a GitHub issue URL to auto-fill title, context/acceptance checkboxes, and linked `issue`/`issue_url` so `atb pr` emits `Closes #N`; automatically hidden in `--demo`/`--read-only` — start worktree, sync with target / dry-run preview, run `check --test`, append notes, move to review, request rework, and local `done --merge` — never pushes). Pass `--read-only` to disable write actions; non-loopback `--host` values always force `--read-only`.
+- On loopback (`127.0.0.1`, `localhost`, `[::1]`), `atb serve` launched from the primary checkout enables CSRF-protected interactive task actions (create/edit task sheet — including the **GitHub Issue quick-import bar** inside the `+ New task` modal powered by read-only `POST /api/v1/issues/preview` / `gh issue view`, accepting `#42`, `owner/repo#42`, or a GitHub issue URL to auto-fill title, context/acceptance checkboxes, and linked `issue`/`issue_url` so `atb pr` emits `Closes #N`; automatically hidden in `--demo`/`--read-only` — start worktree, sync with target / dry-run preview, run `check --test`, append notes, move to review, request rework, and local `done --merge` — never pushes). Pass `--read-only` to disable write actions; non-loopback `--host` values always force `--read-only`, and launching `atb serve` from a linked Git worktree automatically defaults to `--read-only` (launch from the primary checkout for writable/merge actions).
 - **Guarded Kanban Drag-and-Drop**: In Kanban view (when writes are enabled), drag task cards across valid state transitions: `todo → doing` (starts worktree), `rework → doing` (resumes worktree), `doing`/`rework → review`, `doing`/`review → rework` (opens a modal requiring rework feedback, hoisted to the top of the next handoff), and `review → done` (opens a confirmation modal that refreshes live readiness/blockers and confirms a local-only `--no-ff` merge into `target`, never pushing). Invalid moves (such as dragging out of `done`, skipping `review`, or moving back to `todo`) are blocked with a toast explaining the required workflow step.
 - The live console includes a floating Liquid Glass topbar with a **Live SSE Connection Indicator Pill** (glowing emerald dot when connected to `/api/v1/stream`, amber when reconnecting), a 5-column Kanban / List switcher (press `v` to toggle List ↔ Kanban instantly), an active filter summary bar (`Showing X of Y` + one-click Reset), dependency count pills on Kanban/List cards, clickable inline unified git diff viewer inside the task drawer with per-file scope badges (`In scope` / `Outside scope` / `Denied path`), a click-to-copy branch name tile and a **clickable `Issue` frosted glass tile** (for GitHub-linked tasks, strictly sanitized to `https://github.com/<owner>/<repo>/issues/<n>` and opened in a new tab with `rel="noopener noreferrer"`), a read-only frosted Liquid Glass **PR Description Preview modal** (click `PR description` or press `p` inside the detail drawer, powered by `GET /api/v1/tasks/{id}/pr?lang=en|zh` — featuring a live `Ready` / `Needs attention` badge, optional `Closes #N` pill, live EN/中文 toggle, blocker summary, copyable suggested PR title, full scrollable Markdown preview, copyable `gh pr create` command bar, and one-click `Copy Markdown` + `Copy gh command` buttons; strictly read-only, never pushes or creates PRs), pure-SVG Dependency Graph (DAG) when tasks declare `depends`, live Agent Analytics table, a **Daily Standup Digest modal** (open from the toolbar `Standup` button, press `s`, or run `Open Daily Standup Digest` in `⌘K` — featuring `12h`/`24h`/`3d`/`7d` window toggles, a live KPI strip, Markdown preview, and one-click Copy Markdown), an **Archive Manager Crystal Glass modal** (open from the toolbar `Archive` button, press `a`, or `⌘K` → `Open Archive Manager` to preview eligible/skipped completed sheets, archive eligible sheets via `POST /api/v1/archive`, and restore archived sheets via `POST /api/v1/archive/restore`), one-click batch actions (**Check all** via `POST /api/v1/batch/check` and read-only **Sync preview** via `GET /api/v1/batch/sync-preview`, available in both the toolbar and `⌘K`), narrow-screen responsive layout polish (`<= 720px`), and **Linear/Raycast keyboard-first navigation**: `j`/`k` + `Enter` to move focus and open tasks across List & Kanban views, `a` for Archive Manager, `p` to open the PR Description Preview modal and `c` to copy handoff prompt inside the detail drawer, alongside `⌘K` / `Ctrl+K` (Spotlight Command Palette), `/` (search), `v` (List ↔ Kanban), `n` (new task), `s` (Daily Standup), `t` (cycle theme), `?` (refreshed shortcuts help that updates live on language toggle), and `Esc` (close drawer/dialog).
 - **Graceful Zero-Active / All-Done Empty State**: When a repository has zero active tasks (all tasks completed, or a brand-new empty board), the board renders a centered Apple Liquid Glass hero card with one-click `+ New task`, `Show completed (N)`, and `Archive manager` buttons (or `+ Create first task` alongside a copyable `atb new --from-issue` CLI tip on empty repos).

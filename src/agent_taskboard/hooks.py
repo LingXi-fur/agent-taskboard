@@ -252,16 +252,16 @@ def _matches_damaged_header(text: str, top: Path, branch: str) -> bool:
     return False
 
 
-def _find_active_task(top: Path, main_root: Path) -> sheet.Sheet | None:
+def _find_active_task(top: Path, board_root: Path) -> sheet.Sheet | None:
     """Prefer the task directory name, then the branch of a renamed worktree."""
-    tasks_dir = main_root / ".taskboard" / "tasks"
+    tasks_dir = board_root / ".taskboard" / "tasks"
     try:
         branch = gitops.current_branch(cwd=top)
     except (GitError, OSError):
         branch = ""
     try:
-        cfg = config.load_config(main_root)
-        under_root = top.is_relative_to(config.resolve_worktree_root(cfg, repo_root=main_root))
+        cfg = config.load_config(board_root)
+        under_root = top.is_relative_to(config.resolve_worktree_root(cfg, repo_root=board_root))
     except (AtbError, OSError, ValueError):
         under_root = False
 
@@ -342,21 +342,25 @@ def _staged_files(cwd: Path) -> list[str]:
 
 
 def _active_task_context(cwd: Path | None) -> tuple[Path, Path, sheet.Sheet] | None:
-    """Resolve ``(top, main_root, active_sheet)`` or ``None`` if hook is a no-op."""
+    """Resolve ``(top, board_root, active_sheet)`` or ``None`` if hook is a no-op."""
     try:
         top = _show_toplevel(cwd)
-        main_root = gitops.main_worktree_root(cwd).resolve()
+        main_root = gitops.main_worktree_root(cwd)
     except (GitError, OSError):
         return None
 
     # Instant no-op on the main worktree so human commits/pushes are never blocked.
-    if top.resolve() == main_root.resolve():
+    if main_root is not None and top.resolve() == main_root.resolve():
         return None
 
-    task = _find_active_task(top, main_root)
+    try:
+        board_root = config.find_board_root(top)
+    except (AtbError, OSError) as exc:
+        raise SheetError(f"cannot locate task board: {exc}") from exc
+    task = _find_active_task(top, board_root)
     if task is None:
         return None
-    return top, main_root, task
+    return top, board_root, task
 
 
 # --------------------------------------------------------------------------- #
@@ -571,7 +575,7 @@ def run_pre_commit(cwd: Path | None = None) -> tuple[int, str]:
         return (1, f"atb pre-commit: blocked commit: {exc}")
     if ctx is None:
         return (0, "")
-    top, _main_root, task = ctx
+    top, _board_root, task = ctx
 
     try:
         paths = _staged_files(top)
@@ -629,7 +633,7 @@ def run_pre_push(cwd: Path | None = None) -> tuple[int, str]:
         return (1, f"atb pre-push: blocked push: {exc}")
     if ctx is None:
         return (0, "")
-    _top, _main_root, task = ctx
+    _top, _board_root, task = ctx
 
     branch_note = f" (branch: {task.branch})" if task.branch else ""
     lines = [

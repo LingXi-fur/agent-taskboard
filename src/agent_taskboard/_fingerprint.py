@@ -7,7 +7,6 @@ import os
 import re
 import stat
 import sys
-import tomllib
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from itertools import islice
@@ -52,26 +51,69 @@ class _Directory:
             raise ValueError("unsafe entry")
         return info
 
-    def read_regular(self, name: str, limit: int) -> bytes | None:
-        """Return None for a missing file. Reject links, swaps and oversized reads."""
+    @contextmanager
+    def open_regular(self, name: str) -> Iterator[tuple[int, os.stat_result]]:
+        """Pin one checked file for bounded metadata or streaming record reads."""
+        if not name or name in (".", "..") or Path(name).name != name:
+            raise ValueError("expected a single filename")
         info = self.info(name)
         if info is None:
-            return None
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise FileNotFoundError(name)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("unsafe metadata file")
         flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
                  | getattr(os, "O_BINARY", 0))
-        fd = os.open(name if self.fd is not None else self.path / name, flags, dir_fd=self.fd)
+        try:
+            fd = os.open(name if self.fd is not None else self.path / name, flags, dir_fd=self.fd)
+        except FileNotFoundError as exc:
+            raise ValueError("metadata disappeared during open") from exc
         try:
             opened = os.fstat(fd)
-            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
+            if not _plain(opened) or not stat.S_ISREG(opened.st_mode) or not os.path.samestat(info, opened):
                 raise ValueError("metadata changed during open")
-            if opened.st_size > limit:
-                raise ValueError("metadata too large")
-            raw = os.read(fd, opened.st_size + 1)
-            if len(raw) != opened.st_size:
-                raise ValueError("incomplete or changing metadata")
-            return raw
+            yield fd, opened
+        finally:
+            os.close(fd)
+
+    def read_regular(self, name: str, limit: int) -> bytes | None:
+        """Return None for a missing file. Reject links, swaps and oversized reads."""
+        try:
+            with self.open_regular(name) as (fd, opened):
+                if opened.st_size > limit:
+                    raise ValueError("metadata too large")
+                raw = os.read(fd, opened.st_size + 1)
+                if len(raw) != opened.st_size:
+                    raise ValueError("incomplete or changing metadata")
+                return raw
+        except FileNotFoundError:
+            return None
+
+    def append_regular(self, name: str, data: bytes) -> None:
+        """Pin an existing record or create it exclusively before writing."""
+        if Path(name).name != name or name in ("", ".", ".."):
+            raise ValueError("invalid record name")
+        flags = (os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+        target = name if self.fd is not None else self.path / name
+        info = self.info(name)
+        if info is None:
+            try:
+                fd = os.open(target, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.fd)
+            except FileExistsError:
+                info = self.info(name)
+                if info is None:
+                    raise
+        if info is not None:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("unsafe record")
+            fd = os.open(target, flags, dir_fd=self.fd)
+        try:
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or (info is not None and not os.path.samestat(info, opened))):
+                raise ValueError("unsafe or changed record")
+            if os.write(fd, data) != len(data):
+                raise OSError("short record write")
         finally:
             os.close(fd)
 
@@ -215,7 +257,6 @@ def _pointer_path(base: Path, value: str) -> Path:
 
 
 _GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
-_MAX_CONFIG_BYTES = 256 * 1024
 _MAX_SYMREF_DEPTH = 8
 _MAX_EXTRA_REFS = 256
 
@@ -273,23 +314,10 @@ def safe_load_config(
     repo_root: Path, fallback: config.Config | None = None, *, directory_ctx=board_directory,
 ) -> config.Config:
     """Use the last good config on reload. Fail safely on invalid initial input."""
-    cfg_path = repo_root / ".taskboard" / "config.toml"
     try:
-        with directory_ctx(repo_root) as repo:
-            with directory_ctx(repo.path / ".taskboard", repo) as board:
-                raw = board.read_regular("config.toml", _MAX_CONFIG_BYTES)
-        data = tomllib.loads(raw.decode("utf-8")) if raw is not None else {}
-        known = {}
-        extra = {}
-        for key, value in data.items():
-            if key not in config.TYPES:
-                extra[key] = value
-            elif isinstance(value, config.TYPES[key]):
-                known[key] = value
-            else:
-                raise ValueError(f"invalid type for config key {key!r}")
-        return config.Config(**known, extra=extra, repo_root=repo_root, config_path=cfg_path)
-    except (OSError, ValueError, RecursionError) as exc:
+        raw = config.read_board_config(repo_root, directory_ctx=directory_ctx)
+        return config.parse_config(repo_root, raw or b"")
+    except (OSError, ValueError, RecursionError, ConfigError) as exc:
         if fallback is None:
             raise ConfigError(f"cannot load .taskboard/config.toml: {exc}") from exc
         return fallback

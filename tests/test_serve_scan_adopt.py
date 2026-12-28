@@ -145,7 +145,8 @@ class _ServerMixin:
             with urllib.request.urlopen(req, timeout=10) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            with exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
 class ServeScanHandoffAdoptTests(_ServerMixin, unittest.TestCase):

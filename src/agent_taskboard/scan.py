@@ -85,7 +85,7 @@ def collect_scan(
     root: Path | None = None, target: str | None = None, *,
     lines: bool = False, file: str | None = None, current_only: bool = False,
     with_tasks: bool = False, sample: bool = False,
-    worktree_paths: dict[str, str] | None = None,
+    worktree_paths: dict[str, str] | None = None, board_root: Path | None = None,
 ) -> dict:
     """Compare pinned tips and flag overlaps with local changes separately.
 
@@ -217,7 +217,10 @@ def collect_scan(
     if statuses is not None:
         from .handoff import add_reviews
 
-        add_reviews(result, root, entries, statuses, blocked, unresolved, with_tasks=with_tasks)
+        if with_tasks and board_root is None:
+            board_root = config.find_board_root(root)
+        add_reviews(result, root, entries, statuses, blocked, unresolved,
+                    with_tasks=with_tasks, board_root=board_root)
 
     # Don't report a green snapshot across a concurrent commit or checkout.
     current = [e for e in gitops.worktree_list(cwd=root) if not e.get("bare")]

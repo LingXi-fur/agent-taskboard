@@ -37,6 +37,7 @@ DEFAULTS: dict[str, Any] = {
     "isolate_home": False,
     "require_ready_for_done": True,
     "stale_hours": 3,
+    "lang": "",
 }
 
 #: The known keys and the type each one must have.
@@ -51,6 +52,7 @@ TYPES: dict[str, type] = {
     "isolate_home": bool,
     "require_ready_for_done": bool,
     "stale_hours": int,
+    "lang": str,
 }
 
 #: Text written by ``atb init`` when no config exists yet.
@@ -290,6 +292,7 @@ def write_agent_rules(repo_root: Path, filename: str = "AGENTS.md") -> tuple[Pat
     return target, "appended"
 
 
+@gitops.per_worktree()
 def find_repo_root(start: str | os.PathLike | None = None) -> Path:
     """Return the absolute path of the enclosing repository's root.
 
@@ -323,12 +326,22 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
     return Path(proc.stdout.removesuffix("\n")).resolve()
 
 
-def find_board_root() -> Path:
-    """Use the main board when a linked checkout predates its configuration."""
-    root = find_repo_root()
-    if (root / ".taskboard" / "config.toml").exists():
-        return root
-    return gitops.main_worktree_root(root)
+@gitops.per_worktree()
+def find_board_root(start: str | os.PathLike | None = None) -> Path:
+    """Prefer the coordinator even if a linked checkout inherited its config."""
+    repo_root = find_repo_root(start)
+    try:
+        main_root = gitops.main_worktree_root(repo_root)
+    except gitops.GitError:
+        if (repo_root / ".git").is_file():
+            raise
+        main_root = None
+    if (main_root is not None and main_root != repo_root
+            and read_board_config(main_root) is not None):
+        return main_root
+    if read_board_config(repo_root) is not None:
+        return repo_root
+    return main_root or repo_root
 
 
 @dataclass
@@ -352,6 +365,30 @@ class Config:
     extra: dict[str, Any] = field(default_factory=dict)
     repo_root: Path = field(default_factory=Path)
     config_path: Path = field(default_factory=Path)
+    lang: str = ""
+
+    def __post_init__(self) -> None:
+        if self.lang not in ("", "en", "zh"):
+            raise ConfigError("config key 'lang' must be 'en', 'zh' or empty")
+
+
+def normalize_lang(value: str) -> str:
+    """Reduce locale-style language tags to a supported language code."""
+    match = re.fullmatch(
+        r"(en|zh)(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|[0-9]{3}))?(?:\.utf-?8)?",
+        value.strip(), re.ASCII | re.IGNORECASE,
+    )
+    return match[1].lower() if match else ""
+
+
+def resolve_lang(
+    explicit: str | None = None, cfg: Config | None = None, *, default: str = "zh"
+) -> str:
+    """Resolve atb's language independently of the process locale."""
+    for value in (explicit, os.environ.get("ATB_LANG"), cfg.lang if cfg else None):
+        if value and (code := normalize_lang(value)):
+            return code
+    return default
 
 
 #: Allowed keys under [budgets.<agent>]; both are optional, token-only.
@@ -541,12 +578,25 @@ def configured_templates(cfg: Config) -> tuple[dict[str, TaskTemplate], list[str
     return parse_templates(cfg.extra.get("templates"))
 
 
-def load_config(repo_root: str | os.PathLike) -> Config:
-    """Read ``<repo_root>/.taskboard/config.toml`` with defaults filled in."""
-    repo_root = Path(repo_root)
-    config_path = repo_root / ".taskboard" / "config.toml"
+def read_board_config(repo_root: Path, *, directory_ctx=None) -> bytes | None:
+    """Only a missing board or config may trigger uninitialized defaults."""
+    from ._fingerprint import board_directory
 
-    return parse_config(repo_root, config_path.read_bytes() if config_path.exists() else b"")
+    directory_ctx = directory_ctx or board_directory
+    try:
+        with directory_ctx(repo_root) as repo:
+            with directory_ctx(repo.path / ".taskboard", repo) as board:
+                return board.read_regular("config.toml", 256 * 1024)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"expected a regular .taskboard/config.toml of at most 256 KiB: {exc}") from exc
+
+
+def load_config(repo_root: str | os.PathLike) -> Config:
+    """Read the board configuration with defaults filled in."""
+    root = Path(repo_root)
+    return parse_config(root, read_board_config(root) or b"")
 
 
 def parse_config(repo_root: Path, raw: bytes) -> Config:
@@ -582,6 +632,7 @@ def parse_config(repo_root: Path, raw: bytes) -> Config:
         isolate_home=merged["isolate_home"],
         require_ready_for_done=merged["require_ready_for_done"],
         stale_hours=merged["stale_hours"],
+        lang=merged["lang"],
         extra=extra,
         repo_root=repo_root,
         config_path=config_path,

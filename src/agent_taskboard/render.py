@@ -331,21 +331,10 @@ def render_review(info: dict, lang: str = "zh") -> str:
     return _render_review_zh(info)
 
 
-_CHECKBOX_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s*(.*)$")
-
-
 def parse_acceptance_items(acceptance_text: str) -> list[dict[str, object]]:
-    """Parse Markdown checklist items into ``{"text": str, "checked": bool}``."""
-    items: list[dict[str, object]] = []
-    for line in acceptance_text.splitlines():
-        match = _CHECKBOX_RE.match(line)
-        if not match:
-            continue
-        items.append({
-            "text": match.group(2).strip(),
-            "checked": match.group(1).lower() == "x",
-        })
-    return items
+    from .sheet import acceptance_items
+
+    return acceptance_items("## Acceptance\n" + acceptance_text)
 
 
 def _task_conflict_message(
@@ -1250,7 +1239,9 @@ def render_board_html(
 
 def _md_cell(value: object) -> str:
     """Make a value safe inside a single Markdown table cell."""
-    return str(value).replace("\n", " ").replace("|", "\\|")
+    from .prompts import _single_line
+
+    return _single_line(str(value)).replace("|", "\\|")
 
 
 def render_dispatch(project: str, groups: list[dict], lang: str = "zh") -> str:
@@ -1280,8 +1271,8 @@ def render_dispatch(project: str, groups: list[dict], lang: str = "zh") -> str:
         for task in group["tasks"]:
             cells = (
                 task["id"],
-                task["title"],
-                task["agent"],
+                task["title"].replace("`", "&#96;"),
+                task["agent"].replace("`", "&#96;"),
                 task["status"],
                 task["message"],
             )

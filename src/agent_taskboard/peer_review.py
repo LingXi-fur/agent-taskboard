@@ -11,23 +11,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gitops
-from .sheet import TEMPLATE_BODY, Sheet
+from . import checks, config, gitops, prompts
+from .prompts import command_block, inline_code, location, test_command
+from .sheet import TEMPLATE_BODY, Sheet, section_lines
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LIST_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+(.*)$")
 _CHECKBOX_RE = re.compile(r"^\[[ xX]\](?:\s+(.*))?$")
 _HR_RE = re.compile(r"^(?:---+|\*\*\*+|___+)$")
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _TEMPLATE_BOILERPLATE = frozenset(
     line.strip()
     for line in TEMPLATE_BODY.splitlines()
     if line.strip() and not line.lstrip().startswith("#") and not _LIST_ITEM_RE.match(line.strip())
 )
-
-_ACCEPTANCE_HEADINGS = ("验收", "验收标准", "验收项", "acceptance", "acceptance criteria", "acceptance checklist")
-_RULES_HEADINGS = ("规则", "rules", "rule")
-
 
 def is_reviewable_row(row: dict[str, Any]) -> bool:
     """Return True if a board/status row is committed and awaiting review.
@@ -47,51 +43,6 @@ def is_reviewable_row(row: dict[str, Any]) -> bool:
 def select_reviewable_ids(rows: list[dict[str, Any]]) -> list[str]:
     """Return task ids from ``_build_board_rows`` output that await review."""
     return [row["id"] for row in rows if is_reviewable_row(row)]
-
-
-def _classify_heading(heading_text: str) -> str | None:
-    """Return ``'acceptance'``, ``'rules'``, or ``None`` for a ``## `` heading."""
-    cleaned = heading_text.strip()
-    lower = cleaned.lower()
-    if lower in _ACCEPTANCE_HEADINGS or cleaned in _ACCEPTANCE_HEADINGS:
-        return "acceptance"
-    if lower in _RULES_HEADINGS or cleaned in _RULES_HEADINGS:
-        return "rules"
-    return None
-
-
-def _extract_sections(body: str) -> dict[str, list[str]]:
-    """Extract raw lines of the first acceptance and rules ``## `` sections."""
-    sections: dict[str, list[str]] = {"acceptance": [], "rules": []}
-    captured: set[str] = set()
-    current_kind: str | None = None
-    in_fence: str | None = None
-
-    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        fence_match = _FENCE_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)[0]
-            if in_fence is None:
-                in_fence = marker
-            elif in_fence == marker:
-                in_fence = None
-            continue
-        if in_fence is not None:
-            continue
-
-        if line.startswith("## "):
-            kind = _classify_heading(line[3:])
-            if kind is not None and kind not in captured:
-                current_kind = kind
-                captured.add(kind)
-            else:
-                current_kind = None
-            continue
-
-        if current_kind is not None:
-            sections[current_kind].append(line)
-
-    return sections
 
 
 def _strip_bullet_text(text: str) -> str:
@@ -160,22 +111,8 @@ def extract_review_focus(body: str) -> dict[str, list[str]]:
     as ``- [ ] `` are ignored; nothing is fabricated when sections are absent
     or empty.
     """
-    sections = _extract_sections(body)
-    return {
-        "acceptance": _parse_section_items(sections["acceptance"]),
-        "rules": _parse_section_items(sections["rules"]),
-    }
-
-
-def _effective_test_cmd(cfg: config.Config, repo_root: Path) -> str:
-    cmd = (cfg.test or "").strip() or config.DEFAULTS["test"]
-    if (
-        (repo_root / "src").is_dir()
-        and "PYTHONPATH=" not in cmd
-        and (cmd.startswith("python3 ") or cmd.startswith("python "))
-    ):
-        return f"PYTHONPATH=src {cmd}"
-    return cmd
+    return {name: _parse_section_items(list(section_lines(body, name)))
+            for name in ("acceptance", "rules")}
 
 
 def _format_commit_time(ts: float | None) -> str | None:
@@ -330,7 +267,12 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
     repo_name = context["repo_name"]
     repo_root = context["repo_root"]
     target = context["target"]
-    test_cmd = context["test_cmd"]
+    test_cmd = test_command(context["test_cmd"])
+    tests = [
+        f"$env:TZ='{tz}'; {test_cmd}" if prompts.shell_name() == "powershell" else f"TZ={tz} {test_cmd}"
+        for tz in ("UTC", "Asia/Shanghai")
+    ]
+    commands = command_block(location(str(repo_root)), *tests)
     has_walkthrough = bool(context.get("has_walkthrough"))
     spec = context.get("spec")
     result = context.get("result")
@@ -344,13 +286,13 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
         lines.append("> 全程中文沟通。这是一个全新窗口，你没有之前的上下文，下面写的就是全部背景。")
         spec_parts: list[str] = []
         if spec:
-            spec_parts.append(f"**先读 `{spec}`，严格照做。**")
+            spec_parts.append(f"**先读 {inline_code(str(spec))}，严格照做。**")
         if result:
-            spec_parts.append(f"结论写到 `{result}`。")
+            spec_parts.append(f"结论写到 {inline_code(str(result))}。")
         if spec_parts:
             lines.append("> " + " ".join(spec_parts))
         lines.append(
-            f"> 仓库：`{repo_root}`。主线是 `{target}`。不要 push、不要合并、不加 co-author 行。"
+            f"> 主线是 {inline_code(target)}。不要 push、不要合并、不加 co-author 行。"
         )
         wt_tail = (
             "，再跑 `bash examples/walkthrough.sh`。"
@@ -358,9 +300,9 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
             else "（如有 `examples/walkthrough.sh` 则再跑 `bash examples/walkthrough.sh`）。"
         )
         lines.append(
-            f"> 测试（按顺序跑，不要并行）：`TZ=UTC {test_cmd}`、`TZ=Asia/Shanghai {test_cmd}`{wt_tail}"
+            f"> 进入仓库，按顺序运行测试{wt_tail}"
         )
-        lines.append("")
+        lines.extend(["", *commands, ""])
         lines.append("## 待审任务")
         lines.append("")
         if not tasks:
@@ -369,27 +311,27 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
 
         for index, task in enumerate(tasks, start=1):
             agent = task["agent"] or "—"
-            branch = f"`{task['branch']}`" if task["branch"] else "（未创建）"
+            branch = inline_code(task["branch"]) if task["branch"] else "（未创建）"
             if task["branch"] and not task["branch_exists"]:
                 branch += "（不存在）"
             ahead_text = _format_ahead(task, zh=True)
             commit_time = task["last_commit_time"] or "—"
             conflict_text = _format_conflict(task, zh=True)
-            wt_text = f"`{task['worktree']}`"
+            wt_text = inline_code(location(str(task["worktree"])))
             if not task["worktree_exists"]:
                 wt_text += "（不存在）"
-            lines.append(f"{index}. **{task['id']}** `{task['title']}`（agent: `{agent}`）")
+            lines.append(f"{index}. **{task['id']}** {inline_code(task['title'])}（agent: {inline_code(agent)}）")
             lines.append(
                 f"   - 分支：{branch}｜{ahead_text}｜最后提交：{commit_time}｜主线冲突（`git merge-tree`）：{conflict_text}"
             )
-            lines.append(f"   - worktree：{wt_text}｜原任务单：`{task['sheet_path']}`")
+            lines.append(f"   - worktree：{wt_text}｜原任务单：{inline_code(str(task['sheet_path']))}")
             lines.extend(_render_focus_lines(task["focus"], zh=True))
 
         lines.append("")
         lines.append("## 注意")
         lines.append("")
         lines.append(
-            f"- 冲突检查由只读 `git merge-tree --write-tree` 相对 `{target}` 得出；有冲突的分支请在对应 worktree 处理并追加 `review:` 提交。"
+            f"- 冲突检查由只读 `git merge-tree --write-tree` 相对 {inline_code(target)} 得出；有冲突的分支请在对应 worktree 处理并追加 `review:` 提交。"
         )
     else:
         id_summary = ", ".join(t["id"] for t in tasks) if tasks else "(none)"
@@ -398,13 +340,13 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
         lines.append("> This is a fresh window with no prior context; everything you need is below.")
         spec_parts = []
         if spec:
-            spec_parts.append(f"**Read `{spec}` first and follow it strictly.**")
+            spec_parts.append(f"**Read {inline_code(str(spec))} first and follow it strictly.**")
         if result:
-            spec_parts.append(f"Write conclusions to `{result}`.")
+            spec_parts.append(f"Write conclusions to {inline_code(str(result))}.")
         if spec_parts:
             lines.append("> " + " ".join(spec_parts))
         lines.append(
-            f"> Repository: `{repo_root}`. Mainline: `{target}`. Do not push, do not merge, and do not add any co-author lines."
+            f"> Mainline: {inline_code(target)}. Do not push, do not merge, and do not add any co-author lines."
         )
         wt_tail = (
             ", then `bash examples/walkthrough.sh`."
@@ -412,9 +354,9 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
             else " (and `bash examples/walkthrough.sh` if present)."
         )
         lines.append(
-            f"> Tests (run sequentially, not in parallel): `TZ=UTC {test_cmd}`, `TZ=Asia/Shanghai {test_cmd}`{wt_tail}"
+            f"> Enter the repository and run the tests in order{wt_tail}"
         )
-        lines.append("")
+        lines.extend(["", *commands, ""])
         lines.append("## Tasks to review")
         lines.append("")
         if not tasks:
@@ -423,27 +365,27 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
 
         for index, task in enumerate(tasks, start=1):
             agent = task["agent"] or "—"
-            branch = f"`{task['branch']}`" if task["branch"] else "(none)"
+            branch = inline_code(task["branch"]) if task["branch"] else "(none)"
             if task["branch"] and not task["branch_exists"]:
                 branch += " (missing)"
             ahead_text = _format_ahead(task, zh=False)
             commit_time = task["last_commit_time"] or "—"
             conflict_text = _format_conflict(task, zh=False)
-            wt_text = f"`{task['worktree']}`"
+            wt_text = inline_code(location(str(task["worktree"])))
             if not task["worktree_exists"]:
                 wt_text += " (missing)"
-            lines.append(f"{index}. **{task['id']}** `{task['title']}` (agent: `{agent}`)")
+            lines.append(f"{index}. **{task['id']}** {inline_code(task['title'])} (agent: {inline_code(agent)})")
             lines.append(
                 f"   - Branch: {branch} | {ahead_text} | Last commit: {commit_time} | Mainline conflict (`git merge-tree`): {conflict_text}"
             )
-            lines.append(f"   - Worktree: {wt_text} | Task sheet: `{task['sheet_path']}`")
+            lines.append(f"   - Worktree: {wt_text} | Task sheet: {inline_code(str(task['sheet_path']))}")
             lines.extend(_render_focus_lines(task["focus"], zh=False))
 
         lines.append("")
         lines.append("## Notes")
         lines.append("")
         lines.append(
-            f"- Conflict checks above use read-only `git merge-tree --write-tree` against `{target}`; resolve conflicts in each task's worktree as a `review:` commit."
+            f"- Conflict checks above use read-only `git merge-tree --write-tree` against {inline_code(target)}; resolve conflicts in each task's worktree as a `review:` commit."
         )
 
     return "\n".join(lines)
@@ -477,7 +419,7 @@ def build_peer_review(
         "repo_name": repo_root.name,
         "repo_root": str(repo_root),
         "target": cfg.target,
-        "test_cmd": _effective_test_cmd(cfg, repo_root),
+        "test_cmd": (cfg.test or "").strip() or config.DEFAULTS["test"],
         "has_walkthrough": (repo_root / "examples" / "walkthrough.sh").exists(),
         "spec": spec,
         "result": result,

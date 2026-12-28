@@ -203,6 +203,8 @@ class CliTests(unittest.TestCase):
             (runs / f"{task_id}.jsonl").write_text(
                 json.dumps({
                     "timestamp": "2026-12-10T00:00:00+00:00",
+                    "head_sha": subprocess.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=_worktree, text=True).strip(),
                     "exit_code": 0,
                     "duration": 1.2,
                     "command": "python3 -m unittest",

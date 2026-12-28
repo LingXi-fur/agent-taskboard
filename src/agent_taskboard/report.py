@@ -8,79 +8,17 @@ fills in the ``结果``/``证据`` lines; nothing here claims a test passed.
 
 from __future__ import annotations
 
-import json
-import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from . import checks, config, gitops
-from .sheet import Sheet
-
-#: ``- [ ] item`` / ``- [x] item`` anywhere in the sheet.
-_CHECKLIST_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s*(.+?)\s*$")
-_HEADING_RE = re.compile(r"^(#{1,6})\s*(.+?)\s*$")
-_LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-#: A heading that starts an acceptance section (English or Chinese).
-_ACCEPTANCE_HEADING_RE = re.compile(r"验收|acceptance", re.IGNORECASE)
+from .sheet import Sheet, acceptance_items
 
 
 def extract_acceptance(body: str) -> list[str]:
-    """Return acceptance items in document order.
-
-    Rules (kept here so the behaviour is testable and documented):
-
-    * fenced code blocks (`` ``` `` / ``~~~``) are skipped so code comments or
-      shell flags are never misread as headings or list items;
-    * every ``- [ ]`` / ``- [x]`` checkbox line is an item;
-    * inside a heading whose text contains ``验收`` or ``acceptance``,
-      every list bullet (``-``, ``*``, ``+`` or ``1.``) is an item until
-      the next heading at the same or a higher level;
-    * duplicates keep their first occurrence.
-    """
-    items: list[str] = []
-    seen: set[str] = set()
-    in_acceptance = False
-    acceptance_level = 0
-    fence_marker: str | None = None
-
-    def add(text: str) -> None:
-        text = text.strip()
-        if text and text not in seen:
-            seen.add(text)
-            items.append(text)
-
-    for line in body.splitlines():
-        fence = _FENCE_RE.match(line)
-        if fence:
-            marker = fence.group(1)
-            if fence_marker is None:
-                fence_marker = marker
-            elif marker[0] == fence_marker[0] and len(marker) >= len(fence_marker):
-                fence_marker = None
-            continue
-        if fence_marker is not None:
-            continue
-        heading = _HEADING_RE.match(line)
-        if heading:
-            level = len(heading.group(1))
-            title = heading.group(2)
-            if _ACCEPTANCE_HEADING_RE.search(title):
-                in_acceptance = True
-                acceptance_level = level
-            elif in_acceptance and level <= acceptance_level:
-                in_acceptance = False
-            continue
-        checklist = _CHECKLIST_RE.match(line)
-        if checklist:
-            add(checklist.group(1))
-            continue
-        if in_acceptance:
-            bullet = _LIST_RE.match(line)
-            if bullet:
-                add(bullet.group(1))
-    return items
+    """Report the same checklist as PRs, with blank result fields."""
+    return [item["text"] for item in acceptance_items(body)]
 
 
 def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
@@ -132,7 +70,14 @@ def _diffstat(repo_root: Path, cfg: config.Config, sheet: Sheet) -> dict:
     return {"files": files, "insertions": insertions, "deletions": deletions}
 
 
-def build_report(repo_root: Path, cfg: config.Config, sheet: Sheet) -> dict[str, Any]:
+def _acceptance_hint(lang: str) -> str:
+    if lang == "en":
+        return "No acceptance items found. Add `- [ ]` items under `## Acceptance`."
+    return "未从任务单提取到验收项；请在 `## 验收` 小节下填写 `- [ ]` 清单。"
+
+
+@gitops.per_worktree()
+def build_report(repo_root: Path, cfg: config.Config, sheet: Sheet, *, lang: str = "zh") -> dict[str, Any]:
     """Build the machine-readable report skeleton for one task."""
     worktree = checks.resolve_worktree(cfg, sheet)
     committed = checks.task_committed(sheet, cfg, repo_root) if sheet.branch else []
@@ -143,6 +88,7 @@ def build_report(repo_root: Path, cfg: config.Config, sheet: Sheet) -> dict[str,
     denied, outside = checks.classify_violations(paths, sheet.allow, sheet.deny)
 
     acceptance = extract_acceptance(sheet.body)
+    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet, uncommitted=uncommitted)
     return {
         "id": sheet.id,
         "title": sheet.title,
@@ -157,83 +103,87 @@ def build_report(repo_root: Path, cfg: config.Config, sheet: Sheet) -> dict[str,
             "uncommitted": uncommitted,
             "ok": not denied and not outside,
         },
-        "test": checks.last_test_record(repo_root, sheet.id),
+        "test": evidence["record"],
+        "test_state": evidence["state"],
         "acceptance": acceptance,
-        "acceptance_hint": (
-            None if acceptance else
-            "未从任务单提取到验收项；请使用 `- [ ]` 清单或 `## 验收` 小节。"
-        ),
+        "acceptance_hint": None if acceptance else _acceptance_hint(lang),
         "decisions": [],
     }
 
 
-def render_markdown(data: dict[str, Any]) -> str:
-    """Render the skeleton Markdown with blank fill-in fields."""
-    diffstat = data["diffstat"]
+def render_report(data: dict[str, Any], lang: str = "zh") -> str:
+    """Render a fill-in Markdown skeleton without translating user content."""
+    en = lang == "en"
+    none = "(none)" if en else "（无）"
+    sep = ", " if en else "、"
+    diff = data["diffstat"]
     lines = [
-        f"# {data['id']} 回报：{data['title']}",
+        f"# {data['id']} Report: {data['title']}" if en else f"# {data['id']} 回报：{data['title']}",
         "",
-        "## 概要",
+        "## Summary" if en else "## 概要",
         "",
-        f"- 任务：{data['id']}",
-        f"- 分支：{data['branch'] or '（无）'}",
-        "- 提交：",
+        ("- Task: " if en else "- 任务：") + data["id"],
+        ("- Branch: " if en else "- 分支：") + (data["branch"] or none),
+        "- Commits:" if en else "- 提交：",
     ]
-    if data["commits"]:
-        lines.extend(
-            f"  - `{item['hash']}` {item['subject']}"
-            for item in data["commits"]
-        )
-    else:
-        lines.append("  - （无提交）")
-    lines.append(
-        f"- Diffstat：{diffstat['files']} 个文件，"
-        f"+{diffstat['insertions']}/-{diffstat['deletions']}"
-    )
+    for item in data["commits"]:
+        lines.append(f"  - `{item['hash']}` {item['subject']}")
+    if not data["commits"]:
+        lines.append("  - (no commits)" if en else "  - （无提交）")
+    files = f"Diffstat: {diff['files']} files, " if en else f"Diffstat：{diff['files']} 个文件，"
+    lines.append(f"- {files}+{diff['insertions']}/-{diff['deletions']}")
 
-    scope_data = data["scope"]
+    scope = data["scope"]
+    verdict = ("Passed" if en else "通过") if scope["ok"] else (
+        "Explain scope violations or denied paths" if en else "有越界或 deny 命中，需说明"
+    )
     lines.extend([
         "",
-        "## 范围检查",
+        "## Scope check" if en else "## 范围检查",
         "",
-        f"- 改动文件：{scope_data['changed_files']}",
-        "- deny 命中：" + ("、".join(scope_data["denied"]) or "（无）"),
-        "- allow 外：" + ("、".join(scope_data["outside"]) or "（无）"),
-        "- 未提交：" + ("、".join(scope_data["uncommitted"]) or "（无）"),
-        "- 结论：" + ("通过" if scope_data["ok"] else "有越界或 deny 命中，需说明"),
+        ("- Changed files: " if en else "- 改动文件：") + str(scope["changed_files"]),
+        ("- Denied: " if en else "- deny 命中：") + (sep.join(scope["denied"]) or none),
+        ("- Outside allow list: " if en else "- allow 外：") + (sep.join(scope["outside"]) or none),
+        ("- Uncommitted: " if en else "- 未提交：") + (sep.join(scope["uncommitted"]) or none),
+        ("- Result: " if en else "- 结论：") + verdict,
+        "",
+        "## Tests" if en else "## 测试",
+        "",
     ])
-
-    lines.extend(["", "## 测试", ""])
     test = data["test"]
     if test is None:
-        lines.append("- 结果：未运行（未找到 `check --test` 记录）")
+        lines.append("- Result: not run (no `check --test` record)" if en
+                     else "- 结果：未运行（未找到 `check --test` 记录）")
     else:
-        status = "通过" if test.get("exit_code") == 0 else "失败"
+        missing = "(not recorded)" if en else "（未记录）"
+        labels = {"passed": ("Passed", "通过"), "failed": ("Failed", "失败"),
+                  "stale": ("Stale", "已过期"), "missing": ("Missing", "缺失")}
+        status = labels[data.get("test_state", "stale")][0 if en else 1]
+        code = test.get("exit_code")
+        timestamp = test.get("timestamp")
+        if not isinstance(timestamp, str) or not timestamp.strip():
+            timestamp = missing
         lines.extend([
-            f"- 命令：`{test.get('command') or '（未记录）'}`",
-            f"- 时间：{test.get('timestamp') or '（未记录）'}",
-            f"- 结果：{status}（exit {test.get('exit_code')}）",
+            ("- Command: " if en else "- 命令：") + f"`{test.get('command') or missing}`",
+            ("- Time: " if en else "- 时间：") + timestamp,
+            f"- Result: {status} (exit {code})" if en else f"- 结果：{status}（exit {code}）",
         ])
 
-    lines.extend(["", "## 验收项", ""])
-    if data["acceptance"]:
-        for item in data["acceptance"]:
-            lines.extend([
-                f"- [ ] {item}",
-                "  - 结果：____",
-                "  - 证据：____",
-            ])
-    else:
-        lines.append(f"- {data['acceptance_hint']}")
-
-    lines.extend([
-        "",
-        "## 需要协调者决定的事",
-        "",
-        "- （无）",
-        "",
-    ])
+    lines.extend(["", "## Acceptance" if en else "## 验收项", ""])
+    for item in data["acceptance"]:
+        lines.extend([
+            f"- [ ] {item}",
+            "  - Result: ____" if en else "  - 结果：____",
+            "  - Evidence: ____" if en else "  - 证据：____",
+        ])
+    if not data["acceptance"]:
+        lines.append(f"- {_acceptance_hint(lang)}")
+    lines.extend(["", "## Coordinator decisions" if en else "## 需要协调者决定的事", "", "- " + none, ""])
     return "\n".join(lines)
+
+
+# Historical name used by library callers.
+render_markdown = render_report
 
 
 def write_output(path: Path, text: str) -> None:

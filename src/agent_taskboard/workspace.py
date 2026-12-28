@@ -58,15 +58,28 @@ class WorkspaceRepo:
     error: str | None = None
 
 
+def expand_path(path: str | os.PathLike) -> Path:
+    try:
+        return Path(path).expanduser()
+    except RuntimeError as exc:
+        raise ConfigError(f"Cannot expand {path!s}. Use an absolute path without '~'.") from exc
+
+
 def default_workspace_path() -> Path:
     """Return the default workspace config path (``~/.config/atb/workspace.toml``)."""
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path(os.environ.get("HOME") or Path.home()) / ".config"
+    try:
+        base = Path(xdg) if xdg else Path(os.environ.get("HOME") or Path.home()) / ".config"
+    except (RuntimeError, OSError) as exc:
+        raise ConfigError(
+            "Cannot locate HOME. Pass --file <path> to workspace status "
+            "or --out <path> to workspace init."
+        ) from exc
     return base / "atb" / "workspace.toml"
 
 
 def _inspect_repo(name: str, raw_path: str, base_dir: Path) -> WorkspaceRepo:
-    expanded = Path(raw_path).expanduser()
+    expanded = expand_path(raw_path)
     resolved = (base_dir / expanded).resolve() if not expanded.is_absolute() else expanded.resolve()
     if not resolved.is_dir():
         return WorkspaceRepo(name=name, path=resolved, available=False, error="directory not found")
@@ -82,7 +95,7 @@ def _inspect_repo(name: str, raw_path: str, base_dir: Path) -> WorkspaceRepo:
 
 def load_workspace(path: str | os.PathLike) -> list[WorkspaceRepo]:
     """Parse a workspace TOML file and validate each declared repository."""
-    ws_path = Path(path).expanduser().resolve()
+    ws_path = expand_path(path).resolve()
     if not ws_path.is_file():
         raise ConfigError(f"workspace file not found: {ws_path}")
     try:
@@ -106,7 +119,7 @@ def load_workspace(path: str | os.PathLike) -> list[WorkspaceRepo]:
             name = (
                 raw_name.strip()
                 if isinstance(raw_name, str) and raw_name.strip()
-                else Path(raw_path).expanduser().name
+                else expand_path(raw_path).name
             )
             entries.append((name, raw_path.strip()))
     elif isinstance(raw_repos, dict):
@@ -242,7 +255,7 @@ def discover_repos(
 
     for raw_root in roots:
         try:
-            root = Path(raw_root).expanduser().resolve()
+            root = expand_path(raw_root).resolve()
         except OSError:
             continue
         if not root.is_dir():

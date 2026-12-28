@@ -12,7 +12,6 @@ sets.
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -106,21 +105,7 @@ def _merge_map(repo_root: Path, cfg: config.Config) -> dict[str, str]:
 
 
 def _run_last_ts(repo_root: Path, task_id: str) -> float | None:
-    path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
-    if not path.exists():
-        return None
-    last: dict | None = None
-    try:
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                last = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-    except OSError:
-        return None
+    last = checks.last_test_record(repo_root, task_id)
     if not last:
         return None
     stamp = str(last.get("timestamp") or "")
@@ -217,7 +202,6 @@ def build_export(
     from . import cache as cache_mod
 
     repo_root = Path(repo_root)
-    main_root = gitops.main_worktree_root(repo_root)
     transitions, _committed = _transitions(repo_root)
     merges = _merge_map(repo_root, cfg)
 
@@ -235,12 +219,12 @@ def build_export(
         windows = _windows(transitions, sheets)
         known_ids = {sheet.id for sheet in sheets}
         allowed_roots = sessions.evidence_roots(
-            [repo_root, main_root] + [path for path, _id in worktrees]
+            [repo_root] + [path for path, _id in worktrees]
         )
         evidence_cache: dict[str, bool | None] = {}
         by_task = sessions.task_segments(
             collected, worktrees, branches, windows, known_ids,
-            allowed_roots=allowed_roots,
+            repo_root=repo_root, allowed_roots=allowed_roots,
             path_cache=evidence_cache,
         )
         excluded = sessions.off_repo_time_window_exclusions(
@@ -372,7 +356,7 @@ def build_export(
     return {
         "schema": SCHEMA_VERSION,
         "generated": _iso(datetime.now(timezone.utc)),
-        "repo": str(main_root),
+        "repo": str(repo_root),
         "target": cfg.target,
         "tasks": tasks,
         "excluded": {"off_repo_time_window": excluded},

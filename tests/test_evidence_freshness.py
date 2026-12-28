@@ -221,8 +221,8 @@ class EvidenceTests(unittest.TestCase):
         self.atb("review", "T001")
         original = cli._done_readiness
 
-        def late_failure(*args):
-            decision = original(*args)
+        def late_failure(*args, **kwargs):
+            decision = original(*args, **kwargs)
             self.assertFalse(decision[0])
             self.record(head_sha=head, passed=False)
             return decision

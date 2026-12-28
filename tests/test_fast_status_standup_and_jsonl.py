@@ -969,7 +969,7 @@ class GitReuseTests(unittest.TestCase):
                          [(wrong.id, ["doctor_fail"]), (detached.id, ["doctor_fail"])])
         self.assertEqual([s["dirty"] for s in result["in_progress"]], [1, 1])
         self.assert_snapshot_budget(calls, 4)
-        self.assertEqual(calls["worktree"], 1, calls)
+        self.assertEqual(calls["worktree"], 0, calls)  # Board root already resolved.
         self.assertEqual(calls["status"], 5, calls)
         self.assertEqual(calls["diff"], 5, calls)  # Three tips plus two drift baselines.
         # Two batches on Git with merge-tree --stdin, otherwise individual probes.

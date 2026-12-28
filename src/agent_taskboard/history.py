@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -10,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from . import config, gitops, notes
+from .records import run_history
 from .errors import AtbError
-from .sheet import Sheet, extract_section, parse
+from .sheet import Sheet, parse, section_lines
 
 _REWORK_LINE_RE = re.compile(r"^- \[([^\]]+)\]\s*(.*)$")
 
@@ -132,21 +132,10 @@ def _status_events(
 
 
 def _test_events(
-    repo_root: Path, task_id: str, *, verbose: bool
+    repo_root: Path, task_id: str, *, verbose: bool, lang: str = "zh"
 ) -> list[dict[str, Any]]:
-    path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
-    if not path.exists():
-        return []
-
     events: list[dict[str, Any]] = []
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for rec in run_history(repo_root, task_id):
         dt = _parse_iso(str(rec.get("timestamp", "")))
         if dt is None:
             continue
@@ -154,7 +143,7 @@ def _test_events(
         exit_code = rec.get("exit_code")
         duration = rec.get("duration")
         dur_text = (
-            f"（{float(duration):.1f}s）"
+            (f" ({float(duration):.1f}s)" if lang == "en" else f"（{float(duration):.1f}s）")
             if isinstance(duration, (int, float))
             else ""
         )
@@ -168,7 +157,7 @@ def _test_events(
             "time_local": time_local,
             "exit_code": exit_code,
             "duration": duration,
-            "text": f"{time_local}  测试 exit {exit_code}{dur_text}",
+            "text": f"{time_local}  test exit {exit_code}{dur_text}" if lang == "en" else f"{time_local}  测试 exit {exit_code}{dur_text}",
         }
         if verbose:
             event["output_tail"] = tail
@@ -190,7 +179,7 @@ def _subject_mentions_merge(
 
 
 def _merge_events(
-    repo_root: Path, cfg: config.Config, task_id: str, branch: str | None
+    repo_root: Path, cfg: config.Config, task_id: str, branch: str | None, *, lang: str = "zh"
 ) -> list[dict[str, Any]]:
     if not gitops.branch_exists(cfg.target, cwd=repo_root):
         return []
@@ -249,25 +238,23 @@ def _merge_events(
             "time_local": time_local,
             "commit": short_hash,
             "branch": branch,
-            "text": f"{time_local}  已合并（{short_hash}）",
+            "text": f"{time_local}  merged ({short_hash})" if lang == "en" else f"{time_local}  已合并（{short_hash}）",
         })
     return events
 
 
 def _rework_events(
-    sheet: Sheet,
+    sheet: Sheet, *, lang: str = "zh",
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    section = extract_section(sheet.body, "## 返工")
-    if not section:
-        return [], []
-
     events: list[dict[str, Any]] = []
     notes: list[dict[str, str]] = []
-    for line in section.splitlines():
+    for line in section_lines(sheet.body, "rework"):
         match = _REWORK_LINE_RE.match(line.strip())
         if not match:
             continue
         raw_ts, first_line = match.group(1), match.group(2).strip()
+        if raw_ts.strip().lower() in ("", "x"):
+            continue  # Markdown checkboxes are not timestamped rework notes.
         dt = _parse_iso(raw_ts)
         time_local = _format_local(dt) if dt is not None else raw_ts
         sort_ts = dt.timestamp() if dt is not None else float("inf")
@@ -283,12 +270,12 @@ def _rework_events(
             "timestamp": dt.isoformat() if dt is not None else raw_ts,
             "time_local": time_local,
             "summary": first_line,
-            "text": f"{time_local}  返工：{first_line}",
+            "text": f"{time_local}  Rework: {first_line}" if lang == "en" else f"{time_local}  返工：{first_line}",
         })
     return events, notes
 
 
-def _note_events(repo_root: Path, task_id: str) -> list[dict[str, Any]]:
+def _note_events(repo_root: Path, task_id: str, *, lang: str = "zh") -> list[dict[str, Any]]:
     """Per-task notes as timeline events (kind ``note``)."""
     events: list[dict[str, Any]] = []
     for record in notes.load_notes(repo_root, task_id):
@@ -305,7 +292,7 @@ def _note_events(repo_root: Path, task_id: str) -> list[dict[str, Any]]:
             "time_local": time_local,
             "by": by,
             "note": record["text"],
-            "text": f"{time_local}  备注（{by}）：{first_line}",
+            "text": f"{time_local}  note ({by}): {first_line}" if lang == "en" else f"{time_local}  备注（{by}）：{first_line}",
         })
     return events
 
@@ -322,6 +309,7 @@ def collect_task_history(
     sheet: Sheet,
     *,
     verbose: bool = False,
+    lang: str = "zh",
 ) -> dict[str, Any]:
     """Collect chronological history events for ``sheet`` without writing anything."""
     status_evts, parse_errors, hist_branch, last_committed_status = _status_events(
@@ -344,10 +332,10 @@ def collect_task_history(
             "text": f"{time_local}  uncommitted  {last_committed_status} → {sheet.status}",
         })
     branch = sheet.branch or hist_branch
-    test_evts = _test_events(repo_root, sheet.id, verbose=verbose)
-    rework_evts, rework_notes = _rework_events(sheet)
-    note_evts = _note_events(repo_root, sheet.id)
-    merge_evts = _merge_events(repo_root, cfg, sheet.id, branch)
+    test_evts = _test_events(repo_root, sheet.id, verbose=verbose, lang=lang)
+    rework_evts, rework_notes = _rework_events(sheet, lang=lang)
+    note_evts = _note_events(repo_root, sheet.id, lang=lang)
+    merge_evts = _merge_events(repo_root, cfg, sheet.id, branch, lang=lang)
 
     combined = status_evts + test_evts + note_evts + rework_evts + merge_evts
     combined.sort(key=lambda item: (item["_sort_ts"], item["_order"]))
@@ -369,14 +357,14 @@ def collect_task_history(
     }
 
 
-def render_task_history(payload: dict[str, Any], *, verbose: bool = False) -> str:
+def render_task_history(payload: dict[str, Any], *, verbose: bool = False, lang: str = "zh") -> str:
     """Render chronological task history lines."""
     lines: list[str] = [
         f"{payload['id']} {payload['title']} [{payload['status']}]"
     ]
     events = payload["events"]
     if not events:
-        lines.append("(无历史事件)")
+        lines.append("(no history)" if lang == "en" else "(无历史事件)")
     else:
         for event in events:
             lines.append(event["text"])
@@ -387,7 +375,7 @@ def render_task_history(payload: dict[str, Any], *, verbose: bool = False) -> st
                 for out_line in event.get("output_tail", []):
                     lines.append(f"    {out_line}")
 
-    lines.append(f"返工记录：{payload['rework_count']} 条")
+    lines.append(f"Rework notes: {payload['rework_count']}" if lang == "en" else f"返工记录：{payload['rework_count']} 条")
     if payload["parse_errors"] > 0:
-        lines.append(f"跳过无法解析的历史版本：{payload['parse_errors']} 个")
+        lines.append(f"Skipped unreadable revisions: {payload['parse_errors']}" if lang == "en" else f"跳过无法解析的历史版本：{payload['parse_errors']} 个")
     return "\n".join(lines)

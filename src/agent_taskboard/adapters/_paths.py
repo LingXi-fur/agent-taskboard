@@ -11,7 +11,12 @@ from pathlib import Path
 
 def home() -> Path:
     """The user home (``$HOME`` / ``%USERPROFILE%``)."""
-    return Path(os.environ.get("HOME") or Path.home())
+    try:
+        return Path(os.environ.get("HOME") or Path.home())
+    except RuntimeError:
+        # A non-directory makes every read-only store probe miss. Never
+        # substitute the current checkout for an unknown home directory.
+        return Path(os.devnull)
 
 
 def antigravity_data_dir(*, get_home=home) -> Path:

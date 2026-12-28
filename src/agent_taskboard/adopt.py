@@ -117,7 +117,7 @@ def inspect_worktree(
         raise AtbError("cannot adopt the main worktree")
     if entry.get("prunable") or not (path / ".git").is_file():
         raise AtbError(f"missing linked worktree: {path}")
-    if gitops.main_worktree_root(path).resolve() != Path(entries[0]["path"]).resolve():
+    if gitops.main_worktree_root(path) != Path(entries[0]["path"]).resolve():
         raise AtbError(f"worktree registration points to another repository: {path}")
     if (repo_root / ".taskboard" / "tasks").resolve().is_relative_to(path):
         raise AtbError("cannot write the task board inside the worktree being adopted")
@@ -176,6 +176,7 @@ def adopt_worktree(
     deny: list[str] | None = None,
     depends: list[str] | None = None,
     dry_run: bool = False,
+    lang: str = "en",
     existing_sheets: list[Sheet] | None = None,
     expected_branch: str | None = None,
     expected_head: str | None = None,
@@ -193,6 +194,9 @@ def adopt_worktree(
     branch = plan["branch"]
     head = plan["head"]
 
+    background = "Background" if lang == "en" else "背景 / Background"
+    acceptance = "Acceptance" if lang == "en" else "验收 / Acceptance"
+
     def factory(task_id: str) -> Sheet:
         # Recheck ownership and live checkout identity on every allocation attempt.
         _check_ownership(repo_root, cfg, _read_sheets(repo_root), branch, path)
@@ -205,9 +209,9 @@ def adopt_worktree(
             depends=plan["depends"], extra={"worktree": str(path)},
             created=datetime.now(timezone.utc).replace(microsecond=0),
             body=(
-                "\n## 背景 / Background\n\n"
+                f"\n## {background}\n\n"
                 f"Adopted branch `{branch}` from the existing worktree `{path.as_posix()}`.\n\n"
-                "## 验收 / Acceptance\n\n"
+                f"## {acceptance}\n\n"
                 "- [ ] Describe the expected behavior and verify it.\n"
                 f"- [ ] Run `atb check {task_id} --test`.\n"
             ),

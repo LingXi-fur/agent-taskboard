@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 26 · Shared boards and bilingual handoffs / 第 26 轮 · 共享看板与双语交接
+
+- Linked worktrees and shell completion use the coordinator’s board, including notes and test evidence, even with a committed config. / 配置已提交时，关联工作树和命令补全也使用主工作树的看板，共享备注与测试记录。
+- `--lang` overrides `ATB_LANG` and then `config.toml` `lang`. Commands retain their original defaults. Reviews recognize English and Chinese headings, and handoffs use `atb` and quoted paths. / 语言按命令参数、环境变量、仓库配置的顺序选择，未配置时保留各命令原有默认值。审查识别中英文标题，交接命令使用 `atb` 并为路径加引号。
+- Session matching checks repository and path boundaries. Missing home directories and closed output pipes are handled gracefully. / 会话归属检查仓库与路径边界，无法定位主目录或输出管道提前关闭时不再崩溃。
+
 ### Iteration 25 · Faster boards and standups / 第 25 轮 · 加速看板与站会摘要
 
 - Session scans now save lazily loaded events and usage without pruning older exports. Codex and Claude Code skip unrelated JSONL lines before decoding. / 会话扫描会保存按需读取的事件和用量，保留旧导出缓存。Codex 和 Claude Code 在解码前跳过无关行。

@@ -11,7 +11,6 @@ command that the user can review and run themselves.
 
 from __future__ import annotations
 
-import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -19,38 +18,11 @@ from typing import Any
 
 from . import checks, config, gitops, issues, notes, render, report
 from .errors import AtbError
-from .sheet import Sheet
-
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-_HEADING_RE = re.compile(r"^(#{1,6})\s*(.+?)\s*$")
-_CHECKBOX_RE = re.compile(r"^\s*[-*+]\s+\[([ xX])\]\s*(.+?)\s*$")
-_EMPTY_CHECKBOX_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s*$")
-_LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
-
-#: Internal rework headings stripped from public PR summaries and checklists.
-_REWORK_HEADING_RE = re.compile(r"返工|\brework\b", re.IGNORECASE)
-#: Acceptance headings stripped from PR summaries (rendered in their own section).
-_ACCEPTANCE_HEADING_RE = re.compile(r"验收|\bacceptance\b", re.IGNORECASE)
+from .sheet import Sheet, scan_markdown, unclosed_fence_cutoff
 
 
 def _is_zh(lang: str) -> bool:
     return str(lang).lower().startswith("zh")
-
-
-def _update_fence(line: str, fence_marker: str | None) -> tuple[str | None, bool]:
-    """Track fenced code blocks; return ``(new_marker, is_fence_line)``."""
-    match = _FENCE_RE.match(line)
-    if not match:
-        return fence_marker, False
-    token = match.group(1)
-    if fence_marker is None:
-        return token, True
-    if token[0] == fence_marker[0] and len(token) >= len(fence_marker):
-        # Closing fence lines contain only fence chars and optional whitespace.
-        stripped = line.strip()
-        if stripped == token[0] * len(stripped):
-            return None, True
-    return fence_marker, False
 
 
 def _extract_summary_markdown(body: str) -> str:
@@ -66,39 +38,20 @@ def _extract_summary_markdown(body: str) -> str:
     if not body:
         return ""
 
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
-    kept: list[str] = []
-    skip_level: int | None = None
-    fence_marker: str | None = None
-
-    for line in text.split("\n"):
-        new_marker, is_fence = _update_fence(line, fence_marker)
-        if is_fence:
-            fence_marker = new_marker
-            if skip_level is None:
-                kept.append(line)
-            continue
-
-        if fence_marker is not None:
-            if skip_level is None:
-                kept.append(line)
-            continue
-
-        heading = _HEADING_RE.match(line)
-        if heading:
-            level = len(heading.group(1))
-            title = heading.group(2)
-            if skip_level is not None and level <= skip_level:
-                skip_level = None
-            if skip_level is None and (
-                _REWORK_HEADING_RE.search(title)
-                or _ACCEPTANCE_HEADING_RE.search(title)
-            ):
-                skip_level = level
-                continue
-
-        if skip_level is None:
-            kept.append(line)
+    rows = list(scan_markdown(body))
+    # The tail of an unterminated example may contain legacy private notes.
+    # Complete fenced examples remain public.
+    start = unclosed_fence_cutoff(rows)
+    closing_fence = ""
+    if start is not None:
+        dangling = rows[start].open_fence
+        del rows[start:]
+        if dangling and rows and rows[-1].open_fence:
+            closing_fence = dangling
+    kept = [row.text for row in rows
+            if row.section not in {"rework", "acceptance"}]
+    if closing_fence:
+        kept.append(closing_fence)
 
     # Collapse runs of multiple blank lines into a single blank line.
     collapsed: list[str] = []
@@ -122,73 +75,7 @@ def _extract_summary_markdown(body: str) -> str:
 
 
 def _extract_acceptance(body: str) -> list[dict[str, Any]]:
-    """Parse acceptance checklist items from ``body`` with checked state.
-
-    Skips fenced code blocks and internal ``## 返工`` / ``## Rework`` sections.
-    Collects ``- [x]`` / ``- [ ]`` checkboxes anywhere else in the sheet, plus
-    plain list bullets under ``## 验收`` / ``## Acceptance`` headings (marked
-    unchecked).  Empty placeholder checkboxes (``- [ ] ``) are ignored and
-    duplicates keep their first occurrence.
-    """
-    if not body:
-        return []
-
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    in_acceptance = False
-    acceptance_level = 0
-    rework_level: int | None = None
-    fence_marker: str | None = None
-
-    def add(item_text: str, checked: bool) -> None:
-        cleaned = item_text.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            items.append({"text": cleaned, "checked": checked})
-
-    for line in text.split("\n"):
-        new_marker, is_fence = _update_fence(line, fence_marker)
-        if is_fence:
-            fence_marker = new_marker
-            continue
-        if fence_marker is not None:
-            continue
-
-        heading = _HEADING_RE.match(line)
-        if heading:
-            level = len(heading.group(1))
-            title = heading.group(2)
-            if rework_level is not None and level <= rework_level:
-                rework_level = None
-            if in_acceptance and level <= acceptance_level:
-                in_acceptance = False
-
-            if rework_level is None and _REWORK_HEADING_RE.search(title):
-                rework_level = level
-                in_acceptance = False
-            elif rework_level is None and _ACCEPTANCE_HEADING_RE.search(title):
-                in_acceptance = True
-                acceptance_level = level
-            continue
-
-        if rework_level is not None:
-            continue
-
-        if _EMPTY_CHECKBOX_RE.match(line):
-            continue
-
-        checkbox = _CHECKBOX_RE.match(line)
-        if checkbox:
-            add(checkbox.group(2), checkbox.group(1).lower() == "x")
-            continue
-
-        if in_acceptance:
-            bullet = _LIST_RE.match(line)
-            if bullet:
-                add(bullet.group(1), False)
-
-    return items
+    return report.acceptance_items(body)
 
 
 def _structured_diffstat(

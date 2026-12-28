@@ -282,33 +282,44 @@ def _align_rows(rows: list[tuple[str, ...]]) -> list[str]:
     return lines
 
 
-def _section_heading(label: str, total: int, limit: int) -> str:
+def _section_heading(label: str, total: int, limit: int, lang: str = "zh") -> str:
+    if lang == "en":
+        return f"{label} (first {limit} of {total}):" if total > limit else f"{label}:"
     if total > limit:
         return f"{label}（共 {total} 项，仅显示前 {limit} 项）："
     return f"{label}："
 
 
+def _progress_status(dirty: int | None, en: bool) -> str:
+    if dirty is None:
+        return "unknown" if en else "状态未知"
+    if dirty:
+        return f"{dirty} uncommitted" if en else f"未提交 {dirty}"
+    return "0 commits" if en else "0 提交"
+
+
 def render_next(
-    payload: dict[str, Any], *, limit: int = MAX_SECTION_ITEMS
+    payload: dict[str, Any], *, lang: str = "zh", limit: int = MAX_SECTION_ITEMS
 ) -> str:
     """Render the three-section coordinator view as concise plain text."""
     cli_mod = _cli()
+    en = lang == "en"
     max_title = cli_mod.MAX_TITLE_WIDTH
     lines: list[str] = []
 
     review_items = payload["awaiting_review"]
-    lines.append(_section_heading("待审", len(review_items), limit))
+    lines.append(_section_heading("Awaiting review" if en else "待审", len(review_items), limit, lang))
     if not review_items:
-        lines.append("  无")
+        lines.append("  (none)" if en else "  无")
     else:
         rows = [
             (
                 item["id"],
                 item["agent"] or "—",
                 cli_mod._truncate_width(item["title"], max_title),
-                f"{item['commits']} 提交",
-                f"{item['wait']} 前",
-                f"{item['violations']} 违规",
+                f"{item['commits']} commits" if en else f"{item['commits']} 提交",
+                f"{item['wait']} ago" if en else f"{item['wait']} 前",
+                f"{item['violations']} violations" if en else f"{item['violations']} 违规",
             )
             for item in review_items[:limit]
         ]
@@ -317,18 +328,17 @@ def render_next(
     lines.append("")
 
     progress_items = payload["in_progress"]
-    lines.append(_section_heading("在做", len(progress_items), limit))
+    lines.append(_section_heading("In progress" if en else "在做", len(progress_items), limit, lang))
     if not progress_items:
-        lines.append("  无")
+        lines.append("  (none)" if en else "  无")
     else:
         rows = [
             (
                 item["id"],
                 item["agent"] or "—",
                 cli_mod._truncate_width(item["title"], max_title),
-                "状态未知" if item["dirty"] is None else
-                f"未提交 {item['dirty']}" if item["dirty"] > 0 else "0 提交",
-                f"空闲 {item['idle']}" if item["idle"] is not None else "空闲 —",
+                _progress_status(item["dirty"], en),
+                ("idle " if en else "空闲 ") + (item["idle"] or "—"),
             )
             for item in progress_items[:limit]
         ]
@@ -337,15 +347,15 @@ def render_next(
     lines.append("")
 
     dispatch_items = payload["dispatchable"]
-    lines.append(_section_heading("可派", len(dispatch_items), limit))
+    lines.append(_section_heading("Ready to dispatch" if en else "可派", len(dispatch_items), limit, lang))
     agent_doing = payload.get("agent_doing") or {}
     if agent_doing:
         summary = " · ".join(
-            f"{name}: {count} 在做" for name, count in agent_doing.items()
+            f"{name}: {count} " + ("in progress" if en else "在做") for name, count in agent_doing.items()
         )
         lines.append(f"  {summary}")
     if not dispatch_items:
-        lines.append("  无")
+        lines.append("  (none)" if en else "  无")
     else:
         rows = [
             (
@@ -363,7 +373,7 @@ def render_next(
 def cmd_next(args: argparse.Namespace) -> int:
     """CLI entry point for ``atb next``."""
     cli_mod = _cli()
-    repo_root = config.find_repo_root()
+    repo_root = config.find_board_root()
     cli_mod._require_initialized(repo_root)
     cfg = config.load_config(repo_root)
     sheets = cli_mod._load_tasks(repo_root)
@@ -371,5 +381,5 @@ def cmd_next(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        print(render_next(payload))
+        print(render_next(payload, lang=config.resolve_lang(args.lang, cfg)))
     return 0
