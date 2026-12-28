@@ -64,6 +64,34 @@ def _subagent_files(path: Path) -> list[Path]:
                   if p.match("*.jsonl") and stat.S_ISREG(p.stat().st_mode))
 
 
+class _Stamp:
+    """Combined size/mtime helper kept for diagnostic scripts (e.g. adapter_checkup)."""
+
+    __slots__ = ("st_size", "st_mtime_ns")
+
+    def __init__(self, st_size: int, st_mtime_ns: int) -> None:
+        self.st_size = st_size
+        self.st_mtime_ns = st_mtime_ns
+
+
+def _stamp(path: Path, subagents: list[Path]) -> _Stamp:
+    """Combine main transcript and subagent stats (size sum, newest mtime_ns)."""
+    st = path.stat()
+    if stat.S_ISDIR(st.st_mode):
+        raise AdapterError(f"cannot read {path.name}: expected a transcript, found a directory")
+    size = st.st_size
+    mtime_ns = st.st_mtime_ns
+    for sub in subagents:
+        try:
+            sub_st = sub.stat()
+        except OSError:
+            continue
+        size += sub_st.st_size
+        if sub_st.st_mtime_ns > mtime_ns:
+            mtime_ns = sub_st.st_mtime_ns
+    return _Stamp(size, mtime_ns)
+
+
 def _message_usage(message: dict, obj: dict, seen: set[tuple[str, str]]) -> dict[str, int] | None:
     raw = message.get("usage")
     if obj.get("type") != "assistant" or message.get("model") == "<synthetic>" or not isinstance(raw, dict):
