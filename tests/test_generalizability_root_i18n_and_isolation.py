@@ -77,8 +77,8 @@ class BoardTest(unittest.TestCase):
         with contextlib.chdir(nested):
             self.assertEqual(config.find_board_root(nested), self.repo)
             self.assertEqual(Path(completion.find_tasks_dir()), self.task.parent)
-            self.assertEqual(sheet.parse((tree / ".taskboard/tasks/T001.md").read_text()).status, "todo")
-            Path("feature").write_text("done")
+            self.assertEqual(sheet.parse((tree / ".taskboard/tasks/T001.md").read_text(encoding="utf-8")).status, "todo")
+            Path("feature").write_text("done", encoding="utf-8")
             self.git("add", "feature")
             self.git("commit", "-qm", "task work")
             self.atb("new", "Second", "--agent", "dev", "--allow", "lib/**")
@@ -161,7 +161,7 @@ class BoardTest(unittest.TestCase):
     def test_invalid_config(self):
         self.git("add", ".")
         self.git("commit", "-qm", "board")
-        self.cfg.write_text('lang = "de"\n')
+        self.cfg.write_text('lang = "de"\n', encoding="utf-8")
         self.assertIn("lang", self.atb("status", code=2))
         checks = json.loads(self.atb("doctor", "--json", code=1))["checks"]
         self.assertEqual(next(c["status"] for c in checks if c["name"] == "config"), "FAIL")
@@ -277,7 +277,7 @@ class BoardTest(unittest.TestCase):
     def test_linked_gc_cannot_remove_invoking_checkout_or_case_alias(self):
         self.atb("new", "First", "--agent", "dev")
         tree = self.start()
-        task = sheet.parse(self.task.read_text())
+        task = sheet.parse(self.task.read_text(encoding="utf-8"))
         task.status = "done"
         with (contextlib.chdir(tree), patch.object(gitops, "worktree_remove") as remove,
               patch.object(gitops, "branch_delete") as delete):
@@ -285,7 +285,7 @@ class BoardTest(unittest.TestCase):
                 if not candidate.exists():
                     continue
                 task.extra["worktree"] = str(candidate)
-                self.task.write_text(sheet.dump(task))
+                self.task.write_text(sheet.dump(task), encoding="utf-8")
                 result = json.loads(self.atb("gc", "--apply", "--json", code=1))
                 self.assertIn("invoking checkout", result["errors"][0]["error"])
             remove.assert_not_called()
@@ -315,9 +315,9 @@ class BoardTest(unittest.TestCase):
         self.git("-C", str(tree), "commit", "--allow-empty", "-qm", "distinct task tip")
         tip = gitops.rev_parse("HEAD", cwd=tree)
         self.assertNotEqual(tip, gitops.rev_parse("HEAD", cwd=self.repo))
-        task = sheet.parse(self.task.read_text())
+        task = sheet.parse(self.task.read_text(encoding="utf-8"))
         task.test = "git rev-parse HEAD"
-        self.task.write_text(sheet.dump(task))
+        self.task.write_text(sheet.dump(task), encoding="utf-8")
         directory = self.repo / ".git"
         redirects = dict(GIT_DIR=str(directory), GIT_WORK_TREE=str(self.repo),
                          GIT_COMMON_DIR=str(directory), GIT_INDEX_FILE=str(directory / "index"),
@@ -349,11 +349,11 @@ class BoardTest(unittest.TestCase):
     def test_cli_rework_closes_fence_and_keeps_multiline_feedback_private(self):
         self.atb("new", "First", "--agent", "dev")
         self.start()
-        task = sheet.parse(self.task.read_text())
+        task = sheet.parse(self.task.read_text(encoding="utf-8"))
         task.body = "\n## Background\n\nVisible\n\n~~~txt\nexample\n"
-        self.task.write_text(sheet.dump(task))
+        self.task.write_text(sheet.dump(task), encoding="utf-8")
         self.atb("rework", "T001", "--note", "review\n## Details\nsecret", "--lang", "en")
-        task = sheet.parse(self.task.read_text())
+        task = sheet.parse(self.task.read_text(encoding="utf-8"))
         self.assertEqual(history.rework_count(task), 1)
         self.assertIn("secret", prompts.split_rework(task.body)[0])
         summary = pr._extract_summary_markdown(task.body)
@@ -363,16 +363,16 @@ class BoardTest(unittest.TestCase):
     def test_foreign_gc_independent_of_board_and_standalone_hook_ownership(self):
         self.atb("new", "First", "--agent", "dev", "--allow", "src/**")
         tree = self.start()
-        self.cfg.write_text("[broken")
+        self.cfg.write_text("[broken", encoding="utf-8")
         with contextlib.chdir(tree), patch.object(config, "find_board_root", side_effect=AssertionError):
             result = json.loads(self.atb("gc", "--foreign", "--json"))
             self.assertEqual(result["repo"], str(tree))
         self.cfg.unlink()
         local = tree / ".taskboard/tasks/T001.md"
         self.task.unlink()
-        task = sheet.parse(local.read_text())
+        task = sheet.parse(local.read_text(encoding="utf-8"))
         task.status = "doing"
-        local.write_text(sheet.dump(task))
+        local.write_text(sheet.dump(task), encoding="utf-8")
         self.assertEqual(hooks._active_task_context(tree)[:2], (tree, tree))
         self.assertEqual(hooks.run_pre_push(tree)[0], 1)
         (tree / "outside").touch()
@@ -382,7 +382,7 @@ class BoardTest(unittest.TestCase):
     def test_linked_services_scan_and_hooks(self):
         self.atb("new", "First", "--agent", "dev", "--allow", "file.txt")
         tree = self.start()
-        (tree / "file.txt").write_text("work")
+        (tree / "file.txt").write_text("work", encoding="utf-8")
         with contextlib.chdir(tree):
             for committed in (True, False):
                 if not committed:
@@ -446,7 +446,7 @@ class BoardTest(unittest.TestCase):
         outside = self.base / "external"
         outside.mkdir()
         target = outside / "file"
-        target.write_text('lang = "zh"\n')
+        target.write_text('lang = "zh"\n', encoding="utf-8")
         runs = self.board / "runs"
         record = runs / "T001.jsonl"
         result = {"exit_code": 0, "output": "", "duration": 0}
@@ -470,7 +470,7 @@ class BoardTest(unittest.TestCase):
             path.unlink()
             if saved.exists():
                 saved.rename(path)
-            self.assertEqual(target.read_text(), 'lang = "zh"\n')
+            self.assertEqual(target.read_text(encoding="utf-8"), 'lang = "zh"\n')
             self.assertEqual(list(outside.iterdir()), [target])
 
     def test_all_run_readers_refuse_links_and_special_files(self):
@@ -478,7 +478,7 @@ class BoardTest(unittest.TestCase):
         runs.mkdir(exist_ok=True)
         record = runs / "T001.jsonl"
         line = '{"timestamp":"2026-01-01T00:00:00Z","exit_code":0}\n'
-        record.write_text(line)
+        record.write_text(line, encoding="utf-8")
         self.assertEqual(len(history._test_events(self.repo, "T001", verbose=False)), 1)
         self.assertIsNotNone(export._run_last_ts(self.repo, "T001"))
 
@@ -498,10 +498,10 @@ class BoardTest(unittest.TestCase):
             rejected()
             path.unlink()
             target.rename(path)
-        record.write_text(line + '{"exit_code":')
+        record.write_text(line + '{"exit_code":', encoding="utf-8")
         self.assertIsNone(export._run_last_ts(self.repo, "T001"))
         self.assertIsNone(checks.last_test_record(self.repo, "T001"))
-        record.write_text('{"padding":"' + 'a' * (1024 * 1024) + '","exit_code":0}\n')
+        record.write_text('{"padding":"' + 'a' * (1024 * 1024) + '","exit_code":0}\n', encoding="utf-8")
         rejected()
         if hasattr(os, "mkfifo"):
             record.unlink()
@@ -525,14 +525,14 @@ class BoardTest(unittest.TestCase):
 
     def test_locale_reload_and_optional_board(self):
         for flag, expected in (([], "new task"), (["--lang", "zh"], "新增任务")):
-            self.cfg.write_text('lang = "zh"\n')
+            self.cfg.write_text('lang = "zh"\n', encoding="utf-8")
             def change(_):
-                self.cfg.write_text('lang = "en"\n')
+                self.cfg.write_text('lang = "en"\n', encoding="utf-8")
             with (patch.object(cli.time, "sleep", side_effect=change),
                   patch.object(cli, "_watch_scan", side_effect=[
                       ({}, set()), ({"T001": {"status": "todo"}}, set())])):
                 self.assertIn(expected, self.atb("watch", *flag))
-        self.cfg.write_text("invalid [")
+        self.cfg.write_text("invalid [", encoding="utf-8")
         with patch.object(cli.ci, "cmd_ci", return_value=0) as run:
             self.atb("ci", "--repo", "org/name")
             self.assertEqual(run.call_args.args[0].repo, "org/name")
@@ -553,12 +553,12 @@ class BoardTest(unittest.TestCase):
                       "timestamp": "2026-01-01T00:00:00Z", "duration": 1.5, **fields}
             runs = self.board / "runs"
             runs.mkdir(exist_ok=True)
-            (runs / "T001.jsonl").write_text(json.dumps(record) + "\n")
+            (runs / "T001.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
             self.assertIn(f"Result: {en} (exit 0)", self.atb("report", "T001", "--lang", "en"))
             self.assertIn(f"结果：{zh}（exit 0）", self.atb("report", "T001", "--lang", "zh"))
         self.assertIn("test exit 0 (1.5s)", self.atb("log", "T001", "--lang", "en", english=True))
         record["timestamp"] = 123
-        (runs / "T001.jsonl").write_text(json.dumps(record) + "\n")
+        (runs / "T001.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
         self.assertIn("Time: (not recorded)", self.atb("report", "T001", "--lang", "en"))
         self.assertIn("时间：（未记录）", self.atb("report", "T001", "--lang", "zh"))
         extra = self.base / "adopted"
@@ -576,7 +576,7 @@ class BoardTest(unittest.TestCase):
         self.atb("new", "First", "--agent", "dev")
         tree = self.start()
         cfg = config.load_config(self.repo)
-        task = sheet.parse(self.task.read_text())
+        task = sheet.parse(self.task.read_text(encoding="utf-8"))
         moved = self.base / "moved"
         self.git("worktree", "move", str(tree), str(moved))
         tree.mkdir()
@@ -685,7 +685,7 @@ class PortabilityTest(unittest.TestCase):
             (tasks / (tid + ".md")).write_text(
                 f'+++\nid = "{header}"\nstatus = "todo"\n+++\n', encoding="utf-8")
         huge = "T" + "9" * 5000
-        (tasks / "short.md").write_text(f"+++\nid = '{huge}'\nstatus = 'todo'\n+++\n")
+        (tasks / "short.md").write_text(f"+++\nid = '{huge}'\nstatus = 'todo'\n+++\n", encoding="utf-8")
         completion._task_id_sort_key(huge)
         with patch.object(subprocess, "Popen", side_effect=AssertionError("Git on Tab")):
             self.assertEqual(completion.complete_task_ids(nested), [("T1", ""), ("T001-x_a", "")])
@@ -708,9 +708,9 @@ class PortabilityTest(unittest.TestCase):
             except OSError:
                 pass
             else:
-                common.write_text("alias/../../..")
+                common.write_text("alias/../../..", encoding="utf-8")
                 self.assertIsNone(completion.find_tasks_dir(nested))
-                common.write_text("../..")
+                common.write_text("../..", encoding="utf-8")
             for path in (marker, back, common):
                 original = path.read_bytes()
                 for invalid in (b"", b"\n", original + b"extra\n", original + b"x" * 4097,
@@ -1144,6 +1144,35 @@ _atb_complete_ids
             self.assertEqual(sessions._worktree_hit(text, prepared), "T100")
         self.assertEqual(sessions._worktree_hit('read "/x/with space/file.py"', prepared), "T101")
         self.assertEqual(sessions._worktree_hit(r"c:\X\t100\file.py", prepared), "win")
+        # Windows 8.3 short-name paths (e.g. RUNNER~1 vs runneradmin) must match
+        # both unresolved raw worktree roots and resolved long-name roots.
+        short_wt = PureWindowsPath(r"C:\Users\RUNNER~1\AppData\Local\Temp\t\wts\T044")
+        long_wt = PureWindowsPath(r"C:\Users\runneradmin\AppData\Local\Temp\t\wts\T044")
+        self.assertEqual(
+            sessions._worktree_hit(
+                r"read_file C:\Users\RUNNER~1\AppData\Local\Temp\t\wts\T044\src\app.py ; C:\other\a.py",
+                [(short_wt, "T044")],
+            ),
+            "T044",
+        )
+        prepared_long = sessions._prepare_worktrees([(long_wt, "T044")])
+
+        class FakeWinPath:
+            def __init__(self, raw):
+                self._raw = str(raw)
+
+            def resolve(self):
+                return PureWindowsPath(self._raw.replace("RUNNER~1", "runneradmin"))
+
+        with (patch.object(sessions, "os", type("FakeOS", (), {"name": "nt"})()),
+              patch.object(sessions, "Path", FakeWinPath)):
+            self.assertEqual(
+                sessions._worktree_hit(
+                    r"read_file C:\Users\RUNNER~1\AppData\Local\Temp\t\wts\T044\src\app.py",
+                    prepared_long,
+                ),
+                "T044",
+            )
         with patch.object(sys, "platform", "darwin"):
             for path in ("/var", "/var/tmp/file.py"):
                 self.assertEqual(sessions._worktree_hit(path, [(Path("/private/var"), "T1")]), "T1")

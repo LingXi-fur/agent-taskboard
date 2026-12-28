@@ -407,10 +407,15 @@ def _path_key(raw: str) -> str:
 def _prepare_worktrees(worktrees: list[tuple[Path, str]]) -> _WorktreeMatchers:
     pairs = []
     for path, task_id in worktrees:
-        raw = path.as_posix()
+        raw_key = _path_key(path.as_posix())
+        pairs.append((raw_key, task_id))
         if isinstance(path, Path) and path.is_absolute() and not isinstance(worktrees, _Worktrees):
-            raw = path.resolve().as_posix()
-        pairs.append((_path_key(raw), task_id))
+            try:
+                resolved_key = _path_key(path.resolve().as_posix())
+            except OSError:
+                resolved_key = raw_key
+            if resolved_key != raw_key:
+                pairs.append((resolved_key, task_id))
     pairs.sort(key=lambda item: -len(item[0]))
     roots = {}
     for rank, (key, task_id) in enumerate(pairs):
@@ -445,6 +450,11 @@ def _worktree_hit(
                 continue
             raw = re.sub(r":\d+(?::\d+)?$", "", raw)
         candidates.add(_path_key(raw))
+        if os.name == "nt" and "~" in raw:
+            try:
+                candidates.add(_path_key(Path(raw).resolve().as_posix()))
+            except OSError:
+                pass
     # Walk whole ancestors only. Lookup cost depends on path depth instead
     # of the number of worktrees multiplied by the number of path tokens.
     best = None
