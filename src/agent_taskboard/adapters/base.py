@@ -334,7 +334,15 @@ def json_lines(raw: str) -> Iterator[dict]:
 
 
 def _identity(st: os.stat_result) -> list[int]:
-    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    # On Windows Python 3.12+, os.stat() aliases st_ctime_ns to CreationTime
+    # (st_birthtime_ns) while os.fstat() reports ChangeTime. Compare the
+    # timestamp both APIs agree on so descriptor checks work after edits/utime.
+    change_ns = (
+        getattr(st, "st_birthtime_ns", st.st_ctime_ns)
+        if os.name == "nt"
+        else st.st_ctime_ns
+    )
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, change_ns]
 
 
 class TranscriptRead:

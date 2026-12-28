@@ -614,6 +614,66 @@ class CacheLockTests(unittest.TestCase):
             lock.assert_called_once()
         self.assertTrue(all(record.flushed for record in self.records))
 
+    def test_windows_delete_pending_winerror5_retries_until_clear(self):
+        from agent_taskboard import storage
+
+        access_denied = PermissionError(13, "Access is denied")
+        access_denied.winerror = 5
+
+        clock = Mock()
+        clock.monotonic.return_value = 0.0
+        clock.sleep.side_effect = lambda seconds: setattr(
+            clock.monotonic, "return_value", clock.monotonic.return_value + seconds
+        )
+        win = Mock(name="os", O_CREAT=1, O_EXCL=2, O_RDWR=4, O_TEMPORARY=8)
+        win.name = "nt"
+        win.path.lexists.side_effect = [True, False]
+        win.open.side_effect = [access_denied, access_denied, 42]
+        with patch.object(storage, "os", win), patch.object(storage, "time", clock):
+            with storage._directory_lock(self.directory, timeout=0.5):
+                pass
+        self.assertEqual(win.open.call_count, 3)
+        self.assertEqual(clock.sleep.call_count, 1)
+        win.close.assert_called_once_with(42)
+
+        # Persistent directory-level WinError 5 with no lock entry stops without sleeping.
+        win2 = Mock(name="os", O_CREAT=1, O_EXCL=2, O_RDWR=4, O_TEMPORARY=8)
+        win2.name = "nt"
+        win2.path.lexists.return_value = False
+        win2.open.side_effect = access_denied
+        clock2 = Mock()
+        clock2.monotonic.return_value = 0.0
+        with patch.object(storage, "os", win2), patch.object(storage, "time", clock2):
+            with self.assertRaises(PermissionError):
+                with storage._directory_lock(self.directory, timeout=0.5):
+                    pass
+        self.assertEqual(win2.open.call_count, 2)
+        clock2.sleep.assert_not_called()
+
+    def test_windows_identity_matches_stat_and_fstat_despite_ctime_divergence(self):
+        from types import SimpleNamespace
+
+        path = self.directory / "sample.jsonl"
+        path.write_bytes(b"{}\n")
+        stat_result = SimpleNamespace(
+            st_dev=7, st_ino=123, st_size=3, st_mtime_ns=500,
+            st_ctime_ns=100, st_birthtime_ns=100,
+        )
+        fstat_result = SimpleNamespace(
+            st_dev=7, st_ino=123, st_size=3, st_mtime_ns=500,
+            st_ctime_ns=999, st_birthtime_ns=100,
+        )
+        fake_os = SimpleNamespace(
+            name="nt",
+            fstat=lambda _fd: fstat_result,
+            path=os.path,
+        )
+        with patch.object(base, "os", fake_os):
+            source = base.TranscriptRead(path, stat_result)
+            with path.open("rb") as handle:
+                source.check_handle(path, handle)
+        self.assertTrue(source.valid)
+
     @unittest.skipIf(os.name == "nt", "requires flock")
     def test_posix_busy_directory_times_out_for_flush_and_prune(self):
         import fcntl

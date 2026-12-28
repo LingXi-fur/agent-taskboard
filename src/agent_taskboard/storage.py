@@ -45,6 +45,7 @@ def _directory_lock(directory: Path, *, timeout: float | None = None) -> Iterato
         # exclusive claim if the writer exits unexpectedly.
         lock = directory / ".atb-write.lock"
         deadline = time.monotonic() + (10 if timeout is None else timeout)
+        retried_absent_access_denied = False
         while True:
             try:
                 fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
@@ -55,9 +56,19 @@ def _directory_lock(directory: Path, *, timeout: float | None = None) -> Iterato
                         raise
                     time.sleep(0.01)
                     continue
-                if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) not in (32, 33):
-                    # Sharing and lock violations can clear. Access denied cannot.
-                    raise
+                if isinstance(exc, PermissionError):
+                    winerror = getattr(exc, "winerror", None)
+                    if winerror == 5 and not os.path.lexists(lock):
+                        # A STATUS_DELETE_PENDING lock can vanish between
+                        # os.open() and lexists(); probe once immediately.
+                        if not retried_absent_access_denied:
+                            retried_absent_access_denied = True
+                            continue
+                        raise
+                    if winerror not in (5, 32, 33):
+                        # Sharing/lock violations and O_TEMPORARY lock contention
+                        # can clear. Directory-level access denied cannot.
+                        raise
                 _wait_for_lock(deadline)
     else:
         import fcntl
