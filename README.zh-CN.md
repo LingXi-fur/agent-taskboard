@@ -99,6 +99,8 @@ atb done T001 --merge
 用 `atb top` 查看进度。按 `p` 暂停或恢复自动检查，暂停时也能按 `R` 或 `Space` 刷新一次。
 两次完整刷新之间，如果看板和 Git 元数据没有变化，定时检查就会跳过 Git 调用和屏幕重绘。
 
+用 `atb board --out board.html` 导出可分享的离线快照。在浏览器中打开文件即可搜索任务、按状态筛选、按列排序或切换主题。禁用 JavaScript 时仍可阅读完整表格和冲突摘要。
+
 只想在终端接收提醒时，运行 `atb watch --loop --stall 30`。两次完整扫描之间，空闲且元数据未变的轮询不会启动 Git 进程。加上 `--activity` 可逐轮检查未提交文件数。用 `atb doctor --perf` 查看依赖、控制台体积、启动导入数、空闲轮询状态和峰值内存。
 
 `atb doctor`、`atb gc` 和 `atb export` 会批量查询本地分支。使用 Git 2.41 及以上版本时，`atb export` 和 `atb scan` 还会批量统计提交数。移除工作树前，`atb gc --apply` 会重新检查本地修改，并确认待删除的分支仍已合入目标分支。

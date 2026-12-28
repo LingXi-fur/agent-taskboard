@@ -279,6 +279,14 @@ atb status
 atb board --html board.html --lang zh --stall 120
 ```
 
+`atb board --out board.html` 与 `atb board --html board.html` 等效。
+离线打开文件后，按 `/` 搜索任务 ID、标题、Agent、分支或状态。搜索时，换行和连续空格按一个空格处理，带重音的字母用等价的 Unicode 写法也能匹配。在编辑区内、使用输入法组字时或按住 Ctrl、Meta、Alt 时，`/` 不会触发搜索。
+
+搜索可与状态或“可能卡住”筛选叠加。即使焦点在筛选按钮或列标题上，按 `Escape` 也能清空搜索并保留筛选条件。点击列标题排序，再点一次反向排序，缺失值始终排在最后。
+点击“主题”可在自动、深色和浅色之间循环切换。
+
+顶部统计始终覆盖整份快照。“活跃”包含进行中和返工的任务，“可能卡住”统计其中空闲时间达到阈值的任务，“冲突”统计存在真实冲突的任务对。禁用 JavaScript 时仍可阅读完整表格和冲突详情。重新运行命令即可更新快照。
+
 `atb status` 真实输出（`READY` 列直接显示能否合并及首个阻断代码）：
 
 ```text
@@ -753,7 +761,7 @@ stateDiagram-v2
 | `atb log ID [--json] [--verbose]` | 按时间顺序查看单任务状态变迁、返工、测试和合并记录。 |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | 追加一条简短任务备注；省略 TEXT 则列出备注；备注出现在 `atb log` 时间线，`atb review` 显示最近三条。 |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | 带 schema 版本的只读 JSON 导出：任务、原生 agent 会话 ID 与 token 用量（见 `docs/export.zh-CN.md`）。 |
-| `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
+| `atb board (--html FILE \| --out FILE) [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、升级版 `--demo` 演示仓库、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 | `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |

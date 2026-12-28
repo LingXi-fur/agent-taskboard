@@ -102,6 +102,10 @@ Watch progress with `atb top`. Press `p` to pause or resume automatic checks and
 `R` or `Space` to refresh once, even while paused. Between full refreshes,
 unchanged board and Git metadata mean no Git processes or screen redraws.
 
+Share an offline snapshot with `atb board --out board.html --lang en`. Open the
+file in a browser to search tasks, filter by status, sort columns or switch
+themes. The table and conflict summary remain readable with JavaScript off.
+
 For alerts in a terminal, run `atb watch --loop --stall 30`. Between full scans,
 unchanged idle polls start zero Git processes. Add `--activity` to check for
 uncommitted file count changes every poll. Run `atb doctor --perf` to inspect

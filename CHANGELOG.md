@@ -5,6 +5,10 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 23 · Interactive offline board / 第 23 轮 · 离线交互看板
+
+- `atb board --out board.html` (also `--html`) adds task and conflict counts, search, filters, sortable columns and a theme switcher to the standalone snapshot. / 单文件快照新增任务与冲突统计、搜索、筛选、列排序和主题切换，原有的 `--html` 仍可使用。
+
 ### Iteration 22 · Faster OpenCode reads / 第 22 轮 · 加速读取 OpenCode 会话
 
 - OpenCode reads the newest messages first and uses indexed part order for events. / OpenCode 优先读取最新消息，并按索引顺序读取事件片段。

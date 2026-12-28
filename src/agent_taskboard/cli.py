@@ -4796,7 +4796,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_done.set_defaults(func=cmd_done)
 
     p_board = sub.add_parser("board", help="write a standalone static HTML board")
-    p_board.add_argument("--html", required=True, metavar="FILE", help="output HTML file")
+    p_board.add_argument("--html", "--out", required=True, metavar="FILE", help="output HTML file")
     p_board.add_argument(
         "--stall",
         type=int,

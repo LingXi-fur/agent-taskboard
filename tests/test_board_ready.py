@@ -199,12 +199,12 @@ class BoardReadyTests(unittest.TestCase):
                 self._atb(repo, "board", "--html", str(zh_out), "--lang", "zh").returncode, 0
             )
             zh_html = zh_out.read_text(encoding="utf-8")
-            self.assertIn("<th>可合并</th>", zh_html)
-            self.assertIn('<td class="ready-ok">✓</td>', zh_html)
+            self.assertIn(">可合并</button></th>", zh_html)
+            self.assertIn('<td class="ready-ok" data-sort="1">✓</td>', zh_html)
             self.assertIn("✗ uncommitted", zh_html)
             self.assertIn("✗ merge_conflict", zh_html)
             # Hover title on T002 lists both uncommitted and test_not_passed in Chinese
-            t2_row_zh = re.search(rf"<tr[^>]*><td>{t2}</td>.*?</tr>", zh_html, re.S).group(0)
+            t2_row_zh = re.search(rf'<tr[^>]*><td data-sort="{t2}">{t2}</td>.*?</tr>', zh_html, re.S).group(0)
             self.assertIn("title=", t2_row_zh)
             self.assertIn("存在未提交改动", t2_row_zh)
             self.assertIn("最近一次测试未通过或无记录", t2_row_zh)
@@ -214,9 +214,9 @@ class BoardReadyTests(unittest.TestCase):
                 self._atb(repo, "board", "--html", str(en_out), "--lang", "en").returncode, 0
             )
             en_html = en_out.read_text(encoding="utf-8")
-            self.assertIn("<th>Ready</th>", en_html)
+            self.assertIn(">Ready</button></th>", en_html)
             self.assertIsNone(re.search(r"[\u4e00-\u9fff]", en_html), en_html)
-            t2_row_en = re.search(rf"<tr[^>]*><td>{t2}</td>.*?</tr>", en_html, re.S).group(0)
+            t2_row_en = re.search(rf'<tr[^>]*><td data-sort="{t2}">{t2}</td>.*?</tr>', en_html, re.S).group(0)
             self.assertIn("uncommitted changes:", t2_row_en)
             self.assertIn("last test run did not pass or has no record", t2_row_en)
 
@@ -268,7 +268,7 @@ class BoardReadyTests(unittest.TestCase):
                 )
                 self.assertIn("✓", lines[tid])
                 self.assertNotIn("✗ merge_conflict", lines[tid])
-                row_html = re.search(rf"<tr[^>]*><td>{tid}</td>.*?</tr>", board_html, re.S).group(0)
+                row_html = re.search(rf'<tr[^>]*><td data-sort="{tid}">{tid}</td>.*?</tr>', board_html, re.S).group(0)
                 self.assertIn("✓", row_html)
                 self.assertNotIn("✗ merge_conflict", row_html)
 

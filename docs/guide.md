@@ -289,6 +289,22 @@ atb status
 atb board --html board.html --lang en --stall 120
 ```
 
+`atb board --out board.html` is equivalent to `atb board --html board.html`.
+Open the file offline. Press `/` to search by ID, title, agent, branch or status.
+Search treats line breaks and repeated spaces as a single space and matches
+equivalent Unicode spellings of accented letters. The shortcut leaves editing,
+input method composition and Ctrl/Meta/Alt combinations alone.
+
+Combine a search with a status or **Stalled** filter. Press `Escape` to clear
+the search without changing the filter, even with focus on a filter or column
+heading. Select a heading twice to reverse the sort. Missing values stay last.
+**Theme** cycles through Auto, Dark and Light.
+
+Counts cover the whole snapshot. **Active** includes doing and rework,
+**Stalled** counts those idle for at least the threshold, and **Conflicts**
+counts real conflict pairs. The table and conflict details work without
+JavaScript. Run the command again to refresh the snapshot.
+
 Real `atb status` output (with the `READY` column showing merge readiness and any leading blocker):
 
 ```text
@@ -783,7 +799,7 @@ Notes:
 | `atb log ID [--json] [--verbose]` | Chronological status changes, rework notes, test runs, and merges. |
 | `atb note ID [TEXT\|@FILE] [--by NAME] [--json] [--lang zh\|en]` | Append a short per-task note, or list notes when TEXT is omitted; shown in `atb log` and (last three) `atb review`. |
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | Schema-versioned read-only JSON export of tasks, agent session IDs and token usage (see `docs/export.md`). |
-| `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
+| `atb board (--html FILE \| --out FILE) [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | Serve the local interactive console (Liquid Glass topbar with Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview batch controls, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, Daily Standup modal via `s` / `⌘K`, inline diff, DAG, upgraded `--demo` showcase, responsive layout) and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only; `--redact` hides session message summaries. |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
 | `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
