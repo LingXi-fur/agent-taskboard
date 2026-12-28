@@ -674,7 +674,7 @@ class AntigravityAdapter:
                 if entry.name.endswith(".db") and entry.name != "conversation_summaries.db":
                     yield entry
 
-    def _databases(self) -> list[Path]:
+    def _databases(self, cache: ParseCache | None = None) -> list[Path]:
         paths = []
         try:
             for entry in self._database_entries():
@@ -682,8 +682,12 @@ class AntigravityAdapter:
                     if entry.is_file():
                         paths.append(Path(entry.path))
                 except OSError:
+                    if cache is not None:
+                        cache.mark_adapter_incomplete(NAME)
                     continue  # inaccessible individual conversation
         except OSError:
+            if cache is not None:
+                cache.mark_adapter_incomplete(NAME)
             return []
         return sorted(paths)
 
@@ -742,9 +746,6 @@ class AntigravityAdapter:
     def sessions(
         self, since: datetime, *, cache: ParseCache | None = None
     ) -> Iterator[Session]:
-        store = self.store()
-        if not store.is_dir():
-            return
         since_aware = (
             since if since.tzinfo is not None else since.replace(tzinfo=timezone.utc)
         )
@@ -754,13 +755,15 @@ class AntigravityAdapter:
         candidates: dict[Path, tuple[str, _Stamp]] = {}
         cached = {}
         misses: list[Path] = []
-        for path in self._databases():
+        for path in self._databases(cache):
             try:
                 canonical = Path(os.path.realpath(path))
                 if canonical in candidates:
                     continue
                 stamp = _stamp(canonical)
             except OSError:
+                if cache is not None:
+                    cache.mark_adapter_incomplete(NAME)
                 continue
             if cache is not None:
                 cache.mark_seen(NAME, canonical, resolved=True)

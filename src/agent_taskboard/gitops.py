@@ -177,6 +177,7 @@ def branch_snapshot(
     """
     # Strip only refs/heads/. :short can add "heads/" for a same-named tag.
     fields = ["%(refname:lstrip=2)", "%(objectname)", "%(committerdate:unix)"]
+    target_oid = None
     if ahead_behind and target:
         target_oid = resolve_target_commit(target, cwd)
         if target_oid is not None:
@@ -196,12 +197,21 @@ def branch_snapshot(
         if len(parts) < 3:
             continue
         entry: dict = {"tip": parts[1], "committer_time": float(parts[2] or 0)}
-        if ahead_behind and len(parts) >= 4:
+        if target_oid and len(parts) >= 4:
             counts = parts[3].split()
             if len(counts) == 2:
+                entry["target_tip"] = target_oid
                 entry["ahead"] = int(counts[0])
                 entry["behind"] = int(counts[1])
         snapshot[parts[0]] = entry
+    if target_oid:
+        name = target.removeprefix("refs/heads/")
+        if name in snapshot and snapshot[name]["tip"] != target_oid:
+            # The target moved between rev-parse and enumeration. The counts
+            # cannot prove anything about a diff against the enumerated tip.
+            for entry in snapshot.values():
+                for key in ("ahead", "behind", "target_tip"):
+                    entry.pop(key, None)
     return snapshot
 
 
@@ -624,6 +634,50 @@ def changed_files(
             paths.append(tokens[i])
             i += 1
     return _dedup(paths)
+
+
+def uncommitted_entries_and_branch(
+    worktree: str | Path,
+) -> tuple[list[tuple[str, list[str]]], str | GitError, str | None]:
+    """Read the live branch, HEAD and path entries in one porcelain v2 call."""
+    if not (Path(worktree) / ".git").exists():
+        # Prevent Git from walking up into an unrelated parent checkout.
+        return [], GitError(f"no Git worktree at {worktree}"), None
+    with per_worktree():
+        proc = _run(
+            ["--no-optional-locks", "status", "--porcelain=v2", "--branch",
+             "--no-ahead-behind", "-z", "--untracked-files=all"],
+            cwd=worktree, raw=True,
+        )
+    branch = oid = ""
+    entries = []
+    # Keep dirty entries even for non-UTF-8 POSIX names. Other per-worktree
+    # commands still require strict decoding for exact path comparisons.
+    tokens = iter(proc.stdout.decode("utf-8", errors="replace").split("\0"))
+    for row in tokens:
+        if row.startswith("# branch.head "):
+            branch = row.removeprefix("# branch.head ")
+        elif row.startswith("# branch.oid "):
+            oid = row.removeprefix("# branch.oid ")
+        elif row.startswith("? "):
+            entries.append(("??", [row[2:]]))
+        elif row.startswith(("1 ", "2 ", "u ")):
+            # The last field is the literal pathname, possibly containing spaces.
+            fields = row.split(" ", {"1": 8, "2": 9, "u": 10}[row[0]])
+            paths = [fields[-1]]
+            if row[0] == "2":
+                original = next(tokens, "")
+                if not original:
+                    raise GitError("incomplete rename in git status")
+                paths.append(original)
+            entries.append((fields[1].replace(".", " "), paths))
+    if branch == "(detached)":
+        return entries, GitError("not on a branch (detached HEAD)"), None
+    if oid == "(initial)":
+        return entries, GitError("not on a branch (unborn HEAD)"), None
+    if not branch or not _HEX_OID_RE.fullmatch(oid):
+        return entries, GitError("cannot determine worktree HEAD"), None
+    return entries, branch, oid
 
 
 def uncommitted_entries(

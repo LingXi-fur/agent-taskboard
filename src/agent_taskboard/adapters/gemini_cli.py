@@ -30,6 +30,9 @@ from .base import (
     AdapterError,
     Session,
     SessionEvent,
+    TranscriptRead,
+    open_transcript,
+    token_value,
     adapter_home as home,
     add_usage,
     classify_state,
@@ -85,8 +88,12 @@ def _cwd_from_projects(folder: str, projects: dict[str, str | None]) -> str:
     return ""
 
 
-def _chat_files(store: Path) -> list[Path]:
+def _chat_files(store: Path, cache: ParseCache | None = None) -> list[Path]:
     """Only tmp/chats and tmp/<scratch>/chats can contain sessions."""
+    def incomplete() -> None:
+        if cache is not None:
+            cache.mark_adapter_incomplete(NAME)
+
     folders = [store / "chats"]
     try:
         with os.scandir(store) as entries:
@@ -95,10 +102,13 @@ def _chat_files(store: Path) -> list[Path]:
                     if entry.is_dir(follow_symlinks=False) and not _is_junction(entry):
                         folders.append(Path(entry.path) / "chats")
                 except OSError:
+                    incomplete()
                     continue
     except (FileNotFoundError, NotADirectoryError):
+        incomplete()
         return []
     except OSError as exc:
+        incomplete()
         raise AdapterError(f"cannot scan {store}: {exc}") from exc
 
     paths = []
@@ -107,15 +117,23 @@ def _chat_files(store: Path) -> list[Path]:
             # Only the literal terminal component may be a directory symlink.
             if os.name == "nt" and not folder.is_symlink() and _is_junction(folder):
                 continue
-            with os.scandir(folder) as entries:
+            stream = os.scandir(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            continue  # Not every scratch directory has a chats folder.
+        except OSError:
+            incomplete()
+            continue
+        try:
+            with stream as entries:
                 for entry in entries:
                     try:
                         if fnmatch(entry.name, "session-*.json") and entry.is_file():
                             paths.append(Path(entry.path))
                     except OSError:
+                        incomplete()
                         continue
         except OSError:
-            continue  # missing or inaccessible child
+            incomplete()
     return sorted(paths)
 
 
@@ -137,7 +155,7 @@ class GeminiCliAdapter:
         self, since: datetime, *, cache: ParseCache | None = None
     ) -> Iterator[Session]:
         store = self.store()
-        paths = _chat_files(store)
+        paths = _chat_files(store, cache)
         if not paths:
             return
         now = utcnow()
@@ -156,6 +174,8 @@ class GeminiCliAdapter:
                     projects_map=projects_map,
                 )
             except OSError as exc:
+                if cache is not None:
+                    cache.mark_adapter_incomplete(NAME)
                 raise AdapterError(f"cannot read {path.name}: {exc}") from exc
             if session is not None:
                 yield session
@@ -184,15 +204,14 @@ class GeminiCliAdapter:
             project_roots[scratch] = root
         return root
 
-    def _messages_from_file(self, path: Path) -> list:
-        try:
-            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, json.JSONDecodeError, ValueError):
-            return []
-        if not isinstance(data, dict):
-            return []
-        messages = data.get("messages")
-        return messages if isinstance(messages, list) else []
+    def _read_chat(self, path: Path, source: TranscriptRead | None) -> dict:
+        with open_transcript(path, source) as handle:
+            raw = handle.read(MAX_CHAT_BYTES + 1)
+            if source is not None:
+                source.check_handle(path, handle, consumed=len(raw))
+        if len(raw) > MAX_CHAT_BYTES:
+            raise OSError("chat exceeds size limit")
+        return json.loads(raw.decode("utf-8", errors="replace"))
 
     def _events_from_messages(self, messages: list) -> list[SessionEvent]:
         """Tool-call evidence and per-message tokens from the chat JSON."""
@@ -202,7 +221,8 @@ class GeminiCliAdapter:
                 continue
             stamp = parse_iso(message.get("timestamp"))
             parts: list[str] = []
-            for call in message.get("toolCalls") or []:
+            calls = message.get("toolCalls")
+            for call in calls if isinstance(calls, list) else []:
                 if not isinstance(call, dict):
                     continue
                 args = call.get("args") or call.get("params") or call.get("input")
@@ -223,7 +243,7 @@ class GeminiCliAdapter:
                 total = tokens.get("total")
                 usage = finish_usage(
                     totals, present,
-                    int(total) if isinstance(total, (int, float)) else None,
+                    token_value(total),
                 )
             if parts or usage is not None:
                 events.append(SessionEvent(
@@ -245,14 +265,18 @@ class GeminiCliAdapter:
         if st.st_size > MAX_CHAT_BYTES:
             return None
 
-        record = cache.get(NAME, path, st) if cache is not None else None
+        source = cache.pin_transcript(NAME, path, st) if cache is not None else None
+        record = (
+            cache.get(NAME, source.canonical, st, stamp=source.cache_stamp)
+            if source is not None else None
+        )
         messages: list | None = None
         if record is not None:
             meta = record.meta
             usage = dict(record.usage) if record.usage is not None else None
         else:
             try:
-                data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                data = self._read_chat(path, source)
             except (json.JSONDecodeError, ValueError) as exc:
                 raise AdapterError(f"{path.name} is not valid JSON: {exc}") from exc
             if not isinstance(data, dict):
@@ -301,8 +325,9 @@ class GeminiCliAdapter:
                 add_usage(totals, present, "input", tokens.get("input"))
                 add_usage(totals, present, "output", tokens.get("output"))
                 add_usage(totals, present, "cache_read", tokens.get("cached"))
-                if tokens.get("total") is not None:
-                    usage_total = (usage_total or 0) + int(tokens["total"])
+                total = token_value(tokens.get("total"))
+                if total is not None:
+                    usage_total = (usage_total or 0) + total
             usage = finish_usage(totals, present, usage_total)
 
             meta = {
@@ -317,12 +342,9 @@ class GeminiCliAdapter:
                 "last_message_role": last_text_role,
                 "extra": {},
             }
-            if cache is not None:
+            if source is not None and source.matches([path]):
                 record = cache.put(
-                    NAME,
-                    path,
-                    st,
-                    meta,
+                    NAME, source.canonical, st, meta, stamp=source.cache_stamp,
                     has_usage=True,
                     usage=usage,
                 )
@@ -344,16 +366,23 @@ class GeminiCliAdapter:
                 record=record,
                 cache=cache,
             ) -> list[SessionEvent]:
-                decoded = cache.decode_events(record)
-                if decoded is not None:
-                    return decoded
-                loaded = (
-                    messages
-                    if messages is not None
-                    else self._messages_from_file(path)
-                )
+                stable = source.matches([path])
+                if stable:
+                    decoded = cache.decode_events(record)
+                    if decoded is not None:
+                        return decoded
+                loaded = messages
+                if loaded is None or not stable:
+                    try:
+                        data = self._read_chat(path, source)
+                    except (ValueError, RecursionError) as exc:
+                        raise OSError("invalid chat JSON") from exc
+                    if not isinstance(data, dict) or not isinstance(data.get("messages", []), list):
+                        raise OSError("invalid chat messages")
+                    loaded = data.get("messages", [])
                 events = self._events_from_messages(loaded)
-                cache.set_events(record, events)
+                if stable and source.matches([path]):
+                    cache.set_events(record, events)
                 return events
 
             events_loader = _load_events

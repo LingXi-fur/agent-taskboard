@@ -12,6 +12,7 @@ Answers three questions without querying git for historical ``done`` tasks:
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import re
 import time
@@ -138,34 +139,42 @@ def collect_next(
 
     if inspect_sheets:
         branches = cli_mod._branch_snapshot(cfg, repo_root, ahead_behind=True)
-        target_exists = bool(cfg.target and cfg.target in branches)
+        target_tip = checks.snapshot_target_tip(cfg.target, branches, repo_root)
+        count = functools.cache(gitops.rev_list_count)
+        # Share reads within this view only. Each task still applies its own scope.
+        status = functools.cache(gitops.uncommitted_entries_and_branch)
+        changed_files = functools.cache(gitops.changed_files)
 
         for sheet in inspect_sheets:
             entry = branches.get(sheet.branch) if sheet.branch else None
             worktree = checks.resolve_worktree(cfg, sheet)
 
             entries: list[tuple[str, list[str]]] = []
+            status_known = False
+            checkout_matches = False
             if worktree.exists():
                 try:
-                    entries = gitops.uncommitted_entries(worktree)
+                    entries, branch, head = status(worktree)
+                    status_known = not isinstance(branch, gitops.GitError)
+                    checkout_matches = (
+                        status_known
+                        and entry is not None
+                        and branch == sheet.branch
+                        and head == entry["tip"]
+                    )
                 except (gitops.GitError, OSError):
-                    entries = []
+                    pass
             uncommitted_paths = [
                 path for _status, paths in entries for path in paths
             ]
-            dirty = len(entries)
+            dirty = len(entries) if status_known or entries else None
 
             commits = 0
             if entry is not None:
-                if target_exists and "ahead" in entry:
-                    commits = int(entry["ahead"])
-                else:
-                    try:
-                        commits = checks.task_ahead_behind(
-                            sheet, cfg, repo_root
-                        )[0]
-                    except gitops.GitError:
-                        commits = 0
+                try:
+                    commits, _ = checks.snapshot_counts(entry, target_tip, sheet.base, repo_root, count)
+                except gitops.GitError:
+                    commits = 0
 
             commit_ts = (
                 float(entry["committer_time"]) if entry is not None else None
@@ -174,13 +183,14 @@ def collect_next(
             if (
                 sheet.status in ("doing", "review")
                 and entry is not None
+                and checkout_matches
                 and commits > 0
                 and dirty == 0
             ):
-                base_rev = cfg.target if target_exists else sheet.base
+                base_rev = target_tip or sheet.base
                 try:
                     committed = (
-                        gitops.changed_files(base_rev, sheet.branch, cwd=repo_root)
+                        changed_files(base_rev, entry["tip"], cwd=repo_root)
                         if base_rev
                         else []
                     )
@@ -203,7 +213,7 @@ def collect_next(
                     "wait": cli_mod.format_idle(wait_seconds),
                     "violations": violations,
                 })
-            elif (sheet.status == "doing" and commits == 0) or dirty > 0:
+            elif dirty is None or dirty > 0 or (sheet.status == "doing" and commits == 0):
                 idle_sec = _idle_seconds(
                     sheet,
                     worktree,
@@ -316,6 +326,7 @@ def render_next(
                 item["id"],
                 item["agent"] or "—",
                 cli_mod._truncate_width(item["title"], max_title),
+                "状态未知" if item["dirty"] is None else
                 f"未提交 {item['dirty']}" if item["dirty"] > 0 else "0 提交",
                 f"空闲 {item['idle']}" if item["idle"] is not None else "空闲 —",
             )

@@ -28,29 +28,53 @@ def sheet_revision(path: Path) -> str:
         return ""
 
 
+def _wait_for_lock(deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("directory lock busy")
+    time.sleep(min(0.01, remaining))
+
+
 @contextmanager
-def _directory_lock(directory: Path) -> Iterator[None]:
+def _directory_lock(directory: Path, *, timeout: float | None = None) -> Iterator[None]:
     """Serialize cooperating writers across replacement of the underlying file."""
+    # Preserve existing task-sheet waits. Best-effort cache writes opt into
+    # one short deadline for the whole batch.
     if os.name == "nt":
         # Windows cannot flock directories. Delete-on-close also releases the
         # exclusive claim if the writer exits unexpectedly.
         lock = directory / ".atb-write.lock"
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + (10 if timeout is None else timeout)
         while True:
             try:
                 fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
                 break
-            except (FileExistsError, PermissionError):
-                if time.monotonic() >= deadline:
+            except (FileExistsError, PermissionError) as exc:
+                if timeout is None:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+                    continue
+                if isinstance(exc, PermissionError) and getattr(exc, "winerror", None) not in (32, 33):
+                    # Sharing and lock violations can clear. Access denied cannot.
                     raise
-                time.sleep(0.01)
+                _wait_for_lock(deadline)
     else:
         import fcntl
 
         fd = os.open(directory, os.O_RDONLY)
     try:
         if os.name != "nt":
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if timeout is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        _wait_for_lock(deadline)
         yield
     finally:
         os.close(fd)

@@ -22,21 +22,23 @@ import json
 import os
 import re
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .adapters.base import SessionEvent, home
+from .adapters.base import SessionEvent, TranscriptRead, home
 
 #: Bump this integer whenever any adapter's parsing logic or the cached
 #: record format changes. Entries written by an older version are ignored
 #: automatically and re-parsed from the source file.
-#: Version 3 invalidates pre-fix OpenCode summaries and event ordering.
-CACHE_VERSION = 3
+#: Version 4 preserves the last message role used by stale-task checks.
+CACHE_VERSION = 4
 
 _DISABLE_VALUES = frozenset({"1", "true", "yes", "on"})
 _SAFE_ADAPTER_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_LOCK_TIMEOUT = 0.5
 
 
 def is_disabled() -> bool:
@@ -153,6 +155,7 @@ def encode_meta(
     pending_user_turn: bool = False,
     model: str = "",
     last_message: str = "",
+    last_message_role: str = "",
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the JSON-serializable metadata dict for a cached session file."""
@@ -165,6 +168,7 @@ def encode_meta(
         "pending_user_turn": bool(pending_user_turn),
         "model": model,
         "last_message": last_message,
+        "last_message_role": last_message_role,
         "extra": dict(extra) if extra else {},
     }
 
@@ -185,9 +189,11 @@ def _validate_usage(value: Any) -> dict[str, int] | None:
 def _validate_meta(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("cached meta must be a dict")
-    for key in ("id", "cwd", "branch", "model", "last_message"):
+    for key in ("id", "cwd", "branch", "model", "last_message", "last_message_role"):
         if not isinstance(raw.get(key), str):
             raise ValueError(f"cached meta[{key!r}] must be str")
+    if raw["last_message_role"] not in ("", "user", "assistant"):
+        raise ValueError("invalid last message role")
     if not isinstance(raw.get("pending_user_turn"), bool):
         raise ValueError("cached meta['pending_user_turn'] must be bool")
     extra = raw.get("extra")
@@ -202,6 +208,7 @@ def _validate_meta(raw: Any) -> dict[str, Any]:
         "pending_user_turn": raw["pending_user_turn"],
         "model": raw["model"],
         "last_message": raw["last_message"],
+        "last_message_role": raw["last_message_role"],
         "extra": dict(extra),
     }
 
@@ -246,6 +253,7 @@ class CacheRecord:
     raw_events: list[list[Any]] | None = None
     dirty: bool = False
     stamp: dict | list | None = None
+    flushed: bool = False  # Written by this cache, distinct from a clean disk hit.
 
 
 class ParseCache:
@@ -253,13 +261,18 @@ class ParseCache:
 
     def __init__(self, directory: Path, *, read_only: bool = False):
         self.read_only = bool(read_only)
+        self.auto_flush_late = False
         self.directory = Path(directory)
+        self._started_ns = time.time_ns()
         self._realpaths: dict[Path, str] = {}
         self._entries: dict[str, CacheRecord] = {}
         self._seen: dict[str, set[str]] = {}
         self._completed_adapters: set[str] = set()
+        self._incomplete_adapters: set[str] = set()
 
     def _real_path(self, path: Path) -> str:
+        if is_disabled():
+            return str(path)
         cached = self._realpaths.get(path)
         if cached is None:
             try:
@@ -288,15 +301,33 @@ class ParseCache:
         self._seen.setdefault(adapter, set()).add(fname)
         return fname
 
+    def pin_transcript(
+        self, adapter: str, path: Path, st: os.stat_result,
+        members: dict[Path, os.stat_result] | None = None,
+    ) -> TranscriptRead | None:
+        if is_disabled() or not st.st_ino or any(not m.st_ino for m in (members or {}).values()):
+            return None
+        source = TranscriptRead(path, st, members)
+        self.mark_seen(adapter, source.canonical, resolved=True)
+        return source
+
     def mark_adapter_complete(self, adapter: str) -> None:
         """Allow :meth:`prune` to remove unseen entries for ``adapter``."""
-        self._completed_adapters.add(adapter)
+        if adapter not in self._incomplete_adapters:
+            self._completed_adapters.add(adapter)
+
+    def mark_adapter_incomplete(self, adapter: str) -> None:
+        """Veto pruning for the rest of this run, even if iteration finishes."""
+        self._incomplete_adapters.add(adapter)
+        self._completed_adapters.discard(adapter)
 
     def get(
         self, adapter: str, path: Path, st: os.stat_result | None,
         *, member: str | None = None, stamp: dict | list | None = None,
     ) -> CacheRecord | None:
         """Match a file stat, or pass None and a JSON stamp for a store member."""
+        if is_disabled():
+            return None
         real = self._key(path, member)
         fname = self.mark_seen(adapter, path, member=member)
         size, mtime_ns, stamp = _file_stamp(st, stamp)
@@ -314,38 +345,56 @@ class ParseCache:
                 return existing
             return None
 
+        record = self._read_record(fname, adapter, real, size, mtime_ns, stamp)
+        if record is not None:
+            self._entries[fname] = record
+        return record
+
+    def _read_record(
+        self, fname: str, adapter: str, real: str, size: int, mtime_ns: int,
+        stamp: dict | list | None, *, merging: bool = False,
+    ) -> CacheRecord | None:
         target = self.directory / fname
         try:
             raw_text = target.read_text(encoding="utf-8")
             data = json.loads(raw_text)
-        except (OSError, ValueError, RecursionError):
+        except (FileNotFoundError, ValueError, RecursionError):
+            return None
+        except OSError:
+            if merging:
+                # An unreadable record may contain the other writer's results.
+                raise
             return None
 
         try:
             if not isinstance(data, dict):
                 return None
-            if data.get("version") != CACHE_VERSION:
+            if type(data.get("version")) is not int or data["version"] != CACHE_VERSION:
                 return None
             if data.get("adapter") != adapter:
                 return None
             if data.get("path") != real:
                 return None
-            if data.get("size") != size:
+            if type(data.get("size")) is not int or data["size"] != size:
                 return None
-            if data.get("mtime_ns") != mtime_ns or data.get("stamp") != stamp:
+            if type(data.get("mtime_ns")) is not int or data["mtime_ns"] != mtime_ns:
+                return None
+            if data.get("stamp") != stamp:
                 return None
 
             meta = _validate_meta(data.get("meta"))
-            has_usage = bool(data.get("has_usage", False))
-            usage = _validate_usage(data.get("usage")) if has_usage else None
-            has_events = bool(data.get("has_events", False))
+            has_usage = data.get("has_usage", False)
+            has_events = data.get("has_events", False)
+            if not isinstance(has_usage, bool) or not isinstance(has_events, bool):
+                return None
+            usage = _validate_usage(data["usage"]) if has_usage else None
             raw_events = data.get("events") if has_events else None
             if has_events and not isinstance(raw_events, list):
                 return None
         except (ValueError, TypeError, KeyError, OverflowError):
             return None
 
-        record = CacheRecord(
+        return CacheRecord(
             filename=fname,
             adapter=adapter,
             real_path=real,
@@ -360,8 +409,6 @@ class ParseCache:
             raw_events=raw_events,
             dirty=False,
         )
-        self._entries[fname] = record
-        return record
 
     def put(
         self,
@@ -394,10 +441,20 @@ class ParseCache:
             usage=dict(usage) if usage is not None else None,
             has_events=has_events,
             raw_events=serialize_events(events or []) if has_events else None,
-            dirty=not self.read_only,
+            dirty=not self.read_only and not is_disabled(),
         )
         self._entries[fname] = record
         return record
+
+    def enable_late_flush(self) -> None:
+        """Persist lazy results once the collector has finished its batch."""
+        self.auto_flush_late = not self.read_only and not is_disabled()
+
+    def mark_dirty(self, record: CacheRecord) -> None:
+        record.dirty = not self.read_only and not is_disabled()
+        if record.dirty and self.auto_flush_late:
+            # flush handles write errors per record and never prunes.
+            self.flush(only=record)
 
     def set_usage(
         self, record: CacheRecord, usage: dict[str, int] | None
@@ -405,7 +462,7 @@ class ParseCache:
         """Attach resolved session usage to ``record`` in memory."""
         record.has_usage = True
         record.usage = dict(usage) if usage is not None else None
-        record.dirty = not self.read_only
+        self.mark_dirty(record)
 
     def set_events(
         self, record: CacheRecord, events: list[SessionEvent]
@@ -413,7 +470,7 @@ class ParseCache:
         """Attach resolved segmentation events to ``record`` in memory."""
         record.has_events = True
         record.raw_events = serialize_events(events)
-        record.dirty = not self.read_only
+        self.mark_dirty(record)
 
     def decode_events(self, record: CacheRecord) -> list[SessionEvent] | None:
         """Decode cached events from ``record``, or ``None`` if absent/corrupt."""
@@ -422,67 +479,111 @@ class ParseCache:
         try:
             return deserialize_events(record.raw_events)
         except (ValueError, TypeError, KeyError, OverflowError):
-            record.has_events = False
-            record.raw_events = None
+            # Only a successful recovery may replace the cached value.
             return None
+
+    def _merge_missing(self, record: CacheRecord) -> None:
+        """Keep independent lazy results published since we read the metadata."""
+        has_valid_events = self.decode_events(record) is not None
+        if record.has_usage and has_valid_events:
+            return
+        disk = self._read_record(
+            record.filename, record.adapter, record.real_path,
+            record.size, record.mtime_ns, record.stamp, merging=True,
+        )
+        if disk is None:
+            if record.has_events and not has_valid_events:
+                record.has_events, record.raw_events = False, None
+            return
+        if not record.has_usage and disk.has_usage:
+            record.has_usage, record.usage = True, disk.usage
+        if not has_valid_events:
+            if self.decode_events(disk) is not None:
+                record.has_events, record.raw_events = True, disk.raw_events
+                # OpenCode validates cached triples against their own DB generation.
+                if record.adapter == "opencode":
+                    for key in ("event_generation", "event_digest"):
+                        if key in disk.meta["extra"]:
+                            record.meta["extra"][key] = disk.meta["extra"][key]
+            elif record.has_events:
+                record.has_events, record.raw_events = False, None
 
     def flush(self, *, only: CacheRecord | None = None) -> None:
         """Persist dirty records, optionally just one late lazy-loader result."""
-        if self.read_only:
+        if self.read_only or is_disabled():
             return
         if only is not None and self._entries.get(only.filename) is not only:
             return
-        for record in (only,) if only is not None else self._entries.values():
-            if not record.dirty:
-                continue
-            try:
-                meta = record.meta
-                payload = {
-                    "version": CACHE_VERSION,
-                    "adapter": record.adapter,
-                    "path": record.real_path,
-                    "size": record.size,
-                    "mtime_ns": record.mtime_ns,
-                    "meta": encode_meta(
-                        session_id=meta["id"],
-                        cwd=meta["cwd"],
-                        branch=meta["branch"],
-                        started_at=meta["started_at"],
-                        last_active_at=meta["last_active_at"],
-                        pending_user_turn=meta["pending_user_turn"],
-                        model=meta["model"],
-                        last_message=meta["last_message"],
-                        extra=meta.get("extra"),
-                    ),
-                    "has_usage": record.has_usage,
-                    "usage": record.usage if record.has_usage else None,
-                    "has_events": record.has_events,
-                    "events": record.raw_events if record.has_events else None,
-                }
-                if record.stamp is not None:
-                    payload["stamp"] = record.stamp
-                _atomic_write_json(self.directory / record.filename, payload)
-            except (TypeError, ValueError, OSError, KeyError, AttributeError, RecursionError):
-                # One invalid record or failed atomic replacement must not
-                # prevent other sessions from being saved. ValueError includes
-                # UnicodeEncodeError for unpaired surrogates.
-                continue
-            record.dirty = False
+        records = (only,) if only is not None else self._entries.values()
+        dirty = [r for r in records if r.dirty and r.version == CACHE_VERSION]
+        if not dirty:
+            return
+        from .storage import _directory_lock
+
+        try:
+            self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with _directory_lock(self.directory, timeout=_LOCK_TIMEOUT):
+                for record in dirty:
+                    try:
+                        self._merge_missing(record)
+                        self._write_record(record)
+                    except (TypeError, ValueError, OSError, KeyError, AttributeError, RecursionError):
+                        # Leave just this record dirty for a later retry.
+                        continue
+                    record.dirty = False
+                    record.flushed = True
+        except OSError:
+            return  # Directory unavailable or busy. Leave the batch pending.
+
+    def _write_record(self, record: CacheRecord) -> None:
+        meta = record.meta
+        payload = {
+            "version": CACHE_VERSION,
+            "published_ns": time.time_ns(),
+            "adapter": record.adapter,
+            "path": record.real_path,
+            "size": record.size,
+            "mtime_ns": record.mtime_ns,
+            "meta": encode_meta(
+                session_id=meta["id"],
+                cwd=meta["cwd"],
+                branch=meta["branch"],
+                started_at=meta["started_at"],
+                last_active_at=meta["last_active_at"],
+                pending_user_turn=meta["pending_user_turn"],
+                model=meta["model"],
+                last_message=meta["last_message"],
+                last_message_role=meta.get("last_message_role", ""),
+                extra=meta.get("extra"),
+            ),
+            "has_usage": record.has_usage,
+            "usage": record.usage if record.has_usage else None,
+            "has_events": record.has_events,
+            "events": record.raw_events if record.has_events else None,
+        }
+        if record.stamp is not None:
+            payload["stamp"] = record.stamp
+        _atomic_write_json(self.directory / record.filename, payload)
 
     def prune(self) -> int:
         """Delete cache files for completed adapters not seen in this run."""
-        if self.read_only or not self._completed_adapters or not self.directory.is_dir():
+        if self.read_only or is_disabled() or not self._completed_adapters:
             return 0
+        from .storage import _directory_lock
+
+        try:
+            with _directory_lock(self.directory, timeout=_LOCK_TIMEOUT):
+                return self._prune_locked()
+        except OSError:
+            return 0
+
+    def _prune_locked(self) -> int:
         patterns = {
             adapter: re.compile(rf"{re.escape(_safe_adapter(adapter))}__[0-9a-f]{{32}}\.json")
             for adapter in self._completed_adapters
         }
         removed = 0
-        try:
-            entries = list(self.directory.iterdir())
-        except OSError:
-            return 0
-        for entry in entries:
+        for entry in list(self.directory.iterdir()):
             name = entry.name
             for adapter, pattern in patterns.items():
                 if not pattern.fullmatch(name) or name in self._seen.get(adapter, ()):
@@ -492,6 +593,10 @@ class ParseCache:
                         break
                     data = json.loads(entry.read_text(encoding="utf-8"))
                     if isinstance(data, dict) and data.get("adapter") == adapter:
+                        # A writer may have won the lock after our scan began.
+                        published = data.get("published_ns", 0)
+                        if type(published) is not int or published >= self._started_ns:
+                            break
                         entry.unlink()
                         removed += 1
                         break
@@ -502,7 +607,7 @@ class ParseCache:
 
     def finish(self) -> None:
         """Persist dirty records and prune stale entries."""
-        if self.read_only:
+        if self.read_only or is_disabled():
             return
         self.flush()
         self.prune()

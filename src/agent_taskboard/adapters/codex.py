@@ -32,12 +32,14 @@ from .base import (
     AdapterError,
     Session,
     SessionEvent,
+    TranscriptRead,
+    token_value,
     adapter_home as home,
     add_usage,
     classify_state,
     evidence_text,
     finish_usage,
-    iter_lines_bounded,
+    iter_raw_lines_bounded,
     json_lines,
     parse_iso,
     pretty_model,
@@ -87,13 +89,23 @@ class CodexAdapter:
     def sessions(
         self, since: datetime, *, cache: ParseCache | None = None
     ) -> Iterator[Session]:
-        stores = [directory for directory in self._stores() if directory.is_dir()]
-        if not stores:
-            return
+        def incomplete() -> None:
+            if cache is not None:
+                cache.mark_adapter_incomplete(NAME)
+
         now = utcnow()
         seen: set[tuple[int, int] | str] = set()
-        for store in stores:
-            for path in session_files(store, "rollout-*.jsonl*"):
+        found_store = False
+        for store in self._stores():
+            try:
+                store.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # The archive is optional.
+            except OSError:
+                incomplete()
+                continue
+            found_store = True
+            for path in session_files(store, "rollout-*.jsonl*", on_error=incomplete):
                 try:
                     st = path.stat()
                     # FAT and some Windows stores report zero for every file.
@@ -105,17 +117,22 @@ class CodexAdapter:
                         continue
                     seen.add(key)
                 except OSError:
+                    incomplete()
                     continue
                 if cache is not None:
                     cache.mark_seen(NAME, path)
                 try:
                     session = self._session_from_file(path, since, now, cache=cache)
                 except AdapterError:
+                    incomplete()
                     raise
                 except OSError:
+                    incomplete()
                     continue
                 if session is not None:
                     yield session
+        if not found_store:
+            incomplete()
 
     def _session_meta(self, head: str) -> dict:
         """Parse the ``session_meta`` line out of the head window.
@@ -126,8 +143,8 @@ class CodexAdapter:
         truncated text with anchored patterns.
         """
         for obj in json_lines(head):
-            if obj.get("type") == "session_meta":
-                return obj.get("payload") or {}
+            if obj.get("type") == "session_meta" and isinstance(obj.get("payload"), dict):
+                return obj["payload"]
         meta: dict = {}
         for key in ("session_id", "timestamp", "cwd", "originator", "model"):
             match = re.search(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % key, head)
@@ -149,10 +166,11 @@ class CodexAdapter:
         ``input_tokens + output_tokens`` (the same rule tokens applies).
         Returns ``None`` when neither input nor output was recorded.
         """
-        native = raw.get("total_tokens")
-        if isinstance(native, int) and not isinstance(native, bool) and native >= 0:
+        native = token_value(raw.get("total_tokens"))
+        if native is not None and native >= 0:
             return native
-        inp, out = raw.get("input_tokens"), raw.get("output_tokens")
+        inp = token_value(raw.get("input_tokens"))
+        out = token_value(raw.get("output_tokens"))
         if inp is None and out is None:
             return None
         return int(inp or 0) + int(out or 0)
@@ -164,6 +182,8 @@ class CodexAdapter:
         ``input`` keeps the native ``input_tokens`` (cache reads included);
         see :meth:`_native_total` for why ``total`` is not the component sum.
         """
+        if not isinstance(total, dict):
+            return None
         totals, present = usage_bucket()
         add_usage(totals, present, "input", total.get("input_tokens"))
         add_usage(totals, present, "output", total.get("output_tokens"))
@@ -175,12 +195,21 @@ class CodexAdapter:
 
     def _consume_event_line(
         self,
-        raw: str,
+        raw: str | bytes,
         tagged_events: list[tuple[str, SessionEvent]],
         seen_turns: set[str],
         seen_token_counts: set[tuple],
     ) -> None:
-        if (
+        if isinstance(raw, bytes):
+            if (
+                b'"function_call"' not in raw
+                and b'"custom_tool_call"' not in raw
+                and b'"token_usage_record"' not in raw
+                and b'"token_count"' not in raw
+            ):
+                return
+            raw = raw.decode("utf-8", errors="replace")
+        elif (
             '"function_call"' not in raw
             and '"custom_tool_call"' not in raw
             and '"token_usage_record"' not in raw
@@ -189,11 +218,15 @@ class CodexAdapter:
             return
         try:
             obj = json.loads(raw)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(obj, dict):
             return
         stamp = parse_iso(obj.get("timestamp"))
         kind = obj.get("type")
         payload = obj.get("payload") or {}
+        if not isinstance(payload, dict):
+            return
         if kind == "response_item":
             ptype = payload.get("type")
             if ptype in ("function_call", "custom_tool_call") or payload.get("name"):
@@ -202,7 +235,7 @@ class CodexAdapter:
                 if isinstance(arguments, str):
                     try:
                         parsed = json.loads(arguments)
-                    except json.JSONDecodeError:
+                    except (ValueError, RecursionError):
                         parsed = None
                 elif isinstance(arguments, dict):
                     parsed = arguments
@@ -223,12 +256,12 @@ class CodexAdapter:
             if isinstance(per_turn, dict) and (
                 record_id == "" or record_id not in seen_turns
             ):
+                usage = self._usage_from(per_turn)
+                if usage is None:
+                    return
                 if record_id:
                     seen_turns.add(record_id)
-                tagged_events.append((
-                    "tur",
-                    SessionEvent(stamp, "", self._usage_from(per_turn)),
-                ))
+                tagged_events.append(("tur", SessionEvent(stamp, "", usage)))
         elif kind == "event_msg" and payload.get("type") == "token_count":
             info = payload.get("info")
             if not isinstance(info, dict):
@@ -236,15 +269,17 @@ class CodexAdapter:
             last_usage = info.get("last_token_usage")
             if not isinstance(last_usage, dict) or not last_usage:
                 return
+            usage = self._usage_from(last_usage)
+            if usage is None:
+                return
             cumulative = info.get("total_token_usage")
             if isinstance(cumulative, dict) and cumulative:
                 sig = tuple(cumulative.get(k, 0) for k in _TOKEN_COUNT_SIG_KEYS)
-                if sig in seen_token_counts:
-                    return
-                seen_token_counts.add(sig)
-            usage = self._usage_from(last_usage)
-            if usage is not None:
-                tagged_events.append(("tc", SessionEvent(stamp, "", usage)))
+                if all(token_value(value) is not None for value in sig):
+                    if sig in seen_token_counts:
+                        return
+                    seen_token_counts.add(sig)
+            tagged_events.append(("tc", SessionEvent(stamp, "", usage)))
 
     @staticmethod
     def _finalize_events(
@@ -256,12 +291,14 @@ class CodexAdapter:
             return [event for _, event in tagged_events]
         return [event for tag, event in tagged_events if tag != "tc"]
 
-    def _events_for_file(self, path: Path) -> list[SessionEvent]:
+    def _events_for_file(
+        self, path: Path, *, strict: bool = False, source: TranscriptRead | None = None,
+    ) -> list[SessionEvent]:
         """Function-call evidence and per-turn usage from a rollout."""
         tagged_events: list[tuple[str, SessionEvent]] = []
         seen_turns: set[str] = set()
         seen_token_counts: set[tuple] = set()
-        for raw in iter_lines_bounded(path):
+        for raw in iter_raw_lines_bounded(path, strict=strict, source=source):
             self._consume_event_line(
                 raw, tagged_events, seen_turns, seen_token_counts
             )
@@ -280,28 +317,24 @@ class CodexAdapter:
         if mtime < since:
             return None
 
-        record = cache.get(NAME, path, st) if cache is not None else None
+        source = cache.pin_transcript(NAME, path, st) if cache is not None else None
+        record = (
+            cache.get(NAME, source.canonical, st, stamp=source.cache_stamp)
+            if source is not None else None
+        )
         eager_events: list[SessionEvent] | None = None
         if record is not None:
             meta = record.meta
             usage = dict(record.usage) if record.usage is not None else None
         else:
-            incomplete_zst = False
             if path.suffix == ".zst":
                 zst_events: list[tuple[str, SessionEvent]] = []
                 zst_seen_turns: set[str] = set()
                 zst_seen_token_counts: set[tuple] = set()
 
                 def _on_raw_line(raw_bytes: bytes) -> None:
-                    if (
-                        b'"function_call"' not in raw_bytes
-                        and b'"custom_tool_call"' not in raw_bytes
-                        and b'"token_usage_record"' not in raw_bytes
-                        and b'"token_count"' not in raw_bytes
-                    ):
-                        return
                     self._consume_event_line(
-                        raw_bytes.decode("utf-8", errors="replace"),
+                        raw_bytes,
                         zst_events,
                         zst_seen_turns,
                         zst_seen_token_counts,
@@ -312,15 +345,14 @@ class CodexAdapter:
                     head_limit=256 * 1024,
                     tail_limit=TAIL_BYTES,
                     line_limit=USAGE_SCAN_LIMIT,
-                    on_raw_line=_on_raw_line,
+                    on_raw_line=_on_raw_line, source=source,
                 )
-                incomplete_zst = not tail
-                if incomplete_zst:
+                if not tail:
                     return None
                 eager_events = self._finalize_events(zst_events)
             else:
-                head = read_head(path, limit=256 * 1024)
-                tail = read_tail(path)
+                head = read_head(path, limit=256 * 1024, source=source)
+                tail = read_tail(path, source=source)
 
             session_id = ""
             started: datetime | None = None
@@ -349,25 +381,29 @@ class CodexAdapter:
                 if stamp is not None:
                     last_active = stamp
                 kind = obj.get("type")
-                payload = obj.get("payload") or {}
+                payload = obj.get("payload")
+                if not isinstance(payload, dict):
+                    continue
                 if kind == "turn_context":
-                    if payload.get("cwd"):
+                    if isinstance(payload.get("cwd"), str) and payload["cwd"]:
                         cwd = payload["cwd"]
                     if payload.get("model"):
                         model = pretty_model(str(payload["model"]))
                 elif kind == "event_msg" and payload.get("type") == "token_count":
-                    info = payload.get("info") or {}
+                    info = payload.get("info")
+                    if not isinstance(info, dict):
+                        continue
                     total = info.get("total_token_usage")
                     if isinstance(total, dict):
-                        usage = self._usage_from(total)
+                        usage = self._usage_from(total) or usage
                 elif kind == "token_usage_record":
                     cumulative = payload.get("thread_token_usage")
                     if isinstance(cumulative, dict):
                         # cumulative for the thread: last one wins
-                        usage = self._usage_from(cumulative)
+                        usage = self._usage_from(cumulative) or usage
                     else:
                         per_turn = payload.get("usage")
-                        if isinstance(per_turn, dict):
+                        if self._usage_from(per_turn) is not None:
                             record_id = str(
                                 payload.get("response_id")
                                 or payload.get("turn_id")
@@ -395,7 +431,7 @@ class CodexAdapter:
                             "\n".join(
                                 part.get("text", "")
                                 for part in content
-                                if isinstance(part, dict)
+                                if isinstance(part, dict) and isinstance(part.get("text"), str)
                             )
                             if isinstance(content, list)
                             else str(content or "")
@@ -414,15 +450,12 @@ class CodexAdapter:
                 "pending_user_turn": last_role == "user",
                 "model": model or pretty_model(meta_model),
                 "last_message": last_text,
-                "last_message_role": last_role if last_role == "assistant" else ("user" if last_role == "user" else ""),
+                "last_message_role": last_role,
                 "extra": {"originator": originator} if originator else {},
             }
-            if cache is not None and not incomplete_zst:
+            if source is not None and source.matches([path]):
                 record = cache.put(
-                    NAME,
-                    path,
-                    st,
-                    meta,
+                    NAME, source.canonical, st, meta, stamp=source.cache_stamp,
                     has_usage=True,
                     usage=usage,
                     has_events=eager_events is not None,
@@ -442,17 +475,20 @@ class CodexAdapter:
             def _load_events(
                 path=path, record=record, cache=cache
             ) -> list[SessionEvent]:
-                decoded = cache.decode_events(record)
-                if decoded is not None:
-                    return decoded
-                parsed = self._events_for_file(path)
-                cache.set_events(record, parsed)
+                stable = source.matches([path])
+                if stable:
+                    decoded = cache.decode_events(record)
+                    if decoded is not None:
+                        return decoded
+                parsed = self._events_for_file(path, strict=True, source=source)
+                if stable and source.matches([path]):
+                    cache.set_events(record, parsed)
                 return parsed
 
             events_loader = _load_events
         else:
             events = []
-            events_loader = lambda path=path: self._events_for_file(path)
+            events_loader = lambda path=path: self._events_for_file(path, strict=True)
 
         return Session(
             adapter=NAME,

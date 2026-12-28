@@ -1826,9 +1826,16 @@ def _session_activity_by_task(cfg: config.Config, repo_root: Path, sheets: list[
     """Latest session segment per task, bounded to the last 30 days."""
     if not any(sheet.status in checks.ACTIVE_STATUSES for sheet in sheets):
         return {}
+    from . import cache
+
+    parse_cache = None
     try:
+        parse_cache = cache.open_cache(enabled=True)
         since = datetime.now(timezone.utc) - timedelta(days=30)
-        collected, _entries = _collect_sessions(since, None)
+        if adapters._accepts_cache_kwarg(_collect_sessions, allow_kwargs=True):
+            collected, _entries = _collect_sessions(since, None, cache=parse_cache)
+        else:
+            collected, _entries = _collect_sessions(since, None)
         if not collected:
             return {}
         worktrees, branches = _session_task_maps(cfg, sheets)
@@ -1842,6 +1849,9 @@ def _session_activity_by_task(cfg: config.Config, repo_root: Path, sheets: list[
         )
     except (gitops.GitError, OSError, ValueError):
         return {}
+    finally:
+        if parse_cache is not None:
+            parse_cache.flush()  # A 30-day scan cannot prune older exports.
 
 
 def _task_board_row(
@@ -1925,7 +1935,10 @@ def _task_board_row(
             # Pin the diff to the same tips as the batched ahead/behind counts.
             committed = gitops.changed_files(branches[cfg.target]["tip"], entry["tip"], cwd=repo_root)
         else:
-            committed = checks.task_committed(sheet, cfg, repo_root)
+            committed = checks.task_committed(
+                sheet, cfg, repo_root,
+                existing_branches=set(branches) if branches is not None else None,
+            )
         if changes is not None:
             changes[sheet.id] = (committed, uncommitted_paths)
         all_paths = list(dict.fromkeys(committed + uncommitted_paths))

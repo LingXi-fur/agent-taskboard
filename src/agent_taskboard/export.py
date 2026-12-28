@@ -249,7 +249,10 @@ def build_export(
         )
     finally:
         if parse_cache is not None:
-            parse_cache.finish()
+            if scan_since == _ALL_HISTORY:
+                parse_cache.finish()
+            else:
+                parse_cache.flush()
 
     base = None
     if any(s.status == "doing" and s.branch for s in sheets):

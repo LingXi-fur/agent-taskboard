@@ -76,15 +76,16 @@ def collect_sessions(
                         entry["count"] += 1
                 except Exception as exc:
                     entry["error"] = f"{type(exc).__name__}: {exc}"
+            if cache is not None and not owned_cache:
+                if entry["available"] and entry["error"] is None:
+                    cache.mark_adapter_complete(adapter.name)
                 else:
-                    if cache is not None and not owned_cache:
-                        cache.mark_adapter_complete(adapter.name)
-            elif entry["error"] is None and cache is not None and not owned_cache:
-                cache.mark_adapter_complete(adapter.name)
+                    cache.mark_adapter_incomplete(adapter.name)
             entries.append(entry)
     finally:
         if owned_cache and cache is not None:
             cache.flush()
+            cache.enable_late_flush()
     return collected, entries
 
 

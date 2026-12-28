@@ -8,6 +8,7 @@ copy-pasteable Markdown standup digest.
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from datetime import date, datetime, timedelta, timezone
@@ -16,7 +17,7 @@ from typing import Any
 
 from . import checks, config, gitops, notes, render, stale
 from .errors import AtbError
-from .sheet import Sheet
+from .sheet import Sheet, validate_task_id
 
 _REL_SPEC_RE = re.compile(r"^\s*(\d+)\s*([mhdwMHDW])\s*$")
 _SUPPORTED_FORMATS = ("text", "markdown")
@@ -99,12 +100,13 @@ def parse_since(
     )
 
 
-def _last_note_for(repo_root: Path, task_id: str) -> dict[str, str] | None:
-    try:
-        items = notes.load_notes(repo_root, task_id)
-    except Exception:  # noqa: BLE001
+def _last_note_for(note_dir: Path | None, task_id: str) -> dict[str, str] | None:
+    if note_dir is None:
         return None
-    return items[-1] if items else None
+    try:
+        return notes.latest_note(note_dir / f"{validate_task_id(task_id)}.jsonl")
+    except (AtbError, OSError):
+        return None
 
 
 def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
@@ -171,6 +173,53 @@ def _file_activity_ts(
     return latest
 
 
+def _note_dir(root: Path) -> Path | None:
+    """Git lists the main worktree first. Notes live there even in linked checkouts."""
+    try:
+        with gitops.per_worktree():
+            rows = gitops.worktree_list(cwd=root)
+        if rows and rows[0].get("path"):
+            main = Path(rows[0]["path"]).resolve()
+            return main / ".taskboard" / "notes"
+    except (gitops.GitError, OSError, RuntimeError):
+        pass
+    try:
+        return notes.storage_root(root) / ".taskboard" / "notes"
+    except (AtbError, OSError):
+        return None
+
+
+def _review_blockers(
+    item: Sheet, cfg: config.Config, root: Path, *,
+    actual: str | gitops.GitError, target: str, tip: str,
+    verdict: list[str] | gitops.GitError | None,
+    all_paths: list[str], uncommitted: list[str], test_result: str | None,
+) -> list[str]:
+    denied, outside = checks.classify_violations(all_paths, item.allow, item.deny)
+    if verdict is None:
+        try:
+            verdict = gitops.merge_tree_conflicts(target or cfg.target, tip, cwd=root)
+        except gitops.GitError as exc:
+            verdict = exc
+
+    doctor_fails = []
+    if isinstance(actual, gitops.GitError):
+        doctor_fails.append(f"[active] {item.id} worktree error: {actual}")
+    elif actual != item.branch:
+        doctor_fails.append(
+            f"[active] {item.id} worktree is on {actual!r} instead of {item.branch!r}"
+        )
+
+    _, blockers, _ = render.evaluate_readiness(
+        task_id=item.id, denied=denied, outside=outside, uncommitted=uncommitted,
+        test_result=test_result, target=cfg.target, doctor_fails=doctor_fails,
+        target_conflicts=verdict if isinstance(verdict, list) else [],
+        target_merge_error=str(verdict) if isinstance(verdict, gitops.GitError) else None,
+        lang="en",
+    )
+    return [b["code"] for b in blockers]
+
+
 def collect_standup(
     repo_root: Path,
     cfg: config.Config,
@@ -193,10 +242,55 @@ def collect_standup(
         s for s in sheets if agent_filter is None or s.agent == agent_filter
     ]
 
+    from .cli import _branch_snapshot
+
+    active_sheets = [s for s in filtered if s.status in checks.ACTIVE_STATUSES]
     try:
-        branches = gitops.branch_snapshot(target=cfg.target, cwd=root)
-    except gitops.GitError:
-        branches = {}
+        branches = _branch_snapshot(cfg, root, ahead_behind=True) if active_sheets else {}
+    except (gitops.GitError, OSError):
+        branches = None
+    target_failed = False
+    if branches is None:
+        # Retain the distinction between a missing ref and a failed enumeration.
+        entries = {}
+        for name in {cfg.target, *(s.branch for s in active_sheets)}:
+            if name:
+                try:
+                    entries[name] = {"tip": gitops.rev_parse(f"refs/heads/{name}", cwd=root)}
+                except (gitops.GitError, OSError):
+                    continue
+        target_failed = bool(cfg.target and cfg.target not in entries)
+        target_tip = entries.get(cfg.target, {}).get("tip", "")
+    else:
+        entries = branches
+        try:
+            target_tip = checks.snapshot_target_tip(cfg.target, branches, root)
+        except (gitops.GitError, OSError):
+            target_failed = True
+            target_tip = ""
+    note_dir = _note_dir(root) if active_sheets else None
+    live = {}
+    review_tips = set()
+    for item in active_sheets:
+        if item.branch and item.branch in entries:
+            worktree = checks.resolve_worktree(cfg, item)
+            if worktree.exists():
+                live[item.id] = worktree
+                if item.status == "review":
+                    review_tips.add(entries[item.branch]["tip"])
+
+    target_merges = {}
+    if target_tip and review_tips:
+        pairs = [(target_tip, tip) for tip in sorted(review_tips)]
+        try:
+            target_merges = gitops.merge_tree_pairs(pairs, root)
+        except (gitops.GitError, OSError):
+            pass  # Retry individually so one failed probe cannot hide other reviews.
+
+    changes: dict[str, tuple[list[str], list[str]]] = {}
+    changed_files = functools.cache(gitops.changed_files)
+    status = functools.cache(gitops.uncommitted_entries_and_branch)
+    count = functools.cache(gitops.rev_list_count)
 
     event_ts_by_id = _done_activity_map(root)
 
@@ -206,8 +300,6 @@ def collect_standup(
     in_progress: list[dict[str, Any]] = []
     up_next: list[dict[str, Any]] = []
     waiting_on_deps = 0
-
-    active_sheets: list[Sheet] = []
 
     for item in filtered:
         if item.status == "done":
@@ -247,129 +339,77 @@ def collect_standup(
         if item.status not in checks.ACTIVE_STATUSES:
             continue
 
-        active_sheets.append(item)
-        last_note = _last_note_for(root, item.id)
-        branch_entry = branches.get(item.branch) if item.branch else None
+        last_note = _last_note_for(note_dir, item.id)
+        branch_entry = entries.get(item.branch) if item.branch else None
         evidence = checks.evaluate_test_evidence(
             root, cfg, item, current_head=branch_entry["tip"] if branch_entry else None,
+            head_resolved=branches is not None,
         )
         test_result = checks.test_status(evidence)
-        worktree = checks.resolve_worktree(cfg, item) if item.branch else None
-        has_live_wt = bool(branch_entry is not None and worktree is not None and worktree.exists())
+        worktree = live.get(item.id)
+        identity = {
+            "id": item.id, "title": item.title, "agent": item.agent,
+            "branch": item.branch or "",
+        }
 
-        if item.status == "review":
-            if not item.branch or not has_live_wt or worktree is None:
-                _, blockers, _ = render.evaluate_readiness(
-                    task_id=item.id,
-                    test_result=test_result,
-                    missing_reason="no branch set" if not item.branch else "branch or worktree missing",
-                    lang="en",
-                )
-                blocked.append(
-                    {
-                        "id": item.id,
-                        "title": item.title,
-                        "agent": item.agent,
-                        "branch": item.branch or "",
-                        "blockers": [b["code"] for b in blockers] or ["missing_branch"],
-                        "last_note": last_note,
-                    }
-                )
-                continue
-
-            try:
-                ahead, behind = checks.task_ahead_behind(item, cfg, root)
-                uncommitted_entries = gitops.uncommitted_entries(worktree)
-                uncommitted_paths = [p for _st, ps in uncommitted_entries for p in ps]
-                committed = checks.task_committed(item, cfg, root)
-                all_paths = list(dict.fromkeys(committed + uncommitted_paths))
-                denied, outside = checks.classify_violations(all_paths, item.allow, item.deny)
-
-                target_conflicts: list[str] = []
-                target_merge_error: str | None = None
-                doctor_fails: list[str] = []
-                try:
-                    target_conflicts = gitops.merge_tree_conflicts(cfg.target, item.branch, cwd=root)
-                except gitops.GitError as exc:
-                    target_merge_error = str(exc)
-                try:
-                    actual_branch = gitops.current_branch(cwd=worktree)
-                    if actual_branch != item.branch:
-                        doctor_fails.append(
-                            f"[active] {item.id} worktree is on {actual_branch!r} instead of {item.branch!r}"
-                        )
-                except gitops.GitError as exc:
-                    doctor_fails.append(f"[active] {item.id} worktree error: {exc}")
-
-                is_ready, blockers, _warnings = render.evaluate_readiness(
-                    task_id=item.id,
-                    denied=denied,
-                    outside=outside,
-                    uncommitted=uncommitted_paths,
-                    test_result=test_result,
-                    target=cfg.target,
-                    target_conflicts=target_conflicts,
-                    target_merge_error=target_merge_error,
-                    doctor_fails=doctor_fails,
-                    lang="en",
-                )
-                if is_ready:
-                    ready.append(
-                        {
-                            "id": item.id,
-                            "title": item.title,
-                            "agent": item.agent,
-                            "branch": item.branch,
-                            "ahead": ahead,
-                            "behind": behind,
-                            "files_changed": len(all_paths),
-                            "last_note": last_note,
-                        }
-                    )
-                else:
-                    blocked.append(
-                        {
-                            "id": item.id,
-                            "title": item.title,
-                            "agent": item.agent,
-                            "branch": item.branch,
-                            "blockers": [b["code"] for b in blockers],
-                            "last_note": last_note,
-                        }
-                    )
-            except (gitops.GitError, OSError):
-                blocked.append(
-                    {
-                        "id": item.id,
-                        "title": item.title,
-                        "agent": item.agent,
-                        "branch": item.branch or "",
-                        "blockers": ["git_error"],
-                        "last_note": last_note,
-                    }
-                )
-            continue
-
-        # doing / rework
-        ahead = 0
-        dirty_count = 0
+        ahead = dirty_count = 0
         is_stale = False
         stale_reason = ""
         idle_seconds: int | None = None
-        if has_live_wt and worktree is not None and item.branch:
+        if item.status == "review" and target_failed:
+            blocked.append({**identity, "blockers": ["git_error"], "last_note": last_note})
+            continue
+        if item.status == "review" and worktree is None:
+            _, blockers, _ = render.evaluate_readiness(
+                task_id=item.id,
+                test_result=test_result,
+                missing_reason="no branch set" if not item.branch else "branch or worktree missing",
+                lang="en",
+            )
+            blocked.append(
+                {
+                    **identity,
+                    "blockers": [b["code"] for b in blockers] or ["missing_branch"],
+                    "last_note": last_note,
+                }
+            )
+            continue
+
+        if worktree is not None and branch_entry is not None:
             try:
-                ahead, _behind = checks.task_ahead_behind(item, cfg, root)
-                uncommitted_entries = gitops.uncommitted_entries(worktree)
-                uncommitted_paths = [p for _st, ps in uncommitted_entries for p in ps]
+                tip = branch_entry["tip"]
+                ahead, behind = checks.snapshot_counts(branch_entry, target_tip, item.base, root, count)
+                dirty_entries, actual, live_tip = status(worktree)
+                uncommitted_paths = [p for _, paths in dirty_entries for p in paths]
                 dirty_count = len(uncommitted_paths)
-                committed = checks.task_committed(item, cfg, root)
+                # Only a verified ancestor has an empty three-dot diff.
+                committed = changed_files(target_tip or item.base, tip, cwd=root) if ahead else []
+                changes[item.id] = (committed, uncommitted_paths)
                 all_paths = list(dict.fromkeys(committed + uncommitted_paths))
+
+                if item.status == "review":
+                    if actual == item.branch and live_tip != tip:
+                        actual = gitops.GitError("worktree HEAD differs from the task branch tip")
+                    codes = _review_blockers(
+                        item, cfg, root, actual=actual, target=target_tip, tip=tip,
+                        verdict=target_merges.get((target_tip, tip)),
+                        all_paths=all_paths, uncommitted=uncommitted_paths, test_result=test_result,
+                    )
+                    if codes:
+                        blocked.append({**identity, "blockers": codes, "last_note": last_note})
+                    else:
+                        ready.append({
+                            **identity, "ahead": ahead, "behind": behind,
+                            "files_changed": len(all_paths), "last_note": last_note,
+                        })
+                    continue
+
                 activity = _file_activity_ts(
                     worktree,
                     item.branch,
                     root,
                     uncommitted_paths,
-                    commit_ts=branch_entry.get("committer_time") if branch_entry else None,
+                    commit_ts=branch_entry.get("committer_time"),
                 )
                 if activity is not None:
                     idle_seconds = max(0, int(now_ts - activity))
@@ -388,7 +428,9 @@ def collect_standup(
                 is_stale = bool(stale_info.get("stale"))
                 stale_reason = str(stale_info.get("stale_reason") or "")
             except (gitops.GitError, OSError):
-                pass
+                if item.status == "review":
+                    blocked.append({**identity, "blockers": ["git_error"], "last_note": last_note})
+                    continue
 
         in_progress.append(
             {
@@ -407,7 +449,15 @@ def collect_standup(
         )
 
     conflict_info = (
-        checks.compute_conflicts(active_sheets, cfg, root)
+        checks.compute_conflicts(
+            active_sheets,
+            cfg,
+            root,
+            branches=branches,
+            changes=changes,
+            target_tip=(None if target_failed else target_tip),
+            target_error=(f"cannot resolve target branch {cfg.target!r}" if target_failed else None),
+        )
         if active_sheets
         else {"conflicts": [], "drift": []}
     )

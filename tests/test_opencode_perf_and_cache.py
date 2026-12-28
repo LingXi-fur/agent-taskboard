@@ -610,6 +610,24 @@ class OpenCodeTests(unittest.TestCase):
         self.entry("a").write_text(json.dumps(payload), encoding="utf-8")
         self.assertEqual(self.populate()["a"].events[1].evidence, "answer")
 
+    def test_malformed_events_matching_digest_new_generation_flush_once(self):
+        expected = self.populate()["a"].events
+        path = self.entry("a")
+        data = json.loads(path.read_bytes())
+        data["events"] = [["broken"]]
+        data["meta"]["extra"]["event_generation"] = ["old"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        store = ParseCache(self.cache_dir)
+        session = self.read(store)["a"]
+        store.enable_late_flush()
+        with patch.object(cache_mod, "_atomic_write_json", wraps=cache_mod._atomic_write_json) as write:
+            self.assertEqual(session.resolved_events(), expected)
+            write.assert_called_once()
+        payload = json.loads(path.read_bytes())
+        extra = payload["meta"]["extra"]
+        self.assertEqual(extra["event_generation"], extra["generation"])
+        self.assertEqual(cache_mod.deserialize_events(payload["events"]), expected)
+
     def test_closed_connection_reports_error_without_pruning(self):
         self.populate()
         before = {path: path.read_bytes() for path in self.cache_dir.iterdir()}

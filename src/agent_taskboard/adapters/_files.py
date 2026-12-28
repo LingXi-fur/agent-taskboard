@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat as stat_mod
+from collections.abc import Callable
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -21,6 +22,7 @@ def _is_junction(entry: os.DirEntry[str] | Path) -> bool:
 
 def session_files(
     root: Path, pattern: str, *, skip_dir: str | None = None, strict_root: bool = False,
+    on_error: Callable[[], None] | None = None,
 ) -> list[Path]:
     """Walk without following directory links or retaining open parent handles."""
     pending = [os.fspath(root)]
@@ -36,6 +38,8 @@ def session_files(
                 continue
             entries = os.scandir(directory)
         except OSError:
+            if on_error is not None:
+                on_error()
             if strict_root and directory == os.fspath(root):
                 raise
             continue
@@ -49,6 +53,8 @@ def session_files(
                 except StopIteration:
                     break
                 except OSError:
+                    if on_error is not None:
+                        on_error()
                     if strict_root and directory == os.fspath(root):
                         raise
                     # A failed stream normally closes. Allow an iterator that
@@ -70,5 +76,7 @@ def session_files(
                     if fnmatch(entry.name, pattern) and (is_dir or entry.is_file()):
                         paths.append(Path(entry.path))
                 except OSError:
+                    if on_error is not None:
+                        on_error()
                     continue  # inaccessible target or looping file symlink
     return sorted(paths)

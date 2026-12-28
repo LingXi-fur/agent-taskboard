@@ -127,7 +127,9 @@ def _doctor_probe_for(adapter: Any):
     return None
 
 
-def _accepts_cache_kwarg(sessions: Any, *, required_only: bool = False) -> bool:
+def _accepts_cache_kwarg(
+    sessions: Any, *, required_only: bool = False, allow_kwargs: bool = False,
+) -> bool:
     """Legacy wrappers may pass every unnamed option to a cache-unaware reader."""
     import inspect
 
@@ -141,6 +143,10 @@ def _accepts_cache_kwarg(sessions: Any, *, required_only: bool = False) -> bool:
             signature = inspect.signature(sessions, annotation_format=annotationlib.Format.STRING)
     except (TypeError, ValueError):
         return False
+    if allow_kwargs and any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values()
+    ):
+        return True
     param = signature.parameters.get("cache")
     return (
         param is not None

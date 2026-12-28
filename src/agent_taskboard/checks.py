@@ -42,7 +42,31 @@ def base_ref(
     return f"refs/heads/{cfg.target}" if exists else None
 
 
-def task_base_rev(sheet: Sheet, cfg: config.Config, repo_root: Path) -> str:
+def snapshot_target_tip(target: str, branches: dict, root: Path) -> str:
+    """Resolve a local target once. An empty string selects recorded task bases."""
+    if not target:
+        return ""
+    exists, alias = gitops.branch_in_snapshot(target, branches, cwd=root)
+    if not exists:
+        return ""
+    if alias:
+        matches = [name for name in branches if name.lower() == target.lower()]
+        if len(matches) != 1:
+            return gitops.rev_parse(f"refs/heads/{target}", cwd=root)
+        target = matches[0]
+    return branches[target]["tip"]
+
+
+def snapshot_counts(entry: dict, target_tip: str, base: str, root: Path, count) -> tuple[int, int]:
+    """Only reuse counts computed against the same immutable diff baseline."""
+    if target_tip and entry.get("target_tip") == target_tip and "ahead" in entry:
+        return entry["ahead"], entry["behind"]
+    return count(target_tip or base, entry["tip"], cwd=root)
+
+
+def task_base_rev(
+    sheet: Sheet, cfg: config.Config, repo_root: Path, *, existing_branches: set[str] | None = None,
+) -> str:
     """Return the revision the task's committed changes start from.
 
     Uses the target branch: git's ``target...branch`` three-dot form diffs
@@ -51,23 +75,28 @@ def task_base_rev(sheet: Sheet, cfg: config.Config, repo_root: Path) -> str:
     task changes.  Falls back to the recorded ``sheet.base`` when the target
     branch cannot be resolved (e.g. it does not exist).
     """
-    return cfg.target if base_ref(cfg, repo_root) else sheet.base
+    target = base_ref(cfg, repo_root, existing_branches=existing_branches)
+    return cfg.target if target else sheet.base
 
 
 def task_committed(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, base: str | None = None,
+    existing_branches: set[str] | None = None,
 ) -> list[str]:
     if base is None:
-        return gitops.changed_files(task_base_rev(sheet, cfg, repo_root), sheet.branch, cwd=repo_root)
+        start = task_base_rev(sheet, cfg, repo_root, existing_branches=existing_branches)
+        return gitops.changed_files(start, sheet.branch, cwd=repo_root)
     return gitops.changed_files(base, f"refs/heads/{sheet.branch}", cwd=repo_root)
 
 
 def task_ahead_behind(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, base: str | None = None,
+    existing_branches: set[str] | None = None,
 ) -> tuple[int, int]:
     """Return ``(ahead, behind)`` of the task branch relative to the target."""
     if base is None:
-        return gitops.rev_list_count(task_base_rev(sheet, cfg, repo_root), sheet.branch, cwd=repo_root)
+        start = task_base_rev(sheet, cfg, repo_root, existing_branches=existing_branches)
+        return gitops.rev_list_count(start, sheet.branch, cwd=repo_root)
     return gitops.rev_list_count(base, f"refs/heads/{sheet.branch}", cwd=repo_root)
 
 
@@ -218,6 +247,7 @@ def compute_conflicts(
     active_sheets: list[Sheet], cfg: config.Config, repo_root: Path,
     *, changes: dict[str, tuple[list[str], list[str]]] | None = None,
     focus: str | None = None, branches: dict | None = None,
+    target_tip: str | None = None, target_error: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute conflict and overlap categories across active tasks.
 
@@ -245,8 +275,13 @@ def compute_conflicts(
     # requests also supply the snapshot used for their diffs, so batch those
     # pinned commits without a second for-each-ref.
     if branches is None and (changes is None or any(s.id not in changes for s in active_sheets)):
-        branches = gitops.branch_snapshot(cfg.target, cwd=repo_root)
-    target_tip = (branches or {}).get(cfg.target, {}).get("tip")
+        try:
+            branches = gitops.branch_snapshot(cfg.target, cwd=repo_root)
+        except (gitops.GitError, OSError):
+            # A failed enumeration says nothing about individual refs.
+            branches = None
+    if target_tip is None and branches is not None:
+        target_tip = snapshot_target_tip(cfg.target, branches, repo_root)
     for sheet in active_sheets:
         if not sheet.base or not sheet.branch:
             result["errors"].append(
@@ -259,12 +294,15 @@ def compute_conflicts(
             tip = branches[sheet.branch]["tip"] if branches is not None else f"refs/heads/{sheet.branch}"
             if changes is not None and sheet.id in changes:
                 committed, dirty = changes[sheet.id]
+            elif target_error:
+                raise gitops.GitError(target_error)
             else:
-                committed = gitops.changed_files(target_tip or sheet.base, tip, cwd=repo_root)
+                start = target_tip if target_tip is not None else base_ref(cfg, repo_root)
+                committed = gitops.changed_files(start or sheet.base, tip, cwd=repo_root)
                 dirty = task_uncommitted(sheet, cfg)
             dirty_by_id[sheet.id] = set(dirty)
             files_by_id[sheet.id] = set(committed) | dirty_by_id[sheet.id]
-        except gitops.GitError as exc:
+        except (gitops.GitError, OSError) as exc:
             result["errors"].append({"tasks": [sheet.id], "message": str(exc)})
             continue
         tips[sheet.id] = tip
@@ -305,10 +343,10 @@ def compute_conflicts(
         record_overlap(result, a, b, common, local_a | local_b | pending, conflicts)
 
     try:
-        target_head = target_tip or gitops.rev_parse(cfg.target, cwd=repo_root)
+        target_head = target_tip if target_tip is not None else gitops.rev_parse(cfg.target, cwd=repo_root)
     except gitops.GitError:
         target_head = None
-    if target_head is not None:
+    if target_head:
         by_base: dict[str, set[str]] = {}
         for sheet in active_sheets:
             if focus is not None and sheet.id != focus:

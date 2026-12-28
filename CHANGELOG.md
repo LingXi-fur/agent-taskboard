@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 25 · Faster boards and standups / 第 25 轮 · 加速看板与站会摘要
+
+- Session scans now save lazily loaded events and usage without pruning older exports. Codex and Claude Code skip unrelated JSONL lines before decoding. / 会话扫描会保存按需读取的事件和用量，保留旧导出缓存。Codex 和 Claude Code 在解码前跳过无关行。
+- `atb standup` and `atb next` take one branch snapshot and read status and the live branch together once per distinct active checkout. Exact branch matches need no `show-ref`. A case-only target miss needs one Git check. Git 2.38–2.40 retries without `%(ahead-behind)` and counts commits once per distinct base/tip pair. / 站会和任务分流各取一次分支快照，每个活跃工作树只查一次状态和当前分支。精确匹配无需 `show-ref`，目标仅大小写不同时向 Git 核实一次。Git 2.38–2.40 会重试获取不带计数的快照，再按不同的基线和分支提交组合计数。
+- Each view shares committed diffs by base/tip pair. Standup reuses status and diffs for conflicts, checks drift once per distinct relevant baseline, and batches merge checks in groups of up to 128 pairs where supported. The number of task pairs can grow quadratically. / 两个视图都按基线和分支提交组合复用差异。站会冲突检查复用已查的状态和差异，每个相关基线查一次漂移。支持批处理时，每批最多检查 128 对提交，任务配对数可能按平方增长。
+
 ### Iteration 24 · Faster session reads and doctor checks / 第 24 轮 · 加速会话读取与诊断
 
 - Antigravity skips unused protobuf data and tracks WAL changes through symlinks. `atb doctor` samples conversation schemas and reads the parse cache without updating it. / Antigravity 跳过无关字段并跟踪符号链接目标的 WAL 变化。诊断时抽查会话表结构，只读解析缓存。

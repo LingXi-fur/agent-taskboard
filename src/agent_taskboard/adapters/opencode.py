@@ -404,7 +404,7 @@ class OpenCodeAdapter:
                     changed.append(session)
                     continue
                 extra["generation"] = generation
-                record.dirty = True
+                cache.mark_dirty(record)
             session.last_message = record.meta["last_message"]
             session.last_message_role = role
             records[sid] = record
@@ -495,10 +495,10 @@ class OpenCodeAdapter:
     def _cached_events(
         self, real_path: Path, cache: ParseCache, record: CacheRecord,
     ) -> list[SessionEvent]:
-        # collect_sessions can flush metadata before a caller requests events.
-        flushed = not record.dirty
+        # Direct adapter callers can explicitly flush metadata before reading
+        # events. A clean disk hit alone must not interrupt an export batch.
         events = self._load_events(real_path, cache, record)
-        if flushed and record.dirty:
+        if record.flushed and record.dirty and not cache.auto_flush_late:
             cache.flush(only=record)
         return events
 
@@ -521,12 +521,12 @@ class OpenCodeAdapter:
                     valid = digest.hexdigest() == extra.get("event_digest")
                 except sqlite3.Error:
                     return []
-                if valid:
-                    extra["event_generation"] = generation
-                    record.dirty = True
             if valid:
                 events = cache.decode_events(record)
                 if events is not None:
+                    if extra.get("event_generation") != generation:
+                        extra["event_generation"] = generation
+                        cache.mark_dirty(record)
                     return events
         return self._events_for(sid, real_path=real_path, cache=cache, record=record)
 
