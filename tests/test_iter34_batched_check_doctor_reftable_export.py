@@ -473,7 +473,7 @@ class ReftableFingerprintTests(unittest.TestCase):
         if not self._supports_reftable():
             self.skipTest("git < 2.45 does not support --ref-format=reftable")
         with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
+            base = Path(tmp).resolve()
             repo = _init_repo(base, ref_format="reftable")
             cfg = config.load_config(repo)
             wts = base / "wts"
