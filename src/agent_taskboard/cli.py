@@ -2385,6 +2385,8 @@ def _task_board_row(
     target_merge_verdict: list[str] | gitops.GitError | None = None,
     target_tip: str | None = None,
     reviewed: checks.ReviewedCheckouts | None = None,
+    test_records: dict[str, dict | None] | None = None,
+    has_runs_dir: bool | None = None,
 ) -> dict:
     row: dict = {
         "id": sheet.id,
@@ -2409,7 +2411,12 @@ def _task_board_row(
         "warnings": [],
     }
     if sheet.status not in checks.ACTIVE_STATUSES:
-        row["test"] = checks.last_test_result(repo_root, sheet.id)
+        if test_records is not None:
+            rec = None if has_runs_dir is False else checks.last_test_record(repo_root, sheet.id)
+            test_records[sheet.id] = rec
+            row["test"] = None if rec is None else ("fail" if checks._failure_reason(rec) else "ok")
+        else:
+            row["test"] = checks.last_test_result(repo_root, sheet.id)
         return row
     if not sheet.branch:
         return _mark_missing_row(
@@ -2458,6 +2465,8 @@ def _task_board_row(
                 repo_root, cfg, sheet, current_head=entry["tip"] if entry else None,
                 uncommitted=uncommitted_paths, head_resolved=branches is not None,
             )
+        if test_records is not None:
+            test_records[sheet.id] = evidence.get("record")
         row["test"] = checks.test_status(evidence)
         if entry:
             committed = checks.snapshot_committed(entry, target_tip, sheet.base, ahead, repo_root)
@@ -2547,6 +2556,7 @@ def _build_board_rows(
     session_activity: dict | None = None,
     need_conflicts: bool = False,
     for_peer_review: bool = False,
+    test_records: dict[str, dict | None] | None = None,
 ) -> tuple[list[dict], dict | None]:
     """Collect status/board rows and merge active-task conflicts into review readiness."""
     activity = session_activity
@@ -2554,6 +2564,9 @@ def _build_board_rows(
         activity = _session_activity_by_task(cfg, repo_root, sheets)
     current = time.time()
     for attempt in range(2):
+        if test_records is not None:
+            test_records.clear()
+        has_runs_dir = (repo_root / ".taskboard" / "runs").is_dir() if test_records is not None else None
         branches = _branch_snapshot(cfg, repo_root, ahead_behind=True)
         snapshot = checks.snapshot_target_merges(
             cfg, branches, repo_root, sheets, live_reviews_only=True,
@@ -2568,6 +2581,7 @@ def _build_board_rows(
                 session_info=activity.get(sheet.id), now=current, changes=changes,
                 target_tip=target_tip, reviewed=reviewed,
                 target_merge_verdict=snapshot.merges.get(sheet.branch) if sheet.status == "review" else None,
+                test_records=test_records, has_runs_dir=has_runs_dir,
             )
             for sheet in sheets
         ]
@@ -2945,7 +2959,7 @@ def _review_record(
         "last_test_detail": last_test_detail,
         "status_history": status_events,
         "acceptance": _acceptance_text(sheet.body),
-        "notes": notes.load_notes(repo_root, sheet.id)[-3:],
+        "notes": notes.recent_notes(repo_root, sheet.id, limit=3),
         "usage": usage_data if usage_data is not None else usage.task_usage(
             repo_root, cfg, all_sheets,
             since=usage.scan_since(sheet), task_id=sheet.id,
@@ -4981,20 +4995,22 @@ def cmd_diff(args: argparse.Namespace) -> int:
     if not sheet.base or not sheet.branch:
         raise AtbError(f"task {args.id} is not started yet; run 'atb start {args.id}' first")
 
+    include_committed = True if args.json else not args.uncommitted
+    include_uncommitted = True if args.json else not args.committed
     payload = diffview.task_diff(
         repo_root,
         cfg,
         sheet,
         file_path=args.file,
         max_lines_per_file=args.max_lines,
+        include_committed=include_committed,
+        include_uncommitted=include_uncommitted,
     )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     use_color = (not args.no_color) and sys.stdout.isatty() and not os.environ.get("NO_COLOR")
-    include_committed = not args.uncommitted
-    include_uncommitted = not args.committed
     print(
         diffview.render_terminal_diff(
             payload,
@@ -5041,7 +5057,6 @@ def cmd_pr(args: argparse.Namespace) -> int:
     return 0
 
 
-@gitops.per_worktree()
 def cmd_hooks(args: argparse.Namespace) -> int:
     action = args.action
     if action == "run":
@@ -5052,50 +5067,51 @@ def cmd_hooks(args: argparse.Namespace) -> int:
             print(msg, file=sys.stderr if rc != 0 else sys.stdout)
         return rc
 
-    repo_root = config.find_repo_root()
-    _require_initialized(config.find_board_root(repo_root))
-    if action == "status":
-        status = hooks.hooks_status(repo_root)
-        if args.json:
-            print(json.dumps(status, ensure_ascii=False, indent=2))
-        else:
-            print(f"hooks dir: {status['hooks_dir']}")
-            for name, info in status["hooks"].items():
-                state = "installed" if info["installed"] else "not installed"
-                extra = " (custom hook present)" if info["custom_present"] else ""
-                print(f"  {name}: {state}{extra}")
-        return 0
+    with gitops.per_worktree():
+        repo_root = config.find_repo_root()
+        _require_initialized(config.find_board_root(repo_root))
+        if action == "status":
+            status = hooks.hooks_status(repo_root)
+            if args.json:
+                print(json.dumps(status, ensure_ascii=False, indent=2))
+            else:
+                print(f"hooks dir: {status['hooks_dir']}")
+                for name, info in status["hooks"].items():
+                    state = "installed" if info["installed"] else "not installed"
+                    extra = " (custom hook present)" if info["custom_present"] else ""
+                    print(f"  {name}: {state}{extra}")
+            return 0
 
-    selected = list(hooks.MANAGED_HOOKS)
-    if args.pre_commit_only or args.no_push_guard:
-        selected = ["pre-commit"]
+        selected = list(hooks.MANAGED_HOOKS)
+        if args.pre_commit_only or args.no_push_guard:
+            selected = ["pre-commit"]
 
-    if action == "install":
-        res = hooks.install_hooks(
-            repo_root,
-            hooks=tuple(selected),
-            force=bool(args.force),
-            append=bool(args.append),
-        )
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        else:
-            print(f"hooks dir: {res['hooks_dir']}")
-            for key in ("installed", "updated", "unchanged"):
-                if res[key]:
-                    print(f"  {key}: {', '.join(res[key])}")
-        return 0
+        if action == "install":
+            res = hooks.install_hooks(
+                repo_root,
+                hooks=tuple(selected),
+                force=bool(args.force),
+                append=bool(args.append),
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"hooks dir: {res['hooks_dir']}")
+                for key in ("installed", "updated", "unchanged"):
+                    if res[key]:
+                        print(f"  {key}: {', '.join(res[key])}")
+            return 0
 
-    if action == "uninstall":
-        res = hooks.uninstall_hooks(repo_root, hooks=tuple(selected))
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        else:
-            print(f"hooks dir: {res['hooks_dir']}")
-            for key in ("removed", "stripped", "not_installed"):
-                if res[key]:
-                    print(f"  {key}: {', '.join(res[key])}")
-        return 0
+        if action == "uninstall":
+            res = hooks.uninstall_hooks(repo_root, hooks=tuple(selected))
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"hooks dir: {res['hooks_dir']}")
+                for key in ("removed", "stripped", "not_installed"):
+                    if res[key]:
+                        print(f"  {key}: {', '.join(res[key])}")
+            return 0
 
     raise AtbError(f"unknown hooks action: {action!r}")
 

@@ -447,7 +447,10 @@ def collect_snapshot(
     """Collect a read-only board snapshot for ``atb top``."""
     cli = _cli()
     sheets = cli._load_tasks(repo_root)
-    rows, conflicts = cli._build_board_rows(sheets, cfg, repo_root, lang=lang, live=True)
+    test_records: dict[str, dict | None] = {}
+    rows, conflicts = cli._build_board_rows(
+        sheets, cfg, repo_root, lang=lang, live=True, test_records=test_records,
+    )
     sheet_by_id = {s.id: s for s in sheets}
 
     summary = {status: 0 for status in _STATUS_RANK}
@@ -456,6 +459,7 @@ def collect_snapshot(
         if st in summary:
             summary[st] += 1
 
+    has_runs_dir = (repo_root / ".taskboard" / "runs").is_dir()
     notes_dir = notes.storage_root(repo_root) / ".taskboard" / "notes"
     has_notes_dir = notes_dir.is_dir()
     notes_by_id: dict[str, dict[str, Any]] = {}
@@ -476,7 +480,12 @@ def collect_snapshot(
         else:
             row["issue"] = str(raw_issue).strip() or None
 
-        test_rec = checks.last_test_record(repo_root, tid)
+        if tid in test_records:
+            test_rec = test_records[tid]
+        elif has_runs_dir:
+            test_rec = checks.last_test_record(repo_root, tid)
+        else:
+            test_rec = None
         if test_rec is not None:
             raw_cmd = test_rec.get("command")
             row["test_cmd"] = (
@@ -491,12 +500,11 @@ def collect_snapshot(
             row["test_duration"] = None
             row["test_exit_code"] = None
 
-        task_notes = (
-            notes.load_notes(repo_root, tid)
+        recent = (
+            notes.read_recent_notes(notes_dir / f"{tid}.jsonl", limit=3)
             if has_notes_dir and (notes_dir / f"{tid}.jsonl").is_file()
             else []
         )
-        recent = list(task_notes[-3:])
         row["recent_notes"] = recent
         if recent:
             notes_by_id[tid] = recent[-1]

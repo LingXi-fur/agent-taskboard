@@ -894,7 +894,10 @@ def structured_diffstat(
     base: str, branch: str, cwd: str | Path | None = None,
 ) -> dict[str, Any]:
     """Stream numstat records without translating CR or LF in filenames."""
-    args = ["diff", "--numstat", "-z", "-M", revision_range(base, branch, cwd)]
+    args = [
+        "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "-M",
+        revision_range(base, branch, cwd),
+    ]
     files = []
     added = removed = 0
     with _git_stream(args, cwd, error="git diff --numstat failed") as proc:
@@ -1413,7 +1416,10 @@ def changed_files(
     Uses ``git diff --name-status -z -M`` so renames are detected and both the
     old and new paths are returned.
     """
-    proc = _run(["diff", "--name-status", "-z", "-M", revision_range(base, head, cwd)], cwd=cwd)
+    proc = _run(
+        ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "-M", revision_range(base, head, cwd)],
+        cwd=cwd,
+    )
     tokens = proc.stdout.split("\0")
     if tokens and tokens[-1] == "":
         tokens.pop()

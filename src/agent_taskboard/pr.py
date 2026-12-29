@@ -219,7 +219,11 @@ def build_pr(
             base_oid = gitops.resolve_commit(base_oid, repo_root)
         commits = report._commits(repo_root, cfg, sheet, base_rev=base_oid, head_rev=branch_tip)
         diffstat = _structured_diffstat(base_oid, branch_tip, repo_root)
-        committed = gitops.changed_files(base_oid, branch_tip, cwd=repo_root)
+        committed = gitops._dedup(
+            path
+            for item in diffstat["files"]
+            for path in ((item["old_path"], item["path"]) if "old_path" in item else (item["path"],))
+        )
 
         present = worktree.exists()
         initial = checks.checkout_identity(worktree, repo_root) if present else None

@@ -213,7 +213,7 @@ def collect_next(
                     "wait": cli_mod.format_idle(wait_seconds),
                     "violations": violations,
                 })
-            elif dirty is None or dirty > 0 or (sheet.status == "doing" and commits == 0):
+            else:
                 idle_sec = _idle_seconds(
                     sheet,
                     worktree,
@@ -290,11 +290,17 @@ def _section_heading(label: str, total: int, limit: int, lang: str = "zh") -> st
     return f"{label}："
 
 
-def _progress_status(dirty: int | None, en: bool) -> str:
+def _progress_status(
+    dirty: int | None, en: bool, *, status: str = "", commits: int = 0
+) -> str:
     if dirty is None:
         return "unknown" if en else "状态未知"
     if dirty:
         return f"{dirty} uncommitted" if en else f"未提交 {dirty}"
+    if status == "rework":
+        return "rework" if en else "返工"
+    if commits > 0:
+        return f"{commits} commits" if en else f"{commits} 提交"
     return "0 commits" if en else "0 提交"
 
 
@@ -337,7 +343,12 @@ def render_next(
                 item["id"],
                 item["agent"] or "—",
                 cli_mod._truncate_width(item["title"], max_title),
-                _progress_status(item["dirty"], en),
+                _progress_status(
+                    item["dirty"],
+                    en,
+                    status=item.get("status", ""),
+                    commits=int(item.get("commits") or 0),
+                ),
                 ("idle " if en else "空闲 ") + (item["idle"] or "—"),
             )
             for item in progress_items[:limit]

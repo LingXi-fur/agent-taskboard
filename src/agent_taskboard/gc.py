@@ -625,16 +625,23 @@ def _foreign_entry(
     return item
 
 
-def _atb_managed_worktrees(board_root: Path) -> tuple[set[Path], set[str]]:
-    """Return ``(paths, branches)`` managed by ``.taskboard`` sheets, if any."""
-    taskboard = board_root / ".taskboard"
-    tasks_dir = taskboard / "tasks"
-    if config.read_board_config(board_root) is None or tasks_dir.is_symlink() or not tasks_dir.is_dir():
-        return set(), set()
+def _load_managed_board(board_root: Path) -> tuple[bool, set[Path], set[str]]:
+    """Return ``(valid_board, paths, branches)`` for ``board_root``."""
     try:
-        cfg = config.load_config(board_root)
+        raw = config.read_board_config(board_root)
     except (ConfigError, OSError):
-        return set(), set()
+        return False, set(), set()
+    if raw is None:
+        return False, set(), set()
+    try:
+        cfg = config.parse_config(board_root, raw)
+    except (ConfigError, OSError):
+        return False, set(), set()
+    tasks_dir = board_root / ".taskboard" / "tasks"
+    if tasks_dir.is_symlink():
+        return False, set(), set()
+    if not tasks_dir.is_dir():
+        return True, set(), set()
     managed_paths: set[Path] = set()
     managed_branches: set[str] = set()
     for sheet_path in sorted(tasks_dir.glob("*.md")):
@@ -647,29 +654,38 @@ def _atb_managed_worktrees(board_root: Path) -> tuple[set[Path], set[str]]:
         managed_paths.add(checks.resolve_worktree(cfg, task).resolve())
         if task.branch:
             managed_branches.add(task.branch)
+    return True, managed_paths, managed_branches
+
+
+def _atb_managed_worktrees(board_root: Path) -> tuple[set[Path], set[str]]:
+    """Return ``(paths, branches)`` managed by ``.taskboard`` sheets, if any."""
+    _, managed_paths, managed_branches = _load_managed_board(board_root)
     return managed_paths, managed_branches
 
 
 def _all_managed_worktrees(
     repo_root: Path, entries: list[dict[str, str]],
 ) -> tuple[set[Path], set[str]]:
-    """Collect managed paths/branches from the main board and any standalone linked board."""
-    roots: list[Path] = []
-    seen: set[Path] = set()
-    candidates = [Path(entries[0]["path"]).resolve(), repo_root.resolve()]
+    """Collect managed paths/branches from the main board, or standalone linked boards."""
+    main_path = Path(entries[0]["path"]).resolve()
+    if not entries[0].get("bare"):
+        valid, main_paths, main_branches = _load_managed_board(main_path)
+        if valid:
+            return main_paths, main_branches
+
+    seen: set[Path] = {main_path}
+    candidates = [repo_root.resolve()]
     candidates.extend(Path(entry["path"]).resolve() for entry in entries[1:])
+    managed_paths: set[Path] = set()
+    managed_branches: set[str] = set()
     for candidate in candidates:
         if candidate in seen:
             continue
         seen.add(candidate)
-        if config.read_board_config(candidate) is not None:
-            roots.append(candidate)
-    managed_paths: set[Path] = set()
-    managed_branches: set[str] = set()
-    for board_root in roots:
-        paths, branches = _atb_managed_worktrees(board_root)
-        managed_paths.update(paths)
-        managed_branches.update(branches)
+        valid, paths, branches = _load_managed_board(candidate)
+        if valid:
+            managed_paths.update(paths)
+            managed_branches.update(branches)
     return managed_paths, managed_branches
 
 
@@ -745,7 +761,7 @@ def _discard_ignored_untracked(
             if not _ignored_untracked(relative, ignore_untracked):
                 return f"worktree has a non-ignored untracked file {relative!r}", 0
             allowed.append(relative)
-    if before_delete is not None:
+    if allowed and before_delete is not None:
         if err := before_delete():
             return err, 0
     for relative in allowed:
@@ -801,7 +817,7 @@ def apply_foreign_worktree(
 
     if err := _check_fresh_ownership():
         return err
-    err, deleted = _discard_ignored_untracked(
+    err, _ = _discard_ignored_untracked(
         path,
         patterns,
         before_delete=lambda: (
@@ -813,11 +829,10 @@ def apply_foreign_worktree(
     )
     if err is not None:
         return err
-    if deleted:
-        if error := _check_worktree_ancestry(
-            path, branch, effective_target, repo_root, require_branch_match=True
-        ):
-            return error
+    if error := _check_worktree_ancestry(
+        path, branch, effective_target, repo_root, require_branch_match=True
+    ):
+        return error
     if err := _check_fresh_ownership():
         return err
     try:

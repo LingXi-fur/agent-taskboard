@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
+import stat
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -141,32 +143,81 @@ def _sheet_transitions(item: Sheet) -> Iterator[datetime]:
                 yield stamp
 
 
+_MAX_EVENT_LINE = 1024 * 1024
+
+
 def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
     """Read latest done transition per task ID from ``.taskboard/events.jsonl`` if present."""
     events_path = Path(repo_root) / ".taskboard" / "events.jsonl"
     result: dict[str, datetime] = {}
-    if not events_path.is_file() or events_path.is_symlink():
-        return result
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     try:
-        lines = events_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        parent_info = events_path.parent.lstat()
+        if (
+            stat.S_ISLNK(parent_info.st_mode)
+            or not stat.S_ISDIR(parent_info.st_mode)
+            or (getattr(parent_info, "st_file_attributes", 0) & reparse_flag)
+        ):
+            return result
+        file_info = events_path.lstat()
+        if (
+            stat.S_ISLNK(file_info.st_mode)
+            or not stat.S_ISREG(file_info.st_mode)
+            or (getattr(file_info, "st_file_attributes", 0) & reparse_flag)
+            or file_info.st_nlink != 1
+        ):
+            return result
     except OSError:
         return result
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(events_path, flags)
+    except OSError:
+        return result
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            return result
+        remaining = info.st_size
+        handle = os.fdopen(fd, "rb")
+    except OSError:
         try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        tid = rec.get("task") or rec.get("task_id") or rec.get("id")
-        ts = _done_event(rec)
-        if isinstance(tid, str) and ts is not None:
-            prev = result.get(tid)
-            if prev is None or ts > prev:
-                result[tid] = ts
+            os.close(fd)
+        except OSError:
+            pass
+        return result
+    try:
+        with handle:
+            while remaining:
+                raw_line = handle.readline(min(remaining, _MAX_EVENT_LINE + 1))
+                if not raw_line:
+                    break
+                remaining -= len(raw_line)
+                if len(raw_line) > _MAX_EVENT_LINE:
+                    while remaining and not raw_line.endswith(b"\n"):
+                        raw_line = handle.readline(min(remaining, _MAX_EVENT_LINE))
+                        if not raw_line:
+                            return result
+                        remaining -= len(raw_line)
+                    continue
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                tid = rec.get("task") or rec.get("task_id") or rec.get("id")
+                ts = _done_event(rec)
+                if isinstance(tid, str) and ts is not None:
+                    prev = result.get(tid)
+                    if prev is None or ts > prev:
+                        result[tid] = ts
+    except OSError:
+        return result
     return result
 
 

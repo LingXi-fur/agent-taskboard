@@ -8,21 +8,35 @@ mistaken for a relative POSIX path (and vice versa).
 
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
+def _is_reparse(info: os.stat_result) -> bool:
+    return bool(
+        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
 def local_record(path: Path, *, allow_missing: bool = False) -> bool:
     """Check a .taskboard/<store>/<record> before displaying or writing it."""
-    try:
-        if path.parent.is_symlink() or path.parent.parent.is_symlink():
+    for ancestor in (path.parent.parent, path.parent):
+        try:
+            anc_info = ancestor.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
             return False
+        if stat.S_ISLNK(anc_info.st_mode) or _is_reparse(anc_info):
+            return False
+    try:
         info = path.lstat()
     except FileNotFoundError:
         return allow_missing
     except OSError:
         return False
-    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    return stat.S_ISREG(info.st_mode) and not _is_reparse(info) and info.st_nlink == 1
 
 
 def is_abs_any(path: str) -> bool:

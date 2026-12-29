@@ -119,10 +119,7 @@ def _sheet_reference_timestamp(repo_root: Path, sheet: Sheet) -> datetime | None
 
 def _local_branches(repo_root: Path) -> set[str] | None:
     """Distinguish a successful empty snapshot from an unavailable one."""
-    try:
-        return set(gitops.branch_snapshot(cwd=repo_root))
-    except (gitops.GitError, OSError, ValueError):
-        return None
+    return gitops.local_branch_names(cwd=repo_root)
 
 
 def _check_safe_board_dirs(repo_root: Path, *, require_archive_dir: bool = False) -> tuple[Path, Path, Path]:
@@ -264,6 +261,9 @@ def collect_archive_candidates(
 
     # Evaluate safety guardrails #2 and #3 on filtered finished sheets.
     local_branches = _local_branches(root) if any(s.branch for s, _ in filtered) else set()
+    lower_branches = (
+        {name.lower() for name in local_branches} if local_branches is not None else None
+    )
 
     eligible: list[tuple[Sheet, datetime | None]] = []
     for sheet, ref_dt in filtered:
@@ -284,7 +284,12 @@ def collect_archive_candidates(
                 {"id": sheet.id, "status": sheet.status, "reason": REASON_UNKNOWN_BRANCHES}
             )
             continue
-        has_branch = bool(sheet.branch and sheet.branch in local_branches)
+        has_branch = bool(
+            sheet.branch
+            and gitops.branch_in_snapshot(
+                sheet.branch, local_branches, root, _lower=lower_branches
+            )[0]
+        )
         if has_worktree or has_branch:
             skipped.append(
                 {

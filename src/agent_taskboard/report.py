@@ -59,24 +59,24 @@ def _commits(
     return commits
 
 
-def _diffstat(repo_root: Path, cfg: config.Config, sheet: Sheet) -> dict:
-    if not sheet.branch:
+def _diffstat(
+    repo_root: Path,
+    cfg: config.Config,
+    sheet: Sheet,
+    *,
+    base_rev: str | None = None,
+    head_rev: str | None = None,
+) -> dict:
+    if not sheet.branch and head_rev is None:
         return {"files": 0, "insertions": 0, "deletions": 0}
-    start = checks.base_ref(cfg, repo_root) or sheet.base
-    proc = _git(["diff", "--numstat", f"{start}...refs/heads/{sheet.branch}"], repo_root)
-    if proc.returncode != 0:
+    start = base_rev if base_rev is not None else checks.base_ref(cfg, repo_root) or sheet.base
+    head = head_rev if head_rev is not None else f"refs/heads/{sheet.branch}"
+    if not start or not head:
         return {"files": 0, "insertions": 0, "deletions": 0}
-    files = insertions = deletions = 0
-    for line in proc.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) < 3:
-            continue
-        files += 1
-        if parts[0].isdigit():
-            insertions += int(parts[0])
-        if parts[1].isdigit():
-            deletions += int(parts[1])
-    return {"files": files, "insertions": insertions, "deletions": deletions}
+    try:
+        return gitops.structured_diffstat(start, head, cwd=repo_root)["totals"]
+    except (gitops.GitError, OSError):
+        return {"files": 0, "insertions": 0, "deletions": 0}
 
 
 def _acceptance_hint(lang: str) -> str:
@@ -89,22 +89,60 @@ def _acceptance_hint(lang: str) -> str:
 def build_report(repo_root: Path, cfg: config.Config, sheet: Sheet, *, lang: str = "zh") -> dict[str, Any]:
     """Build the machine-readable report skeleton for one task."""
     worktree = checks.resolve_worktree(cfg, sheet)
-    committed = checks.task_committed(sheet, cfg, repo_root) if sheet.branch else []
-    uncommitted = (
-        gitops.uncommitted_files(worktree) if worktree.exists() else []
-    )
+    uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
+
+    committed: list[str] = []
+    commits: list[dict] = []
+    diffstat: dict[str, int] = {"files": 0, "insertions": 0, "deletions": 0}
+    branch_tip: str | None = None
+    head_resolved = False
+
+    if sheet.branch:
+        targets = gitops.local_branch_candidates(cfg.target, allow_full_ref=True) if cfg.target else []
+        names = [sheet.branch, *targets]
+        if sheet.base and not gitops._HEX_OID_RE.fullmatch(sheet.base):
+            names.append(sheet.base)
+        refs = gitops.local_branch_refs(names, cwd=repo_root)
+        branch_ref = refs.get(sheet.branch)
+        if branch_ref is None:
+            raise gitops.GitError(f"task {sheet.id} branch {sheet.branch!r} does not exist")
+        branch_tip = branch_ref[1]
+        head_resolved = True
+        target_ref = gitops.unique_branch_ref(targets, refs) if targets else None
+        base_ref_entry = refs.get(sheet.base) if sheet.base else None
+        base_rev = (
+            (target_ref[1] if target_ref else None)
+            or (base_ref_entry[1] if base_ref_entry else None)
+            or sheet.base
+        )
+        if not base_rev:
+            raise gitops.GitError(f"task {sheet.id} has no resolvable base revision")
+        raw_diffstat = gitops.structured_diffstat(base_rev, branch_tip, cwd=repo_root)
+        diffstat = raw_diffstat["totals"]
+        committed = gitops._dedup(
+            path
+            for item in raw_diffstat["files"]
+            for path in (
+                (item["old_path"], item["path"]) if "old_path" in item else (item["path"],)
+            )
+        )
+        commits = _commits(repo_root, cfg, sheet, base_rev=base_rev, head_rev=branch_tip)
+
     paths = list(dict.fromkeys(committed + uncommitted))
     denied, outside = checks.classify_violations(paths, sheet.allow, sheet.deny)
 
     acceptance = extract_acceptance(sheet.body)
-    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet, uncommitted=uncommitted)
+    evidence = checks.evaluate_test_evidence(
+        repo_root, cfg, sheet,
+        current_head=branch_tip, uncommitted=uncommitted, head_resolved=head_resolved,
+    )
     return {
         "id": sheet.id,
         "title": sheet.title,
         "status": sheet.status,
         "branch": sheet.branch or "",
-        "commits": _commits(repo_root, cfg, sheet),
-        "diffstat": _diffstat(repo_root, cfg, sheet),
+        "commits": commits,
+        "diffstat": diffstat,
         "scope": {
             "changed_files": len(paths),
             "denied": denied,

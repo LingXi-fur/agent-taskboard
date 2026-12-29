@@ -52,18 +52,51 @@ _BLOCK_RE = re.compile(
 # Internal helpers
 # --------------------------------------------------------------------------- #
 
+_GIT_PATH_ENV_VARS: tuple[str, ...] = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+)
+
+
 def _run_git(
     args: list[str],
     cwd: str | Path | None = None,
     *,
     check: bool = True,
+    preserve_index: bool = False,
 ) -> subprocess.CompletedProcess:
     """Run ``git`` with :func:`gitops.git_env` (``GIT_OPTIONAL_LOCKS=0``)."""
+    env = gitops.git_env()
+    for key in (
+        "GIT_DIFF_OPTS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ):
+        env.pop(key, None)
+    if cwd is not None:
+        # Absolutize any inherited relative Git path vars against caller cwd
+        # before spawning git with a different working directory.
+        for key in _GIT_PATH_ENV_VARS:
+            raw_val = env.get(key)
+            if raw_val and not os.path.isabs(raw_val):
+                env[key] = os.path.abspath(raw_val)
+    if preserve_index:
+        if index_file := os.environ.get("GIT_INDEX_FILE"):
+            env["GIT_INDEX_FILE"] = os.path.abspath(index_file)
+    else:
+        env.pop("GIT_INDEX_FILE", None)
     try:
         proc = subprocess.run(
             ["git", *args],
             cwd=str(cwd) if cwd is not None else None,
-            env=gitops.git_env(),
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -252,13 +285,121 @@ def _matches_damaged_header(text: str, top: Path, branch: str) -> bool:
     return False
 
 
-def _find_active_task(top: Path, board_root: Path) -> sheet.Sheet | None:
-    """Prefer the task directory name, then the branch of a renamed worktree."""
-    tasks_dir = board_root / ".taskboard" / "tasks"
+def _find_checkout_fast(
+    start: Path,
+) -> tuple[str, Path | None, Path | None, Path | None]:
+    """Locate the enclosing checkout via filesystem metadata with zero Git calls.
+
+    Returns ``(kind, top, common, gitdir)`` where ``kind`` is one of
+    ``"main"``, ``"separate"``, ``"linked"``, ``"unversioned"``, or ``"invalid"``.
+    """
     try:
-        branch = gitops.current_branch(cwd=top)
-    except (GitError, OSError):
-        branch = ""
+        if not start.exists():
+            return "invalid", None, None, None
+        current = start.resolve()
+        if not current.is_dir():
+            current = current.parent
+    except OSError:
+        return "invalid", None, None, None
+    while True:
+        marker = current / ".git"
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            parent = current.parent
+            if parent == current:
+                return "unversioned", None, None, None
+            current = parent
+            continue
+        except OSError:
+            return "invalid", None, None, None
+        kind, common, gitdir = config._checkout_info(current)
+        return kind, current, common, gitdir
+
+
+def _read_linked_branch(gitdir: Path | None) -> str | None:
+    """Read branch from ``gitdir/HEAD`` without forking git.
+
+    Returns ``""`` on detached HEAD, a branch name on symbolic ``refs/heads/*``,
+    or ``None`` when Git must resolve it (e.g. reftable ``.invalid`` stub).
+    """
+    if gitdir is None:
+        return None
+    try:
+        head = config._git_ref_record(gitdir / "HEAD")
+    except (OSError, ValueError):
+        return None
+    if not head:
+        return None
+    if head == "ref: refs/heads/.invalid":
+        return None
+    if head.startswith("ref: "):
+        ref = head[5:].lstrip(" \t")
+        return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") else ""
+    return ""
+
+
+def _resolve_adopted_worktree(raw: Any, board_root: Path) -> Path | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    path = Path(raw)
+    try:
+        return path.resolve() if path.is_absolute() else (board_root / path).resolve()
+    except OSError:
+        return None
+
+
+def _is_registered_linked_gitdir(common: Path | None, gitdir: Path | None) -> bool:
+    """Verify ``gitdir`` is registered directly under ``<common>/worktrees/<name>``."""
+    if common is None or gitdir is None:
+        return False
+    wt_root = common / "worktrees"
+    try:
+        if wt_root.is_symlink() or not wt_root.is_dir():
+            return False
+        resolved_wt_root = wt_root.resolve(strict=True)
+        entry = wt_root / gitdir.name
+        if entry.is_symlink() or not entry.is_dir():
+            return False
+        return gitdir.parent == resolved_wt_root and entry.resolve(strict=True) == gitdir
+    except OSError:
+        return False
+
+
+def _find_active_task(
+    top: Path, board_root: Path, *, branch: str | None = None
+) -> sheet.Sheet | None:
+    """Prefer the task directory name, adopted worktree path, then branch."""
+    tasks_dir = board_root / ".taskboard" / "tasks"
+    direct_skip: str | None = None
+    if sheet.TASK_ID_RE.fullmatch(top.name):
+        expected_name = f"{top.name}.md"
+        try:
+            exact_present = expected_name in os.listdir(tasks_dir)
+        except OSError:
+            exact_present = False
+        if exact_present:
+            direct = tasks_dir / expected_name
+            try:
+                if not direct.is_symlink() and direct.is_file():
+                    parsed = sheet.parse(direct.read_bytes().decode("utf-8"))
+                    if parsed.id == top.name:
+                        if parsed.status in ACTIVE_STATUSES:
+                            return parsed
+                        direct_skip = expected_name
+            except (SheetError, OSError, UnicodeError):
+                pass
+
+    if branch is None:
+        try:
+            proc = _run_git(["symbolic-ref", "-q", "HEAD"], cwd=top, check=False)
+            branch = (
+                proc.stdout.strip().removeprefix("refs/heads/")
+                if proc.returncode == 0
+                else ""
+            )
+        except (GitError, OSError):
+            branch = ""
     try:
         cfg = config.load_config(board_root)
         under_root = top.is_relative_to(config.resolve_worktree_root(cfg, repo_root=board_root))
@@ -274,9 +415,13 @@ def _find_active_task(top: Path, board_root: Path) -> sheet.Sheet | None:
             raise SheetError(f"cannot inspect managed task sheets: {exc}") from exc
         return None
 
+    top_resolved = top.resolve()
+    worktree_match = None
     branch_match = None
     for path in files:
         if path.suffix != ".md":
+            continue
+        if direct_skip is not None and path.name == direct_skip:
             continue
         raw = b""
         try:
@@ -300,9 +445,15 @@ def _find_active_task(top: Path, board_root: Path) -> sheet.Sheet | None:
         if parsed.status in ACTIVE_STATUSES:
             if top.name == parsed.id:
                 return parsed
+            if worktree_match is None:
+                adopted = _resolve_adopted_worktree(parsed.extra.get("worktree"), board_root)
+                if adopted is not None and gitops._same_directory(
+                    adopted, top_resolved, require_existing=True
+                ):
+                    worktree_match = parsed
             if branch and branch == parsed.branch:
                 branch_match = parsed
-    return branch_match
+    return worktree_match or branch_match
 
 
 def _parse_name_status_z(output: str) -> list[str]:
@@ -335,14 +486,71 @@ def _parse_name_status_z(output: str) -> list[str]:
     return paths
 
 
-def _staged_files(cwd: Path) -> list[str]:
+def _staged_files(cwd: Path, *, preserve_index: bool = False) -> list[str]:
     """Return repo-relative staged paths (including both sides of renames/copies)."""
-    proc = _run_git(["diff", "--cached", "--name-status", "-z", "-M"], cwd=cwd)
+    proc = _run_git(
+        [
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            "-M",
+        ],
+        cwd=cwd,
+        preserve_index=preserve_index,
+    )
     return _parse_name_status_z(proc.stdout)
 
 
 def _active_task_context(cwd: Path | None) -> tuple[Path, Path, sheet.Sheet] | None:
     """Resolve ``(top, board_root, active_sheet)`` or ``None`` if hook is a no-op."""
+    if not os.environ.get("GIT_CEILING_DIRECTORIES") and (
+        cwd is not None or not os.environ.get("GIT_WORK_TREE")
+    ):
+        try:
+            start = Path(cwd) if cwd is not None else Path.cwd()
+        except OSError:
+            return None
+        kind, fast_top, common, gitdir = _find_checkout_fast(start)
+        if cwd is None and (env_git_dir := os.environ.get("GIT_DIR")):
+            try:
+                env_dir = Path(env_git_dir)
+                resolved_env_dir = (
+                    env_dir.resolve() if env_dir.is_absolute() else (start / env_dir).resolve()
+                )
+            except OSError:
+                resolved_env_dir = None
+            if gitdir is None or resolved_env_dir != gitdir:
+                kind = "invalid"
+        if kind == "linked" and not _is_registered_linked_gitdir(common, gitdir):
+            kind = "invalid"
+        if kind in ("main", "separate", "unversioned"):
+            return None
+        if kind == "linked" and fast_top is not None:
+            try:
+                main_root = config.linked_coordinator_root(fast_top)
+                if (
+                    main_root is not None
+                    and main_root != fast_top
+                    and config.read_board_config(main_root) is not None
+                ):
+                    board_root = main_root
+                elif main_root is not None and config.read_board_config(fast_top) is not None:
+                    board_root = fast_top
+                else:
+                    board_root = config.find_board_root(fast_top)
+            except (AtbError, OSError) as exc:
+                raise SheetError(f"cannot locate task board: {exc}") from exc
+            branch = _read_linked_branch(gitdir)
+            task = _find_active_task(fast_top, board_root, branch=branch)
+            if task is None:
+                return None
+            return fast_top, board_root, task
+
     try:
         top = _show_toplevel(cwd)
         main_root = gitops.main_worktree_root(cwd)
@@ -569,6 +777,13 @@ def run_pre_commit(cwd: Path | None = None) -> tuple[int, str]:
     if os.environ.get("ATB_SKIP_HOOKS") == "1":
         return (0, "")
 
+    if cwd is not None:
+        with gitops.per_worktree():
+            return _run_pre_commit_impl(cwd)
+    return _run_pre_commit_impl(None)
+
+
+def _run_pre_commit_impl(cwd: Path | None) -> tuple[int, str]:
     try:
         ctx = _active_task_context(cwd)
     except SheetError as exc:
@@ -578,7 +793,7 @@ def run_pre_commit(cwd: Path | None = None) -> tuple[int, str]:
     top, _board_root, task = ctx
 
     try:
-        paths = _staged_files(top)
+        paths = _staged_files(top, preserve_index=True) if cwd is None else _staged_files(top)
     except (GitError, OSError) as exc:
         return (1, f"atb pre-commit: cannot inspect staged files for task {task.id}: {exc}")
 
@@ -627,6 +842,13 @@ def run_pre_push(cwd: Path | None = None) -> tuple[int, str]:
     ):
         return (0, "")
 
+    if cwd is not None:
+        with gitops.per_worktree():
+            return _run_pre_push_impl(cwd)
+    return _run_pre_push_impl(None)
+
+
+def _run_pre_push_impl(cwd: Path | None) -> tuple[int, str]:
     try:
         ctx = _active_task_context(cwd)
     except SheetError as exc:

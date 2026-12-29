@@ -10,8 +10,10 @@ last three.
 
 from __future__ import annotations
 
+import heapq
 import json
 import os
+import stat
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +25,8 @@ from .sheet import validate_task_id
 
 #: Maximum length of a single note, in characters (no truncation).
 NOTE_LIMIT = 4000
+#: Maximum raw byte length decoded for any single JSONL line.
+_MAX_NOTE_LINE = 256 * 1024
 
 
 def storage_root(repo_root: Path) -> Path:
@@ -83,6 +87,26 @@ def read_notes_file(path: Path) -> list[dict[str, str]]:
     return sorted(_iter_notes(path), key=lambda note: note["timestamp"])
 
 
+def read_recent_notes(path: Path, limit: int = 3) -> list[dict[str, str]]:
+    """Return the last ``limit`` notes in timestamp order using O(limit) memory."""
+    if limit <= 0:
+        return []
+    top: list[tuple[tuple[str, int], dict[str, str]]] = []
+    for seq, note in enumerate(_iter_notes(path)):
+        key = (note["timestamp"], seq)
+        if len(top) < limit:
+            heapq.heappush(top, (key, note))
+        elif key > top[0][0]:
+            heapq.heapreplace(top, (key, note))
+    top.sort(key=lambda item: item[0])
+    return [note for _, note in top]
+
+
+def recent_notes(repo_root: Path, task_id: str, limit: int = 3) -> list[dict[str, str]]:
+    """Return the last ``limit`` notes for ``task_id`` without loading full history."""
+    return read_recent_notes(notes_path(repo_root, task_id), limit=limit)
+
+
 def latest_note(path: Path) -> dict[str, str] | None:
     """Match the last entry of the stable sort without keeping the history."""
     latest = None
@@ -95,13 +119,43 @@ def latest_note(path: Path) -> dict[str, str] | None:
 def _iter_notes(path: Path) -> Iterator[dict[str, str]]:
     if not local_record(path):
         return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        with path.open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if not line.strip():
+        fd = os.open(path, flags)
+    except OSError:
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            os.close(fd)
+            return
+        remaining = info.st_size
+        handle = os.fdopen(fd, "rb")
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return
+    try:
+        with handle:
+            while remaining:
+                raw_line = handle.readline(min(remaining, _MAX_NOTE_LINE + 1))
+                if not raw_line:
+                    return
+                remaining -= len(raw_line)
+                if len(raw_line) > _MAX_NOTE_LINE:
+                    while remaining and not raw_line.endswith(b"\n"):
+                        raw_line = handle.readline(min(remaining, _MAX_NOTE_LINE))
+                        if not raw_line:
+                            return
+                        remaining -= len(raw_line)
+                    continue
+                stripped = raw_line.decode("utf-8", errors="replace").strip()
+                if not stripped:
                     continue
                 try:
-                    record = json.loads(line.strip())
+                    record = json.loads(stripped)
                 except (ValueError, RecursionError):
                     continue
                 if not isinstance(record, dict):

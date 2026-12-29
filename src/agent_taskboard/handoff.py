@@ -97,6 +97,8 @@ def add_reviews(
     paths["BASE"] = None
     bases = lru_cache(maxsize=REVIEW_LIMIT)(gitops.unique_merge_base)
     conflict_files = {(p["a"], p["b"]): p["files"] for p in data["conflicts"]}
+    base_sizes_cache: dict[tuple[str, str], int | None] = {}
+    side_cache: dict[tuple[str, str, int | None, str], line_hints.Patch | str] = {}
     reviews = []
     total = 0
     for kind in PAIR_TYPES:
@@ -115,6 +117,8 @@ def add_reviews(
             hints = line_hints.compare(
                 root, base, *heads, names,
                 checkouts.get(a) if working else None, checkouts.get(b) if working else None,
+                base_sizes_cache=base_sizes_cache,
+                side_cache=side_cache,
             )
             for name in names:
                 hint, evidence = hints[name]
@@ -141,7 +145,11 @@ def add_reviews(
                     packed = json.dumps([identity, with_tasks, row], sort_keys=True).encode()
                     row["id"] = hashlib.sha256(packed + evidence).hexdigest()[:20]
                 reviews.append(row)
-    changed = [key for key, checkout in checkouts.items() if checkout.changed(data.get("file"))]
+    used = {item[side] for item in reviews for side in ("a", "b") if item[side] in checkouts}
+    changed = [
+        key for key, checkout in checkouts.items()
+        if key in used and checkout.changed(data.get("file"))
+    ]
     if changed:
         data["errors"].append({"code": "edits_changed", "tasks": changed})
         for item in reviews:
@@ -225,7 +233,9 @@ def render_reviews(data: dict, lang: str) -> list[str]:
     return lines
 
 
-def draft(data: dict, row: dict, owner: str | None, lang: str) -> dict:
+def draft(
+    data: dict, row: dict, owner: str | None, lang: str, *, _tree: dict | None = None
+) -> dict:
     """Return a proposal only. No task assignment, notes, messaging or Git writes."""
     if data["errors"] or "id" not in row:
         raise AtbError("No verified handoff available. Review the file and scan again.")
@@ -234,7 +244,7 @@ def draft(data: dict, row: dict, owner: str | None, lang: str) -> dict:
     zh = lang == "zh"
     ids = (row["a"], row["b"])
     recipient = next(i for i in ids if i != owner) if owner else None
-    tree = {w["id"]: w for w in data["worktrees"]}
+    tree = _tree if _tree is not None else {w["id"]: w for w in data["worktrees"]}
 
     def endpoint(key: str) -> str:
         if key == "BASE":

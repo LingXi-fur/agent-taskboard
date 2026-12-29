@@ -143,30 +143,51 @@ class Checkout:
 def _read_side(
     root: Path, base: str, tip: str, checkout: Checkout | None, names: list[str],
     sizes: dict[bytes, int],
+    *,
+    side_cache: dict[tuple[str, str, int | None, str], Patch | str] | None = None,
 ) -> dict[str, Patch | str]:
     """Read working files for pending comparisons and pinned objects otherwise."""
     result: dict[str, Patch | str] = {}
-    other_sizes = gitops.blob_sizes(root, tip, names) if checkout is None else {}
+    cache_scope = id(checkout) if checkout is not None else None
+    uncached: list[str] = []
+    if side_cache is not None:
+        for name in names:
+            key = (base, tip, cache_scope, name)
+            if key in side_cache:
+                result[name] = side_cache[key]
+            else:
+                uncached.append(name)
+    else:
+        uncached = list(names)
+    if not uncached:
+        return result
+
+    fresh: dict[str, Patch | str] = {}
+    other_sizes = gitops.blob_sizes(root, tip, uncached) if checkout is None else {}
     ready = []
-    for name in names:
+    for name in uncached:
         raw = name.encode()
         if raw not in sizes or (checkout is None and raw not in other_sizes):
-            result[name] = "structure"
+            fresh[name] = "structure"
         elif sizes[raw] > MAX_BYTES or (checkout is None and other_sizes[raw] > MAX_BYTES):
-            result[name] = "large"
+            fresh[name] = "large"
         elif checkout is not None and checkout.status.get(name, "") not in ("", " M", "M "):
             # In particular MM has two different drafts. Never hide the staged version.
-            result[name] = "index_or_structure"
+            fresh[name] = "index_or_structure"
         else:
             if checkout is not None:
                 stamp = _stamp(checkout.path, name)
                 if isinstance(stamp, str):
-                    result[name] = stamp
+                    fresh[name] = stamp
                     continue
                 checkout.stamps.setdefault(name, stamp)
             ready.append(name)
     if ready:
-        result.update(_read_group(checkout.path if checkout else root, base, None if checkout else tip, ready))
+        fresh.update(_read_group(checkout.path if checkout else root, base, None if checkout else tip, ready))
+    if side_cache is not None:
+        for name in uncached:
+            side_cache[(base, tip, cache_scope, name)] = fresh.get(name, "unavailable")
+    result.update(fresh)
     return result
 
 
@@ -184,6 +205,9 @@ def _groups(names: list[str]):
 def compare(
     root: Path, base: str | None, a: str, b: str, names: list[str],
     left: Checkout | None = None, right: Checkout | None = None,
+    *,
+    base_sizes_cache: dict[tuple[str, str], int | None] | None = None,
+    side_cache: dict[tuple[str, str, int | None, str], Patch | str] | None = None,
 ) -> dict[str, tuple[dict, bytes]]:
     """Return hints plus private evidence for stale handoff detection."""
     results = {}
@@ -201,10 +225,23 @@ def compare(
         results[name] = ({"position": "unknown", "reason": reason}, b"")
 
     for group in _groups(allowed):
+        assert base is not None
         try:
-            sizes = gitops.blob_sizes(root, base, group)
-            first = _read_side(root, base, a, left, group, sizes)
-            second = _read_side(root, base, b, right, group, sizes)
+            if base_sizes_cache is not None:
+                missing = [name for name in group if (base, name) not in base_sizes_cache]
+                if missing:
+                    fetched = gitops.blob_sizes(root, base, missing)
+                    for name in missing:
+                        base_sizes_cache[(base, name)] = fetched.get(name.encode())
+                sizes = {
+                    name.encode(): size
+                    for name in group
+                    if (size := base_sizes_cache[(base, name)]) is not None
+                }
+            else:
+                sizes = gitops.blob_sizes(root, base, group)
+            first = _read_side(root, base, a, left, group, sizes, side_cache=side_cache)
+            second = _read_side(root, base, b, right, group, sizes, side_cache=side_cache)
         except (GitError, OSError):
             for name in group:
                 results[name] = ({"position": "unknown", "reason": "unavailable"}, b"")

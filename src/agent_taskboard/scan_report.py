@@ -21,10 +21,11 @@ def render_report(data: dict, lang: str, *, demo: bool = False) -> str:
         # Keep language, task rules and owner choices identical to the CLI.
         from .handoff import draft
 
+        tree = {w["id"]: w for w in data["worktrees"]}
         report["drafts"] = {
             row["id"]: {
                 locale: {
-                    owner or "joint": draft(data, row, owner, locale)["draft"]
+                    owner or "joint": draft(data, row, owner, locale, _tree=tree)["draft"]
                     for owner in (None, *row["owners"])
                 }
                 for locale in ("en", "zh")
