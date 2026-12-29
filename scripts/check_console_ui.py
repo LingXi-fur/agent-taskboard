@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from check_inbox import inbox_check
+from check_inbox import assert_inbox_contrast, inbox_check
 from playwright.sync_api import expect
 
 
@@ -632,6 +632,7 @@ def interaction_check(browser, port):
         assert_fits(page, ".inbox-info")
         page.locator('.inbox-actions [data-key="preview"]').click()
         assert_fits(page, ".inbox-brief pre")
+        assert_inbox_contrast(page)
         capture(page, "inbox-contrast")
         page.locator("#inbox-close").click()
         assert "inbox=1" not in page.url
@@ -695,6 +696,7 @@ def touch_check(browser, port):
         expect(page.locator(".inbox-info")).to_have_attribute("data-task", "T008")
         assert_fits(page, ".inbox-info")
         page.locator("#inbox").evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
+        assert_inbox_contrast(page)
         capture(page, "inbox-mobile")
         page.locator('#inbox [data-key="link-T002"]').tap()
         expect(page.locator(".inbox-info")).to_have_attribute("data-task", "T002")

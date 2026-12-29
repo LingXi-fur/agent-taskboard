@@ -97,6 +97,12 @@
 .inbox-relations { gap: 4px; margin-bottom: 12px; }
 .inbox-relations button, .inbox-empty button { padding: 2px 6px; color: var(--ui-blue); }
 .inbox-actions { border-top: 1px solid var(--ui-line); padding-top: 14px; }
+/* Stable text contrast over both tinted panels and high-contrast mode. */
+#inbox .ctrl-btn-accent {
+  background: color-mix(in srgb, var(--accent) 82%, black);
+  box-shadow: none;
+}
+#inbox .ctrl-btn-accent:hover { border-color: currentColor; }
 .inbox-brief { margin-top: 12px; }
 .inbox-brief pre {
   white-space: pre-wrap;

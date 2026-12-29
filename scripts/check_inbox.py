@@ -38,6 +38,31 @@ MODEL_CHECK = """({buildInbox: rows, firstPrerequisite: first}) => {
 }"""
 
 
+def assert_inbox_contrast(page):
+    """Check opaque control colors in each real browser and theme under test."""
+    for selector in (".inbox-owner", ".inbox-actions .ctrl-btn-accent"):
+        control = page.locator(selector)
+        expect(control).to_be_visible()
+        ratio = control.evaluate("""el => {
+          const style = getComputedStyle(el);
+          const ctx = document.createElement("canvas").getContext("2d");
+          function luminance(css) {
+            ctx.clearRect(0, 0, 1, 1);
+            ctx.fillStyle = css;
+            ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+            if (a !== 255) throw new Error("Expected a solid control surface");
+            const linear = n => n <= .04045 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4;
+            return .2126 * linear(r / 255) + .7152 * linear(g / 255) + .0722 * linear(b / 255);
+          }
+          const fg = luminance(style.color), bg = luminance(style.backgroundColor);
+          return (Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05);
+        }""")
+        assert ratio >= 4.5, (selector, ratio)
+        print("Inbox contrast", page.locator("html").get_attribute("data-theme"),
+              selector, round(ratio, 2), flush=True)
+
+
 def inbox_check(page, capture, assert_fits):
     def key(name):
         return page.locator(f'#inbox-view [data-key="{name}"]')
@@ -56,6 +81,7 @@ def inbox_check(page, capture, assert_fits):
     expect(key("all")).to_contain_text("6")
     expect(page.locator(".inbox-item")).to_have_count(5)
     assert_fits(page, ".inbox-info")
+    assert_inbox_contrast(page)
     page.locator("#inbox").evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
     capture(page, "inbox")
     assert assets() == 2
@@ -76,7 +102,8 @@ def inbox_check(page, capture, assert_fits):
     key("wait").press("Enter")
     expect(info).to_have_attribute("data-task", "T008")
     expect(page.locator(".inbox-evidence")).to_contain_text("T002 · opencode")
-    expect(key("link-T002")).to_have_text("先看 T002 ↗")
+    expect(key("link-T002")).to_have_text("先看 T002 →")
+    expect(key("link-T002")).to_have_accessible_name("先看 T002 · opencode")
     key("link-T002").press("Enter")
     expect(info).to_have_attribute("data-task", "T002")
     expect(key("open")).to_be_focused()

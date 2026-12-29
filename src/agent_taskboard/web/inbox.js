@@ -223,9 +223,9 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
       const related = el("div", "inbox-relations");
       related.append(el("span", "", label("peers")));
       for (const id of links.slice(0, 5)) {
-        const title = first?.id === id ? label("jump", { id }) : id + " ↗";
-        const btn = control("link-" + id, title, () => pick(id, true));
-        btn.setAttribute("aria-label", label("point", { id, agent: owner(model.items.get(id).row) }));
+        const title = first?.id === id ? label("jump", { id }) : id;
+        const btn = control("link-" + id, title + " →", () => pick(id, true));
+        btn.setAttribute("aria-label", title + " · " + owner(model.items.get(id).row));
         related.append(btn);
       }
       if (links.length > 5) related.append(el("span", "", label("more", { count: links.length - 5 })));
