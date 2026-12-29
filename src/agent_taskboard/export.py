@@ -311,15 +311,13 @@ def build_export(
                     has_branch = sheet.status == "doing" and gitops.branch_exists(sheet.branch, cwd=repo_root)
                 if sheet.status == "doing" and has_branch:
                     start = base if base is not None else sheet.base
+                    all_paths = checks.task_changed_paths(
+                        sheet, cfg, repo_root, base=start, uncommitted=uncommitted_paths,
+                    )
                     if base is not None and branch_entry is not None and "ahead" in branch_entry:
                         ahead = branch_entry["ahead"]
                     else:
                         ahead, _ = checks.task_ahead_behind(sheet, cfg, repo_root, base=start)
-                    if base is not None and branch_entry is not None and ahead == 0 and "ahead" in branch_entry:
-                        committed: list[str] = []
-                    else:
-                        committed = checks.task_committed(sheet, cfg, repo_root, base=start)
-                    all_paths = list(dict.fromkeys(committed + (uncommitted_paths or [])))
             except (gitops.GitError, OSError):
                 # A branch may have disappeared since for-each-ref. Verify evidence live.
                 branch_entry = None
@@ -331,7 +329,6 @@ def build_export(
             evidence = checks.evaluate_test_evidence(
                 repo_root, cfg, sheet,
                 current_head=branch_entry["tip"] if branch_entry is not None else None,
-                uncommitted=uncommitted_paths,
                 head_resolved=head_resolved,
             )
             test_result = checks.test_status(evidence)

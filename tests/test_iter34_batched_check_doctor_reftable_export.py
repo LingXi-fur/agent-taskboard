@@ -587,18 +587,14 @@ class ExportAndBoundedStaleTests(unittest.TestCase):
                 patch.dict(os.environ, env, clear=True),
                 patch.object(gitops, "uncommitted_entries", wraps=gitops.uncommitted_entries) as status_spy,
                 patch.object(checks, "evaluate_test_evidence", wraps=checks.evaluate_test_evidence) as ev_spy,
-                patch.object(checks, "task_committed", wraps=checks.task_committed) as diff_spy,
             ):
                 payload = export.build_export(repo, cfg, sheets, use_cache=False)
 
             self.assertEqual(len(payload["tasks"]), 9)
             # Exactly 1 git status per doing task (3 total, down from 9)!
             self.assertEqual(status_spy.call_count, 3)
-            # Test evidence evaluated ONLY for the 3 doing tasks (not the 6 done tasks)!
+            # Test evidence evaluated ONLY for the 3 active tasks (not the 6 done tasks)!
             self.assertEqual(ev_spy.call_count, 3)
-            # T001 has ahead == 0 so task_committed skipped on Git >= 2.41!
-            if (config.git_version() or (0, 0)) >= (2, 41):
-                self.assertEqual(diff_spy.call_count, 2)
 
             # Plain worktree dir without .git inside a dirty parent repo MUST NOT leak parent uncommitted files!
             plain_dir = repo / ".worktrees" / "T010"

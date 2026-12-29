@@ -541,9 +541,11 @@ def task_uncommitted(sheet: Sheet, cfg: config.Config) -> list[str]:
 
 def task_changed_paths(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, base: str | None = None,
+    uncommitted: list[str] | None = None,
 ) -> list[str]:
     committed = task_committed(sheet, cfg, repo_root, base=base)
-    return list(dict.fromkeys(committed + task_uncommitted(sheet, cfg)))
+    local = uncommitted if uncommitted is not None else task_uncommitted(sheet, cfg)
+    return list(dict.fromkeys(committed + local))
 
 
 def scope_lines(
