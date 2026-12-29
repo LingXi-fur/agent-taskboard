@@ -188,7 +188,7 @@ class EnrichedReviewTests(unittest.TestCase):
             self._git(wt2, "commit", "-qm", "commit work")
             shutil.rmtree(wt2)
 
-            res = self._atb(repo, "review", t2)
+            res = self._atb(repo, "review", t2, "--lang", "zh")
             self.assertEqual(res.returncode, 0, res.stderr)
             out = res.stdout
             self.assertNotIn("审查的是已提交部分", out)

@@ -127,6 +127,18 @@ def _run(
     return proc
 
 
+def log_lines(args: list[str], cwd: Path) -> Iterator[str]:
+    """Stream Git history, discarding diagnostics and rejecting partial results."""
+    with subprocess.Popen(
+        ["git", "log", *args], cwd=cwd, env=git_env(), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+    ) as proc:
+        for line in proc.stdout:
+            yield line.rstrip("\n")
+        if proc.wait():
+            raise GitError("could not read Git history")
+
+
 def local_branch_ref(branch: str, cwd: str | Path | None = None) -> str:
     """Prefer a local branch to a tag. Pinned OIDs need no extra Git call."""
     if branch.startswith("refs/") or branch in ("HEAD", "@") or _HEX_OID_RE.fullmatch(branch):

@@ -111,14 +111,30 @@ atb init --target main --test "pytest -q" --agent-rules --hooks
 atb init --agent-rules CLAUDE.md
 ```
 
-`atb init` 会自动探测仓库当前/默认分支以及常见项目栈的测试命令（`cargo test`、`go test ./...`、`bun`/`pnpm`/`yarn`/`npm test`、`pytest`、`make test`、`python3 -m unittest discover -s tests`）。未识别到技术栈时写入 `test = ""`，只有任务单另设命令时才要求测试通过，范围和工作树检查仍生效。首次初始化时可用 `--target` 与 `--test` 手动覆盖（已有 `.taskboard/config.toml` 时绝不覆盖）。传入 `--agent-rules [FILE]`（默认 `AGENTS.md`）可幂等写入或更新给 AI Agent 阅读的 `atb` 协作规则片段；传入 `--hooks` 可在初始化同时一键安装 worktree 感知的 `pre-commit` 范围守卫与 `pre-push` 防误推钩子（例如 `atb init --agent-rules --hooks`）。
+首次运行 `atb init --lang zh` 会写入 `lang = "zh"`。`atb init --lang en` 切换为英文。对已有配置，只有显式传入 `--lang` 才会更新语言，其他设置保持原样。支持双语的命令优先使用 `--lang`，其次是 `ATB_LANG`，然后是 `.taskboard/config.toml` 中的 `lang`。三者都未指定语言时，默认语言并非英语的命令会依次检查 `LC_ALL`、`LC_MESSAGES`、`LANG`，仅当第一个非空值表示英语时切换到英语。其他情况沿用命令原有默认值。例如，在 `zh_CN.UTF-8` 下，`atb pr` 仍使用英文，`status` 保留原有的中英混合输出。显式将 `ATB_LANG` 设为空字符串只会跳过系统语言检测。
 
-首次初始化时，`atb init --json` 会返回 `detected_stack` 和 `test`。读取 `package.json`、`pyproject.toml`、`setup.cfg` 和 `Makefile` 时，只接受不超过 64 KiB 的普通文件，跳过符号链接和命名管道。
+首次初始化默认选当前分支。若 `origin/HEAD` 等远端默认分支与当前分支不同，即使本地还没有该分支，终端也会显示警告。若要以该分支为目标，先从远端跟踪分支创建对应的本地分支。首次可用 `--target main` 和 `--test CMD` 覆盖检测结果，之后直接修改 `.taskboard/config.toml`。已有配置时，普通 `init` 跳过技术栈检测，`atb init --json` 仍返回 `detected_stack` 和配置中的 `test`。项目清单读取会跳过符号链接、管道和超过 64 KiB 的文件。
 
-- Python 项目同时有 pytest 配置或依赖和 `uv.lock` 时，使用 `uv run pytest`。
-- Node 项目优先使用 Bun 或有效的 `scripts.test`。缺少这些信号时，根据配置文件或开发依赖选择 Vitest（`npx vitest run`、`pnpm exec vitest run` 或 `yarn vitest run`）或 Jest（`npx jest`）。
-- Gradle 项目优先用 `./gradlew test`，没有包装脚本时用 `gradle test`。Maven 使用 `mvn test`，仓库根目录有 `*.sln` 或 `*.csproj` 时使用 `dotnet test`。
-- Ruby 的 `Gemfile` 和 `spec/` 对应 `bundle exec rspec`，Elixir 的 `mix.exs` 对应 `mix test`。PHP 项目同时有 `composer.json` 和 PHPUnit 配置时使用 `./vendor/bin/phpunit`。
+用 `--agent-rules [FILE]` 幂等更新协作规则（默认 `AGENTS.md`）。`atb init --agent-rules --hooks` 还会安装检查改动范围的 `pre-commit` 和防误推的 `pre-push` 钩子。
+
+| 项目或标记 | 自动选择的测试命令 |
+|---|---|
+| Rust / Go | `cargo test` / `go test ./...` (`go.work` → 各模块路径) |
+| Deno / Bun | `deno test` / `bun run test`, `bun test` |
+| Node.js | `npm test`, `pnpm test`, `yarn test` |
+| Vitest / Jest | `npx vitest run`, `pnpm exec vitest run`, `yarn vitest run` / `npx jest`, `pnpm exec jest`, `yarn jest` |
+| Python · pytest / uv / Poetry / tox | `pytest`, `uv run pytest`, `poetry run pytest`, `tox` |
+| Python · unittest | `python3 -m unittest discover -s tests`, `uv run python -m unittest discover -s tests`, `poetry run python -m unittest discover -s tests` |
+| Gradle · POSIX / Windows / PATH | `./gradlew test` / `gradlew.bat test` / `gradle test` |
+| Maven · POSIX / Windows / PATH | `./mvnw test` / `mvnw.cmd test` / `mvn test` |
+| .NET / Swift / Zig | `dotnet test` / `swift test` / `zig build test` |
+| CMake / Make | `ctest --output-on-failure` / `make test` |
+| Ruby · RSpec / Rake | `bundle exec rspec` / `bundle exec rake test` |
+| Elixir | `mix test` |
+| PHP · Composer / Pest / PHPUnit | `composer test` / `./vendor/bin/pest` / `./vendor/bin/phpunit` |
+| 纯文档或未识别的项目 | `test = ""` |
+
+POSIX 包装脚本需要可执行权限。有效测试命令为空时，无需通过测试即可就绪，范围和工作树检查仍生效。任务单可以单独指定命令。测试按参数直接启动。需要 `&&` 或环境变量赋值时可用包装脚本，POSIX 下也可显式使用 `sh -c '...'`。输出超过 1 MiB 时，首尾各保留最多 512 KiB，中间显示截断提示，切分时保留完整的 UTF-8 字符。
 
 ### 1. 写任务单（`atb new`）
 
@@ -217,12 +233,12 @@ task sheet updated (/tmp/.../demo-repo/.taskboard/tasks/T002.md); commit it your
 
 ```bash
 atb prompt T001 --lang zh
-atb prompt T001 --copy
-atb dispatch
-atb dispatch --copy
+atb prompt T001 --lang zh --copy
+atb dispatch --lang zh
+atb dispatch --lang zh --copy
 ```
 
-`atb dispatch` 真实输出：
+以下示例使用含空格的 POSIX 路径。
 
 ```markdown
 ## 项目：demo-repo
@@ -231,13 +247,13 @@ atb dispatch --copy
 
 | ID | 标题 | Agent | 状态 | 发这句话 |
 |---|---|---|---|---|
-| T001 | Update greeting message | claude | doing | 请在 /tmp/.../demo-repo 运行 PYTHONPATH=src python3 -m agent_taskboard prompt T001，按交接文本执行。全程中文，完成后不要 push、不要合并。 |
+| T001 | Update greeting message | claude | doing | 请执行 `cd '/tmp/team projects/demo-repo'`，再运行 atb prompt T001 --lang zh，按交接文本执行。全程中文，完成后不要 push、不要合并。 |
 
 ### opencode
 
 | ID | 标题 | Agent | 状态 | 发这句话 |
 |---|---|---|---|---|
-| T002 | Localize greeting | opencode | doing | 请在 /tmp/.../demo-repo 运行 PYTHONPATH=src python3 -m agent_taskboard prompt T002，按交接文本执行。全程中文，完成后不要 push、不要合并。 |
+| T002 | Localize greeting | opencode | doing | 请执行 `cd '/tmp/team projects/demo-repo'`，再运行 atb prompt T002 --lang zh，按交接文本执行。全程中文，完成后不要 push、不要合并。 |
 ```
 
 `atb prompt` 会生成含绝对 worktree 路径、分支、`allow`/`deny` 范围、“不要 push / 不要合并”规则、测试命令、回报格式与任务单正文的完整交接文本（有 `## 返工` 小节时会自动置顶）。`atb dispatch --lang zh|en` 按窗口生成活跃任务转发清单。
@@ -247,6 +263,8 @@ atb dispatch --copy
 ### 4. 盯进度（`atb watch`、`atb status`、`atb board`）
 
 **纯人工看板**可在 `.taskboard/config.toml` 顶层设置 `sessions = false`，也可临时运行 `ATB_NO_SESSIONS=1 atb status`。环境变量还接受 `true`、`yes` 和 `on`。状态、审查、站会、统计和导出会跳过会话存储及用量采集，保留 Git 和任务检查。`atb sessions --json` 返回空列表和 `"disabled": true`。
+
+`sessions = false` 也会关闭实时活动采集，但 HTTP 会话端点仍可单独扫描。需要整个进程都跳过会话扫描时，用 `ATB_NO_SESSIONS=1 atb serve` 启动 HTTP 服务。PowerShell 下先运行 `$env:ATB_NO_SESSIONS = "1"`，再运行 `atb serve`。
 
 终端不足 85 列时，`status` 自动精简表格，`--stale` 会单独一行显示空闲时长和已知原因。可用 `--json` 查看完整内容。测试输出优先按 UTF-8 解码，失败时回退到本地编码。Linux 容器缺少 `/bin/ps` 时，执行器可通过 `/proc` 核实进程身份。
 
@@ -486,7 +504,7 @@ atb review T001 --lang zh
 | `missing_branch` | 任务分支或 worktree 缺失或无法读取 |
 | `scope_violation` | 已提交或未提交改动命中 `denied` 或超出 `allow` 范围 |
 | `uncommitted` | worktree 仍有未提交改动 |
-| `test_not_passed` | 最近一次测试未通过或无测试记录 |
+| `test_not_passed` | 已配置测试，但当前提交无有效的通过记录 |
 | `merge_conflict` | 与目标分支（`merge-tree`）或活跃任务存在冲突（或目标引用不可读） |
 | `doctor_fail` | 与本任务相关的 `doctor` `FAIL`（如 worktree 缺失或分支不一致） |
 
@@ -554,7 +572,7 @@ marked T002 done; task sheet updated — commit it yourself (never pushed)
 
 测试记录包含任务提交（`head_sha`）和工作树是否有未提交改动。新增提交或上次测试时有本地改动，都需要在干净的任务分支上重新运行 `atb check T001 --test`。
 
-默认情况下，`atb done --merge` 检查范围、未提交变更和当前任务提交对应的测试通过记录。配合 `--clean` 可在合并后移除工作树和分支。合并默认留在本地（`--no-push`）。旧配置 `push_after_done` 已弃用，即使为 true 也会被忽略。显式加上 `--push` 时，如果跟踪配置不完整、有歧义，或推送地址数量不等于一个，命令会在合并前停止。
+默认情况下，`atb done --merge` 检查范围、未提交变更，并在有效测试命令非空时检查当前提交的测试通过记录。配合 `--clean` 可在合并后移除工作树和分支。合并默认留在本地（`--no-push`）。旧配置 `push_after_done` 已弃用，即使为 true 也会被忽略。显式加上 `--push` 时，如果跟踪配置不完整、有歧义，或推送地址数量不等于一个，命令会在合并前停止。
 
 本地 `develop` 跟踪 `upstream/trunk` 时，默认推送到 `upstream` 的 `trunk` 分支。没有跟踪关系时，使用 `origin` 或唯一远端上的同名分支。若指定了推送远端，优先采用 `branch.<target>.pushRemote`，其次采用 `remote.pushDefault`。推送使用已核验的合并提交，并关闭自动跟随标签。推送被拒时保留本地合并。如果推送成功但期间本地目标分支发生移动，`atb` 会报告已推送的提交，保留任务原状态和工作树。
 
@@ -721,14 +739,14 @@ stateDiagram-v2
 - `atb check` 和 `atb prompt` 不改变任务单状态。
 - `atb review` 会把 `doing` 或 `rework` 改为 `review`。
 - `dropped` 是合法状态（放弃任务时可手动把任务单改成 `status = "dropped"`）。
-- `done --merge` / `done --clean` 额外要求：主 worktree、当前处于目标分支、没有会被覆盖的未提交文件，且最近一次测试通过。
+- `done --merge` / `done --clean` 额外要求：主 worktree、当前处于目标分支、没有会被覆盖的未提交文件，有效测试命令非空时还需当前提交的测试通过记录。
 
 ## 命令速查
 
 | 命令 | 用途 |
 |---|---|
 | `atb scan [--target REF] [--lang en\|zh] [--json] [--summary \| --html FILE] [--fail-on conflict\|overlap\|never]` | 无需初始化即可检查现有工作树。 |
-| `atb init [--target B] [--test CMD] [--agent-rules [FILE]] [--hooks] [--json]` | 创建 `.taskboard/`（自动探测分支与测试命令），可选写入 `AGENTS.md`/`CLAUDE.md` 协作规则并一键安装 worktree 感知 git 钩子（`--hooks`）。 |
+| `atb init [--lang en\|zh] [--target B] [--test CMD] [--agent-rules [FILE]] [--hooks] [--json]` | 创建 `.taskboard/`（自动探测分支与测试命令），可选写入 `AGENTS.md`/`CLAUDE.md` 协作规则并一键安装 worktree 感知 git 钩子（`--hooks`）。 |
 | `atb new ["标题"] (--agent X \| --like ID \| --template NAME \| --list-templates) [--from-issue REF] [--issue-repo OWNER/REPO] [--allow G]... [--deny G]... [--add-allow G]... [--add-deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | 创建 `todo` 任务单（或用 `--list-templates` 列出 `[templates.<name>]` 模板）；`--from-issue REF`（`42`、`#42`、`owner/repo#42` 或 GitHub Issue URL，可选 `--issue-repo OWNER/REPO`）通过 `gh` 只读导入标题、背景链接与 `- [ ]` 验收项并写入 `issue`/`issue_url` 供 `atb pr` 自动生成 `Closes #N`；`--like ID` 与 `--template NAME`（互斥）可预填 agent/allow/deny/test/正文（`--add-allow`/`--add-deny` 追加，`--allow`/`--deny` 替换），`--dry-run` 只打印不落盘；`--body` 从 UTF-8 文件或 stdin 写入正文，`--copy-to DIR` 额外复制到 `DIR/ATB_TASK_<ID>.md`。创建后默认自动跑 `atb lint`，`--no-lint` 可关闭。 |
 | `atb adopt WORKTREE --agent AGENT [--title TITLE] [--allow GLOB ...] [--deny GLOB ...] [--depends ID ...] [--dry-run] [--lang en\|zh] [--json]` | 预演或接管已有的关联工作树。 |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | 不用手改 TOML 直接编辑任务单（增删选项可重复）。 |
@@ -790,8 +808,7 @@ stateDiagram-v2
   `show`、`start` 也都支持 `--json`，便于脚本调用。
 - **`done --merge` 有门禁。** 与 `review --json` 完全同一套判定（越界、
   未提交、测试未过或缺失、合并冲突、doctor FAIL），有 blocker 就逐条
-  列出并拒绝；任务单没配 `test` 且从未跑过测试时，提示先
-  `atb check ID --test` 或填写 `test` 字段。`--force` 照常合并并打印
+  列出并拒绝。有效命令为 `test = ""` 时跳过测试门禁。`--force` 照常合并并打印
   "已忽略的 blocker" 清单（仍保留允许完成 `doing` 任务的原语义）。
   `--reviewed FILE`（与 `--force` 互斥）读取互审结论 Markdown：该任务小节
   （如 `## T052：…`）的结论行写明可合并（如 `- **结论**：已小修可合并` 或
@@ -1081,7 +1098,7 @@ atb mcp --repo /path/to/repo --read-only --print-config cursor
 
 ### 安装或移除客户端配置
 
-先预览目标路径和服务条目。确认后，在同一条命令末尾加上 `--apply`。移除时使用相同的客户端和路径。
+先预览目标路径和服务条目。确认后，在同一条命令末尾加上 `--apply`。移除时使用相同的客户端和路径。`install`、`uninstall` 和只读的 `status` 子命令都可用 `--client claude-code` 代替 `--client claude`。
 
 ```bash
 atb mcp --install cursor --read-only
@@ -1100,6 +1117,7 @@ atb mcp --uninstall cursor --apply
 | `codex` | `.codex/config.toml` | **`~/.codex/config.toml`** |
 | `antigravity` | — | **`~/.gemini/antigravity/mcp_config.json`** |
 
+- GUI 客户端可能没有终端的 PATH。用 `atb mcp install --client generic --config client.json --command "C:\My Tools\atb.exe" --dry-run --json` 预览，确认 `entry` 后加 `--apply` 并去掉 `--dry-run`。`--command PATH` 只接收可执行文件，默认 `atb`，也可使用 pipx 或虚拟环境的绝对路径。
 - `atb mcp --install generic --config FILE --dry-run` 可预览 `mcpServers` JSON 变更。通用安装和移除必须指定 `--config` 或 `--target`。用户路径支持 Linux 的 `XDG_CONFIG_HOME` 和 Windows 的 `APPDATA` 绝对路径。
 - `--target FILE` 可覆盖安装和移除路径，也适用于 Antigravity。项目范围在仓库外须指定 `--repo` 或 `--target`。安装参数与 `--print-config` 一致，演示模式仅写入 `mcp --demo` 启动参数。
 - `--install` 和 `--uninstall` 默认只预览。加上 `--json` 可查看 `action`、`applied`、`backup_path` 和 `preview`。配置相同（`unchanged`）或待移除的条目不存在（`absent`）时不会写入。
@@ -1123,7 +1141,7 @@ atb mcp --uninstall cursor --apply
 
 ```bash
 atb run --list-presets                 # 查看可直接粘贴的 [runners.<agent>] 预设模板
-atb run T001 --preset antigravity --lang zh --dry-run  # 本地预览单次交接
+atb run T001 --preset antigravity --lang zh --dry-run --json  # 查看 prompt_preview，纯文本只显示命令等信息
 atb run T001 --start --dry-run         # 仅预演，传入 --start 也不写入
 atb run T001 --start --check           # 在隔离 worktree 执行 Agent 并在结束后自动跑 check --test
 atb run T001 --cmd 'codex exec - < {prompt_file}' --lang zh --timeout 1800 --json

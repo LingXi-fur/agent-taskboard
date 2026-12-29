@@ -25,6 +25,11 @@ MCP_CLIENTS = ("claude", "cursor", "codex", "antigravity", "opencode")
 MCP_CONFIG_CHOICES = (*MCP_CLIENTS, "opencode-v1", "all")
 INSTALLABLE_CLIENTS = (*MCP_CLIENTS, "opencode-v1", "generic")
 
+
+def canonical_mcp_client(client: str) -> str:
+    return "claude" if client == "claude-code" else client
+
+
 #: Default values for the known configuration keys (DESIGN.md section 3).
 DEFAULTS: dict[str, Any] = {
     "target": "main",
@@ -92,6 +97,7 @@ def render_config_toml(
     target: str = DEFAULTS["target"],
     test: str = DEFAULTS["test"],
     sessions: bool = DEFAULTS["sessions"],
+    lang: str | None = None,
 ) -> str:
     """Render a starter ``.taskboard/config.toml`` with properly quoted values."""
     return (
@@ -106,6 +112,7 @@ def render_config_toml(
         'require_ready_for_done = true\n'
         'stale_hours = 3\n'
         + ('sessions = false\n' if sessions is False else '')
+        + (f'lang = {json.dumps(lang)}\n' if lang else '')
     )
 
 
@@ -128,6 +135,26 @@ def detect_target_branch(repo_root: str | os.PathLike) -> str:
     if len(branches) == 1:
         return next(iter(branches))
     return DEFAULTS["target"]
+
+
+@gitops.per_worktree()
+def remote_default(repo_root: Path) -> tuple[str, str] | None:
+    """Use local symbolic remote HEADs only. Prefer origin, skip ambiguous remotes."""
+    refs = gitops._run(
+        ["for-each-ref", "--format=%(refname:strip=2)%09%(symref:strip=2)", "refs/remotes/*/HEAD"],
+        cwd=repo_root, check=False,
+    )
+    defaults = {}
+    for row in refs.stdout.splitlines():
+        ref, _, dest = row.partition("\t")
+        remote = ref.removesuffix("/HEAD")
+        if dest.startswith(remote + "/"):
+            defaults[ref] = dest[len(remote) + 1:]
+    if "origin/HEAD" in defaults:
+        return "origin/HEAD", defaults["origin/HEAD"]
+    if len(set(defaults.values())) == 1:
+        return next(iter(defaults.items()))
+    return None
 
 
 def _uses_pytest(text: str) -> bool:
@@ -491,10 +518,14 @@ def normalize_lang(value: str) -> str:
 def resolve_lang(
     explicit: str | None = None, cfg: Config | None = None, *, default: str = "zh"
 ) -> str:
-    """Resolve atb's language independently of the process locale."""
+    """Prefer explicit choices. An explicitly empty ATB_LANG keeps legacy defaults."""
     for value in (explicit, os.environ.get("ATB_LANG"), cfg.lang if cfg else None):
         if value and (code := normalize_lang(value)):
             return code
+    if default != "en" and "ATB_LANG" not in os.environ:
+        locale = os.getenv("LC_ALL") or os.getenv("LC_MESSAGES") or os.getenv("LANG", "")
+        if normalize_lang(locale) == "en":
+            return "en"
     return default
 
 

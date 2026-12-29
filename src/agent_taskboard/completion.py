@@ -14,7 +14,7 @@ Task-ID completion runs through the hidden ``atb __complete-ids`` fast path,
 which walks up from the current working directory to find ``.taskboard/tasks/``
 and parses only the TOML header (between the ``+++`` fences) of each task
 sheet—no git subprocesses and no session-store scans.  The hot path imports
-only os, stat and sys so a single invocation stays well under 100 ms.
+the shared sheet helpers but avoids the CLI parser, Git and adapters.
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ from __future__ import annotations
 import os
 import stat
 import sys
+
+from . import sheet
 
 #: Shells supported by ``atb completion <shell>``.
 SUPPORTED_SHELLS: tuple[str, ...] = ("zsh", "bash", "fish", "powershell")
@@ -320,7 +322,7 @@ def _read_header_fields(path: str) -> tuple[str, str, str] | None:
     fields = _parse_header_fields(path)
     if fields:
         tid = fields[0]
-        # Mirror sheet.validate_task_id without importing sheet on Tab.
+        # Bound header size for interactive completion.
         if (0 < len(tid) <= 128 and tid.isascii() and tid[0].isalnum()
                 and all(c.isalnum() or c in "_-" for c in tid)
                 and tid == os.path.splitext(os.path.basename(path))[0]):
@@ -329,11 +331,7 @@ def _read_header_fields(path: str) -> tuple[str, str, str] | None:
     return None
 
 
-def _task_id_sort_key(task_id: str) -> tuple[int, str, int, str]:
-    idx = len(task_id.rstrip("0123456789"))
-    if idx < len(task_id) <= 128 and task_id.isascii():
-        return (0, task_id[:idx], int(task_id[idx:]), task_id)
-    return (1, task_id, 0, task_id)
+_task_id_sort_key = sheet.task_id_sort_key
 
 
 def _parse_status_list(raw: str | None) -> list[str]:

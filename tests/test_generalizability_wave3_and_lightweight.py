@@ -149,7 +149,7 @@ class BoardTests(unittest.TestCase):
             self.git("commit", "-qm", status)
         os.utime(path, (old.timestamp(), old.timestamp()))
         items.append(review)
-        with patch.object(subprocess, "run", wraps=subprocess.run) as calls:
+        with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as calls:
             # The real Git commits and sheet mtimes above postdate fixture creation.
             data = standup.collect_standup(self.repo, self.cfg, items, now=datetime.now(UTC), since="24h")
         self.assertEqual({row["id"] for row in data["shipped"]},

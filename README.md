@@ -8,6 +8,17 @@
 
 Run `atb scan --lines` in a trusted Git repo. It compares registered worktrees, including detached checkouts, and shows which edits touch the same lines. Pick a lead or ask both sides to review. Nothing is sent automatically. No account, task sheet, model key or hook required.
 
+**Zero third-party Python runtime dependencies.** The Python 3.11+ standard library and Git are enough on macOS, Linux, Windows with PowerShell and minimal containers.
+
+| Goal | Start here |
+|---|---|
+| Set up a project | `atb init --lang en` detects 15+ tech stacks. Plain-docs projects can disable the test gate with `test = ""`. |
+| Work without agents | For a human-only board, `sessions = false` skips session scans in board commands and live activity. `ATB_NO_SESSIONS=1` disables scans process-wide, including the HTTP server. |
+| Review progress | Use the `atb top` TUI, the Apple Liquid Glass console with `atb serve --open`, or an interactive offline HTML board with `atb board --out board.html`. |
+| Connect tools | The generic MCP installer accepts `--config` and `--command`. User locations support XDG and APPDATA. CI emits GitHub PR annotations and SARIF 2.1.0. |
+
+**Lightweight startup** · `atb doctor --perf` reports a budget of `6 / 3 / 3 / 11 / 3 / False`. The first five numbers count package modules for the CLI parser, MCP server, MCP scan, TUI and adapter loader. The last flag means adapter loading leaves `sqlite3` unloaded.
+
 ## Scan your worktrees
 
 Install with Python 3.11+, Git 2.38+ and pipx. To try a checked-out branch, use `pipx install .` from the agent-taskboard root. The demo uses five disposable worktrees.
@@ -72,7 +83,7 @@ Start in the main worktree of a trusted repo with at least one commit.
 Use your own paths and the ID printed by `atb new`.
 
 ```bash
-atb init
+atb init --lang en
 atb new "Fix cart totals" --agent codex --allow "src/cart/**" --allow "tests/**"
 atb start T001
 atb prompt T001 --lang en --copy
@@ -149,6 +160,7 @@ Preview a scan-only connection in the current repo, apply it to `.mcp.json`, or 
 atb mcp --install claude --scan-only
 atb mcp --install claude --scan-only --apply
 atb mcp --uninstall claude
+atb mcp install --client generic --config client.json --command "/path with spaces/atb" --scan-only --dry-run
 ```
 
 Only `--apply` writes changes. It backs up an existing config before replacing it atomically. To remove the entry, repeat the last command with `--apply`.
@@ -211,7 +223,7 @@ atb run T002 --start --check
 Use `atb run T002 --status` or `atb run T002 --tail` from another terminal.
 `atb run T002 --cancel` stops the active process group.
 
-For Gemini in Antigravity, preview the handoff locally with `atb run T002 --preset antigravity --dry-run`.
+For Gemini in Antigravity, run `atb run T002 --preset antigravity --dry-run --json` to read the handoff locally in `prompt_preview`. The text preview shows command metadata only.
 Launching it sends the handoff to the model provider through `agy` and may consume quota.
 
 ## Local data and safety

@@ -123,7 +123,7 @@ Choose whichever cockpit fits your workflow (or run both side by side):
 
 ```bash
 # Option A: zero-dependency, read-only live terminal dashboard
-# Keys: ↑/↓ or j/k select · s stale-only · r refresh · l en/zh · ? help · q quit
+# Keys: ↑/↓ or j/k select · s stale-only · r Radar · R / Space refresh · l en/zh · ? help · q quit
 atb top
 
 # Option B: offline Apple Liquid Glass Web Console (Kanban + List + Inline Diff + DAG)
@@ -153,7 +153,7 @@ atb sync --all --dry-run
 ```
 
 - `atb conflicts` runs read-only `git merge-tree --write-tree` pairwise across all active branches — separating **real merge conflicts** from same-file clean auto-merges and baseline drift without touching any worktree.
-- `atb check --all --test` verifies scope and runs tests across every active task in one shot.
+- `atb check --all --test` checks active tasks and runs configured tests. `atb check --all` warns about incomplete coverage when sheets are malformed or unreadable, or an active task lacks `base`, `branch` or a worktree. Use `atb check --all --test --strict` in CI to fail on gaps and uncommitted changes.
 - `atb sync --all --dry-run` predicts rebase collisions against your target branch without mutating a single file.
 
 When `T001` merges into `main` first and `T002`/`T003` fall behind, bring the remaining branches up to date cleanly (any conflicting branch is auto-aborted back to its original commit without disturbing the others):
@@ -175,7 +175,7 @@ atb prompt T002 --lang en --copy
 
 ## Recipe 3 — Native MCP Setup Across Claude Code, Cursor, Windsurf, Codex, OpenCode & Antigravity
 
-Try a handoff in a disposable repository, then choose how much of a trusted project the client can see. Install `atb` where the host can find it on PATH.
+Try a handoff in a disposable repository, then choose how much of a trusted project the client can see. If your GUI client cannot find `atb` on PATH, pin the executable with `--command`.
 
 ### 1. Generate ready-to-paste configs for your editor or CLI
 
@@ -192,6 +192,12 @@ atb mcp --print-config cursor --repo /path/to/your-repo --read-only
 # OpenCode 2 / OpenCode 1
 atb mcp-config --format v2 --repo /path/to/your-repo --read-only
 atb mcp-config --format v1 --repo /path/to/your-repo --read-only
+```
+
+For another client using `mcpServers` JSON, preview the generic installer. `--config` names the client file and `--command` names one executable. Replace `--dry-run` with `--apply` to write.
+
+```bash
+atb mcp install --client generic --config client.json --command "/opt/My Tools/bin/atb" --read-only --dry-run --json
 ```
 
 ### 2. Drop the snippet into your client
@@ -288,6 +294,8 @@ Or browse the complete commented template in [`examples/runners.toml`](../exampl
 
 Use bare placeholders (`{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`). The runner quotes their values for the shell. Leave the placeholders themselves unquoted.
 
+POSIX examples
+
 ```toml
 [runners.claude]
 command = 'claude -p "$(cat {prompt_file})"'
@@ -302,6 +310,22 @@ command = 'opencode run "$(cat {prompt_file})"'
 timeout = 1800
 ```
 
+On Windows, run `atb run --list-presets` from PowerShell. These templates use stdin redirection in the Windows command shell. Choose one set for your platform.
+
+```toml
+[runners.claude]
+command = "claude -p < {prompt_file}"
+
+[runners.codex]
+command = "codex exec - < {prompt_file}"
+
+[runners.opencode]
+command = "opencode run < {prompt_file}"
+
+[runners.gemini]
+command = 'gemini -p "Follow the instructions on stdin." < {prompt_file}'
+```
+
 ### 3. Preview the exact command with `--dry-run` first
 
 ```bash
@@ -310,10 +334,10 @@ atb run T001 --dry-run
 
 # Even with --start, this preview creates no worktree.
 atb run T001 --start --dry-run
-atb run T001 --preset antigravity --dry-run
+atb run T001 --preset antigravity --dry-run --json
 ```
 
-The preview shows a proposed prompt path without creating files or starting an agent. The Antigravity preset also shows the Gemini handoff locally. Launching that preset sends the handoff to the provider via `agy`.
+The preview shows a proposed prompt path without creating files or starting an agent. Plain text shows command metadata. With Antigravity, `--dry-run --json` includes the local Gemini handoff in `prompt_preview`. Launching that preset sends the handoff to the provider via `agy`.
 
 ### 4. Execute headlessly and auto-verify scope + tests
 

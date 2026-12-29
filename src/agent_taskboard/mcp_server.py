@@ -1182,18 +1182,18 @@ def _mcp_args(
     return args
 
 
-def client_config_entry(client: str, args: list[str]) -> dict[str, Any]:
+def client_config_entry(client: str, args: list[str], *, command: str = "atb") -> dict[str, Any]:
     """Shared server value for printed snippets and config file edits."""
     if client in ("opencode", "opencode-v1"):
-        return {"type": "local", "command": ["atb", *args]}
-    return {"command": "atb", "args": args}
+        return {"type": "local", "command": [command, *args]}
+    return {"command": command, "args": args}
 
 
-def codex_table(args: list[str]) -> str:
+def codex_table(args: list[str], *, command: str = "atb") -> str:
     toml_args = ", ".join(json.dumps(item, ensure_ascii=False) for item in args)
     return (
         "[mcp_servers.agent-taskboard]\n"
-        'command = "atb"\n'
+        f'command = {json.dumps(command, ensure_ascii=False)}\n'
         f"args = [{toml_args}]\n"
     )
 

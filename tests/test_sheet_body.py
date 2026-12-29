@@ -135,7 +135,7 @@ class SheetBodyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._setup(Path(tmp))
 
-            result = self._atb(repo, "new", "默认模板", "--agent", "opencode")
+            result = self._atb(repo, "new", "默认模板", "--agent", "opencode", "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
 
             _, parsed = self._read(repo)

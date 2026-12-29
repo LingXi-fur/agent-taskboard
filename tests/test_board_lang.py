@@ -19,6 +19,7 @@ SRC = ROOT / "src"
 class BoardLangTests(unittest.TestCase):
     def _env(self, home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = ""  # Exercise the fallback without inheriting a system locale.
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull

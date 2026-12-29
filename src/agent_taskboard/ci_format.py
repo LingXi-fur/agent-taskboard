@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import quote
 
 from . import __version__
+from .sheet import TASK_ID_RE
 
 FORMATS = ("text", "json", "github", "sarif")
 
@@ -23,7 +24,6 @@ _ANSI = re.compile(
 )
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _DRIVE = re.compile(r"[a-zA-Z]:")
-_TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Traversal, Windows paths, UNC shares and absolute paths after punctuation.
 _HOST_PATH = re.compile(r"\.\./|\\|[A-Za-z]:/|//|(?<!\w)/")
 
@@ -58,7 +58,7 @@ def _safe_rel_path(raw: str) -> str | None:
 
 
 def _task(task_id: str, sheet_file: str | None = None) -> tuple[str, str | None]:
-    if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id) or ".." in task_id:
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):
         return "unknown", None
     if (
         isinstance(sheet_file, str)
@@ -95,6 +95,12 @@ class _Finding:
     message: str
     path: str | None
     sheet: str | None = None
+    line: int | None = None
+
+
+def _line(item: dict[str, Any]) -> int | None:
+    value = item.get("line")
+    return value if type(value) is int and value > 0 else None
 
 
 def _lint_findings(result: dict[str, Any]) -> Iterator[_Finding]:
@@ -108,7 +114,7 @@ def _lint_findings(result: dict[str, Any]) -> Iterator[_Finding]:
         if _HOST_PATH.search(message):
             message = "Check the paths in the task sheet"
         level = "warning" if item["level"] == "warn" else "error"
-        yield _Finding(task_id, rule, level, f"{task_id} {rule}: {message}", path)
+        yield _Finding(task_id, rule, level, f"{task_id} {rule}: {message}", path, line=_line(item))
 
 
 def _check_findings(payload: dict[str, Any], *, strict: bool = False) -> Iterator[_Finding]:
@@ -116,9 +122,13 @@ def _check_findings(payload: dict[str, Any], *, strict: bool = False) -> Iterato
         task_id, sheet = _task(item["id"], item.get("sheet_file"))
         for key, reason in (("denied", "denied by scope"), ("outside", "outside allowed scope")):
             for name in item.get(key, []):
+                line = None
+                if isinstance(name, dict):
+                    line = _line(name)
+                    name = name.get("path")
                 path = _safe_rel_path(name)
                 message = f"{task_id}: {_clean(path) if path else '[path omitted]'} is {reason}"
-                yield _Finding(task_id, f"scope-{key}", "error", message, path, sheet)
+                yield _Finding(task_id, f"scope-{key}", "error", message, path, sheet, line)
         test = item.get("test") or {}
         code = test.get("exit_code", 0)
         home_writes = test.get("home_writes") or item.get("home_writes")
@@ -132,10 +142,10 @@ def _check_findings(payload: dict[str, Any], *, strict: bool = False) -> Iterato
             yield _Finding(task_id, "test-failed", "error", f"{task_id}: {', '.join(reasons)}", sheet)
         if item.get("error") is not None:
             message = _error_message(item["error"])
-            yield _Finding(task_id, "task-error", "error", f"{task_id}: {message}", sheet)
+            yield _Finding(task_id, "task-error", "error", f"{task_id}: {message}", sheet, line=_line(item))
         if item.get("warning"):
             message = _error_message(item["warning"])
-            yield _Finding(task_id, "incomplete-coverage", "warning", f"{task_id}: {message}", sheet)
+            yield _Finding(task_id, "incomplete-coverage", "warning", f"{task_id}: {message}", sheet, line=_line(item))
         if item.get("uncommitted"):
             message = f"{task_id}: uncommitted changes in {len(item['uncommitted'])} file(s)"
             yield _Finding(task_id, "uncommitted", "error" if strict else "warning", message, sheet)
@@ -151,6 +161,8 @@ def _github(command: str, findings: Iterable[_Finding]) -> str:
         title = _property(f"atb {command} ({label})")
         # A literal legacy marker cannot be sent as a truthful file property.
         file = f"file={_property(finding.path)}," if finding.path and "##[" not in finding.path else ""
+        if file and finding.line:
+            file += f"line={finding.line},"
         lines.append(f"::{finding.level} {file}title={title}::{_data(finding.message)}")
     return "\n".join(lines)
 
@@ -179,7 +191,10 @@ def _sarif(command: str, findings: Iterable[_Finding]) -> str:
         }
         path = finding.path or finding.sheet or ".taskboard/config.toml"
         uri = quote(path, safe="/")
-        result["locations"] = [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]
+        physical = {"artifactLocation": {"uri": uri}}
+        if finding.path and finding.line:
+            physical["region"] = {"startLine": finding.line}
+        result["locations"] = [{"physicalLocation": physical}]
         results.append(result)
     driver = {
         "name": "agent-taskboard",

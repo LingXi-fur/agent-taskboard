@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import struct
 from collections import Counter
@@ -41,7 +42,7 @@ from datetime import datetime, timezone
 from heapq import nlargest
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from . import _paths
 from ._sqlite import sqlite_uri as _sqlite_uri
@@ -138,12 +139,65 @@ def _decode(raw: bytes) -> str | None:
     return text or None
 
 
+_FILE_URI_RE = re.compile(r"(?i:file://)[^\s\"'<>|;&)]+")
+_SECOND_ARG_RE = re.compile(r"\s(?:[A-Za-z]:[\\/]|~[\\/]|/|\\\\|--?\w)")
+_NEEDS_PATH_QUOTE = frozenset(" \t<>|;&(),'\"")
+
+
+def _strip_file_uri(raw: str) -> str:
+    if raw.lower() == "file:///absolute/path/to/file":
+        return " "
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return " "
+    path = parsed.path
+    if parsed.netloc and parsed.netloc.lower() not in ("localhost", "[::1]", "127.0.0.1"):
+        path = f"//{parsed.netloc}{path}" if path.strip("/") else ""
+    elif not path.strip("/"):
+        path = ""
+    elif re.match(r"^/+[A-Za-z]:[\\/]", path):
+        path = path.lstrip("/")
+    return path or " "
+
+
+def _quote_structured_path(value: str) -> str:
+    if any(ch in _NEEDS_PATH_QUOTE for ch in value):
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+_CMD_PLACEHOLDERS = (
+    "file:///absolute/path/to/file",
+    "/absolute/path/to/file",
+)
+
+
+def _clean_command_text(value: str) -> str:
+    """Strip documentation placeholders while keeping ``file://`` URI tokens intact."""
+    text = value
+    for placeholder in _CMD_PLACEHOLDERS:
+        text = text.replace(placeholder, " ")
+    return text.strip()
+
+
 def _clean_text(value: str) -> str:
     """URL-decode one path/command and remove documentation placeholders.
 
     Antigravity stores some paths as ``file:///Users/example/%E4%BB%A3...``; the
     percent-decoded absolute path is what the worktree matcher needs.
     """
+    if "file://" in value.lower():
+        stripped = value.strip()
+        if (
+            stripped[:7].lower() == "file://"
+            and stripped.lower().count("file://") == 1
+            and not any(ch in stripped for ch in "\r\n\"'<>|;")
+            and not _SECOND_ARG_RE.search(stripped)
+        ):
+            value = _strip_file_uri(stripped)
+        else:
+            value = _FILE_URI_RE.sub(lambda m: _strip_file_uri(m.group(0)), value)
     text = unquote(value)
     for placeholder in _PLACEHOLDER_PATHS:
         text = text.replace(placeholder, " ")
@@ -242,9 +296,11 @@ def _tool_parts(value: bytes, pos: int = 0, end: int | None = None) -> list[str]
             argument = args.get(key)
             if not isinstance(argument, str) or not argument:
                 continue
-            cleaned = _clean_text(argument)
+            is_cmd = key == "CommandLine"
+            cleaned = _clean_command_text(argument) if is_cmd else _clean_text(argument)
             if cleaned:
-                parts.append(cleaned[:300])
+                clipped = cleaned[:300]
+                parts.append(clipped if is_cmd else _quote_structured_path(clipped))
     return parts
 
 

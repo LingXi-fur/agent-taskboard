@@ -266,7 +266,7 @@ class PushTests(unittest.TestCase):
 
             zh_out = base / "board-zh.html"
             self.assertEqual(
-                self._atb(repo, "board", "--html", str(zh_out)).returncode, 0
+                self._atb(repo, "board", "--html", str(zh_out), "--lang", "zh").returncode, 0
             )
             zh_html = zh_out.read_text(encoding="utf-8")
             self.assertIn('class="board-upstream"', zh_html)

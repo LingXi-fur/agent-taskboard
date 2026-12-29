@@ -19,6 +19,7 @@ SRC = ROOT / "src"
 class CliTests(unittest.TestCase):
     def _env(self, tmp: str) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = "zh"  # The template and report assertions below use Chinese.
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -255,6 +256,7 @@ class NewLikeTests(unittest.TestCase):
 
     def _env(self, home: Path) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = "zh"  # The template and report assertions below use Chinese.
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull

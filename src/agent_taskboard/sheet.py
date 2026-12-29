@@ -40,6 +40,13 @@ STATUSES = ("todo", "doing", "review", "rework", "done", "dropped")
 TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
+def task_id_sort_key(task_id: str) -> tuple[int, str, int, str]:
+    idx = len(task_id.rstrip("0123456789"))
+    if idx < len(task_id) <= 128 and task_id.isascii():
+        return (0, task_id[:idx], int(task_id[idx:]), task_id)
+    return (1, task_id, 0, task_id)
+
+
 def validate_task_id(task_id: str) -> str:
     """Require a single safe task name before deriving any paths from it."""
     if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id):

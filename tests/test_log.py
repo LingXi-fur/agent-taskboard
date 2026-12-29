@@ -162,7 +162,7 @@ class LogTests(unittest.TestCase):
             )
 
             # Default output: hides test output
-            res = self._atb(repo, "log", tid)
+            res = self._atb(repo, "log", tid, "--lang", "zh")
             self.assertEqual(res.returncode, 0, res.stderr)
             out = res.stdout
             self.assertIn("todo → doing", out)
@@ -207,7 +207,7 @@ class LogTests(unittest.TestCase):
             self._commit_sheet(repo, tid, "add sheet", "2026-11-16T08:00:00Z")
             self.assertEqual(self._atb(repo, "start", tid).returncode, 0)
 
-            res = self._atb(repo, "log", tid)
+            res = self._atb(repo, "log", tid, "--lang", "zh")
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("uncommitted  todo → doing", res.stdout)
 

@@ -112,7 +112,7 @@ class BoardReviewTests(unittest.TestCase):
             self._git(tmp / "worktrees" / "T002", "add", "-A")
             self._git(tmp / "worktrees" / "T002", "commit", "-qm", "T002 edit")
 
-            result = self._atb(tmp, "conflicts")
+            result = self._atb(tmp, "conflicts", "--lang", "zh")
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertIn("真实冲突", result.stdout)
             self.assertIn("f.txt", result.stdout)
@@ -165,7 +165,7 @@ class BoardReviewTests(unittest.TestCase):
             self.assertTrue(data["errors"])
             self.assertIn("T001", data["errors"][0]["tasks"])
 
-            result = self._atb(tmp, "conflicts")
+            result = self._atb(tmp, "conflicts", "--lang", "zh")
             self.assertEqual(result.returncode, 2)
             self.assertIn("无法判断", result.stdout)
 
@@ -316,7 +316,7 @@ class BoardReviewTests(unittest.TestCase):
             self._write_sheet(tmp, "T001", "审查任务")
             self.assertEqual(self._atb(tmp, "start", "T001").returncode, 0)
 
-            result = self._atb(tmp, "review", "T001")
+            result = self._atb(tmp, "review", "T001", "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("## 验收清单", result.stdout)
             self.assertIn("- [ ] item one", result.stdout)
@@ -329,7 +329,7 @@ class BoardReviewTests(unittest.TestCase):
             self.assertEqual(sheet.status, "review")
 
             # running review again keeps the status
-            self._atb(tmp, "review", "T001")
+            self._atb(tmp, "review", "T001", "--lang", "zh")
             self.assertEqual(self._read_sheet(tmp, "T001").status, "review")
 
     def test_review_out_file(self):
@@ -340,7 +340,7 @@ class BoardReviewTests(unittest.TestCase):
             self.assertEqual(self._atb(tmp, "start", "T001").returncode, 0)
 
             out = tmp / "review.md"
-            result = self._atb(tmp, "review", "T001", "--out", str(out))
+            result = self._atb(tmp, "review", "T001", "--out", str(out), "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(out.exists())
             self.assertIn("## 验收清单", out.read_text(encoding="utf-8"))
@@ -356,7 +356,7 @@ class BoardReviewTests(unittest.TestCase):
             self._git(tmp, "worktree", "remove", str(tmp / "worktrees" / "T001"))
             self._git(tmp, "branch", "-D", "opencode/t001")
 
-            result = self._atb(tmp, "review", "T001")
+            result = self._atb(tmp, "review", "T001", "--lang", "zh")
             self.assertEqual(result.returncode, 2, result.stdout)
             self.assertEqual(self._read_sheet(tmp, "T001").status, "doing")
 
@@ -367,8 +367,8 @@ class BoardReviewTests(unittest.TestCase):
             self._write_sheet(tmp, "T001", "返工任务")
             self.assertEqual(self._atb(tmp, "start", "T001").returncode, 0)
 
-            self.assertEqual(self._atb(tmp, "rework", "T001", "--note", "第一次意见").returncode, 0)
-            self.assertEqual(self._atb(tmp, "rework", "T001", "--note", "第二次意见").returncode, 0)
+            self.assertEqual(self._atb(tmp, "rework", "T001", "--note", "第一次意见", "--lang", "zh").returncode, 0)
+            self.assertEqual(self._atb(tmp, "rework", "T001", "--note", "第二次意见", "--lang", "zh").returncode, 0)
 
             sheet = self._read_sheet(tmp, "T001")
             self.assertEqual(sheet.status, "rework")
@@ -409,7 +409,7 @@ class BoardReviewTests(unittest.TestCase):
             sheet.status = "done"
             path.write_text(sheet_mod.dump(sheet), encoding="utf-8")
 
-            result = self._atb(tmp, "rework", "T001", "--note", "x")
+            result = self._atb(tmp, "rework", "T001", "--note", "x", "--lang", "zh")
             self.assertEqual(result.returncode, 2, result.stdout)
             after = sheet_mod.parse(path.read_text(encoding="utf-8"))
             self.assertEqual(after.status, "done")

@@ -157,7 +157,7 @@ class FormatTests(SarifAssertions, unittest.TestCase):
 
     def test_task_sheet_id_syntax(self):
         for task_id in ("", " ", "A B", "A:B", ".foo", "-foo", "x..y", "..", "a/b",
-                        "T001\n", "T\t001", "T001\udce2", "T\x1b[31m001", "x" * 65):
+                        "T001\n", "T\t001", "T001\udce2", "T\x1b[31m001", "A.1_b-2"):
             with self.subTest(task_id=task_id):
                 payload = {"findings": [lint_item(id=task_id)]}
                 self.assertNotIn("file=", ci.render_lint_github(payload))
@@ -166,7 +166,7 @@ class FormatTests(SarifAssertions, unittest.TestCase):
                 task = {"id": task_id, "denied": ["\udce2"]}
                 result, = self.sarif(ci.render_check_sarif(task))
                 self.assertEqual(uri(result), ".taskboard/config.toml")
-        for task_id in ("A.1_b-2", "0" * 64):
+        for task_id in ("A1_b-2", "0" * 64, "x" * 65):
             payload = {"findings": [lint_item(id=task_id)]}
             self.assertIn(f"file=.taskboard/tasks/{task_id}.md,", ci.render_lint_github(payload))
 

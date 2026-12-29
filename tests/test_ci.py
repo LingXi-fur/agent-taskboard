@@ -287,6 +287,7 @@ class CliAndRunnerTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         with (
+            mock.patch.dict("os.environ", ATB_LANG="zh"),
             mock.patch.object(ci, "run_gh", side_effect=fake_runner),
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),

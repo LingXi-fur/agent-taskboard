@@ -40,6 +40,7 @@ from .sheet import (
     render_new_sheet,
     slugify,
     to_dict,
+    task_id_sort_key,
     validate_task_id,
 )
 
@@ -101,10 +102,6 @@ def _collect_sessions(*args, **kwargs):
 
 def _evidence_roots(*args, **kwargs):
     return _sessions.evidence_roots(*args, **kwargs)
-
-
-def _has_off_repo_evidence(*args, **kwargs):
-    return _sessions.has_off_repo_evidence(*args, **kwargs)
 
 
 def _map_session_to_task(*args, **kwargs):
@@ -258,7 +255,7 @@ def _load_tasks(
                 or not resolved_root.is_relative_to(repo_root.resolve())):
             raise OSError("unsafe tasks directory")
         paths = sorted((p for p in tasks_dir.iterdir() if _fingerprint.is_markdown_filename(p.name)),
-                       key=lambda p: (completion._task_id_sort_key(p.stem), p.name))
+                       key=lambda p: (task_id_sort_key(p.stem), p.name))
     except (OSError, RuntimeError) as exc:
         if invalid is not None or invalid_files is not None:
             if isinstance(exc, RuntimeError):
@@ -348,6 +345,43 @@ def _ensure_gitignore(repo_root: Path) -> Path:
     return path
 
 
+def _set_init_lang(path: Path, raw: bytes, lang: str) -> None:
+    """Update the root language only, keeping comments, nested tables and file mode."""
+    import tomllib
+
+    source = raw.decode("utf-8")
+    newline = "\r\n" if "\r\n" in source else "\n"
+    expected = tomllib.loads(source)
+    value = json.dumps(lang)
+    if "lang" not in expected:
+        updated = f"lang = {value}{newline}" + source
+    else:
+        chunks = []
+        root = True
+        for line, key, comments in mcp_install._statements(source):
+            if key.startswith("["):
+                root = False
+            if root and key and not key.startswith("#") and mcp_install._header_path(f"[{key}]") == ("lang",):
+                prefix, _, rest = line.partition("=")
+                spaces = rest[:len(rest) - len(rest.lstrip(" \t"))]
+                suffix = comments or line[len(line.rstrip(" \t\r\n")):]
+                line = f"{prefix}={spaces}{value}{suffix}"
+            chunks.append(line)
+        updated = "".join(chunks)
+    content = updated.encode("utf-8")
+    expected["lang"] = lang
+    if len(content) > 256 * 1024 or not mcp_install._toml_equal(tomllib.loads(updated), expected):
+        raise AtbError("cannot safely update config.toml language")
+    try:
+        with mcp_install._parent(path, create=False) as directory:
+            current, info = mcp_install._read(directory, path.name) if directory else (None, None)
+        if current != raw:
+            raise AtbError("config.toml changed during init, retry")
+        mcp_install._write(path, raw, info, content, create_backup=False, preserve_mode_mask=0o777)
+    except (OSError, ValueError) as exc:
+        raise AtbError(f"cannot update {path}: {exc}") from exc
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     tb_dir = repo_root / ".taskboard"
@@ -363,18 +397,43 @@ def cmd_init(args: argparse.Namespace) -> int:
     except OSError as exc:
         raise AtbError(f"cannot initialize {tasks_dir}: {exc}") from exc
 
-    detected_test, detected_stack = config.detect_test_command(repo_root)
+    lang = getattr(args, "lang", None)
+    if existing_cfg is None or args.json:
+        detected_test, detected_stack = config.detect_test_command(repo_root)
     if existing_cfg is not None:
         target_branch = existing_cfg.target
         test_cmd = existing_cfg.test
-        message = f".taskboard already exists; nothing overwritten ({config_path})"
+        if lang and lang != existing_cfg.lang:
+            _set_init_lang(config_path, raw, lang)
+            message = f"updated lang={lang} ({config_path})"
+        else:
+            message = f".taskboard already exists; nothing overwritten ({config_path})"
     else:
         target_branch = getattr(args, "target", None) or config.detect_target_branch(repo_root)
+        if not getattr(args, "target", None):
+            remote = config.remote_default(repo_root)
+            if remote and remote[1] != target_branch:
+                ref, default = remote
+                create_en = create_zh = ""
+                if not gitops.branch_exists(default, repo_root):
+                    source = f"{ref.removesuffix('/HEAD')}/{default}"
+                    create_en = f"Create local {default!r} from {source!r} first. "
+                    create_zh = f"请先从 {source!r} 创建本地分支 {default!r}。"
+                warning = (
+                    f"warning: detected target {target_branch!r}, {ref} points to {default!r}. "
+                    f"{create_en}Use --target {shlex.quote(default)} on first init or edit .taskboard/config.toml."
+                )
+                if config.resolve_lang(lang, default="") != "en":
+                    warning += (
+                        f"\n警告：检测到目标分支 {target_branch!r}，{ref} 指向 {default!r}。"
+                        f"{create_zh}首次初始化可用 --target {shlex.quote(default)}，或修改 .taskboard/config.toml。"
+                    )
+                print(warning, file=sys.stderr)
         override_test = getattr(args, "test", None)
         test_cmd = override_test if override_test is not None else detected_test
         try:
             with config_path.open("x", encoding="utf-8") as handle:
-                handle.write(config.render_config_toml(target=target_branch, test=test_cmd))
+                handle.write(config.render_config_toml(target=target_branch, test=test_cmd, lang=lang))
         except OSError as exc:
             raise AtbError(f"cannot initialize {config_path}: {exc}") from exc
         message = (
@@ -1260,11 +1319,17 @@ def cmd_sync(args: argparse.Namespace) -> int:
 # check
 # --------------------------------------------------------------------------- #
 
+def _utf8_tail_start(data: bytes | bytearray, limit: int) -> int:
+    """Skip continuation bytes left by a cut through a UTF-8 character."""
+    start = max(0, len(data) - limit)
+    while start < len(data) and 0x80 <= data[start] <= 0xBF:
+        start += 1
+    return start
+
+
 def _last_4kb(text: str) -> str:
-    data = text.encode("utf-8")
-    if len(data) <= 4096:
-        return text
-    return data[-4096:].decode("utf-8", errors="replace")
+    data = text[-4096:].encode("utf-8")
+    return data[_utf8_tail_start(data, 4096):].decode("utf-8")
 
 
 def _split_windows_command(command: str) -> list[str]:
@@ -1349,7 +1414,7 @@ def _split_test_command(
 
 @gitops.per_worktree()
 def _run_test(
-    command: str, worktree: Path, timeout: int, env: dict | None = None
+    command: str, worktree: Path, timeout: int, env: dict | None = None, *, lang: str | None = None
 ) -> dict:
     # Capture the checkout before spawning. A test may itself commit or clean
     # files; it must never certify the resulting HEAD retroactively.
@@ -1358,7 +1423,7 @@ def _run_test(
     if (worktree / ".git").exists():
         head = gitops.rev_parse("HEAD", cwd=worktree)
         dirty = bool(gitops.uncommitted_files(worktree))
-    result = _execute_test(command, worktree, timeout, gitops.worktree_env(env))
+    result = _execute_test(command, worktree, timeout, gitops.worktree_env(env), lang=lang)
     result.update(head_sha=head, dirty=dirty)
     return result
 
@@ -1391,7 +1456,7 @@ def _stop_test_group(proc: subprocess.Popen) -> None:
             raise
 
 
-def _decode_test_output(raw: bytes | str) -> str:
+def _decode_test_output(raw: bytes | bytearray | str) -> str:
     if isinstance(raw, str):
         text = raw
     else:
@@ -1404,7 +1469,133 @@ def _decode_test_output(raw: bytes | str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) -> dict:
+_TEST_OUTPUT_LIMIT = 1024 * 1024
+
+
+def _test_hint(command: str, lang: str) -> str:
+    # Ignore punctuation inside quoted arguments such as Python -c programs.
+    bare = re.sub(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", " ", command)
+    if re.search(r"&&|\||;|^\s*[A-Za-z_][A-Za-z_0-9]*=", bare):
+        if lang == "en":
+            return "\nTests run without a shell. Use a wrapper script or sh -c '...'."
+        return "\n测试命令直接执行。请使用包装脚本或 sh -c '...'。"
+    return ""
+
+
+def _has_fileno(stream) -> bool:
+    try:
+        fd = stream.fileno()
+    except (AttributeError, ValueError, OSError):
+        return False
+    return type(fd) is int and fd >= 0
+
+
+def _test_output(proc: subprocess.Popen, timeout: int) -> tuple[int, str]:
+    """Drain the pipe until EOF and wait for the leader under one deadline."""
+    from contextlib import ExitStack
+
+    deadline = time.monotonic() + timeout
+    head = bytearray()
+    tail = bytearray()
+    half = _TEST_OUTPUT_LIMIT // 2
+    timed_out = truncated = False
+
+    def append(chunk: bytes | str) -> None:
+        nonlocal truncated
+        if isinstance(chunk, str):
+            chunk = chunk.encode("utf-8")
+        take = min(half - len(head), len(chunk))
+        head.extend(chunk[:take])
+        if len(tail) + len(chunk) - take > half:
+            truncated = True
+        tail.extend(chunk[max(take, len(chunk) - half):])
+        if len(tail) > half:
+            del tail[:-half]
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        return left
+
+    # Keep the leader unreaped until EOF. A child can inherit stdout, exit
+    # after the leader and still need group termination on timeout.
+    pipe = proc.stdout
+    stderr = getattr(proc, "stderr", None)
+    with ExitStack() as stack:
+        for stream in (pipe, stderr):
+            if stream is not None:
+                stack.callback(stream.close)
+        try:
+            if not _has_fileno(pipe) or (stderr is not None and not _has_fileno(stderr)):
+                outputs = proc.communicate(timeout=timeout)
+                if not (isinstance(outputs, tuple) and len(outputs) == 2
+                        and all(data is None or isinstance(data, (bytes, str)) for data in outputs)):
+                    outputs = tuple(stream.read() for stream in (pipe, stderr) if stream is not None)
+                for data in outputs:
+                    if data:
+                        append(data)
+                code = proc.returncode
+            elif os.name == "nt":
+                # Windows selectors cannot wait on anonymous pipes. Peek before
+                # each raw read so even an escaped writer cannot block shutdown.
+                while proc.returncode is None:
+                    import _winapi
+                    import msvcrt
+
+                    left = remaining()
+                    try:
+                        available, _ = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(pipe.fileno()))
+                    except BrokenPipeError:
+                        break
+                    if not available:
+                        time.sleep(min(0.01, left))
+                        continue
+                    chunk = pipe.read(min(65536, available))
+                    if not chunk:
+                        break
+                    append(chunk)
+                code = proc.wait(timeout=remaining())
+            else:
+                import selectors
+
+                with selectors.DefaultSelector() as selector:
+                    selector.register(pipe, selectors.EVENT_READ)
+                    while selector.select(remaining()):
+                        chunk = pipe.read(65536)
+                        if not chunk:
+                            break
+                        append(chunk)
+                code = proc.wait(timeout=remaining())
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _stop_test_group(proc)
+            proc.wait()
+            code = -1
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                proc.wait()
+    if truncated:
+        # A non-final UTF-8 decoder leaves an incomplete final sequence unconsumed.
+        import codecs
+
+        end = head[-3:]
+        _, complete = codecs.utf_8_decode(end, "replace", False)
+        del head[len(head) - len(end) + complete:]
+        del tail[:_utf8_tail_start(tail, half)]
+        head.extend(b"\n[output truncated to 1 MiB]\n")
+    head.extend(tail)
+    output = _decode_test_output(head)
+    if timed_out:
+        output += f"\n[timeout after {timeout}s]"
+    return code, output
+
+
+def _execute_test(
+    command: str, worktree: Path, timeout: int, env: dict | None, *, lang: str | None = None
+) -> dict:
+    lang = lang or config.resolve_lang()
     try:
         argv = _split_test_command(command)
     except ValueError as exc:
@@ -1422,10 +1613,15 @@ def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) 
                             or argv[0].startswith(("./", ".\\"))):
         local = worktree / argv[0]
         if local.is_symlink() or not local.is_file():
+            message = (
+                f"工作树中找不到测试可执行文件：{argv[0]}"
+                if lang == "zh"
+                else f"test executable not found in worktree: {argv[0]}"
+            )
             return {
                 "exit_code": 127,
                 "duration": 0.0,
-                "output": f"test executable not found in worktree: {argv[0]}",
+                "output": message + _test_hint(command, lang),
             }
         argv[0] = str(local.absolute())
     try:
@@ -1435,33 +1631,20 @@ def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) 
             env=env,
             start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+            bufsize=0,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
     except FileNotFoundError:
+        message = f"找不到命令：{argv[0]}" if lang == "zh" else f"command not found: {argv[0]}"
         return {
             "exit_code": 127,
             "duration": round(time.monotonic() - start, 3),
-            "output": f"command not found: {argv[0]}",
+            "output": message + _test_hint(command, lang),
         }
-    timed_out = False
-    try:
-        out, _ = proc.communicate(timeout=timeout)
-        code = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _stop_test_group(proc)
-        try:
-            out, _ = proc.communicate(timeout=3)
-        except subprocess.TimeoutExpired as exc:
-            # An escaped process may still own a copy of the output pipe.
-            proc.kill()
-            proc.wait()
-            out = exc.output
-        code = -1
-    output = _decode_test_output(out or b"")
-    if timed_out:
-        output += f"\n[timeout after {timeout}s]"
+    code, output = _test_output(proc, timeout)
+    if code == 127:
+        output += _test_hint(command, lang)
     return {
         "exit_code": code,
         "duration": round(time.monotonic() - start, 3),
@@ -1480,7 +1663,7 @@ def _iter_home_files(root: Path) -> set[str]:
 
 
 def _run_test_isolated(
-    command: str, worktree: Path, timeout: int
+    command: str, worktree: Path, timeout: int, *, lang: str | None = None
 ) -> tuple[dict, list[str]]:
     """Run tests with a throwaway HOME and return files they created under it."""
     home = Path(tempfile.mkdtemp(prefix="atb-home-"))
@@ -1500,7 +1683,7 @@ def _run_test_isolated(
     env.setdefault("GIT_COMMITTER_EMAIL", "atb@example.invalid")
     before = _iter_home_files(home)
     try:
-        result = _run_test(command, worktree, timeout, env=env)
+        result = _run_test(command, worktree, timeout, env=env, lang=lang)
         result["isolated"] = True
     finally:
         after = _iter_home_files(home)
@@ -1566,7 +1749,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 @gitops.per_worktree()
 def _check_task(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *, run_tests: bool, strict: bool = False,
-    ci_report: bool = False,
+    ci_report: bool = False, lang: str | None = None,
 ) -> dict:
     missing = [key for key in ("base", "branch") if not getattr(sheet, key).strip()]
     if missing:
@@ -1609,16 +1792,17 @@ def _check_task(
     test_error = None
     command = checks.effective_test_command(sheet, cfg)
     if run_tests and command:
+        lang = lang or config.resolve_lang(cfg=cfg)
         try:
             if cfg.isolate_home:
                 test_result, home_files = _run_test_isolated(
-                    command, worktree, cfg.test_timeout
+                    command, worktree, cfg.test_timeout, lang=lang
                 )
                 test_result["home_writes"] = bool(home_files)
                 test_result["home_files"] = home_files[:20]
                 test_result["home_files_more"] = max(0, len(home_files) - 20)
             else:
-                test_result = _run_test(command, worktree, cfg.test_timeout)
+                test_result = _run_test(command, worktree, cfg.test_timeout, lang=lang)
             _append_run(repo_root, sheet.id, command, test_result)
         except (AtbError, OSError) as exc:
             if not ci_report:
@@ -1751,6 +1935,7 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
             try:
                 payload = _check_task(
                     repo_root, cfg, sheet, run_tests=args.test, strict=args.strict, ci_report=ci_report,
+                    lang=lang,
                 )
                 results.append(_attach_sheet_file(payload, sheet.id, sfile))
             except (AtbError, OSError, ValueError, RuntimeError) as exc:
@@ -1800,6 +1985,7 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
     try:
         payload = _check_task(
             repo_root, cfg, sheet, run_tests=args.test, strict=args.strict, ci_report=ci_report,
+            lang=lang,
         )
     except (AtbError, OSError) as exc:
         if not ci_report:
@@ -2393,15 +2579,13 @@ def _print_conflicts(result: dict, lang: str = "zh") -> None:
 
 def _optional_board_lang(explicit: str | None, *, default: str) -> str:
     """Commands that also work outside a board must not require one."""
-    lang = config.resolve_lang(explicit, default="")
-    if lang:
-        return lang
+    if config.normalize_lang(explicit or "") or config.normalize_lang(os.getenv("ATB_LANG", "")):
+        return config.resolve_lang(explicit, default=default)
     try:
         root = config.find_board_root()
         return config.resolve_lang(cfg=config.load_config(root), default=default)
     except AtbError:
-        # A board is optional here and only contributes a language preference.
-        return default
+        return config.resolve_lang(explicit, default=default)
 
 
 @gitops.per_worktree()
@@ -3153,42 +3337,35 @@ def cmd_board(args: argparse.Namespace) -> int:
 DISPATCH_STATUSES = ("todo", "doing", "rework")
 
 
-def _dispatch_message(repo_root: Path, sheet: Sheet, lang: str) -> str:
+def _dispatch_message(repo_root: Path, sheet: Sheet, lang: str, *, pin_zh: bool = False) -> str:
     repo = prompts.inline_code(prompts.location(str(repo_root)))
     if lang == "en":
         if sheet.status == "rework":
             return (
                 f"{sheet.id} was sent back. Run {repo}, then "
-                f"`atb prompt {sheet.id}`; "
+                f"`atb prompt {sheet.id} --lang en`; "
                 f'the "Rework" section at the top is what to change. '
                 f"Reply in English; do not push or merge when done."
             )
         if sheet.status == "todo":
             return (
                 f"Run {repo}, then `atb start {sheet.id}`, "
-                f"then run `atb prompt {sheet.id}` and follow the handoff. "
+                f"then run `atb prompt {sheet.id} --lang en` and follow the handoff. "
                 f"Reply in English; do not push or merge when done."
             )
         return (
-            f"Run {repo}, then `atb prompt {sheet.id}` and follow the handoff. "
+            f"Run {repo}, then `atb prompt {sheet.id} --lang en` and follow the handoff. "
             "Reply in English; do not push or merge when done."
         )
+    prompt = f"atb prompt {sheet.id}" + (" --lang zh" if pin_zh else "")
     if sheet.status == "rework":
         return (
             f'{sheet.id} 被打回了，请执行 {repo}，再运行 '
-            f'atb prompt {sheet.id}，'
+            f'{prompt}，'
             f'最前面的"返工"小节就是要改的内容。全程中文，完成后不要 push、不要合并。'
         )
-    if sheet.status == "todo":
-        return (
-            f"请执行 {repo}，再运行 atb start "
-            f"{sheet.id}，再运行 atb prompt "
-            f"{sheet.id}，按交接文本执行。全程中文，完成后不要 push、不要合并。"
-        )
-    return (
-        f"请执行 {repo}，再运行 atb prompt "
-        f"{sheet.id}，按交接文本执行。全程中文，完成后不要 push、不要合并。"
-    )
+    start = f"，再运行 atb start {sheet.id}" if sheet.status == "todo" else ""
+    return f"请执行 {repo}{start}，再运行 {prompt}，按交接文本执行。全程中文，完成后不要 push、不要合并。"
 
 
 def cmd_dispatch(args: argparse.Namespace) -> int:
@@ -3211,7 +3388,7 @@ def cmd_dispatch(args: argparse.Namespace) -> int:
             "agent": sheet.agent,
             "status": sheet.status,
             "window": sheet.window,
-            "message": _dispatch_message(repo_root, sheet, lang),
+            "message": _dispatch_message(repo_root, sheet, lang, pin_zh=args.lang == "zh" or cfg.lang != "zh"),
         })
 
     groups = [{"name": name, "tasks": grouped[name]} for name in sorted(grouped)]
@@ -4192,12 +4369,12 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         key=lambda item: item.last_active_at or item.started_at or _EPOCH,
         reverse=True,
     ):
-        task_id, foreign = _sessions.session_mapping(session, worktrees, branches, repo_root)
+        task_id, foreign, off_repo = _sessions.session_evidence(
+            session, worktrees, branches, repo_root, allowed_roots=allowed_roots, path_cache=path_cache,
+        )
         row = _session_to_row(session, task_id, args.redact)
         row["foreign_cwd"] = foreign
-        row["off_repo_evidence"] = _has_off_repo_evidence(
-            session, allowed_roots, path_cache
-        )
+        row["off_repo_evidence"] = off_repo
         rows.append(row)
 
     if args.json:
@@ -4347,7 +4524,16 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     if args.command == "mcp-config":
         client = "opencode-v1" if args.format == "v1" else "opencode"
     else:
-        install_client = args.install or args.uninstall
+        if args.mcp_action:
+            if not args.client or client or args.install or args.uninstall:
+                raise AtbError(f"mcp {args.mcp_action} requires --client CLIENT and no other action")
+        elif args.client:
+            raise AtbError("--client requires mcp install, uninstall or status")
+        if args.mcp_command is not None:
+            if not args.install and args.mcp_action != "install":
+                raise AtbError("--command requires mcp install or --install")
+            mcp_install.validate_command(args.mcp_command)
+        install_client = args.client or args.install or args.uninstall
         if isinstance(args.target, list):
             if len({Path(value).absolute() for value in args.target}) > 1:
                 raise AtbError("--config and --target must name the same file")
@@ -4476,7 +4662,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     check_payload = None
     if args.check and not args.dry_run:
-        check_payload = _check_task(repo_root, cfg, _load_task(repo_root, sheet.id), run_tests=True)
+        check_payload = _check_task(repo_root, cfg, _load_task(repo_root, sheet.id), run_tests=True, lang=lang)
         result["check"] = check_payload
 
     if args.json:
@@ -4888,6 +5074,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.set_defaults(func=cmd_scan)
 
     p_init = sub.add_parser("init", help="create .taskboard/ and auto-detected config")
+    _add_lang(p_init, "save the board language")
     p_init.add_argument("--target", type=_nonempty_arg, help="merge target branch (default: auto-detected)")
     p_init.add_argument("--test", type=str.strip, help="default test command (auto-detected, use an empty string to disable)")
     p_init.add_argument(
@@ -5360,6 +5547,12 @@ def build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,  # Writes require the full --apply flag.
         help="run the zero-dependency stdio MCP server for AI coding hosts",
     )
+    p_mcp.add_argument("mcp_action", choices=("install", "uninstall", "status"), nargs="?",
+                       help="manage a registration with --client CLIENT")
+    p_mcp.add_argument("--client", type=config.canonical_mcp_client, choices=config.INSTALLABLE_CLIENTS,
+                       help="MCP client (claude-code is an alias for claude)")
+    p_mcp.add_argument("--command", dest="mcp_command", metavar="PATH",
+                       help="MCP executable path for installation (default: atb)")
     mcp_source = p_mcp.add_mutually_exclusive_group()
     mcp_source.add_argument("--demo", action="store_true", help="try scan-only tools on five disposable worktrees")
     mcp_source.add_argument(
@@ -5386,9 +5579,9 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="CLIENT",
         help="print MCP host settings (" + ", ".join(config.MCP_CONFIG_CHOICES) + ") and exit",
     )
-    mcp_action.add_argument("--install", choices=config.INSTALLABLE_CLIENTS,
+    mcp_action.add_argument("--install", type=config.canonical_mcp_client, choices=config.INSTALLABLE_CLIENTS,
                             help="preview adding or updating the agent-taskboard server")
-    mcp_action.add_argument("--uninstall", choices=config.INSTALLABLE_CLIENTS,
+    mcp_action.add_argument("--uninstall", type=config.canonical_mcp_client, choices=config.INSTALLABLE_CLIENTS,
                             help="preview removing the agent-taskboard server")
     write_mode = p_mcp.add_mutually_exclusive_group()
     write_mode.add_argument("--dry-run", action="store_true", help="preview changes without writing (default)")

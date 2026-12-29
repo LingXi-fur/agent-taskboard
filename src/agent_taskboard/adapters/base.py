@@ -120,6 +120,10 @@ EVIDENCE_KEYS = (
     "command", "cmd", "file_path", "filePath", "path", "notebook_path",
     "pattern", "cwd", "directory", "description",
 )
+_STRUCTURED_PATH_KEYS = frozenset({
+    "file_path", "filePath", "path", "notebook_path", "cwd", "directory",
+})
+_PATH_QUOTE_CHARS = frozenset(" \t<>|;&(),'\"")
 
 
 def evidence_text(
@@ -133,7 +137,10 @@ def evidence_text(
         for key in EVIDENCE_KEYS:
             value = payload.get(key)
             if isinstance(value, str) and value:
-                parts.append(f"{key}={value[:300]}")
+                clipped = value[:300]
+                if key in _STRUCTURED_PATH_KEYS and any(ch in _PATH_QUOTE_CHARS for ch in clipped):
+                    clipped = json.dumps(clipped, ensure_ascii=False)
+                parts.append(f"{key}={clipped}")
             elif isinstance(value, (int, float)):
                 parts.append(f"{key}={value}")
     if text:

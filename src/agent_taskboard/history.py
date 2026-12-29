@@ -6,12 +6,13 @@ import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from string import Formatter
 from typing import Any
 
 from . import config, gitops, notes
 from .records import run_history
 from .errors import AtbError
-from .sheet import Sheet, parse, section_lines
+from .sheet import TASK_ID_RE, Sheet, parse, section_lines
 
 _REWORK_LINE_RE = re.compile(r"^- \[([^\]]+)\]\s*(.*)$")
 
@@ -165,6 +166,99 @@ def _test_events(
     return events
 
 
+# Require a marked task reference on single-parent commits. A plain sheet
+# maintenance subject such as "add T002" is not evidence of integration.
+_ISSUE_SEP = r"(?:\s*[/,;]\s*|\s+)"
+_MARKED_ID = (
+    rf"(?:#\d+{_ISSUE_SEP}({TASK_ID_RE.pattern})"
+    rf"|({TASK_ID_RE.pattern})(?:{_ISSUE_SEP}#\d+)?)"
+)
+_PAREN_ID = re.compile(rf"(?<![\w-])\(\s*{_MARKED_ID}\s*\)")
+_BRACKET_ID = re.compile(rf"(?<![\w-])\[\s*{_MARKED_ID}\s*\](?=[:\s]|$)")
+_SUMMARY_ID = re.compile(rf"(?<![\w-])\(\s*({TASK_ID_RE.pattern}):(?=[^)]*\))")
+_SCOPE_ID = re.compile(rf"^[A-Za-z][A-Za-z0-9_-]*\(({TASK_ID_RE.pattern})\)!?:\s")
+_SQUASH_PREFIX = re.compile(
+    rf"""^(?:squash|merge)\s+(?:branch\s+)?['"]?({TASK_ID_RE.pattern})['"]?(?=[:\s]|$)""",
+    re.IGNORECASE,
+)
+_MERGED_BRANCH = re.compile(
+    r"""^Merge\s+(?:pull request #\d+ from [^/\s]+/(\S+)"""
+    r"""|(?:(?:remote-tracking )?branch\s+)?(?:['"]([^'"]+)['"]|([^\s:'"\[(]+)))""",
+    re.IGNORECASE,
+)
+
+
+def _integration_task(subject: str, merge: bool, known: set[str], owners: dict[str, str | None]) -> str | None:
+    references = re.sub(r"\s+into\s+\S+$", "", subject) if merge else subject
+    match = _MERGED_BRANCH.match(references) if merge else None
+    branch = (match[1] or match[2] or match[3]) if match else None
+    # A branch name can contain punctuation. Only scan the remaining message
+    # for annotations, and never treat "pull" or "remote-tracking" as an ID.
+    notes = references[match.end():].lstrip() if match else references
+    markers = {first or second for pattern in (_PAREN_ID, _BRACKET_ID)
+               for first, second in pattern.findall(notes)}
+    markers.update(_SUMMARY_ID.findall(notes))
+    if scope := _SCOPE_ID.match(notes):
+        markers.add(scope[1])
+    if not merge and (prefix := _SQUASH_PREFIX.match(references)):
+        markers.add(prefix[1])
+    ids = known.intersection(markers)
+    if ids:
+        return ids.pop() if len(ids) == 1 else None
+    return owners.get(branch) if branch else None
+
+
+def target_merges(root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict[str, tuple[str, str]]:
+    """Newest first-parent merge or explicit squash reference per task, in one pass."""
+    owners: dict[str, str | None] = {}
+    known = {item.id for item in sheets}
+    templates: dict[str, str | None] = {}
+    for item in sheets:
+        if item.branch:
+            owners[item.branch] = None if item.branch in owners else item.id
+
+    # Compare rendered subjects literally. A template with just a constant
+    # or title provides no reliable task identity.
+    template = cfg.merge_message.split("\n", 1)[0]
+    try:
+        fields = list(Formatter().parse(template))
+    except ValueError:
+        fields = []
+    if any(name not in (None, "id", "branch", "title") or spec or conversion
+           for _, name, spec, conversion in fields):
+        fields = []
+    names = {name for _, name, _, _ in fields}
+    for item in sheets:
+        if "id" not in names and not (
+            "branch" in names and item.branch and owners[item.branch] == item.id
+        ):
+            continue
+        subject = template.format(id=item.id, branch=item.branch, title=item.title)
+        templates[subject] = None if subject in templates else item.id
+
+    if not known:
+        return {}
+    result = {}
+    target = cfg.target.removeprefix("refs/heads/")
+    try:
+        for line in gitops.log_lines([
+            "--first-parent", "--format=%H%x09%cI%x09%P%x09%s", f"refs/heads/{target}", "--",
+        ], root):
+            parts = line.split("\t", 3)
+            if len(parts) != 4:
+                continue
+            sha, stamp, parents, subject = parts
+            if subject in templates:
+                tid = templates[subject]
+            else:
+                tid = _integration_task(subject, " " in parents, known, owners)
+            if tid:
+                result.setdefault(tid, (sha, stamp))
+    except (OSError, gitops.GitError):
+        return {}
+    return result
+
+
 def _subject_mentions_merge(
     subject: str, task_id: str, branch: str | None
 ) -> bool:
@@ -187,7 +281,7 @@ def _merge_events(
     branch_tip: str | None = None
     if branch and gitops.branch_exists(branch, cwd=repo_root):
         try:
-            branch_tip = gitops.rev_parse(branch, cwd=repo_root)
+            branch_tip = gitops.rev_parse(f"refs/heads/{branch}", cwd=repo_root)
         except gitops.GitError:
             branch_tip = None
 
@@ -196,7 +290,7 @@ def _merge_events(
             "log",
             "--reverse",
             "--format=%H%x09%h%x09%ct%x09%P%x09%s",
-            cfg.target,
+            f"refs/heads/{cfg.target}", "--",
         ],
         repo_root,
     )

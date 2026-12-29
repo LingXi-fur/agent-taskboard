@@ -22,6 +22,8 @@ def linked_activity(cfg: config.Config, sheets: list[Sheet]) -> dict:
     Full time-window and tool-event attribution is available from atb status
     and the default tasks API. Neither should run on every live refresh.
     """
+    if not config.sessions_enabled(cfg):
+        return {}
     since = datetime.now(timezone.utc) - timedelta(days=30)
     collected, _ = sessions.collect_sessions(since, None)
     worktrees, branches = sessions.session_task_maps(cfg, sheets)

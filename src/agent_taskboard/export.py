@@ -12,15 +12,13 @@ sets.
 
 from __future__ import annotations
 
-import re
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import checks, config, gitops, history, sessions, stale
 from .adapters.base import USAGE_KEYS
-from .sheet import TASK_ID_RE, Sheet
+from .sheet import Sheet
 
 #: Bump only for a breaking change (see the module docstring).
 SCHEMA_VERSION = 1
@@ -72,36 +70,14 @@ def _created_ts(sheet: Sheet) -> float | None:
     return None
 
 
-def _merge_map(repo_root: Path, cfg: config.Config) -> dict[str, str]:
-    """Map task id -> merge commit sha on the target (one git log pass)."""
-    try:
-        proc = subprocess.run(
-            ["git", "log", "--format=%H%x09%s", cfg.target],
-            cwd=str(repo_root),
-            env=gitops.git_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except OSError:
-        return {}
-    if proc.returncode != 0:
-        return {}
-    pattern = re.compile(
-        rf"^Merge \S+ \((?P<id>{TASK_ID_RE.pattern}): "
-    )
-    merges: dict[str, str] = {}
-    for line in proc.stdout.splitlines():
-        sha, _, subject = line.partition("\t")
-        match = pattern.match(subject)
-        if match:
-            task_id = match.group("id")
-            # git log is newest first: keep the first (latest) merge
-            merges.setdefault(task_id, sha)
-    return merges
+def _merge_map(
+    repo_root: Path, cfg: config.Config, sheets: list[Sheet] | None = None,
+) -> dict[str, str]:
+    if sheets is None:
+        from .cli import _load_tasks
+
+        sheets = _load_tasks(repo_root)
+    return {tid: sha for tid, (sha, _) in history.target_merges(repo_root, cfg, sheets).items()}
 
 
 def _run_last_ts(repo_root: Path, task_id: str) -> float | None:
@@ -203,7 +179,7 @@ def build_export(
 
     repo_root = Path(repo_root)
     transitions, _committed = _transitions(repo_root)
-    merges = _merge_map(repo_root, cfg)
+    merges = _merge_map(repo_root, cfg, sheets)
 
     scan_since = _ALL_HISTORY
     if max_days is not None and max_days > 0:

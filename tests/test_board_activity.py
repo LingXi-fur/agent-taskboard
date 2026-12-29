@@ -149,7 +149,7 @@ class BoardActivityTests(unittest.TestCase):
             self._set_status(repo, t5, "done")
 
             out_html = base / "board.html"
-            res = self._atb(repo, "board", "--html", str(out_html), "--stall", "30")
+            res = self._atb(repo, "board", "--html", str(out_html), "--stall", "30", "--lang", "zh")
             self.assertEqual(res.returncode, 0, res.stderr)
             html_text = out_html.read_text(encoding="utf-8")
 

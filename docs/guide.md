@@ -112,14 +112,30 @@ atb init --target main --test "pytest -q" --agent-rules --hooks
 atb init --agent-rules CLAUDE.md
 ```
 
-`atb init` auto-detects the repository's default/current branch and common test commands (`cargo test`, `go test ./...`, `bun`/`pnpm`/`yarn`/`npm test`, `pytest`, `make test`, or `python3 -m unittest discover -s tests`). When no stack is detected, init writes `test = ""`. This disables the test requirement unless a sheet provides a command. Scope and worktree checks still apply. Use `--target` and `--test` to override the detected values on first initialization (an existing `.taskboard/config.toml` is never overwritten). Pass `--agent-rules [FILE]` (defaults to `AGENTS.md`) to write or idempotently update an `atb` workflow rules snippet that AI coding agents read automatically, and pass `--hooks` to install the opt-in worktree-aware `pre-commit` scope guard and `pre-push` no-push protection hooks in the same command (`atb init --agent-rules --hooks`).
+`atb init --lang en` saves `lang = "en"`. Switch with `atb init --lang zh`. On an existing board, only an explicit `--lang` updates the language. Other settings stay intact. Bilingual commands use `--lang` first, then `ATB_LANG`, then `lang` in `.taskboard/config.toml`. If none selects a language, commands that do not already default to English use English when the first nonempty value of `LC_ALL`, `LC_MESSAGES` and `LANG` is an English locale. Otherwise each command keeps its default. For example, `zh_CN.UTF-8` leaves `atb pr` in English and preserves the traditional mixed-language `status` output. An explicitly empty `ATB_LANG` skips only locale detection.
 
-On first setup, `atb init --json` reports `detected_stack` and `test`. Reads of `package.json`, `pyproject.toml`, `setup.cfg` and `Makefile` skip symlinks, pipes and files over 64 KiB.
+First setup selects the current branch and warns if a remote default such as `origin/HEAD` names a different branch, even if that branch is missing locally. Create the local branch from its remote counterpart before using it as the target. Override with `--target main` and `--test CMD` on first setup. Afterwards edit `.taskboard/config.toml`. Plain `init` skips stack detection on existing boards. `atb init --json` still reports `detected_stack` and the configured `test`. Manifest reads skip symlinks, pipes and files over 64 KiB.
 
-- Python projects with pytest settings or dependencies and a `uv.lock` use `uv run pytest`.
-- Node projects prefer Bun or a real `scripts.test`. Otherwise, configuration files or development dependencies select Vitest (`npx vitest run`, `pnpm exec vitest run` or `yarn vitest run`) or Jest (`npx jest`).
-- Gradle uses `./gradlew test` when the wrapper exists and `gradle test` otherwise. Maven uses `mvn test`. A root-level `*.sln` or `*.csproj` selects `dotnet test`.
-- Ruby projects with `Gemfile` and `spec/` use `bundle exec rspec`. Elixir's `mix.exs` selects `mix test`. PHP projects with `composer.json` and a PHPUnit configuration use `./vendor/bin/phpunit`.
+Use `--agent-rules [FILE]` to update the workflow snippet in `AGENTS.md` or another file. `atb init --agent-rules --hooks` also installs the opt-in `pre-commit` scope guard and `pre-push` protection.
+
+| Project or marker | Detected test command |
+|---|---|
+| Rust / Go | `cargo test` / `go test ./...` (`go.work` → module patterns) |
+| Deno / Bun | `deno test` / `bun run test`, `bun test` |
+| Node.js | `npm test`, `pnpm test`, `yarn test` |
+| Vitest / Jest | `npx vitest run`, `pnpm exec vitest run`, `yarn vitest run` / `npx jest`, `pnpm exec jest`, `yarn jest` |
+| Python · pytest / uv / Poetry / tox | `pytest`, `uv run pytest`, `poetry run pytest`, `tox` |
+| Python · unittest | `python3 -m unittest discover -s tests`, `uv run python -m unittest discover -s tests`, `poetry run python -m unittest discover -s tests` |
+| Gradle · POSIX / Windows / PATH | `./gradlew test` / `gradlew.bat test` / `gradle test` |
+| Maven · POSIX / Windows / PATH | `./mvnw test` / `mvnw.cmd test` / `mvn test` |
+| .NET / Swift / Zig | `dotnet test` / `swift test` / `zig build test` |
+| CMake / Make | `ctest --output-on-failure` / `make test` |
+| Ruby · RSpec / Rake | `bundle exec rspec` / `bundle exec rake test` |
+| Elixir | `mix test` |
+| PHP · Composer / Pest / PHPUnit | `composer test` / `./vendor/bin/pest` / `./vendor/bin/phpunit` |
+| Plain docs or unknown stack | `test = ""` |
+
+POSIX wrappers must be executable. An empty effective command disables the passing-test requirement. Scope and worktree checks remain active, and a sheet can still specify a command. Tests run directly as an argument list. For `&&` or variable assignments use a wrapper script or explicit `sh -c '...'` on POSIX. For output over 1 MiB, the first and last 512 KiB are kept with a truncation notice between them. Cuts preserve complete UTF-8 characters.
 
 ### 1. Write task sheets (`atb new`)
 
@@ -219,26 +235,26 @@ Before creating the worktree, `atb start` runs the same lint checks as `atb lint
 ```bash
 atb prompt T001 --lang en
 atb prompt T001 --copy
-atb dispatch
+atb dispatch --lang en
 atb dispatch --copy
 ```
 
-Real `atb dispatch` output:
+This example uses a POSIX path containing a space.
 
 ```markdown
-## 项目：demo-repo
+## Project: demo-repo
 
 ### claude
 
-| ID | 标题 | Agent | 状态 | 发这句话 |
+| ID | Title | Agent | Status | Message |
 |---|---|---|---|---|
-| T001 | Update greeting message | claude | doing | 请在 /tmp/.../demo-repo 运行 PYTHONPATH=src python3 -m agent_taskboard prompt T001，按交接文本执行。全程中文，完成后不要 push、不要合并。 |
+| T001 | Update greeting message | claude | doing | Run `cd '/tmp/team projects/demo-repo'`, then `atb prompt T001 --lang en` and follow the handoff. Reply in English; do not push or merge when done. |
 
 ### opencode
 
-| ID | 标题 | Agent | 状态 | 发这句话 |
+| ID | Title | Agent | Status | Message |
 |---|---|---|---|---|
-| T002 | Localize greeting | opencode | doing | 请在 /tmp/.../demo-repo 运行 PYTHONPATH=src python3 -m agent_taskboard prompt T002，按交接文本执行。全程中文，完成后不要 push、不要合并。 |
+| T002 | Localize greeting | opencode | doing | Run `cd '/tmp/team projects/demo-repo'`, then `atb prompt T002 --lang en` and follow the handoff. Reply in English; do not push or merge when done. |
 ```
 
 `atb prompt` includes the absolute worktree path, branch, `allow`/`deny` scope, “do not push / do not merge” rules, test command, report format, and task body (hoisting `## 返工` / rework notes to the very top when present). `atb dispatch --lang zh|en` builds a per-window forwarding table for active tasks.
@@ -248,6 +264,8 @@ Pass `--copy` to either command to copy the exact output straight to your clipbo
 ### 4. Watch progress (`atb watch`, `atb status`, `atb board`)
 
 For a **human-only board**, put `sessions = false` at the top level of `.taskboard/config.toml` or run `ATB_NO_SESSIONS=1 atb status`. The environment also accepts `true`, `yes` and `on`. Status, review, standup, stats and export skip session stores and token collection. Git and task checks still run. `atb sessions --json` returns empty lists and `"disabled": true`.
+
+`sessions = false` also disables live activity collection. The HTTP sessions endpoint can still scan independently. For process-wide suppression including the HTTP server, start it with `ATB_NO_SESSIONS=1 atb serve`. In PowerShell set `$env:ATB_NO_SESSIONS = "1"` before running `atb serve`.
 
 Below 85 columns, `status` shortens the table. In `--stale` mode each task gets a separate line for idle time and any known reason. Use `--json` for full values. Test output uses UTF-8 first, then the local encoding. Linux runners can verify process identity through `/proc` when `/bin/ps` is missing.
 
@@ -504,7 +522,7 @@ Use `--json` when scripts or orchestrators need to decide programmatically wheth
 | `missing_branch` | Task branch or worktree is missing or unreadable |
 | `scope_violation` | Committed or uncommitted changes hit `denied` or `outside` paths |
 | `uncommitted` | Worktree still has uncommitted changes |
-| `test_not_passed` | Latest test record is missing or non-zero exit |
+| `test_not_passed` | Tests are configured but the current commit lacks a valid passing record |
 | `merge_conflict` | Conflicts with `target` (`merge-tree`) or active tasks (or target ref unreadable) |
 | `doctor_fail` | Task-specific `doctor` `FAIL` (e.g. missing worktree or wrong branch) |
 
@@ -572,7 +590,7 @@ marked T002 done; task sheet updated — commit it yourself (never pushed)
 
 Test records include the task commit (`head_sha`) and whether the checkout was dirty. After a new commit or a test run with local edits, rerun `atb check T001 --test` on the clean task branch.
 
-By default `atb done --merge` checks scope, uncommitted changes and passing test evidence for the current task commit. Use `--clean` with `--merge` to remove the worktree and branch after merging. Merges stay local (`--no-push`). Legacy `push_after_done` is deprecated and ignored, even when true. With explicit `--push`, incomplete or ambiguous tracking settings and remotes without exactly one push URL are rejected before merging.
+By default `atb done --merge` checks scope, uncommitted changes and, when tests are enabled, passing evidence for the current task commit. Use `--clean` with `--merge` to remove the worktree and branch after merging. Merges stay local (`--no-push`). Legacy `push_after_done` is deprecated and ignored, even when true. With explicit `--push`, incomplete or ambiguous tracking settings and remotes without exactly one push URL are rejected before merging.
 
 Local `develop` tracking `upstream/trunk` pushes to `trunk` on `upstream`. Without tracking, `atb` uses the local branch name on `origin` or the sole remote. A configured `branch.<target>.pushRemote` overrides the remote, followed in priority by `remote.pushDefault`. The push uses the verified merge commit and disables automatic tag following. A rejected push leaves the local merge intact. If the local target moves during a successful push, `atb` reports the published commit and leaves the task and worktree in place.
 
@@ -759,14 +777,14 @@ Notes:
 - `atb check` and `atb prompt` do not change status.
 - `atb review` changes `doing` or `rework` to `review`.
 - `dropped` is a valid sheet status (`status = "dropped"` edited manually when a task is abandoned).
-- `done --merge` and `done --clean` require: main worktree, target branch checked out, no overlapping uncommitted files, and a passing last test record.
+- `done --merge` and `done --clean` require: main worktree, target branch checked out, no overlapping uncommitted files, and, when a test command is configured, a passing record for the current commit.
 
 ## Command cheat sheet
 
 | Command | Use |
 |---|---|
 | `atb scan [--target REF] [--lang en\|zh] [--json] [--summary \| --html FILE] [--fail-on conflict\|overlap\|never]` | Inspect registered worktrees without initialization. |
-| `atb init [--target B] [--test CMD] [--agent-rules [FILE]] [--hooks] [--json]` | Create `.taskboard/` with auto-detected branch/test command; optionally write `AGENTS.md`/`CLAUDE.md` rules and install worktree-aware git hooks (`--hooks`). |
+| `atb init [--lang en\|zh] [--target B] [--test CMD] [--agent-rules [FILE]] [--hooks] [--json]` | Create `.taskboard/` with auto-detected branch/test command; optionally write `AGENTS.md`/`CLAUDE.md` rules and install worktree-aware git hooks (`--hooks`). |
 | `atb new ["title"] (--agent X \| --like ID \| --template NAME \| --list-templates) [--from-issue REF] [--issue-repo OWNER/REPO] [--allow G]... [--deny G]... [--add-allow G]... [--add-deny G]... [--depends ID]... [--body @FILE\|-] [--copy-to DIR] [--dry-run] [--no-lint] [--json]` | Create a task sheet in `todo` (or list `[templates.<name>]` presets with `--list-templates`); `--from-issue REF` (`42`, `#42`, `owner/repo#42`, or GitHub issue URL, with optional `--issue-repo OWNER/REPO`) imports title, context link, and `- [ ]` acceptance checkboxes read-only via `gh` and records `issue`/`issue_url` for automatic `Closes #N` in `atb pr`; `--like ID` or `--template NAME` (mutually exclusive) prefill agent/allow/deny/test/body (`--add-allow`/`--add-deny` extend, `--allow`/`--deny` replace), `--dry-run` prints without writing; `--body` writes the Markdown body from a UTF-8 file or stdin, `--copy-to DIR` also copies the sheet to `DIR/ATB_TASK_<ID>.md`. Runs `atb lint` automatically unless `--no-lint` is passed. |
 | `atb adopt WORKTREE --agent AGENT [--title TITLE] [--allow GLOB ...] [--deny GLOB ...] [--depends ID ...] [--dry-run] [--lang en\|zh] [--json]` | Preview or register an existing linked worktree. |
 | `atb edit ID [--body @FILE\|-] [--title T] [--agent A] [--add-allow G] [--remove-allow G] [--add-deny G] [--remove-deny G] [--copy-to DIR]` | Edit a sheet without hand-editing TOML (repeatable add/remove options). |
@@ -831,9 +849,8 @@ All commands accept `--help`. Run `atb --version` to check the installed version
   `show` and `start` also accept `--json` for scripting.
 - **`done --merge` is gated.** It refuses tasks with blockers, using exactly
   the same evaluation as `review --json` (scope violations, uncommitted
-  changes, failing or missing tests, merge conflicts, doctor failures). If
-  the sheet has no test command and no test record, the refusal explains how
-  to configure one. `--force` merges anyway and lists what it ignored (it
+  changes, failing or missing configured tests, merge conflicts, doctor failures).
+  An empty effective command (`test = ""`) skips the test gate. `--force` merges anyway and lists what it ignored (it
   still allows finishing a `doing` task, as before). `--reviewed FILE`
   (mutually exclusive with `--force`) takes a peer-review verdict Markdown
   file: when the task's section (e.g. `## T052: …`) has a verdict line such
@@ -1135,7 +1152,7 @@ atb mcp --repo /path/to/repo --read-only --print-config cursor
 
 ### Install or remove a client entry
 
-Review the target and server entry first. Repeat the command with `--apply` to write it. Use the same client and location for removal.
+Review the target and server entry first. Repeat the command with `--apply` to write it. Use the same client and location for removal. The `install`, `uninstall` and read-only `status` subcommands accept `--client claude-code` as an alias for `--client claude`.
 
 ```bash
 atb mcp --install cursor --read-only
@@ -1154,6 +1171,7 @@ Default paths are bold. Project paths start at the checkout root. Use `--repo PA
 | `codex` | `.codex/config.toml` | **`~/.codex/config.toml`** |
 | `antigravity` | — | **`~/.gemini/antigravity/mcp_config.json`** |
 
+- For a GUI client with a different PATH, preview `atb mcp install --client generic --config client.json --command "/opt/My Tools/bin/atb" --dry-run --json`. Inspect `entry`, then replace `--dry-run` with `--apply`. `--command PATH` takes one executable (default `atb`), including a pipx or virtual environment path.
 - `atb mcp --install generic --config FILE --dry-run` previews an `mcpServers` JSON edit. Generic installs and removals require `--config` or `--target`. User paths honor absolute `XDG_CONFIG_HOME` on Linux and `APPDATA` on Windows.
 - `--target FILE` overrides either operation’s location, including for Antigravity. Outside a checkout, project scope needs `--repo` or `--target`. Installation uses the same server arguments as `--print-config`. Demo mode records only `mcp --demo`.
 - Both `--install` and `--uninstall` preview by default. Add `--json` for `action`, `applied`, `backup_path` and `preview`. An identical entry (`unchanged`) or missing removal target (`absent`) causes no writes.
@@ -1177,7 +1195,7 @@ By default `atb` stays manual (copy handoff text via `atb prompt`). If you prefe
 
 ```bash
 atb run --list-presets                 # print ready-to-paste [runners.<agent>] presets
-atb run T001 --preset antigravity --dry-run  # preview a one-off handoff locally
+atb run T001 --preset antigravity --dry-run --json  # read prompt_preview, text mode only shows metadata
 atb run T001 --start --dry-run         # read-only preview, even with --start
 atb run T001 --start --check           # run configured agent inside worktree, then run check --test
 atb run T001 --cmd 'codex exec - < {prompt_file}' --lang en --timeout 1800 --json

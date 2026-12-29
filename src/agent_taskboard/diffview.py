@@ -271,10 +271,11 @@ def task_diff(
             "uncommitted_files": [],
         }
 
-    base_ref = checks.task_base_rev(sheet, cfg, repo_root)
-    argv = ["diff", "--no-color", "--unified=3", "-M", f"{base_ref}...{sheet.branch}"]
+    target_ref = checks.base_ref(cfg, repo_root)
+    base_ref = target_ref or gitops.local_branch_ref(sheet.base, repo_root)
+    argv = ["diff", "--no-color", "--unified=3", "-M", f"{base_ref}...refs/heads/{sheet.branch}", "--"]
     if safe_file:
-        argv.extend(["--", safe_file])
+        argv.append(safe_file)
     raw_committed, trunc_committed = _run_diff(argv, repo_root, max_bytes)
     committed_files = _annotate_scope(
         parse_unified_diff(raw_committed, max_lines_per_file=max_lines_per_file),
@@ -297,7 +298,7 @@ def task_diff(
 
     return {
         "id": sheet.id,
-        "base": base_ref,
+        "base": cfg.target if target_ref else sheet.base,
         "branch": sheet.branch,
         "truncated": bool(trunc_committed or trunc_uncommitted),
         "files": committed_files,

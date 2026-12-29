@@ -291,7 +291,7 @@ class SessionsTests(unittest.TestCase):
             base = Path(tmp)
             repo = self._setup(base)
 
-            zh = self._atb(repo, "sessions", "--since", "2026-01-01")
+            zh = self._atb(repo, "sessions", "--since", "2026-01-01", "--lang", "zh")
             self.assertEqual(zh.returncode, 0, zh.stderr)
             self.assertIn("Agent 会话", zh.stdout)
             self.assertIn("自由会话", zh.stdout)
@@ -352,7 +352,7 @@ class SessionsTests(unittest.TestCase):
             self.assertEqual(by_adapter["opencode"]["count"], 1)
             self.assertEqual(len(payload["sessions"]), 5)
 
-            text = self._atb(repo, "sessions", "--since", "2026-01-01")
+            text = self._atb(repo, "sessions", "--since", "2026-01-01", "--lang", "zh")
             self.assertEqual(text.returncode, 0, text.stderr)
             self.assertIn("gemini-cli 报错", text.stdout)
 
@@ -374,7 +374,7 @@ class SessionsTests(unittest.TestCase):
             self.assertFalse(by_adapter["gemini-cli"]["available"])
             self.assertEqual(len(payload["sessions"]), 3)
 
-            text = self._atb(repo, "sessions", "--since", "2026-01-01")
+            text = self._atb(repo, "sessions", "--since", "2026-01-01", "--lang", "zh")
             self.assertIn("未检测到存储", text.stdout)
 
     def test_invalid_since_is_a_usage_error(self):

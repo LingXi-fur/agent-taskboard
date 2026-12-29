@@ -5,6 +5,14 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Waves 1–4 · Iterations 26–29 / 第 26–29 轮汇总
+
+- **26–27** · Linked checkouts share one board. Bilingual handoffs, 15+ stack detection, plain-docs mode, Windows runners, strict CI coverage and generic MCP support broaden project setup.
+- **28–29** · Human-only mode now covers live activity. Missing working directories and same-name Git tags no longer override repository evidence. Export and standup recognize custom merge subjects and unambiguous squash IDs.
+- **29** · `init --lang` saves a board preference. Dispatch carries language overrides into prompt commands. First setup warns about a different remote default. MCP accepts `--command PATH`. CI formatters use core task IDs and add line numbers to GitHub annotations and SARIF regions only when findings provide valid source lines. They never invent line numbers. Task enumeration skips completion imports, Git logs stream and large test logs retain up to 1 MiB split between the start and end.
+
+第 26–27 轮统一关联工作树的看板，加入双语交接、15+ 种技术栈识别、纯文档模式、Windows 运行器、CI 严格覆盖检查与通用 MCP。第 28–29 轮将纯人工模式扩展到实时活动，修复跨仓会话和同名标签误判，识别自定义合并消息和带任务号的 squash 提交。第 29 轮还支持保存语言、提示目标分支差异、指定 MCP 可执行文件。仅当检查结果提供有效行号时，CI 格式化器才会在 GitHub 注解和 SARIF 区域中标注行号，不会推测行号。任务枚举跳过补全模块，Git 历史按行读取，测试输出保留首尾，合计最多 1 MiB。
+
 ### Iteration 28 · Human-only boards and portable Git workflows / 第 28 轮 · 纯人工看板与跨平台 Git 工作流
 
 - Set `sessions = false` or `ATB_NO_SESSIONS=1` to skip CLI session scans. Budgets recognize adapter aliases and standup uses completion times. / 可关闭命令行会话扫描。预算识别代理别名，站会按完成时间统计交付。

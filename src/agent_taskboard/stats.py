@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import math
 import re
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -54,34 +53,22 @@ def _status_history(
     parent; because the "from" state is tracked separately, a repeated pair is
     detected and not recorded twice.
     """
-    proc = subprocess.run(
-        [
-            "git",
-            "log",
-            "--reverse",
-            "--unified=0",
-            "--format=__COMMIT__%ct",
-            "-p",
-            "--",
-            ".taskboard/tasks",
-        ],
-        cwd=str(repo_root),
-        env=gitops.git_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    lines = gitops.log_lines([
+        "--reverse", "--unified=0", "--format=__COMMIT__%ct", "-p", "--", ".taskboard/tasks",
+    ], repo_root)
+    try:
+        return _parse_transitions(lines)
+    except gitops.GitError:
+        return {}, {}
+
+
+def _parse_transitions(lines):
     transitions: dict[str, list[tuple[float, str, str]]] = {}
     committed: dict[str, str] = {}
-    if proc.returncode != 0:
-        return transitions, committed
 
     timestamp: float | None = None
     task: str | None = None
-    for line in proc.stdout.splitlines():
+    for line in lines:
         commit = _COMMIT_LINE_RE.match(line)
         if commit is not None:
             timestamp = float(commit.group("ct"))
@@ -390,6 +377,7 @@ def render_budgets(entries: list[dict], *, lang: str = "zh") -> str:
         return ""
     texts = _BUDGET_TEXTS.get(lang, _BUDGET_TEXTS["zh"])
     lines = [f"## {texts['heading']}", ""]
+    separator = ": " if lang == "en" else "："
     for entry in entries:
         parts: list[str] = []
         for label, used_key, limit_key, ratio_key, status_key in (
@@ -420,7 +408,7 @@ def render_budgets(entries: list[dict], *, lang: str = "zh") -> str:
                 + " "
                 + texts.get(status, status)
             )
-        lines.append(f"- {entry['agent']}：" + " · ".join(parts))
+        lines.append(f"- {entry['agent']}{separator}" + " · ".join(parts))
     return "\n".join(lines)
 
 

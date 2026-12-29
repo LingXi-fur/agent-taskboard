@@ -247,7 +247,7 @@ def _toml_edit(
 
     server = ("mcp_servers", _NAME)
     newline = "\r\n" if "\r\n" in source else "\n"
-    snippet = mcp_server.codex_table(entry["args"]).replace("\n", newline)
+    snippet = mcp_server.codex_table(entry["args"], command=entry["command"]).replace("\n", newline)
     preview = "Remove [mcp_servers.agent-taskboard] and its subtables" if remove else snippet.rstrip()
     table = ()
     chunks = []
@@ -501,14 +501,28 @@ def _write(
         return backup
 
 
+def validate_command(command: str) -> str:
+    """Validate a single executable path without interpreting quotes or escapes."""
+    if not command.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in command):
+        raise AtbError("--command must be a non-empty executable path without control characters")
+    return command
+
+
 def run(args: argparse.Namespace, repo: Path | None) -> int:
     """Render a plan without filesystem writes unless --apply requests a change."""
-    client = args.install or args.uninstall
+    client = getattr(args, "client", None) or args.install or args.uninstall
+    operation = getattr(args, "mcp_action", None)
+    status = operation == "status"
+    if status and args.apply:
+        raise AtbError("mcp status is read-only and cannot use --apply")
     scope = scope_for(client, args.scope)
-    remove = bool(args.uninstall)
+    remove = bool(args.uninstall) or operation in ("uninstall", "status")
     fmt = "toml" if client == "codex" else "json"
-    command = mcp_server._mcp_args(repo, read_only=args.read_only, scan_only=args.scan_only, sample=args.demo)
-    entry = mcp_server.client_config_entry(client, command)
+    server_args = mcp_server._mcp_args(repo, read_only=args.read_only, scan_only=args.scan_only, sample=args.demo)
+    command = getattr(args, "mcp_command", None)
+    entry = mcp_server.client_config_entry(
+        client, server_args, command="atb" if command is None else validate_command(command),
+    )
     hint_parts: list[str] = []
     if args.target is not None:
         import shlex
@@ -528,6 +542,10 @@ def run(args: argparse.Namespace, repo: Path | None) -> int:
             action, merged, preview = _json_edit(
                 client, text, entry, remove, uninstall_flags=uninstall_flags,
             )
+        if status:
+            # The removal preview distinguishes presence even for a custom executable.
+            action = "installed" if action == "remove" else "absent"
+            preview = f"{_NAME}: {action}"
         content = merged.encode("utf-8")
         if len(content) > _MAX_CONFIG_BYTES:
             raise AtbError("edited config exceeds 1 MiB")
@@ -545,7 +563,7 @@ def run(args: argparse.Namespace, repo: Path | None) -> int:
     else:
         print(f"{client} ({scope}) — {action}: {target}")
         print(preview)
-        if not args.apply:
+        if not args.apply and not status:
             print("Dry-run only — pass --apply to write atomically (automatic backup created).")
         elif backup:
             print(f"Backup: {backup}")

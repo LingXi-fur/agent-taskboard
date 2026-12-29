@@ -176,13 +176,33 @@ def _locality(session, worktrees, repo_root) -> tuple[str, str | None]:
     return ("foreign" if prepared or repo_root is not None else "unknown"), None
 
 
-def session_mapping(session, worktrees, branches, repo_root=None) -> tuple[str | None, bool]:
-    """Return a direct task match and whether the session has a foreign cwd."""
-    worktrees = _with_root(worktrees, repo_root)
+def session_evidence(
+    session, worktrees, branches, repo_root=None, *, allowed_roots=None,
+    path_cache=None, ignored_roots=None,
+) -> tuple[str | None, bool, bool]:
+    """Keep foreign cwd and foreign path evidence distinct for CLI reporting."""
     locality, task = _locality(session, worktrees, repo_root)
     if locality == "foreign":
-        return None, True
-    return task or (branches.get(session.branch) if session.branch else None), False
+        return None, True, False
+    if not task and session.branch:
+        task = branches.get(session.branch)
+    if not session.cwd:
+        if allowed_roots is None and task:
+            root = getattr(worktrees, "repo_root", repo_root)
+            if root is not None or worktrees:
+                allowed_roots = evidence_roots(
+                    ([root] if root else []) + [path for path, _ in worktrees]
+                )
+        if allowed_roots is not None and has_off_repo_evidence(
+            session, allowed_roots, path_cache, ignored_roots=ignored_roots
+        ):
+            return None, False, True
+    return task, False, False
+
+
+def session_mapping(session, worktrees, branches, repo_root=None) -> tuple[str | None, bool]:
+    """Return a direct task match and whether the session has a foreign cwd."""
+    return session_evidence(session, _with_root(worktrees, repo_root), branches, repo_root)[:2]
 
 
 def map_session_to_task(
@@ -228,24 +248,149 @@ ATB_COMMAND_RE = re.compile(
     rf"(?P<id>{TASK_ID_RE.pattern})(?![\w-])"
 )
 
-#: Absolute paths in tool evidence (POSIX or Windows drive letters).
-_EVIDENCE_PATH_RE = re.compile(
-    r"(?<![\w:])(?:[A-Za-z]:[\\/][^\s\"'<>|;*?]+|/[^\s\"'<>|;*?]+)"
+# Start at a token boundary, never in the middle of another absolute path.
+_PATH_START = re.compile(r"(?:[A-Za-z]:[\\/]|(?i:file://)|~[\\/]|/|\\\\)")
+# Consume disjoint runs, including incomplete quotes in transcript fragments.
+# A gap between runs is an unescaped word boundary.
+_SHELL_PART = re.compile(
+    r"""'([^'\r\n]*+)'?|"((?:\\[^\r\n]|[^"\\\r\n]++)*+)"?"""
+    r"""|(?i:file://(?:\\[^\r\n]|[^\s"'\\<>|;&)]++)++)"""
+    r"""|(?:[^\s"'\\<>;|&(),\[\]{}]++|\\[^\r\n]?+)++"""
+)
+_PATH_KEY = re.compile(r"[\w.-]+(?:=|:(?!//))")
+_WINDOWS_PATH = re.compile(r"(?:^|(?<=[=:]))(?:[A-Za-z]:[\\/]|~\\|\\\\)")
+_SHELL_SEPARATOR = re.compile(r"""[\s<>=:;|&(),'"]""")
+_LEADING_PATH_CMD = re.compile(
+    r"""^[^\s'"`$;|&<>]+(?:[;|<>]|&&|&(?!\S)|\s+(?:&&|\|\||[;|&]))"""
+)
+_MAX_SHELL_DEPTH = 64
+# A following word, ",part/..." or " - part/..." may extend a directory
+# name. Match at the token end without copying or scanning the entire suffix.
+_PATH_EXTENSION = re.compile(
+    r"[ \t]+(?![A-Za-z]:[/\\])[^\s/\\|;&<>,)\]}\"'-]"
+    r"|(?:,|[ \t]+-[ \t]++)(?![ \t]*(?:[A-Za-z]:[/\\]|[/\\]))"
+    r"[^\"'<>|;)\]}\r\n=,/\\]+[/\\]"
 )
 
 
-def _evidence_paths(text: str):
-    """Yield plausible absolute paths from one evidence string."""
-    for match in _EVIDENCE_PATH_RE.finditer(text):
-        raw = match.group(0).split("#", 1)[0].rstrip(".,;:")
-        if not raw:
-            continue
-        # ``file:///C:/x`` leaves ``/C:/x`` after the scheme; a drive letter
-        # must lead on every host so recorded Windows paths stay recognisable.
-        raw = re.sub(r"^/+(?=[A-Za-z]:[\\/])", "", raw)
-        if os.sep == "/":
-            raw = re.sub(r"^/+", "/", raw)
-        yield raw
+def _shell_words(text: str, *, for_match: bool):
+    """Join adjacent shell fragments, preserving native Windows separators."""
+    parts = []
+    cur_len = 0
+    end = 0
+    quoted = False
+    first_quote = -1
+    for match in _SHELL_PART.finditer(text):
+        part = match[1] if match[1] is not None else match[2]
+        # A dangling quote in prose still separates the preceding word.
+        dangling = part is not None and match.end() - match.start() != len(part) + 2
+        if parts and (match.start() != end or dangling):
+            yield "".join(parts), quoted, first_quote, end
+            parts.clear()
+            cur_len = 0
+            quoted = False
+            first_quote = -1
+        if part is not None:
+            if first_quote < 0:
+                first_quote = cur_len
+            quoted = True
+            if match[2] is not None and "\\" in part:
+                # A native UNC path already has two leading backslashes.
+                unc = part.startswith("\\\\") and not part.startswith("\\\\\\\\")
+                part = re.sub(r'\\(["\\])', r'\1', part)
+                if unc:
+                    part = "\\" + part
+        else:
+            part = match[0]
+            if "\\" in part and not _WINDOWS_PATH.search(part):
+                # Worktree transcripts also use mixed separators (/root\src).
+                escape = r"\\([^\w])" if for_match and part.startswith("/") else r"\\(.)"
+                part = re.sub(escape, r"\1", part)
+        parts.append(part)
+        cur_len += len(part)
+        end = match.end()
+    if parts:
+        yield "".join(parts), quoted, first_quote, end
+
+
+def _evidence_paths(text: str, *, for_match: bool = False):
+    """Inspect quoted commands one layer at a time, keeping whole path arguments."""
+    pending = [(text, 0)]
+    seen = {text}
+    # Sibling words are disjoint and unescaping never grows them. Bound the
+    # total rescanned characters as well as the number of nested shells.
+    remaining = _MAX_SHELL_DEPTH * len(text)
+    for command, depth in pending:
+        for word, quoted, first_quote, end in _shell_words(command, for_match=for_match):
+            raw_word = word
+            pos = 0
+            prefix = _PATH_START.match(word)
+            while not prefix and (key := _PATH_KEY.match(word, pos)):
+                pos = key.end()
+                prefix = _PATH_START.match(word, pos)
+            if pos:
+                word = word[pos:]
+            if quoted and depth < _MAX_SHELL_DEPTH:
+                # Don't treat the first fragment of "/path with spaces" or
+                # cmd=p="/path & more" as a second path. Only rescan from 0
+                # when a stripped assignment prefix itself was inside quotes
+                # (first_quote < pos), no path prefix matched, or the word
+                # starts with an unspaced path immediately followed by a shell
+                # command operator (e.g. '/etc/hosts; echo hi').
+                if (
+                    (pos and 0 <= first_quote < pos)
+                    or not prefix
+                    or _LEADING_PATH_CMD.match(word)
+                ):
+                    inner = raw_word
+                    has_sep = bool(_SHELL_SEPARATOR.search(inner))
+                elif word[:7].lower() == "file://" and not any(ch in word for ch in " \t\r\n'\"|;<>"):
+                    inner = ""
+                    has_sep = False
+                else:
+                    offset = prefix.end() - pos
+                    inner = word[offset:]
+                    has_sep = bool(_SHELL_SEPARATOR.search(word, offset))
+                if has_sep and len(inner) <= remaining and inner not in seen:
+                    seen.add(inner)
+                    remaining -= len(inner)
+                    pending.append((inner, depth + 1))
+            if not prefix:
+                continue
+            raw = word
+            if not quoted:
+                if for_match:
+                    if _PATH_EXTENSION.match(command, end):
+                        continue
+                    raw = re.sub(r":\d+(?::\d+)?$", "", raw)
+                    if raw.startswith("/") and "\\" in raw:
+                        # Also consider the POSIX shell interpretation.
+                        yield _expand_evidence_path(re.sub(r"\\(\w)", r"\1", raw))
+                else:
+                    raw = raw.rstrip(".,;:")
+            expanded = _expand_evidence_path(raw)
+            if expanded and expanded.strip("/\\"):
+                yield expanded
+
+
+def _expand_evidence_path(raw: str) -> str:
+    if raw[:7].lower() == "file://":
+        from urllib.parse import unquote, urlsplit
+
+        try:
+            parsed = urlsplit(raw)
+        except ValueError:
+            return ""
+        path = unquote(parsed.path)
+        netloc = parsed.netloc
+        if netloc and netloc.lower() not in ("localhost", "[::1]", "127.0.0.1"):
+            return f"//{netloc}{path}" if path.strip("/") else ""
+        if not path.strip("/"):
+            return ""
+        return re.sub(r"^/+(?=[A-Za-z]:[\\/])", "", path)
+    if raw.startswith(("~/", "~\\")):
+        return os.path.expanduser(raw)
+    return raw
 
 
 def evidence_roots(paths) -> list[Path]:
@@ -281,6 +426,25 @@ def _within(path: str, roots: list[Path]) -> bool:
 #: ``tempfile.gettempdir()`` (``/tmp`` resolves to ``/private/tmp`` and
 #: per-user temp trees live under ``/private/var/folders``).
 _MACOS_TEMP_PREFIXES = ("/private/var/folders", "/private/tmp")
+_POSIX_RUNTIME_ROOTS = (
+    "/dev", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin",
+    "/usr/local/sbin", "/usr/libexec", "/opt/homebrew/bin", "/opt/homebrew/sbin",
+    "/opt/local/bin", "/proc", "/sys", "/System",
+)
+
+
+def _runtime_evidence_roots(allowed_roots: list[Path] = ()) -> list[Path]:
+    """System executable directories whose symlinked binaries stay ignored."""
+    candidates: list[str] = []
+    if os.name != "nt":
+        candidates.extend(_POSIX_RUNTIME_ROOTS)
+    elif system_root := os.environ.get("SystemRoot"):
+        candidates.extend(os.path.join(system_root, name) for name in ("System32", "SysWOW64"))
+    return [
+        root
+        for root in evidence_roots(candidates)
+        if not any(_within(str(allowed), [root]) for allowed in allowed_roots)
+    ]
 
 
 def ignored_evidence_roots(allowed_roots: list[Path] = ()) -> list[Path]:
@@ -296,8 +460,9 @@ def ignored_evidence_roots(allowed_roots: list[Path] = ()) -> list[Path]:
       ``/private/var/folders`` and ``/private/tmp``): ephemeral temp files
       touched by tools or editors do not mean the session belongs to another
       repository.
+    - System binaries and devices such as /bin/cat and /dev/null.
 
-    A temporary-directory prefix that encloses one of ``allowed_roots`` (for
+    Any directory that encloses one of ``allowed_roots`` (for
     example a test fixture or scratch checkout created inside ``/tmp`` or
     ``/var/folders``) is skipped so sibling directories next to that
     repository are still recognized as outside it.
@@ -311,18 +476,28 @@ def ignored_evidence_roots(allowed_roots: list[Path] = ()) -> list[Path]:
         if callable(data_dir_fn)
         else adapters._paths.antigravity_data_dir(get_home=adapters.base.home)
     )
-    roots = evidence_roots([data_dir])
+    candidates = evidence_roots([data_dir])
+    if any(_within(str(allowed), candidates) for allowed in allowed_roots):
+        # Projects under scratch/ need to remain distinguishable from siblings.
+        candidates = [Path(data_dir) / name for name in (
+            "brain", "conversations", "knowledge", "browser_recordings", "implicit",
+            "code_tracker", "annotations", "daemon", "global_workflows",
+        )]
+    system_dirs = []
     try:
-        temp_candidates = [tempfile.gettempdir()]
+        system_dirs.append(tempfile.gettempdir())
     except OSError:
-        temp_candidates = []
+        pass
     if os.name != "nt":
-        temp_candidates.extend(_MACOS_TEMP_PREFIXES)
-    for root in evidence_roots(temp_candidates):
+        system_dirs.extend(_MACOS_TEMP_PREFIXES)
+        system_dirs.extend(_POSIX_RUNTIME_ROOTS)
+    elif system_root := os.environ.get("SystemRoot"):
+        system_dirs.extend(os.path.join(system_root, name) for name in ("System32", "SysWOW64"))
+    roots = []
+    for root in evidence_roots([*candidates, *system_dirs]):
         if any(_within(str(allowed), [root]) for allowed in allowed_roots):
             continue
-        if root not in roots:
-            roots.append(root)
+        roots.append(root)
     return roots
 
 
@@ -339,7 +514,7 @@ def has_off_repo_evidence(
     attribute work done in another project to whichever task happened to be
     open. Only existing paths count (placeholders and absent paths are
     ignored). Paths under ``ignored_roots`` (by default Antigravity's own data
-    directory and system temporary directories) are ignored as well — they
+    directory, temporary directories and OS runtime paths) are ignored as well — they
     count neither as inside this repository nor as outside. The cache is
     tri-state: True = inside, False = outside, None = missing, invalid, or
     ignored.
@@ -352,6 +527,7 @@ def has_off_repo_evidence(
         if ignored_roots is not None
         else ignored_evidence_roots(roots)
     )
+    runtime_roots: list[Path] | None = None
     for event in session.resolved_events():
         if not event.evidence:
             continue
@@ -361,10 +537,37 @@ def has_off_repo_evidence(
             else:
                 membership = None
                 try:
-                    if is_host_abs(raw) and os.path.exists(raw):
-                        resolved = os.path.realpath(raw)
+                    candidate = raw
+                    if is_host_abs(candidate) and not os.path.exists(candidate) and ("#" in candidate or "?" in candidate):
+                        base_path = re.split(r"[?#]", candidate, maxsplit=1)[0]
+                        if (
+                            base_path != candidate
+                            and base_path.strip("/\\")
+                            and is_host_abs(base_path)
+                            and os.path.exists(base_path)
+                        ):
+                            candidate = base_path
+                    if is_host_abs(candidate) and os.path.exists(candidate):
+                        resolved = os.path.realpath(candidate)
                         if not _within(resolved, ignored):
-                            membership = _within(resolved, roots)
+                            is_runtime_alias = False
+                            if os.path.isfile(resolved) and os.access(resolved, os.X_OK):
+                                if runtime_roots is None:
+                                    base_runtime = _runtime_evidence_roots(roots)
+                                    runtime_roots = (
+                                        base_runtime
+                                        if ignored_roots is None
+                                        else [r for r in base_runtime if r in ignored]
+                                    )
+                                if runtime_roots:
+                                    raw_abs = os.path.abspath(candidate)
+                                    alias_path = os.path.join(
+                                        os.path.realpath(os.path.dirname(raw_abs)),
+                                        os.path.basename(raw_abs),
+                                    )
+                                    is_runtime_alias = _within(alias_path, runtime_roots)
+                            if not is_runtime_alias:
+                                membership = _within(resolved, roots)
                 except (OSError, ValueError):
                     membership = None
                 cache[raw] = membership
@@ -392,12 +595,6 @@ class _WorktreeMatchers:
     # Map a complete normalized root to its longest-first rank and task.
     roots: dict[str, tuple[int, str]]
     max_length: int
-
-
-# Start at a token boundary, never in the middle of another absolute path.
-_PATH_TOKEN = re.compile(
-    r"""(?:^|[\s=(\[{,])(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?:[a-zA-Z]:[\\/]|/|\\\\)[^\s"'<>,;|)\]}]+))"""
-)
 
 
 def _path_key(raw: str) -> str:
@@ -437,23 +634,7 @@ def _worktree_hit(
     if not matchers.roots or ("/" not in text and "\\" not in text):
         return None
     candidates = set()
-    for match in _PATH_TOKEN.finditer(text):
-        raw = match[1] or match[2] or match[3]
-        if not match[3] and re.match(r"[\w./\\-]", text[match.end():match.end() + 1]):
-            continue  # Only part of a path was quoted.
-        if match[3]:
-            after = text[match.end():]
-            # A bare word after whitespace (or ",part/..." / " - part/...") may
-            # extend a directory name containing spaces, hyphens, or commas.
-            if re.match(r"[ \t]+(?![A-Za-z]:[/\\])[^\s/\\|;&<>,)\]}\"'-]", after):
-                continue
-            if re.match(
-                r"(?:,(?![ \t]*(?:[A-Za-z]:[/\\]|[/\\]))[^\r\n\"'<>|;)\]}/\\=][^\"'<>|;)\]}\r\n=]*[/\\]"
-                r"|[ \t]+-[ \t]+(?![A-Za-z]:[/\\]|[/\\])[^\r\n\"'<>|;)\]}/\\=][^\"'<>|;)\]}\r\n=]*[/\\])",
-                after,
-            ):
-                continue
-            raw = re.sub(r":\d+(?::\d+)?$", "", raw)
+    for raw in _evidence_paths(text, for_match=True):
         candidates.add(_path_key(raw))
         if os.name == "nt" and "~" in raw:
             try:
@@ -613,7 +794,10 @@ def segment_session(
     stretches before any attribution stay unattributed — nothing is guessed.
     """
     worktrees = _with_root(worktrees, repo_root)
-    mapped, foreign = session_mapping(session, worktrees, branches, repo_root)
+    mapped, foreign, blocked = session_evidence(
+        session, worktrees, branches, repo_root, allowed_roots=allowed_roots,
+        path_cache=path_cache, ignored_roots=ignored_roots,
+    )
     if mapped is not None:
         return [SessionSegment(
             session, mapped, session.started_at, session.last_active_at,
@@ -628,13 +812,6 @@ def segment_session(
         worktree_matchers
         if worktree_matchers is not None
         else _prepare_worktrees(worktrees)
-    )
-    blocked = bool(
-        allowed_roots is not None
-        and not session.cwd
-        and has_off_repo_evidence(
-            session, allowed_roots, path_cache, ignored_roots=ignored_roots
-        )
     )
     return _segment_session(
         session, matchers, windows, known_ids,

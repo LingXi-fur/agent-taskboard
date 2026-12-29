@@ -8,6 +8,17 @@
 
 在你信任的 Git 仓库运行 `atb scan --lines`。它会对比已登记的工作树，包括 detached HEAD，标出共同改动的位置。你可以选一方负责，也可以让双方共同复核。草稿由你决定是否发送，扫描无需账号、任务单、模型密钥或钩子。
 
+**运行时零第三方 Python 依赖。** 只需 Python 3.11+ 标准库和 Git。在 macOS、Linux、Windows / PowerShell 和精简容器中都能使用。
+
+| 需求 | 从这里开始 |
+|---|---|
+| 接入项目 | `atb init --lang zh` 自动识别 15+ 种技术栈。纯文档仓库可用 `test = ""` 关闭测试门禁。 |
+| 纯人工协作 | `sessions = false` 关闭看板命令和实时活动的会话扫描。设置 `ATB_NO_SESSIONS=1` 可让整个进程（含 HTTP 服务）跳过扫描。 |
+| 查看进度 | `atb top` 终端看板、`atb serve --open` 的 Apple Liquid Glass 控制台，或 `atb board --out board.html` 生成的交互式离线 HTML 看板。 |
+| 接入工具 | 通用 MCP 安装器支持 `--config` 和 `--command`。用户级路径支持 XDG 和 APPDATA。CI 可输出 GitHub PR 行内批注和 SARIF 2.1.0。 |
+
+**轻量启动** · `atb doctor --perf` 的启动预算为 `6 / 3 / 3 / 11 / 3 / False`。前五项依次是 CLI 解析器、MCP 服务、MCP 扫描、TUI 和适配器加载的包内模块数。最后一项表示加载适配器时未导入 `sqlite3`。
+
 ## 扫描现有工作树
 
 准备好 Python 3.11+、Git 2.38+ 和 pipx。若要试用已检出的分支，请在 agent-taskboard 根目录改用 `pipx install .`。示例使用五个临时工作树。
@@ -70,7 +81,7 @@ atb serve --demo --open
 按项目实际情况修改路径，并使用 `atb new` 返回的编号。
 
 ```bash
-atb init
+atb init --lang zh
 atb new "修正购物车总价" --agent codex --allow "src/cart/**" --allow "tests/**"
 atb start T001
 atb prompt T001 --lang zh --copy
@@ -134,6 +145,7 @@ detached HEAD 可以直接扫描，接管前需要先切换到本地分支。
 atb mcp --install claude --scan-only
 atb mcp --install claude --scan-only --apply
 atb mcp --uninstall claude
+atb mcp install --client generic --config client.json --command "/path with spaces/atb" --scan-only --dry-run
 ```
 
 只有加上 `--apply` 才会写入变更。已有配置会先备份，再原子替换。要移除条目，在最后一条命令后加上 `--apply`。
@@ -195,7 +207,7 @@ atb run T002 --start --check
 另开终端，用 `atb run T002 --status` 查看状态，或用 `atb run T002 --tail` 读取最近日志。
 需要停止正在运行的进程组时，执行 `atb run T002 --cancel`。
 
-要在 Antigravity 中使用 Gemini，可用 `atb run T002 --preset antigravity --dry-run` 在本地预览交接内容。
+用 `atb run T002 --preset antigravity --dry-run --json` 在本地查看 `prompt_preview` 中给 Gemini 的交接正文。纯文本预演仅显示命令和路径等信息。
 实际运行会通过 `agy` 发送给模型提供方，可能消耗额度。
 
 ## 本地数据与安全

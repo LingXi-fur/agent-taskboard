@@ -18,7 +18,7 @@ from typing import Any
 
 from . import checks, config, gitops, notes, render, stale
 from .errors import AtbError
-from .sheet import TASK_ID_RE, Sheet, scan_markdown, validate_task_id
+from .sheet import Sheet, scan_markdown, validate_task_id
 
 _REL_SPEC_RE = re.compile(r"^\s*(\d+)\s*([mhdwMHDW])\s*$")
 _SUPPORTED_FORMATS = ("text", "markdown")
@@ -172,7 +172,7 @@ def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
 
 @gitops.per_worktree()
 def _completion_times(
-    root: Path, cfg: config.Config, items: list[Sheet], owners: dict[str, str | None]
+    root: Path, cfg: config.Config, items: list[Sheet], all_sheets: list[Sheet]
 ) -> dict[str, datetime]:
     """Resolve all shipped times with at most two history passes per board."""
     result = {}
@@ -208,29 +208,11 @@ def _completion_times(
     missing = pending.keys() - result.keys()
     if not missing:
         return result
-    target = cfg.target.removeprefix("refs/heads/")
-    try:
-        log = gitops._run(
-            ["log", "--merges", "--format=%cI%x09%s", f"refs/heads/{target}", "--"], cwd=root,
-        )
-    except (OSError, gitops.GitError):
-        return result
-    # A task ID in the merge subject is stronger evidence than a reused branch.
-    task = re.compile(rf"\(({TASK_ID_RE.pattern}):")
-    branch = re.compile(r"^Merge (?:branch )?['\"]?([^'\"\s]+)")
-    for line in log.stdout.splitlines():
-        raw, _, subject = line.partition("\t")
-        if match := task.search(subject):
-            tid = match[1]
-        elif match := branch.match(subject):
-            tid = owners.get(match[1])
-        else:
-            continue
+    from .history import target_merges
+
+    for tid, (_, raw) in target_merges(root, cfg, all_sheets).items():
         if tid in missing and (stamp := _parse_iso_utc(raw)):
             result[tid] = stamp
-            missing.remove(tid)
-            if not missing:
-                break
     return result
 
 
@@ -318,11 +300,6 @@ def collect_standup(
     agent_filter = agent.strip() if isinstance(agent, str) and agent.strip() else None
     done_ids = {s.id for s in sheets if s.status == "done"}
 
-    # A branch-only merge stays ambiguous even when one owner is filtered out.
-    owners: dict[str, str | None] = {}
-    for item in sheets:
-        if item.branch:
-            owners[item.branch] = None if item.branch in owners else item.id
     filtered = [
         s for s in sheets if agent_filter is None or s.agent == agent_filter
     ]
@@ -377,7 +354,7 @@ def collect_standup(
     status = functools.cache(gitops.uncommitted_entries_and_branch)
     count = functools.cache(gitops.rev_list_count)
 
-    event_ts_by_id = _completion_times(root, cfg, filtered, owners)
+    event_ts_by_id = _completion_times(root, cfg, filtered, sheets)
 
     shipped: list[dict[str, Any]] = []
     ready: list[dict[str, Any]] = []

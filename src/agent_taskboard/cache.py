@@ -34,7 +34,9 @@ from .adapters.base import SessionEvent, TranscriptRead
 #: record format changes. Entries written by an older version are ignored
 #: automatically and re-parsed from the source file.
 #: Version 4 preserves the last message role used by stale-task checks.
-CACHE_VERSION = 4
+#: Version 5 quotes structured path evidence with spaces/delimiters and keeps
+#: command-line ``file://`` URI tokens intact across shell quoting.
+CACHE_VERSION = 5
 
 _DISABLE_VALUES = frozenset({"1", "true", "yes", "on"})
 _SAFE_ADAPTER_RE = re.compile(r"[^A-Za-z0-9_.-]")

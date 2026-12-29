@@ -124,7 +124,7 @@ atb adopt ../api-fix --agent codex --dry-run
 
 ```bash
 # 方案 A：零依赖只读终端实时交互看板
-# 快捷键：↑/↓ 或 j/k 切换 · s 仅看卡住 · r 刷新 · l 切换中英文 · ? 帮助 · q 退出
+# 快捷键：↑/↓ 或 j/k 切换 · s 仅看卡住 · r 工作树雷达 · R / Space 刷新 · l 切换中英文 · ? 帮助 · q 退出
 atb top
 
 # 方案 B：离线 Apple 液态玻璃 Web 控制台（看板 + 列表 + 内联 Diff + 依赖 DAG）
@@ -154,7 +154,7 @@ atb sync --all --dry-run
 ```
 
 - `atb conflicts` 使用只读 `git merge-tree --write-tree` 对所有活跃分支做两两模拟合并——在不触碰任何 worktree 的前提下，精准区分**真实合并冲突**、同文件可自动合并重叠与主线基线漂移。
-- `atb check --all --test` 一条命令批量校验所有活跃任务的范围约束并实跑测试。
+- `atb check --all --test` 批量核对活跃任务的改动范围并执行已配置的测试。任务单损坏、不可读，或活跃任务缺少 `base`、`branch`、工作树时，`atb check --all` 默认报告覆盖不完整。CI 可用 `atb check --all --test --strict` 将漏检和未提交改动视为失败。
 - `atb sync --all --dry-run` 在零改动前提下预演所有活跃分支向目标分支 rebase 时是否会撞车。
 
 当 `T001` 率先合并回主分支、导致 `T002`/`T003` 落后于基线时，一键安全同步其余分支（若某条分支发生冲突会自动撤回原提交，不波及健康分支）：
@@ -176,7 +176,7 @@ atb prompt T002 --lang zh --copy
 
 ## 配方 3 — 为 Claude Code、Cursor、Windsurf、Codex、OpenCode 与 Antigravity 接入零依赖原生 MCP
 
-先用临时仓库试一次交接，再为客户端选择合适的访问范围。准备好 `atb` 可执行文件，确保客户端能在 PATH 中找到它。
+先用临时仓库试一次交接，再为客户端选择合适的访问范围。如果 GUI 客户端找不到 PATH 中的 `atb`，请用 `--command` 指定可执行文件。
 
 ### 1. 一键生成目标客户端的配置片段
 
@@ -193,6 +193,12 @@ atb mcp --print-config cursor --repo /path/to/your-repo --read-only
 # OpenCode 2 / OpenCode 1
 atb mcp-config --format v2 --repo /path/to/your-repo --read-only
 atb mcp-config --format v1 --repo /path/to/your-repo --read-only
+```
+
+对于使用 `mcpServers` JSON 的其他客户端，先预览通用安装计划。将 `--dry-run` 换成 `--apply` 才会写入。`--config` 指向客户端配置，`--command` 指向单个可执行文件。
+
+```bash
+atb mcp install --client generic --config client.json --command "/opt/My Tools/bin/atb" --read-only --dry-run --json
 ```
 
 ### 2. 将片段放入对应客户端配置
@@ -289,6 +295,8 @@ atb run --list-presets
 
 将所需配置写入本地配置文件。占位符 `{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}` 由 atb 转义，请勿给占位符再加引号。
 
+POSIX 示例
+
 ```toml
 [runners.claude]
 command = 'claude -p "$(cat {prompt_file})"'
@@ -303,6 +311,22 @@ command = 'opencode run "$(cat {prompt_file})"'
 timeout = 1800
 ```
 
+Windows 下可从 PowerShell 运行 `atb run --list-presets`。以下模板由 Windows 命令解释器执行，使用标准输入。只需选择对应平台的一组配置。
+
+```toml
+[runners.claude]
+command = "claude -p < {prompt_file}"
+
+[runners.codex]
+command = "codex exec - < {prompt_file}"
+
+[runners.opencode]
+command = "opencode run < {prompt_file}"
+
+[runners.gemini]
+command = 'gemini -p "Follow the instructions on stdin." < {prompt_file}'
+```
+
 ### 3. 执行前务必先用 `--dry-run` 预演最终命令
 
 ```bash
@@ -311,10 +335,10 @@ atb run T001 --dry-run
 
 # 即使加了 --start，预演也不会创建工作树。
 atb run T001 --start --dry-run
-atb run T001 --preset antigravity --dry-run --lang zh
+atb run T001 --preset antigravity --dry-run --json --lang zh
 ```
 
-Antigravity 预设会在本地预览给 Gemini 的交接内容，实际启动后才通过 `agy` 发送给模型提供方。预演只读。显示的提示词路径仅供预览，不会写入文件、改变任务状态或启动 Agent。
+纯文本预演只显示命令和路径等信息。Antigravity 的 `--dry-run --json` 会在 `prompt_preview` 中显示交接正文，实际启动后才通过 `agy` 发送给模型提供方。预演只读。显示的提示词路径仅供预览，不会写入文件、改变任务状态或启动 Agent。
 
 ### 4. 无头执行并自动跑范围检查与测试
 

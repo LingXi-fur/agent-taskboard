@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 import tomllib
 from collections import deque
@@ -211,22 +212,41 @@ def render_workspace_toml(entries: list[tuple[str, Path]]) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
+def _git_path_record(path: Path) -> str:
+    """Read one bounded path record without following metadata file symlinks."""
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return ""
+    with path.open("rb") as handle:
+        raw = handle.read(4097)
+    if len(raw) > 4096 or b"\0" in raw:
+        return ""
+    line = raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
+    if b"\n" in line or b"\r" in line:
+        return ""
+    return line.decode("utf-8")
+
+
 def _is_linked_worktree(directory: Path) -> bool:
     """Return True when ``directory`` is a linked git worktree, not a main repo."""
-    dot_git = directory / ".git"
-    if not dot_git.is_file():
-        return False
     try:
-        lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+        record = _git_path_record(directory / ".git")
+        if not record.startswith("gitdir: "):
+            return False
+        gitdir = record.removeprefix("gitdir: ")
+        if not gitdir.strip():
+            return False
+        admin = (directory / gitdir).resolve(strict=True)
+        if not admin.is_dir() or not (admin / "HEAD").is_file():
+            return False
+        record = _git_path_record(admin / "commondir")
+        if not record.strip():
+            return False
+        common = (admin / record).resolve(strict=True)
+        return common.is_dir() and (common / "HEAD").is_file() and (common / "objects").is_dir()
+    except (OSError, ValueError, RuntimeError):
         return False
-    if not lines:
-        return False
-    first = lines[0].strip()
-    if not first.startswith("gitdir:"):
-        return False
-    gitdir = first[len("gitdir:"):].strip().replace("\\", "/")
-    return "/worktrees/" in gitdir
 
 
 def _is_initialized_repo(directory: Path) -> bool:
