@@ -609,9 +609,15 @@ def cross_window(browser, port: int) -> None:
         expect(done).to_contain_text("共 76 项任务")
         expect(reader.locator('#summary [data-status="todo"] .stat-num')).to_have_text("1")
         expect(live).to_have_attribute("data-state", "syncing")
+        reader.locator("#inbox-toggle").click()
+        inbox = reader.locator("#inbox-view")
+        expect(inbox).to_be_hidden()
         reader.evaluate("window.releaseTasks()")
         reader.wait_for_function("!state.syncBatch")
         expect(done).to_contain_text("共 76 项任务")
+        expect(inbox.locator(".inbox-info")).to_have_attribute("data-task", "T076")
+        inbox.locator('[data-key="preview"]').click()
+        expect(inbox.locator(".inbox-brief")).to_be_visible()
         # A single 503 can be followed immediately by a successful SSE-
         # triggered reconciliation. Hold the outage until we have actually
         # observed the stale state while the event stream remains connected.
@@ -627,6 +633,8 @@ def cross_window(browser, port: int) -> None:
             live.click()
             expect(live).to_have_attribute("data-state", "stale", timeout=10000)
             expect(done).to_contain_text("共 76 项任务")
+            expect(inbox).to_be_hidden()
+            expect(inbox.locator(".inbox-brief")).to_have_count(0)
             assert failed_reads and set(failed_reads) == {"GET"}
             assert reader.evaluate("state.stream?.readyState === EventSource.OPEN")
         finally:
@@ -634,8 +642,11 @@ def cross_window(browser, port: int) -> None:
         # No click, reload or synthetic reconnect. The console must retry.
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
         expect(done).to_contain_text("共 76 项任务")
+        expect(inbox).to_be_visible()
+        expect(inbox.locator(".inbox-brief")).to_have_count(0)
         reader.evaluate('window.dispatchEvent(new Event("offline"))')
         expect(live).to_have_attribute("data-state", "reconnecting")
+        expect(inbox).to_be_hidden()
         reader.evaluate('window.dispatchEvent(new Event("online"))')
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
         reader.locator('#task-rows [data-id="T076"]').first.click()
@@ -645,8 +656,11 @@ def cross_window(browser, port: int) -> None:
         expect(reader.locator(".run-prompt pre")).to_contain_text("Inspect <tag> & data")
         expect(reader.locator(".run-prompt tag")).to_have_count(0)
         reader.locator("#detail-close").click()
+        inbox.locator('[data-key="preview"]').click()
         reader.locator("#workspace-select").select_option("beta")
         reader.wait_for_function('state.activeRepo === "beta" && state.tasks.length === 1')
+        expect(inbox.locator(".inbox-brief")).to_have_count(0)
+        expect(inbox).not_to_contain_text("T076")
         reader.evaluate("""() => {
           const original = window.fetch;
           const wait = new Promise(resolve => { window.releaseDetail = resolve; });

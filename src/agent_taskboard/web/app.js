@@ -828,6 +828,123 @@ function toggleResourceMode() {
   fetchAll().catch(showError);
 }
 
+// On-demand, read-only view of the same board. Recheck current state when
+// the assets arrive: the user may already have closed it or switched repos.
+const inbox = (() => {
+  let expanded = new URLSearchParams(location.search).get("inbox") === "1";
+  let create, view, snapshot, language, lastPanel, loading = false, failed = false, pending = true;
+
+  function load() {
+    loading = true;
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = "/inbox.css";
+    const css = new Promise((resolve, reject) => {
+      link.onload = resolve;
+      link.onerror = reject;
+    });
+    document.head.append(link);
+    Promise.all([import("./inbox.js"), css]).then(([module]) => {
+      create = module.createInbox;
+    }).catch(() => {
+      link.remove();
+      failed = true;
+    }).finally(() => {
+      loading = false;
+      render();
+    });
+  }
+
+  function render() {
+    const offline = state.liveState === "reconnecting" || state.liveState === "stale";
+    // Keep the previous brief hidden through the whole reconnect.
+    if (offline) pending = true;
+    const available = !state.observe && Boolean(state.overview);
+    const shown = available && expanded;
+    if (shown && !create && !loading && !failed) load();
+    const hold = failed ? "loadError" : offline ? "outdated" :
+      pending ? "checking" : !create ? "loading" : "";
+    // A note-only event also updates the live indicator. Avoid writing to
+    // the DOM or announcing unchanged text when the inbox did not change.
+    const key = state.lang + (available ? (shown ? "open-" + hold : "closed") : "hidden");
+    if (lastPanel !== key) {
+      lastPanel = key;
+      const toggle = $("inbox-toggle");
+      toggle.hidden = !available;
+      toggle.setAttribute("aria-expanded", String(shown));
+      if (available) toggle.textContent = t("inbox.title");
+      $("inbox").hidden = !shown;
+      if (shown) {
+        $("inbox-title").textContent = t("inbox.title");
+        $("inbox-help").textContent = t("inbox.intro");
+        $("inbox-close").setAttribute("aria-label", t("inbox.close"));
+        const status = $("inbox-status");
+        status.hidden = !hold && liveEnabled;
+        status.textContent = status.hidden ? "" : t(`inbox.${hold || "snapshot"}`);
+      }
+    }
+    if (!shown) return;
+    const body = $("inbox-view");
+    if (hold) {
+      if (!body.hidden) {
+        if (body.contains(document.activeElement)) $("inbox-toggle").focus({ preventScroll: true });
+        view?.invalidate();
+        snapshot = null;
+        body.hidden = true;
+      }
+      return;
+    }
+    if (body.hidden) body.hidden = false;
+    if (!view) view = create(body, { t, openTask: openDetail, copy: BoardUI.copy, clearCopies: BoardUI.clearCopies });
+    if (state.tasks !== snapshot || language !== state.lang) {
+      view.update(state.tasks, state.conflicts, state.lang);
+      snapshot = state.tasks;
+      language = state.lang;
+    }
+  }
+
+  function reset() {
+    view?.invalidate();
+    view = snapshot = null;
+    $("inbox-view").replaceChildren();
+    $("inbox-view").hidden = true;
+  }
+
+  function show(value) {
+    expanded = value;
+    if (!value && new URLSearchParams(location.search).has("inbox")) {
+      const url = new URL(location.href);
+      url.searchParams.delete("inbox");
+      history.replaceState(history.state, "", url);
+    }
+    failed = false;
+    if (!value) reset();
+    render();
+    $("inbox-toggle").focus({ preventScroll: true });
+    if (value) $("inbox-toggle").scrollIntoView({ block: "nearest", behavior: "instant" });
+  }
+
+  function bind() {
+    $("inbox-toggle").addEventListener("click", () => show(!expanded));
+    $("inbox-toggle").addEventListener("keydown", event => {
+      if (expanded && event.key === "Escape") {
+        event.stopPropagation();
+        show(false);
+      }
+    });
+    $("inbox-close").addEventListener("click", () => show(false));
+    $("inbox").addEventListener("keydown", event => {
+      if (event.key !== "Escape" || event.target.tagName === "SELECT") return;
+      event.preventDefault();
+      event.stopPropagation();
+      const dismiss = $("inbox-view").querySelector('[data-key="preview"][aria-expanded=true]');
+      if (dismiss) dismiss.click();
+      else show(false);
+    });
+  }
+  return { bind, show, render, reset, setPending(value) { pending = value; } };
+})();
+
 function showProgress() {
   if (!state.overview || state.observe || !state.progress) return;
   const previous = new Map(state.tasks.map(row => [row.id, row]));
@@ -841,6 +958,7 @@ function showProgress() {
   state.overview.summary = null;
   $("summary-sec").hidden = false;
   $("task-list-sec").hidden = false;
+  inbox.setPending(true);
   setLiveState("syncing");
   renderModeBadges();
   renderSummary();
@@ -890,6 +1008,7 @@ async function readBoard(batch, signal) {
     await fetchSessionsAsync(state.panels, signal);
   } else {
     state.lastSync = new Date();
+    inbox.setPending(false);
     renderAll();
     refreshOpenDetail();
     if (state.timelineVisible) refreshPanel(fetchEventsAsync);
@@ -935,6 +1054,8 @@ function fetchAll() {
       } while (batch.again);
     } catch (error) {
       if (state.syncBatch !== batch) return;
+      if (!state.observe) inbox.setPending(true);
+      if (!liveEnabled) inbox.render();
       if (liveEnabled) {
         setLiveState("stale");
         state.syncRetry = setTimeout(() => fetchAll().catch(showError), 5000);
@@ -960,6 +1081,7 @@ function syncTime() {
 
 function setLiveState(mode) {
   state.liveState = mode;
+  inbox.render();
   const pill = $("live-indicator");
   pill.hidden = !mode || mode === "off";
   if (pill.hidden) return;
@@ -1044,6 +1166,8 @@ function switchRepo(repoName, options) {
   state.repoVersion++;
   closeCmdk();
   BoardUI.resetRepo();
+  inbox.reset();
+  inbox.setPending(true);
   state.noteUpdates = false;
   state.actionBusy = false;
   const openTaskId = options && options.openTaskId ? String(options.openTaskId) : null;
@@ -1304,6 +1428,7 @@ function renderAll() {
   renderModeBadges();
   renderResourceToggle();
   renderWorkspaceStrip();
+  inbox.render();
 
   if (observe) {
     closeStandupModal();
@@ -4789,6 +4914,7 @@ function buildCmdkItems(query) {
   }
   if (!state.observe) {
     actions.push(
+      { title: t("inbox.title"), icon: "board", keywords: "inbox triage dependencies 协作台 依赖 交接", run: () => inbox.show(true) },
       { title: t("cmdk.actStandup"), icon: "digest", keywords: "standup report 站会 日报", meta: "s", run: () => openStandupModal() },
       { title: t("cmdk.actArchive"), icon: "archive", keywords: "archive 归档", meta: "a", run: () => openArchiveModal($("cmdk-btn")) },
     );
@@ -6444,6 +6570,7 @@ async function main() {
   BoardUI.initMotion();
   await loadTexts();
   BoardUI.bind();
+  inbox.bind();
   try {
     const saved = sessionStorage.getItem("atb-low-resource");
     if (saved === "true" || saved === "false") state.lowResource = saved === "true";

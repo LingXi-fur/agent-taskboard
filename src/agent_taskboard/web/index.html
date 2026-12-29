@@ -87,6 +87,7 @@
           <p id="resource-help"></p>
           <code>atb scan --lines</code>
         </details>
+        <button type="button" id="inbox-toggle" aria-expanded="false" aria-controls="inbox" hidden></button>
         <button type="button" id="latest-update" hidden></button>
         <span class="resource-options">
           <span id="activity-state" hidden></span>
@@ -106,6 +107,18 @@
           </button>
         </span>
       </div>
+    </section>
+
+    <section id="inbox" class="card" aria-labelledby="inbox-title" hidden>
+      <div class="card-head">
+        <div>
+          <h2 id="inbox-title" class="card-title"></h2>
+          <p id="inbox-help" class="card-sub"></p>
+        </div>
+        <button type="button" id="inbox-close" class="plain-btn">×</button>
+      </div>
+      <div id="inbox-status" role="status" hidden></div>
+      <div id="inbox-view" hidden></div>
     </section>
 
     <section id="conflicts-sec" class="card conflicts-card" aria-labelledby="conflicts-heading" hidden>

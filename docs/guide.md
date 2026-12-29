@@ -855,6 +855,8 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 
 ## Interactive local console, demo & multi-repo workspace (`atb serve`)
 
+Open the [coordination inbox](console-interactions.md#coordination-inbox) beside the task count to compare open tasks, follow prerequisites across assignees and preview a short brief. Open a task for the full review and current checks. A local readiness check alone does not settle dependencies or remote CI.
+
 On a laptop, try `atb serve --low-resource --open`. Tasks, notes and Git conflicts stay live. **Resource saver** beside the task count switches this tab between modes.
 
 Start the server with `--low-resource` to reduce background Git work across tabs. It checks small, clean worktrees for changes before repeating `git status`. The page toggle controls analytics in that tab. [Motion](console-interactions.md#motion-and-feedback) has its own setting. The console loads templates when you create a task and runner settings when you create or inspect one. Reviews and writes always consult current repository state.

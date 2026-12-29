@@ -841,6 +841,8 @@ warn T058 body-path-not-allowed: `docs/api.md` is not allowed by scope (outside)
 
 ## 交互式本地控制台、演示与多仓库工作区（`atb serve`）
 
+任务总数旁的[协作台](console-interactions.md#协作台)能跨负责人查看前置关系，解释哪一项需要先协调，并提供交接预览。请点开任务详情核对审查条件。本地检查就绪时，前置任务和远端 CI 仍可能未完成。
+
 在笔记本上可用 `atb serve --low-resource --open`。任务、备注和 Git 冲突仍会同步。打开任务总数旁的「低占用模式」开关可切换当前标签页的设置。
 
 用 `--low-resource` 启动后，服务会先检查小型干净工作树是否变化，减少所有标签页重复执行的 `git status`。网页开关控制当前页的分析读取。[动效](console-interactions.md#动效与反馈)可单独设置。低占用模式下，打开新建任务时再读模板，打开新建或详情时再读 Agent 运行配置。审查与写入始终核对仓库当前状态。

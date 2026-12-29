@@ -897,6 +897,11 @@ const BoardUI = (() => {
     }
     function scrollToLane(col, animate) {
       if (!compactBoard.matches || !col) return;
+      // A lane selected near the foot of a phone screen needs room for
+      // its cards. Never move the page on mount, refresh or a swipe.
+      if (animate && track.getBoundingClientRect().top > innerHeight / 3) {
+        track.scrollIntoView({ block: "start", behavior: "instant" });
+      }
       const left = col.offsetLeft - cols[0].offsetLeft;
       grid.scrollTo({ left, behavior: animate && canAnimate() ? "smooth" : "instant" });
       if (!animate || !canAnimate()) update(col.dataset.status);

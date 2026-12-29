@@ -47,7 +47,7 @@ class WebLocaleTests(unittest.TestCase):
             for key in ("view.list", "view.board", "view.table", "ui.prev", "ui.next",
                         "motion.auto", "motion.full", "motion.off", "motion.help", "motion.reduced"):
                 self.assertTrue(_has_key(lang, key), key)
-        for group in ("ui", "motion"):
+        for group in ("ui", "motion", "inbox"):
             self.assertEqual(set(en[group]), set(zh[group]))
             for key, label in en[group].items():
                 self.assertEqual(set(re.findall(r"{\w+}", label)),

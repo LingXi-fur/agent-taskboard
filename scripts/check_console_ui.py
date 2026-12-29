@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from check_inbox import assert_inbox_contrast, inbox_check
 from playwright.sync_api import expect
 
 
@@ -535,8 +536,17 @@ def restricted_storage_check(page, port):
       }
     }""")
     page.set_viewport_size({"width": 960, "height": 740})
-    page.goto(f"http://127.0.0.1:{port}/?lang=zh&live=0")
+    # One stylesheet outage must leave the ordinary board usable.
+    suffix = "**/inbox.css"
+    page.route(suffix, lambda route: route.abort())
+    page.goto(f"http://127.0.0.1:{port}/?lang=zh&live=0&inbox=1")
     page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+    expect(page.locator("#inbox-status")).to_contain_text("协作台未能加载")
+    expect(page.locator("#inbox-view")).to_be_hidden()
+    page.unroute(suffix)
+    page.locator("#inbox-close").click()
+    page.locator("#inbox-toggle").press("Enter")
+    expect(page.locator(".inbox-info")).to_have_attribute("data-task", "T003")
     root = page.locator("html")
     expect(root).to_have_attribute("lang", "zh-CN")
     page.keyboard.press("Control+k")
@@ -553,6 +563,10 @@ def restricted_storage_check(page, port):
     page.locator("#lang-toggle").click()
     expect(root).to_have_attribute("lang", "en")
     expect(page.locator("#lang-toggle")).to_be_enabled()
+    expect(page.locator("#inbox-title")).to_have_text("Coordination inbox")
+    expect(page.locator('.inbox-actions [data-key="preview"]')).to_contain_text("Preview")
+    page.locator("#inbox-toggle").press("Escape")
+    expect(page.locator("#inbox")).to_be_hidden()
     for param in ("lang=en", "theme=contrast", "view=table", "motion=full", "live=0"):
         assert param in page.url, page.url
     page.reload()
@@ -593,6 +607,7 @@ def interaction_check(browser, port):
         # Stable demo fixture. The dedicated live checks use real SSE and writes.
         page.goto(f"http://127.0.0.1:{port}/?lang=zh&view=list&theme=light&live=0")
         page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+        inbox_check(page, capture, assert_fits)
         palette_check(page)
         table_check(page)
         move_check(page)
@@ -604,7 +619,7 @@ def interaction_check(browser, port):
         # A narrow English screen with the OS motion setting enabled.
         page.set_viewport_size({"width": 320, "height": 740})
         page.emulate_media(reduced_motion="reduce")
-        page.goto(f"http://127.0.0.1:{port}/?lang=en&theme=dark&view=board&live=0")
+        page.goto(f"http://127.0.0.1:{port}/?lang=en&theme=dark&view=board&live=0&inbox=1")
         page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
         for theme in ("light", "auto", "contrast"):
@@ -612,6 +627,15 @@ def interaction_check(browser, port):
             expect(page.locator("html")).to_have_attribute("data-theme", theme)
             assert f"theme={theme}" in page.url
         expect(page.locator("#theme-toggle")).to_contain_text("Contrast")
+        expect(page.locator("#inbox-title")).to_have_text("Coordination inbox")
+        assert_fits(page, "#inbox-toggle")
+        assert_fits(page, ".inbox-info")
+        page.locator('.inbox-actions [data-key="preview"]').click()
+        assert_fits(page, ".inbox-brief pre")
+        assert_inbox_contrast(page)
+        capture(page, "inbox-contrast")
+        page.locator("#inbox-close").click()
+        assert "inbox=1" not in page.url
         assert_fits(page, "#view-modes")
         expect(page.locator(".lane-caption").first).to_have_text("Todo")
         page.locator("#cmdk-btn").click()
@@ -661,6 +685,22 @@ def touch_check(browser, port):
         page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
         expect(page.locator("#resource-toggle")).to_have_attribute("aria-checked", "true")
         assert_fits(page, "#motion-mode")
+        page.locator("#inbox-toggle").tap()
+        owner = page.locator(".inbox-owner")
+        expect(owner).to_be_visible()
+        assert owner.evaluate("""el => {
+            const style = getComputedStyle(el);
+            return style.appearance === 'none' && style.color !== style.backgroundColor;
+        }""")
+        page.locator('#inbox [data-key="wait"]').tap()
+        expect(page.locator(".inbox-info")).to_have_attribute("data-task", "T008")
+        assert_fits(page, ".inbox-info")
+        page.locator("#inbox").evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
+        assert_inbox_contrast(page)
+        capture(page, "inbox-mobile")
+        page.locator('#inbox [data-key="link-T002"]').tap()
+        expect(page.locator(".inbox-info")).to_have_attribute("data-task", "T002")
+        page.locator("#inbox-close").tap()
         expect(page.locator(".completion")).to_be_hidden()
         page.locator("#motion-mode").select_option("full")
         assert page.evaluate("BoardUI.canAnimate() && state.lowResource")

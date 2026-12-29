@@ -115,8 +115,11 @@ def measure_transfer(server, baseline: bool) -> dict:
     ]
     if not baseline or "/interactions.js" in serve.STATIC_FILES:
         assets.extend([("/interactions.js", b"const BoardUI"), ("/interactions.css", b".task-table")])
+    optional = []
+    if not baseline or "/inbox.js" in serve.STATIC_FILES:
+        optional = [("/inbox.js", b"export function buildInbox"), ("/inbox.css", b".inbox-list")]
     raw, cold, repeat = {}, {}, {}
-    for path, needle in assets:
+    for path, needle in assets + optional:
         code, _, body = read(path, {})
         assert code == 200 and needle in body
         if path == "/" and getattr(server, "low_resource", False):
@@ -140,11 +143,13 @@ def measure_transfer(server, baseline: bool) -> dict:
         raw[path], cold[path], repeat[path] = len(body), len(wire), len(data)
 
     def zh(files):
-        return sum(files.values()) - files["/locales/en.json"]
+        return sum(files[path] for path, _ in assets if path != "/locales/en.json")
 
     return {"asset_bytes": raw, "console_zh_bytes": zh(raw),
             "first_zh_bytes": zh(cold), "reload_zh_bytes": zh(repeat),
-            "not_modified": sum(n == 0 for n in repeat.values())}
+            "not_modified": sum(repeat[path] == 0 for path, _ in assets),
+            "inbox_zh_bytes": sum(cold[path] for path, _ in optional),
+            "inbox_not_modified": sum(repeat[path] == 0 for path, _ in optional)}
 
 
 def measure(baseline: bool) -> dict:
@@ -353,7 +358,9 @@ def main():
                 ("Console HTML, styles, scripts and Chinese locale, bytes", ["console_zh_bytes"]),
                 ("First load incl. HTML with gzip offered, bytes", ["first_zh_bytes"]),
                 ("Reload incl. HTML using validators, bytes", ["reload_zh_bytes"]),
-                ("Static resources returning HTTP 304 across both locales", ["not_modified"]),
+                ("Default static resources returning HTTP 304 across both locales", ["not_modified"]),
+                ("Extra bytes on first opening the inbox, gzip", ["inbox_zh_bytes"]),
+                ("Inbox resources returning HTTP 304", ["inbox_not_modified"]),
                 ("Board JSON body, bytes", ["board_json_bytes"]),
                 ("Rows per note update per tab", ["note", "rows"]),
                 ("SSE bytes for one note update per tab", ["note", "event_bytes"]),
@@ -397,6 +404,10 @@ def main():
     assert report["history"]["git_median"] == 0
     assert report["reload_zh_bytes"] == report["asset_bytes"]["/"]
     assert report["first_zh_bytes"] < report["console_zh_bytes"] // 2
+    assert report["inbox_not_modified"] == 2
+    assert 0 < report["inbox_zh_bytes"] <= 7 * 1024
+    # Cap the default entry independently of which ancestor is compared.
+    assert report["first_zh_bytes"] <= 140 * 1024
     if old:
         assert report["detail"]["git_median"] <= old["detail"]["git_median"]
 
