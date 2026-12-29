@@ -273,6 +273,75 @@ def import_check(page):
     page.keyboard.press("Escape")
 
 
+def motion_check(page):
+    """Use the read-only fixture state for rapid changes, never post a move."""
+    picker = page.locator("#motion-mode")
+    expect(picker).to_have_value("auto")
+    assert page.evaluate("state.lowResource && !BoardUI.canAnimate()")
+    picker.select_option("full")
+    assert page.evaluate("state.lowResource && BoardUI.canAnimate()")
+    # The switch moves a single indicator. Reversing it must not queue effects.
+    assert page.evaluate("""() => {
+      for (const view of ['table', 'board', 'list', 'board']) setViewMode(view);
+      const lens = document.querySelector('.view-lens');
+      return lens.parentElement.id === 'view-board-btn' &&
+        lens.getAnimations().length === 1 && document.querySelectorAll('.view-lens').length === 1;
+    }""")
+    page.locator("#task-list-sec").scroll_into_view_if_needed()
+    page.evaluate("""() => {
+      window.testDrag = (selector, name) => document.querySelector(selector)
+        .dispatchEvent(new Event(name, { bubbles: true, cancelable: true }));
+      testDrag('.kanban-card[data-id="T003"]', 'dragstart');
+      testDrag('.kanban-col[data-status="rework"]', 'dragover');
+    }""")
+    slot = page.locator(".drop-slot")
+    expect(slot).to_contain_text("T003")
+    expect(page.locator('.drop-slot + .card-shell [data-id="T006"]')).to_have_count(1)
+    handle = slot.element_handle()
+    page.evaluate("""testDrag('.kanban-col[data-status="rework"]', 'dragover')""")
+    assert handle.evaluate("node => node.isConnected")
+    page.wait_for_function("document.getAnimations().length === 0")
+    capture(page, "drop")
+    page.evaluate("""testDrag('.kanban-col[data-status="todo"]', 'dragover')""")
+    expect(slot).to_have_count(0)
+    page.evaluate("""testDrag('.kanban-card[data-id="T003"]', 'dragend')""")
+    assert page.evaluate("!state.dragTask && !document.querySelector('.is-dragging, .is-drop-invalid')")
+    expect(page.locator('.kanban-col[data-status="review"] [data-id="T003"]')).to_have_count(1)
+    # Keep the summary mounted and the final accessible count readable.
+    assert page.evaluate("""() => {
+      const done = document.querySelector('#summary [data-status="done"]');
+      const value = done.querySelector('.percent');
+      const from = done.querySelector('.stat-num');
+      const unit = done.querySelector('.unit');
+      const previous = state.overview.summary;
+      const unitX = unit.getBoundingClientRect().left;
+      state.overview.summary = { ...previous, done: 3 };
+      renderSummary();
+      const reel = done.querySelector('.digit-up');
+      const success = from.isConnected && from.textContent === "3" && value.textContent === "38"
+        && reel?.dataset.from === "2" && Math.abs(unit.getBoundingClientRect().left - unitX) < .5;
+      renderSummary();
+      const stable = reel?.isConnected;
+      state.overview.summary = previous;
+      renderSummary();
+      return success && stable && from.textContent === "2" && !!from.querySelector('.digit-down');
+    }""")
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("!BoardUI.canAnimate() && !document.getAnimations().length")
+    expect(picker).to_have_value("full")
+    page.locator("#view-table-btn").click()
+    expect(page.locator("#view-table-btn .view-lens")).to_have_count(1)
+    assert page.evaluate("!document.getAnimations().length")
+    page.emulate_media(reduced_motion="no-preference")
+    page.wait_for_function("BoardUI.canAnimate()")
+    picker.select_option("off")
+    page.locator("#view-board-btn").click()
+    assert page.evaluate("!BoardUI.canAnimate() && !document.getAnimations().length")
+    picker.select_option("auto")
+    assert page.evaluate("state.lowResource && !BoardUI.canAnimate()")
+    print("Motion preferences, interrupted views, drop order and live digits passed", flush=True)
+
+
 def feedback_check(page):
     page.evaluate("""() => {
       for (const text of ["one", "two", "three", "four", "four"]) showToast(text, "ok");
@@ -380,6 +449,7 @@ def interaction_check(browser, port):
         palette_check(page)
         table_check(page)
         move_check(page)
+        motion_check(page)
         import_check(page)
         feedback_check(page)
         # A narrow English screen with the OS motion setting enabled.

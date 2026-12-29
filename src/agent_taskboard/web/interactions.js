@@ -37,42 +37,160 @@ const BoardUI = (() => {
     return b;
   }
 
-  function canAnimate() {
-    return !state.lowResource && !document.hidden &&
-      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  // Motion is a display preference. It never requests a new snapshot or
+  // changes the resource mode. An explicit URL is a one-tab preview.
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const activeEffects = new Map();
+  const settle = "cubic-bezier(.2,.75,.25,1)";
+  const spring = "cubic-bezier(.22,.9,.31,1.13)";
+  let motion = "auto";
+
+  function feedbackEnabled() {
+    return motion !== "off" && !document.hidden && !reduced.matches;
   }
 
-  function syncViews() {
+  function canAnimate() {
+    return feedbackEnabled() && (motion === "full" || !state.lowResource);
+  }
+
+  // Each target has at most one transient effect. Final content and layout
+  // are already in the DOM, including if a new gesture interrupts this one.
+  function play(node, frames, duration, easing = settle, delay = 0) {
+    if (!feedbackEnabled() || !node?.animate) return;
+    activeEffects.get(node)?.cancel();
+    const effect = node.animate(frames, { duration, easing, delay, fill: "backwards" });
+    activeEffects.set(node, effect);
+    effect.onfinish = effect.oncancel = () => {
+      if (activeEffects.get(node) === effect) activeEffects.delete(node);
+    };
+  }
+
+  function cancelEffects() {
+    for (const effect of activeEffects.values()) effect.cancel();
+    activeEffects.clear();
+  }
+
+  function syncMotion() {
+    if (!canAnimate()) cancelEffects();
+    document.body.dataset.motion = motion;
+    $("motion-mode").value = motion;
+    $("motion-mode").title = $("motion-help").textContent =
+      t(reduced.matches ? "motion.reduced" : "motion.help");
+  }
+
+  function initMotion() {
+    const value = new URLSearchParams(location.search).get("motion") || readPreference("motion");
+    if (["auto", "full", "off"].includes(value)) motion = value;
+    document.body.dataset.motion = motion;
+    $("motion-mode").addEventListener("change", event => {
+      motion = event.target.value;
+      savePreference("motion", motion);
+      syncMotion();
+    });
+    reduced.addEventListener("change", syncMotion);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        cancelEffects();
+        cancelDrag();
+      }
+    });
+    window.addEventListener("pagehide", cancelEffects);
+  }
+
+  function syncViews(slide = false) {
+    const lens = $("view-modes").querySelector(".view-lens") || el("span", "view-lens");
+    const start = slide && canAnimate() && lens.isConnected && lens.getBoundingClientRect();
+    activeEffects.get(lens)?.cancel();
+    lens.setAttribute("aria-hidden", "true");
     for (const view of views) {
       const btn = $(`view-${view}-btn`);
       const label = t(`view.${view}`);
       btn.setAttribute("aria-pressed", String(view === state.viewMode));
-      btn.setAttribute("aria-label", label);
-      btn.innerHTML = `${icon(view)}<span>${escapeHTML(label)}</span>`;
-      btn.dataset.tip = label;
+      if (btn.dataset.tip !== label) {
+        btn.setAttribute("aria-label", label);
+        btn.innerHTML = `${icon(view)}<span>${escapeHTML(label)}</span>`;
+        btn.dataset.tip = label;
+      }
+    }
+    $(`view-${state.viewMode}-btn`).prepend(lens);
+    if (start?.width) {
+      const end = lens.getBoundingClientRect();
+      if (end.width) play(lens, [
+        { transform: `translateX(${start.left - end.left}px) scaleX(${start.width / end.width})` },
+        { transform: "none" },
+      ], 235, spring);
+    } else if (slide) {
+      play(lens, [{ opacity: .45 }, { opacity: 1 }], 115);
     }
   }
 
-  // Animate only changed digits. The button's accessible name always
-  // contains the final count, even during a transition.
+  function revealView() {
+    if (!canAnimate()) return;
+    const box = $("task-rows");
+    // Keep large lists off compositing layers. Only the new leading edge
+    // responds to an explicit switch, never to a background refresh.
+    const items = box.querySelectorAll(".kanban-col-head, .task-table thead, .task-item:nth-child(-n+3)");
+    items.forEach((item, i) => play(item, [
+      { opacity: .55, transform: "translateY(5px)" },
+      { opacity: 1, transform: "none" },
+    ], 175, settle, i * 16));
+  }
+
+  // The new value is the only text node. The outgoing glyph is painted
+  // above/below it, clipped to one line, never read as another digit.
+  function roll(node, previous, next) {
+    const text = String(next);
+    if (previous === next && node.textContent === text) return;
+    node.textContent = text;
+    if (previous == null || previous === next || !canAnimate() || !node.animate) return;
+    const old = String(previous).padStart(text.length).slice(-text.length);
+    const up = next > previous;
+    node.replaceChildren();
+    for (let i = 0; i < text.length; i++) {
+      const digit = el("span", "count-digit");
+      node.append(digit);
+      if (text[i] === old[i]) {
+        digit.textContent = text[i];
+        continue;
+      }
+      const reel = el("span", up ? "digit-up" : "digit-down", text[i]);
+      reel.dataset.from = old[i];
+      digit.append(reel);
+      play(reel, [
+        { transform: up ? "translateY(100%)" : "translateY(-100%)" },
+        { transform: "none" },
+      ], 260);
+    }
+  }
+
   function countChange(btn, previous, next) {
     const node = btn.querySelector(".stat-num");
-    if (previous == null || previous === next || !canAnimate() || !node.animate) return;
-    const text = String(next);
-    const old = String(previous).padStart(text.length);
-    const step = next > previous ? 1 : -1;
-    node.replaceChildren();
     node.setAttribute("aria-hidden", "true");
-    for (let i = 0; i < text.length; i++) {
-      const digit = el("span", "count-digit", text[i]);
-      node.append(digit);
-      if (text[i] !== old.at(i - text.length)) {
-        digit.animate([
-          { transform: `translateY(${step * 60}%)`, opacity: 0.1 },
-          { transform: "translateY(0)", opacity: 1 },
-        ], { duration: 220, easing: "cubic-bezier(.22,.7,.22,1)" });
-      }
+    roll(node, previous, next);
+  }
+
+  function progress(btn, count, total) {
+    const share = total ? Math.min(1, Math.max(0, count / total)) : 0;
+    btn.style.setProperty("--share", share);
+    if (btn.dataset.status !== "done") return "";
+    let ring = btn.querySelector(".completion");
+    if (!ring) {
+      ring = el("span", "completion");
+      ring.setAttribute("aria-hidden", "true");
+      ring.innerHTML = '<svg viewBox="0 0 48 48" fill="none" stroke-width="3.5">' +
+        '<circle cx="24" cy="24" r="21"/>' +
+        '<circle class="arc" cx="24" cy="24" r="21" pathLength="100" stroke-dasharray="100"/>' +
+        '</svg><span class="percent num"></span><span class="unit">%</span>';
+      btn.append(ring);
     }
+    // Only an entirely finished board earns 100%. An empty board has no ratio.
+    ring.hidden = !total || String(count).length > 4;
+    const percent = share < 1 ? Math.min(99, Math.round(100 * share)) : 100;
+    const value = ring.querySelector(".percent");
+    const old = value.textContent && !ring.hidden ? Number(value.textContent) : null;
+    roll(value, old, percent);
+    ring.querySelector(".arc").setAttribute("stroke-dashoffset", 100 * (1 - share));
+    return total ? t("motion.progress", { percent }) : "";
   }
 
   // Preserve the recorded calendar day for date-only sheets. Full
@@ -170,7 +288,13 @@ const BoardUI = (() => {
         table.direction = sorted ? -table.direction : (["changed_files", "created_at"].includes(key) ? -1 : 1);
         table.key = key;
         table.page = 0;
+        const positions = sortPositions(box);
         renderTaskList();
+        if (positions.size) {
+          for (const item of box.querySelectorAll(".table-task")) {
+            shift(item.closest("tr"), positions.get(item.dataset.id));
+          }
+        }
       });
       sort.dataset.sort = key;
       const arrow = el("span", "sort-dir", sorted ? (table.direction === 1 ? "↑" : "↓") : "↕");
@@ -614,6 +738,90 @@ const BoardUI = (() => {
     menu.querySelector("button").focus({ preventScroll: true });
   }
 
+  // Measure a bounded set before changing the DOM. Transforms move only
+  // painted pixels, and a second gesture starts at their current position.
+  function position(node) {
+    if (!node || !canAnimate()) return null;
+    const rect = node.getBoundingClientRect();
+    return rect.width && rect.bottom > 0 && rect.top < innerHeight &&
+      rect.right > 0 && rect.left < innerWidth ? rect : null;
+  }
+
+  function shift(node, start, landing = false) {
+    if (!node || !start) return;
+    activeEffects.get(node)?.cancel();
+    const end = position(node);
+    if (!end) return;
+    const dx = start.left - end.left, dy = start.top - end.top;
+    if (Math.abs(dx) + Math.abs(dy) < 1) return;
+    // No long flight through unrelated tasks when the sort order reverses.
+    const bound = (n, limit) => Math.max(-limit, Math.min(limit, n));
+    play(node, [
+      { transform: `translate(${bound(dx, 96)}px, ${bound(dy, 60)}px)`, opacity: landing ? .6 : .85 },
+      { transform: "none", opacity: 1 },
+    ], landing ? 235 : 175, landing ? spring : settle);
+  }
+
+  function sortPositions(box) {
+    const positions = new Map();
+    if (!canAnimate()) return positions;
+    for (const item of box.querySelectorAll(".table-task")) {
+      const rect = position(item.closest("tr"));
+      if (rect) positions.set(item.dataset.id, rect);
+      if (positions.size === 8) break;
+    }
+    return positions;
+  }
+
+  let slot = null;
+  function changeSlot(first, change) {
+    const neighbors = [];
+    if (canAnimate()) {
+      for (let n = first; n && neighbors.length < 6; n = n.nextElementSibling) {
+        neighbors.push([n, position(n)]);
+      }
+    }
+    change();
+    for (const [node, start] of neighbors) shift(node, start);
+  }
+
+  function clearSlot(col) {
+    if (!slot || (col && slot.parentNode !== col)) return;
+    changeSlot(slot.nextElementSibling, () => slot.remove());
+    slot = null;
+  }
+
+  function previewDrop(col, id, beforeId, hidden) {
+    clearSlot();
+    const status = t(`summary.${col.dataset.status}`);
+    const label = hidden ? t("motion.hiddenDrop", { id, status }) : `${id} → ${status}`;
+    const card = beforeId && col.querySelector(`.kanban-card[data-id="${CSS.escape(beforeId)}"]`);
+    const first = hidden ? col.querySelector(".kanban-col-head").nextElementSibling :
+      card?.closest(".card-shell") || card || col.querySelector(".kanban-empty, .group-toggle-btn");
+    slot = el("div", "drop-slot", label);
+    slot.setAttribute("aria-hidden", "true");
+    changeSlot(first, () => col.insertBefore(slot, first));
+    if (canAnimate()) play(slot, [{ opacity: .3 }, { opacity: 1 }], 135);
+  }
+
+  function cancelDrag() {
+    if (state.dragTask || slot) clearKanbanDropStates();
+    state.dragTask = null;
+  }
+
+  function taskNode(id) {
+    const card = $("task-rows").querySelector(`.kanban-card[data-id="${CSS.escape(id)}"]`);
+    return card?.closest(".card-shell") || card;
+  }
+
+  function moveOrigin(id) {
+    return id && canAnimate() ? position(taskNode(id)) : null;
+  }
+
+  function land(id, start) {
+    if (start) shift(taskNode(id), start, true);
+  }
+
   function mountCard(col, card, row) {
     if (!canWriteTasks() || !KANBAN_STATUSES.some(to => getKanbanTransition(row.status, to))) {
       col.append(card);
@@ -642,6 +850,10 @@ const BoardUI = (() => {
   }
 
   function popupKey(event) {
+    if (event.key === "Escape" && state.dragTask) {
+      cancelDrag();
+      return true;
+    }
     if (event.key === "Escape" && tipAnchor) hideTip();
     if (!anchor) return false;
     if (event.key === "Tab") {
@@ -718,7 +930,7 @@ const BoardUI = (() => {
       x: box.querySelector(".table-frame")?.scrollLeft || 0,
     };
     hidePopups();
-    state.dragTask = null;
+    cancelDrag();
     $("table-tools").hidden = state.viewMode !== "table";
     $("board-lanes").hidden = true;
     $("board-lanes").replaceChildren();
@@ -883,7 +1095,70 @@ const BoardUI = (() => {
     });
   }
 
+  // Keep the button and its accessible name in place. Only the existing
+  // icon changes. Closing a sheet invalidates its in-flight handoff.
+  const copies = new Map();
+  function resetCopy(btn) {
+    const job = copies.get(btn);
+    if (!job) return;
+    clearTimeout(job.timer);
+    if (job.svg) job.svg.innerHTML = job.original;
+    delete btn.dataset.copyState;
+    btn.removeAttribute("aria-busy");
+    copies.delete(btn);
+  }
+
+  function clearCopies(root = document) {
+    for (const btn of copies.keys()) {
+      if (!btn.isConnected || root.contains(btn)) resetCopy(btn);
+    }
+  }
+
+  async function copy(btn, source, success, status) {
+    if (!btn || btn.disabled || btn.dataset.copyState === "busy") return;
+    resetCopy(btn);
+    const svg = btn.querySelector(".detail-meta-copy-icon svg, :scope > svg");
+    const job = { svg, original: svg?.innerHTML };
+    copies.set(btn, job);
+    function current() {
+      if (copies.get(btn) !== job) return false;
+      if (btn.isConnected && !btn.closest("[hidden]")) return true;
+      resetCopy(btn);
+      return false;
+    }
+    function indicate(phase, shape) {
+      btn.dataset.copyState = phase;
+      btn.setAttribute("aria-busy", String(phase === "busy"));
+      if (!svg) return;
+      const sample = el("span");
+      sample.innerHTML = icon(shape);
+      svg.innerHTML = sample.firstElementChild.innerHTML;
+      if (phase !== "busy") play(svg, [
+        { opacity: .25, transform: canAnimate() ? "scale(.65)" : "none" },
+        { opacity: 1, transform: "none" },
+      ], canAnimate() ? 180 : 110, spring);
+    }
+    indicate("busy", "clock");
+    let error = "";
+    try {
+      const text = typeof source === "function" ? await source() : source;
+      if (!current()) return;
+      if (!text) throw new Error(t("motion.emptyCopy"));
+      await copyTextToClipboard(text);
+    } catch (reason) {
+      error = t("copyFailed", { error: reason?.message || String(reason) });
+    }
+    if (!current()) return;
+    indicate(error ? "error" : "ok", error ? "warn" : "check");
+    job.timer = setTimeout(() => resetCopy(btn), 1500);
+    status?.(error || success, Boolean(error));
+    showToast(error || success, error ? "error" : "ok");
+  }
+
   function translate() {
+    $("motion-label").textContent = t("motion.label");
+    for (const option of $("motion-mode").options) option.textContent = t(`motion.${option.value}`);
+    syncMotion();
     syncViews();
     const label = t("ui.search");
     const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
@@ -951,6 +1226,7 @@ const BoardUI = (() => {
     window.addEventListener("resize", reposition);
     window.addEventListener("blur", () => {
       hideTip();
+      cancelDrag();
       closeMove(true);
     });
   }
@@ -959,15 +1235,18 @@ const BoardUI = (() => {
     hidePopups();
     resetImport();
     resetDates();
-    state.dragTask = null;
+    cancelEffects();
+    clearCopies();
+    cancelDrag();
     lane = null;
     for (const message of messages.values()) message.dismiss();
   }
 
   return {
     views, syncViews, translate, bind, countChange, canAnimate, hasDates, byDate, renderTable,
+    initMotion, syncMotion, revealView, progress, previewDrop, clearSlot, moveOrigin, land,
     queryTerms, matches, commands, setScope, updateCommands, commandKey, toast, clearFilters,
     mountCard, mountLanes, popupKey, beforeRender, afterRender, resetRepo,
-    resetImport, pendingImport, dependencies, renderChips,
+    resetImport, pendingImport, dependencies, renderChips, copy, clearCopies,
   };
 })();
