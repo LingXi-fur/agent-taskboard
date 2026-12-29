@@ -1391,13 +1391,16 @@ def _stop_test_group(proc: subprocess.Popen) -> None:
             raise
 
 
-def _decode_test_output(raw: bytes) -> str:
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        import locale
+def _decode_test_output(raw: bytes | str) -> str:
+    if isinstance(raw, str):
+        text = raw
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            import locale
 
-        text = raw.decode(locale.getpreferredencoding(False), errors="replace")
+            text = raw.decode(locale.getpreferredencoding(False), errors="replace")
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 

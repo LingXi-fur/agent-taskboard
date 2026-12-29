@@ -132,7 +132,7 @@ class Iteration11E2EStressTests(unittest.TestCase):
         self.assertEqual(list(self.tasks.glob("*.md")), [path])
         task = sheet.parse(path.read_text(encoding="utf-8"))
         self.assertEqual((task.id, task.status, task.agent, task.branch), (tid, "doing", "codex", BRANCH))
-        self.assertEqual(Path(task.extra["worktree"]), self.wt)
+        self.assertEqual((self.repo / task.extra["worktree"]).resolve(), self.wt.resolve())
         self.assertEqual(snapshot(self.wt), before)
         self.assertEqual(self.git(self.wt, "rev-parse", "HEAD"), first)
         self.assertEqual(self.git(self.wt, "branch", "--show-current"), BRANCH)

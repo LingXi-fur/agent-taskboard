@@ -656,9 +656,7 @@ def _single_push_url_bytes(remote: str, cwd: str | Path | None = None) -> bytes:
     if proc.returncode:
         raise GitError(f"push remote {remote!r} does not exist")
     raw = proc.stdout
-    if os.name == "nt" and raw.endswith(b"\r\n"):
-        raw = raw[:-2]
-    elif raw.endswith(b"\n"):
+    if raw.endswith(b"\n"):
         raw = raw[:-1]
     urls = raw.split(b"\n")
     if len(urls) != 1 or not urls[0].strip():

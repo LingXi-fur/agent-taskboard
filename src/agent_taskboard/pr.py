@@ -225,8 +225,10 @@ def creation_hint(root: Path, data: dict[str, Any], *, lang: str = "en") -> str:
         return ("请先检查上游分支和推送远程仓库配置。" if lang == "zh" else
                 "Check the upstream branch and push remote configuration first.")
     if not url:
-        return ("请先配置推送远程仓库，再运行 " if lang == "zh" else
-                "Configure a push remote first, then run ") + shlex.join(["git", "push", "-u", "REMOTE", branch])
+        return (
+            "请先配置推送远程仓库，再运行 " if lang == "zh" else
+            "Configure a push remote first, then run "
+        ) + f"git push -u REMOTE {shlex.quote(branch)}"
     if tracking:
         target = tracking[1]
     provider = _provider(url)
@@ -235,7 +237,8 @@ def creation_hint(root: Path, data: dict[str, Any], *, lang: str = "en") -> str:
     if provider == "gitlab":
         return shlex.join(["glab", "mr", "create", "--target-branch", target,
                            "--source-branch", branch, "--title", data["pr_title"]])
-    return shlex.join(["git", "push", "-u", "--", remote, f"refs/heads/{branch}:refs/heads/{branch}"])
+    refspec = f"refs/heads/{branch}:refs/heads/{branch}"
+    return f"git push -u -- {shlex.quote(remote)} {shlex.quote(refspec)}"
 
 
 def build_pr(

@@ -328,7 +328,7 @@ class DoneBoardTests(unittest.TestCase):
         # forces, and nothing else in the package spells the subcommand.
         gitops_src = (pkg / "gitops.py").read_text(encoding="utf-8")
         self.assertEqual(sources.count('"push"'), 1)
-        self.assertIn('_run(["push", remote, ref], cwd=cwd, check=False)', gitops_src)
+        self.assertIn('["push", "--no-follow-tags", "--", ephemeral, ref]', gitops_src)
         self.assertNotIn("'push'", sources)
         for flag in ("--force", "--force-with-lease", '"-f"', "+refs"):
             self.assertNotIn(flag, gitops_src.split("def push(", 1)[1].split("\ndef ", 1)[0])
