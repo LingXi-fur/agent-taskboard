@@ -8,7 +8,10 @@ easy to reason about.
 
 from __future__ import annotations
 
+import os
 import re
+import stat
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import combinations
 from pathlib import Path
@@ -97,6 +100,13 @@ def base_ref(
     """Return the shared local target ref, or None to use each task's recorded base."""
     if not cfg.target:
         return None
+    if cfg.target.startswith("refs/heads/"):
+        names = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
+        if existing_branches is not None:
+            matches = [name for name in names if gitops.branch_in_snapshot(name, existing_branches, repo_root)[0]]
+            return f"refs/heads/{matches[0]}" if len(matches) == 1 else None
+        ref = gitops.unique_branch_ref(names, gitops.local_branch_refs(names, cwd=repo_root))
+        return f"refs/heads/{ref[0]}" if ref else None
     exists = (
         gitops.branch_in_snapshot(cfg.target, existing_branches, repo_root)[0]
         if existing_branches is not None else gitops.branch_exists(cfg.target, cwd=repo_root)
@@ -104,10 +114,52 @@ def base_ref(
     return f"refs/heads/{cfg.target}" if exists else None
 
 
+def _snapshot_branch_refs(
+    names: tuple[str, ...], branches: dict[str, dict], cwd: Path,
+) -> dict[str, tuple[str, str] | None]:
+    """Pin a local branch to the snapshot. Only Git can confirm a case alias."""
+    refs: dict[str, tuple[str, str] | None] = {}
+    for branch in names:
+        canonical = branch
+        if branch not in branches:
+            lower = branch.lower()
+            if not any(key.lower() == lower for key in branches):
+                continue
+            ref = gitops.local_branch_refs([branch], cwd=cwd).get(branch)
+            if not ref or ref[0] not in branches:
+                continue
+            canonical = ref[0]
+        # Keep the original tip in sync with its counts and commit time.
+        refs[branch] = canonical, branches[canonical]["tip"]
+    return refs
+
+
+def resolve_snapshot_local_branch(
+    name: str, branches: dict[str, dict], cwd: Path, *, allow_full_ref: bool = True,
+) -> tuple[str, str] | None:
+    names = gitops.local_branch_candidates(name, allow_full_ref=allow_full_ref)
+    return gitops.unique_branch_ref(names, _snapshot_branch_refs(names, branches, cwd))
+
+
+def resolve_target_for_readiness(target: str, root: Path, *, branches: dict | None = None) -> str:
+    """Return a pinned local tip or an empty string. Never treat ambiguity as absence."""
+    names = gitops.local_branch_candidates(target, allow_full_ref=True)
+    refs = (_snapshot_branch_refs(names, branches, root) if branches is not None
+            else gitops.local_branch_refs(names, cwd=root))
+    ref = gitops.unique_branch_ref(names, refs)
+    if ref:
+        return ref[1]
+    if any(refs.values()):
+        raise gitops.GitError(f"ambiguous target branch {target!r}")
+    return ""
+
+
 def snapshot_target_tip(target: str, branches: dict, root: Path) -> str:
     """Resolve a local target once. An empty string selects recorded task bases."""
     if not target:
         return ""
+    if target.startswith("refs/heads/"):
+        return resolve_target_for_readiness(target, root, branches=branches)
     exists, alias = gitops.branch_in_snapshot(target, branches, cwd=root)
     if not exists:
         return ""
@@ -119,11 +171,259 @@ def snapshot_target_tip(target: str, branches: dict, root: Path) -> str:
     return branches[target]["tip"]
 
 
+@dataclass(frozen=True)
+class CheckoutIdentity:
+    directory: tuple[int, int]
+    common: Path
+    gitdir: Path
+    admin: tuple[int, int]
+    head_branch: str | None
+
+
+def _directory_id(path: Path) -> tuple[int, int]:
+    info = os.stat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(str(path))
+    return info.st_dev, info.st_ino
+
+
+def checkout_identity(worktree: Path, repo_root: Path) -> CheckoutIdentity | None:
+    """Pin the live directories and HEAD without letting Git discover a parent."""
+    try:
+        _, expected_common, _ = config._checkout_info(repo_root)
+        directory = _directory_id(worktree)
+        _, common, gitdir = config._checkout_info(worktree)
+        if common is None or common != expected_common or gitdir is None:
+            return None
+        admin = _directory_id(gitdir)
+        head = config._git_ref_record(gitdir / "HEAD")
+        if head == "ref: refs/heads/.invalid":
+            branch = None  # Reftable needs independent ownership evidence.
+        elif head.startswith("ref: refs/heads/"):
+            branch = head.removeprefix("ref: refs/heads/")
+        else:
+            return None  # Detached or malformed HEAD.
+        return CheckoutIdentity(directory, common, gitdir, admin, branch)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def local_ref_oid(common_dir: Path, branch: str) -> str | None:
+    """Read a canonical files-backend ref. Uncertain results require Git."""
+    ref = f"refs/heads/{branch}"
+    if not branch or not config._valid_git_ref_name(ref):
+        return None
+    try:
+        path = common_dir / ref
+        if path.parent.resolve() != path.parent:
+            return None
+        try:
+            oid = config._git_ref_record(path)
+        except FileNotFoundError:
+            # A malformed or symbolic loose ref must never expose a stale
+            # packed value. Only absence permits consulting packed-refs.
+            packed = common_dir / "packed-refs"
+            if not stat.S_ISREG(packed.lstat().st_mode):
+                return None
+            wanted = ref.encode("utf-8")
+            with packed.open("rb") as stream:
+                for line in stream:
+                    value, _, name = line.rstrip(b"\r\n").partition(b" ")
+                    if name == wanted:
+                        oid = value.decode("ascii")
+                        break
+                else:
+                    return None
+        return oid if config._GIT_HEAD_OID_RE.fullmatch(oid) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def local_tips_match(
+    common: Path, branch: tuple[str, str], target: tuple[str, str],
+) -> bool | None:
+    """None requests Git verification, never permission to use the old tips."""
+    live = local_ref_oid(common, branch[0])
+    base = local_ref_oid(common, target[0])
+    if live is None or base is None:
+        return None
+    return (live, base) == (branch[1], target[1])
+
+
+def checkout_still_matches(
+    worktree: Path, repo_root: Path, expected_branch: str, initial_identity: CheckoutIdentity | None,
+    *, worktrees: dict[str, Path | None] | None = None, allow_git: bool = True,
+) -> bool:
+    """Require both the live checkout and any available Git registry entry to agree."""
+    if initial_identity is None or checkout_identity(worktree, repo_root) != initial_identity:
+        return False
+    if worktrees is not None and expected_branch in worktrees:
+        actual = worktrees[expected_branch]
+        if actual is None or not gitops._same_directory(actual, worktree, require_existing=True):
+            return False
+        if initial_identity.head_branch is None:
+            return True
+    if initial_identity.head_branch is not None:
+        return initial_identity.head_branch == expected_branch
+    if worktrees is not None or not allow_git:
+        return False  # Old Git and no plaintext HEAD.
+    # Standalone callers without a batch may explicitly probe the owner.
+    try:
+        with gitops.per_worktree():
+            return gitops.current_branch(cwd=worktree) == expected_branch
+    except (gitops.GitError, OSError):
+        return False
+
+
+ReviewedCheckouts = dict[str, tuple[str, Path | None, CheckoutIdentity | None]]
+
+
+@dataclass
+class ReviewSnapshot:
+    branches: dict[str, dict]
+    target_ref: tuple[str, str] | None
+    task_refs: dict[str, tuple[str, str]]
+    merges: dict[str, list[str] | gitops.GitError]
+
+    @property
+    def target_tip(self) -> str:
+        return self.target_ref[1] if self.target_ref else ""
+
+    def changed_refs(
+        self, target: str, root: Path, *, reviewed: ReviewedCheckouts | None = None,
+    ) -> tuple[bool, set[str]]:
+        """Verify canonical names, OIDs and live checkout ownership in one pass."""
+        # A live review without a pinned probe must also invalidate the pass.
+        checkouts = (reviewed or {}).values()
+        moved = {
+            name for name, _, _ in checkouts
+            if name not in self.task_refs or self.merges.get(name) is None
+        }
+        if not self.task_refs:
+            return False, moved
+        targets = gitops.local_branch_candidates(target, allow_full_ref=True)
+        worktrees: dict[str, Path | None] = {}
+        fresh = gitops.local_branch_refs(
+            [*targets, *self.task_refs], cwd=root, worktrees=worktrees if reviewed else None,
+        )
+        moved.update(name for name, ref in self.task_refs.items() if fresh.get(name) != ref)
+        for name, expected, initial in checkouts:
+            # A wrong or detached checkout was already blocked by board_checkout.
+            # Only a previously verified owner can lose the worktree mid-pass.
+            if expected is None or name in moved:
+                continue
+            if not checkout_still_matches(expected, root, self.task_refs[name][0], initial, worktrees=worktrees):
+                moved.add(name)
+        return gitops.unique_branch_ref(targets, fresh) != self.target_ref, moved
+
+
+def snapshot_target_merges(
+    cfg: config.Config, branches: dict, root: Path, sheets: list[Sheet], *, live_reviews_only: bool,
+) -> ReviewSnapshot:
+    """Probe local branch tips only, including any single-pair fallback."""
+    target = resolve_snapshot_local_branch(cfg.target, branches, root)
+    snapshot = ReviewSnapshot(branches.copy(), target, {}, {})
+    for sheet in sheets:
+        name = sheet.branch
+        if not name or (live_reviews_only and sheet.status not in ACTIVE_STATUSES):
+            continue
+        ref = resolve_snapshot_local_branch(name, branches, root, allow_full_ref=False)
+        if not ref:
+            snapshot.branches.pop(name, None)
+            continue
+        if ref[0] != name:
+            snapshot.branches[name] = dict(branches[ref[0]], canonical_branch=ref[0])
+        # The worktree may be restored between this snapshot and status collection.
+        if not live_reviews_only or sheet.status == "review":
+            snapshot.task_refs[name] = ref
+    if not snapshot.task_refs:
+        return snapshot
+    target_tip = snapshot.target_tip
+    if not target_tip:
+        snapshot.merges = {name: gitops.GitError("local target branch missing") for name in snapshot.task_refs}
+        return snapshot
+    pairs = [(target_tip, tip) for tip in sorted({ref[1] for ref in snapshot.task_refs.values()})]
+    try:
+        verdicts = gitops.merge_tree_pairs(pairs, root)
+    except OSError as exc:
+        verdicts = {pair: gitops.GitError(str(exc)) for pair in pairs}
+    except gitops.GitError:
+        verdicts = {}
+    for pair in pairs:
+        if pair not in verdicts:
+            try:
+                verdicts[pair] = gitops.merge_tree_conflicts(*pair, cwd=root)
+            except (gitops.GitError, OSError) as exc:
+                verdicts[pair] = gitops.GitError(str(exc))
+    snapshot.merges = {name: verdicts[target_tip, tip] for name, (_, tip) in snapshot.task_refs.items()}
+    return snapshot
+
+
+@gitops.per_worktree()
+def board_checkout(
+    worktree: Path, sheet: Sheet, entry: dict | None, repo_root: Path,
+) -> tuple[list[tuple[str, list[str]]], str | gitops.GitError, CheckoutIdentity | None]:
+    """Read only this checkout and reject review evidence from a different tip."""
+    if not (worktree / ".git").exists():
+        raise gitops.GitError(f"no Git worktree at {worktree}")
+    if sheet.status != "review":
+        return gitops.uncommitted_entries(worktree), sheet.branch, None
+    initial = checkout_identity(worktree, repo_root)
+    entries, actual_branch, live_oid = gitops.uncommitted_entries_and_branch(worktree)
+    if isinstance(actual_branch, gitops.GitError):
+        return entries, actual_branch, None
+    if entry is None:
+        return entries, gitops.GitError("task branch tip unavailable"), None
+    expected_branch = entry.get("canonical_branch", sheet.branch)
+    if actual_branch != expected_branch:
+        return entries, gitops.GitError(f"worktree is on {actual_branch!r} instead of {expected_branch!r}"), None
+    if live_oid != entry["tip"]:
+        return entries, gitops.GitError("worktree HEAD differs from the task branch tip"), None
+    return entries, sheet.branch, initial
+
+
+def review_checks(
+    sheet: Sheet, cfg: config.Config, root: Path, actual_branch: str | gitops.GitError,
+    verdict: list[str] | gitops.GitError | None, *, target_tip: str | None = None, task_tip: str | None = None,
+) -> tuple[list[str], str | None, list[str]]:
+    """Combine a review checkout's branch and target merge evidence for readiness."""
+    if verdict is None:
+        try:
+            if target_tip is None:
+                target_tip = gitops.resolve_local_branch(cfg.target, cwd=root)
+            if not target_tip:
+                raise gitops.GitError("local target branch missing")
+            if not task_tip:
+                task_tip = gitops.resolve_local_branch(sheet.branch, cwd=root, allow_full_ref=False)
+            if not task_tip:
+                raise gitops.GitError("local task branch missing")
+            verdict = gitops.merge_tree_conflicts(target_tip, task_tip, cwd=root)
+        except (gitops.GitError, OSError) as exc:
+            verdict = gitops.GitError(str(exc))
+    doctor_fails = []
+    if isinstance(actual_branch, gitops.GitError):
+        doctor_fails.append(f"[active] {sheet.id} worktree error: {actual_branch}")
+    elif actual_branch != sheet.branch:
+        doctor_fails.append(
+            f"[active] {sheet.id} worktree is on {actual_branch!r} instead of {sheet.branch!r}"
+        )
+    if isinstance(verdict, gitops.GitError):
+        return [], str(verdict) or "merge-tree failed", doctor_fails
+    return list(verdict), None, doctor_fails
+
+
 def snapshot_counts(entry: dict, target_tip: str, base: str, root: Path, count) -> tuple[int, int]:
     """Only reuse counts computed against the same immutable diff baseline."""
-    if target_tip and entry.get("target_tip") == target_tip and "ahead" in entry:
+    if target_tip and entry.get("target_tip") == target_tip and "ahead" in entry and "behind" in entry:
         return entry["ahead"], entry["behind"]
     return count(target_tip or base, entry["tip"], cwd=root)
+
+
+def snapshot_committed(entry: dict, target_tip: str, base: str, ahead: int, root: Path) -> list[str]:
+    """Use the same local target or recorded base as the pinned counts."""
+    if target_tip and ahead == 0 and "ahead" in entry and entry.get("target_tip") == target_tip:
+        return []
+    return gitops.changed_files(target_tip or base, entry["tip"], cwd=root)
 
 
 class CheckSnapshot:
@@ -201,7 +501,9 @@ def task_base_rev(
     branch cannot be resolved (e.g. it does not exist).
     """
     target = base_ref(cfg, repo_root, existing_branches=existing_branches)
-    return cfg.target if target else sheet.base
+    if not target:
+        return sheet.base
+    return target if cfg.target.startswith("refs/heads/") else cfg.target
 
 
 def task_committed(
@@ -228,6 +530,8 @@ def task_uncommitted(sheet: Sheet, cfg: config.Config) -> list[str]:
     worktree = resolve_worktree(cfg, sheet)
     if not worktree.exists():
         return []
+    if not (worktree / ".git").exists():
+        raise gitops.GitError(f"no Git worktree at {worktree}")
     return gitops.uncommitted_files(worktree)
 
 
@@ -421,7 +725,7 @@ def _pending_ancestors(local: set[str], other: set[str]) -> set[str]:
 def compute_conflicts(
     active_sheets: list[Sheet], cfg: config.Config, repo_root: Path,
     *, changes: dict[str, tuple[list[str], list[str]]] | None = None,
-    focus: str | None = None, branches: dict | None = None,
+    focus: str | None = None, branches: dict | None = None, focus_tip: str | None = None,
     target_tip: str | None = None, target_error: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute conflict and overlap categories across active tasks.
@@ -455,8 +759,13 @@ def compute_conflicts(
         except (gitops.GitError, OSError):
             # A failed enumeration says nothing about individual refs.
             branches = None
-    if target_tip is None and branches is not None:
-        target_tip = snapshot_target_tip(cfg.target, branches, repo_root)
+    if target_error:
+        target_tip = ""
+    elif target_tip is None and branches is not None:
+        try:
+            target_tip = snapshot_target_tip(cfg.target, branches, repo_root)
+        except (gitops.GitError, OSError) as exc:
+            target_tip, target_error = "", str(exc)
     for sheet in active_sheets:
         if not sheet.base or not sheet.branch:
             result["errors"].append(
@@ -464,9 +773,12 @@ def compute_conflicts(
             )
             continue
         try:
-            if branches is not None and sheet.branch not in branches:
+            if sheet.id == focus and focus_tip:
+                tip = focus_tip
+            elif branches is not None and sheet.branch not in branches:
                 raise gitops.GitError(f"branch {sheet.branch!r} does not exist")
-            tip = branches[sheet.branch]["tip"] if branches is not None else f"refs/heads/{sheet.branch}"
+            else:
+                tip = branches[sheet.branch]["tip"] if branches is not None else f"refs/heads/{sheet.branch}"
             if changes is not None and sheet.id in changes:
                 committed, dirty = changes[sheet.id]
             elif target_error:
@@ -496,18 +808,23 @@ def compute_conflicts(
 
     probes = {(tips[a], tips[b]) for a, b in task_pairs() if tips[a] != tips[b]}
     if branches is not None:
-        verdicts = gitops.merge_tree_pairs(sorted(probes), repo_root)
+        try:
+            verdicts = gitops.merge_tree_pairs(sorted(probes), repo_root)
+        except (gitops.GitError, OSError) as exc:
+            verdicts = {pair: gitops.GitError(str(exc)) for pair in probes}
     else:
         verdicts = {}
         for pair in sorted(probes):
             try:
                 verdicts[pair] = gitops.merge_tree_conflicts(*pair, cwd=repo_root)
-            except gitops.GitError as exc:
-                verdicts[pair] = exc
+            except (gitops.GitError, OSError) as exc:
+                verdicts[pair] = gitops.GitError(str(exc))
     for a, b in task_pairs():
-        conflicts = verdicts.get((tips[a], tips[b]), [])
+        conflicts = [] if tips[a] == tips[b] else verdicts.get((tips[a], tips[b]))
+        if conflicts is None:
+            conflicts = gitops.GitError("missing merge-tree verdict")
         if isinstance(conflicts, gitops.GitError):
-            result["errors"].append({"tasks": [a, b], "message": str(conflicts)})
+            result["errors"].append({"tasks": [a, b], "message": str(conflicts) or "merge-tree failed"})
             continue
         local_a, local_b = dirty_by_id[a], dirty_by_id[b]
         paths_a, paths_b = files_by_id[a], files_by_id[b]

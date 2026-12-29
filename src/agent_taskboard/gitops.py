@@ -10,17 +10,19 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Collection, Iterable, Iterator
+from typing import Any, BinaryIO, Collection, Iterable, Iterator
 
 from .errors import GitError
 
 #: A full git object id: 40 hex (SHA-1) or 64 hex (SHA-256).
 _HEX_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
 
 
+_CHUNK = 65536
 _PER_WORKTREE = ContextVar("per_worktree", default=False)
 _REPO_OVERRIDES = (
     "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
@@ -39,11 +41,13 @@ def per_worktree() -> Iterator[None]:
         _PER_WORKTREE.reset(token)
 
 
-def _same_directory(a: Path, b: Path) -> bool:
-    """Treat uncertain filesystem identity as a match for removal guards."""
+def _same_directory(a: Path, b: Path, *, require_existing: bool = False) -> bool:
+    """Uncertain identity prevents removal but cannot prove review ownership."""
     try:
         return os.path.samefile(a, b)
     except FileNotFoundError:
+        if require_existing:
+            return False
         try:
             # Only fall back to string comparison when target b is genuinely
             # absent. If invoking path a is missing or b still exists despite
@@ -54,7 +58,7 @@ def _same_directory(a: Path, b: Path) -> bool:
         except (OSError, RuntimeError, ValueError):
             return True
     except (OSError, RuntimeError, ValueError):
-        return True
+        return not require_existing
 
 
 def worktree_env(env: dict[str, str] | None = None) -> dict[str, str]:
@@ -127,16 +131,48 @@ def _run(
     return proc
 
 
+@contextmanager
+def _git_stream(
+    args: list[str], cwd: str | Path | None, *, interactive: bool = False, text: bool = False,
+    error: str | None = None,
+) -> Iterator[subprocess.Popen]:
+    """Close both ends before waiting, even if the reader stops mid-record."""
+    with subprocess.Popen(
+        ["git", *args], cwd=str(cwd) if cwd is not None else None, env=git_env(),
+        stdin=subprocess.PIPE if interactive else None, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, encoding="utf-8" if text else None,
+        errors="replace" if text else None,
+    ) as proc:
+        complete = False
+        try:
+            yield proc
+            complete = True
+        finally:
+            if proc.stdin is not None:
+                with suppress(OSError):
+                    proc.stdin.close()
+            with suppress(OSError):
+                proc.stdout.close()
+            if not complete:
+                with suppress(OSError):
+                    proc.kill()
+            status = proc.wait()
+    if status and error:
+        raise GitError(error)
+
+
 def log_lines(args: list[str], cwd: Path) -> Iterator[str]:
     """Stream Git history, discarding diagnostics and rejecting partial results."""
-    with subprocess.Popen(
-        ["git", "log", *args], cwd=cwd, env=git_env(), stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
-    ) as proc:
+    with _git_stream(["log", *args], cwd, text=True, error="could not read Git history") as proc:
         for line in proc.stdout:
             yield line.rstrip("\n")
-        if proc.wait():
-            raise GitError("could not read Git history")
+
+
+def log_fields(args: list[str], cwd: Path) -> Iterator[str]:
+    """Stream NUL-terminated log fields without path quoting or newline translation."""
+    with _git_stream(["log", "-z", *args], cwd, error="could not read Git history") as proc:
+        for field in _nul_tokens(proc.stdout, error="truncated git log output"):
+            yield field.decode("utf-8", errors="surrogateescape")
 
 
 def local_branch_ref(branch: str, cwd: str | Path | None = None) -> str:
@@ -186,26 +222,247 @@ def resolve_target_commit(target: str, cwd: str | Path | None = None) -> str | N
     return None
 
 
+def _valid_batch_spec(spec: str, *, allow_tab: bool = False) -> bool:
+    return (
+        isinstance(spec, str) and bool(spec) and not spec.startswith("-")
+        and not any((ord(ch) < 0x20 and not (allow_tab and ch == "\t")) or ord(ch) == 0x7F for ch in spec)
+    )
+
+
+def local_branch_candidates(name: str, *, allow_full_ref: bool = False) -> tuple[str, ...]:
+    """Task names are literal. Only a configured target can also be a full ref."""
+    if not isinstance(name, str):
+        return ()
+    branch = name.removeprefix("refs/heads/") if allow_full_ref else name
+    if not _valid_batch_spec(branch) or re.search(r"[\x80-\x9f]", branch):
+        return ()
+    return (branch, name) if branch != name else (name,)
+
+
+def unique_branch_ref(
+    names: Iterable[str], refs: dict[str, tuple[str, str] | None],
+) -> tuple[str, str] | None:
+    """Reject two distinct branches even if they point at the same commit."""
+    matches = [refs[name] for name in names if refs.get(name) is not None]
+    return matches[0] if len(matches) == 1 else None
+
+
+def resolve_local_branch(
+    target: str, cwd: str | Path | None = None, *, allow_full_ref: bool = True,
+) -> str | None:
+    """Verify a local branch without revision expansion or tag fallback."""
+    names = local_branch_candidates(target, allow_full_ref=allow_full_ref)
+    if not names:
+        return None
+    if len(names) > 1:
+        ref = unique_branch_ref(names, local_branch_refs(names, cwd))
+        return ref[1] if ref else None
+    try:
+        proc = _run(["show-ref", "--verify", "--hash", "--", f"refs/heads/{names[0]}"],
+                    cwd=cwd, check=False)
+    except (GitError, OSError, UnicodeError):
+        return None
+    oid = proc.stdout.removesuffix("\n")
+    return oid if not proc.returncode and _HEX_OID_RE.fullmatch(oid) else None
+
+
+def _object_chunks(stream: BinaryIO, remaining: int) -> Iterator[bytes]:
+    while remaining:
+        chunk = stream.read(min(remaining, _CHUNK))
+        if not chunk:
+            raise EOFError
+        remaining -= len(chunk)
+        yield chunk
+
+
+def _frontmatter(chunks: Iterator[bytes], limit: int | None = None) -> bytes | None:
+    """Retain only complete sheet fences. A chunk boundary is never EOF."""
+    buf = bytearray()
+    line_start = 0
+    for chunk in chunks:
+        start = 0
+        while start < len(chunk):
+            lf = chunk.find(b"\n", start)
+            end = len(chunk) if lf < 0 else lf + 1
+            # Even with a split BOM, the opening line fits in eight bytes.
+            bound = limit if line_start else 8
+            if bound is not None and len(buf) + end - start > bound:
+                return None
+            buf.extend(chunk[start:end])
+            if lf < 0:
+                break
+            if not line_start:
+                if buf.startswith(b"\xef\xbb\xbf"):
+                    del buf[:3]
+                if (limit is not None and len(buf) > limit) or buf not in (b"+++\n", b"+++\r\n"):
+                    return None
+            elif len(buf) - line_start <= 5 and buf[line_start:] in (b"+++\n", b"+++\r\n"):
+                return bytes(buf)
+            line_start = len(buf)
+            start = end
+    # Only exhausting the declared object size permits a non-LF closing line.
+    if line_start and len(buf) - line_start <= 4 and buf[line_start:] in (b"+++", b"+++\r"):
+        return bytes(buf)
+    return None
+
+
+def _read_batch_blob(
+    stream: BinaryIO, spec: bytes, max_bytes: int | None, prefix_on_oversize: int, frontmatter: bool,
+) -> bytes | None:
+    header = stream.readline()
+    if not header.endswith(b"\n"):
+        raise EOFError
+    header = header[:-1].removesuffix(b"\r")
+    if header.startswith(spec) and header[len(spec):] in (b" missing", b" ambiguous", b" excluded"):
+        return None
+    fields = header.split(b" ", 3)
+    if (len(fields) != 3 or not _HEX_OID_RE.fullmatch(fields[0].decode("ascii", "replace"))
+            or fields[1] not in (b"blob", b"tree", b"commit", b"tag") or not fields[2].isdigit()):
+        raise ValueError("invalid cat-file batch header")
+
+    size = int(fields[2])
+    chunks = _object_chunks(stream, size)
+    payload = None
+    if fields[1] == b"blob":
+        if frontmatter:
+            payload = _frontmatter(chunks, max_bytes)
+        elif max_bytes is not None and size <= max_bytes:
+            payload = b"".join(chunks)
+        elif prefix_on_oversize > 0:
+            keep = min(size, prefix_on_oversize)
+            payload = b"".join(_object_chunks(stream, keep))
+            chunks = _object_chunks(stream, size - keep)
+    for _ in chunks:
+        pass  # Drain skipped objects and any body left after a closing fence.
+    if stream.read(1) != b"\n":
+        raise EOFError
+    return payload
+
+
+def iter_cat_file_frontmatter(
+    specs: Iterable[str], cwd: str | Path | None = None, *, max_header_bytes: int | None = None,
+) -> Iterator[tuple[str, bytes | None]]:
+    """Read complete task headers up to an optional cap, excluding BOM and body."""
+    return iter_cat_file_batch(specs, cwd, max_bytes=max_header_bytes, frontmatter=True)
+
+
+def iter_cat_file_batch(
+    specs: Iterable[str], cwd: str | Path | None = None, *,
+    max_bytes: int | None = 4 * 1024 * 1024, prefix_on_oversize: int = 0, frontmatter: bool = False,
+) -> Iterator[tuple[str, bytes | None]]:
+    """Query one spec at a time. Never reuse a stream after losing framing."""
+    proc = None
+    aborted = False
+    if max_bytes is not None:
+        max_bytes = max(0, max_bytes)
+    with ExitStack() as stack:
+        for spec in specs:
+            if aborted or not _valid_batch_spec(spec, allow_tab=True):
+                yield spec, None
+                continue
+            try:
+                encoded = spec.encode("utf-8")
+            except UnicodeEncodeError:
+                yield spec, None
+                continue
+            try:
+                if proc is None:
+                    proc = stack.enter_context(_git_stream(["cat-file", "--batch"], cwd, interactive=True))
+                proc.stdin.write(encoded + b"\n")
+                proc.stdin.flush()
+                payload = _read_batch_blob(
+                    proc.stdout, encoded, max_bytes, prefix_on_oversize, frontmatter,
+                )
+            except (OSError, EOFError, ValueError):
+                aborted = True
+                if proc is not None:
+                    with suppress(OSError):
+                        proc.kill()
+                    stack.close()
+                payload = None
+            yield spec, payload
+            del payload
+
+
+def cat_file_batch(
+    specs: Iterable[str], cwd: str | Path | None = None, *, max_bytes: int = 4 * 1024 * 1024,
+) -> dict[str, bytes | None]:
+    """Read each distinct spec once, in first-seen order."""
+    return dict(iter_cat_file_batch(dict.fromkeys(specs), cwd, max_bytes=max_bytes))
+
+
+def local_branch_refs(
+    names: Iterable[str], cwd: str | Path | None = None, *, worktrees: dict[str, Path | None] | None = None,
+) -> dict[str, tuple[str, str] | None]:
+    """Record a path or explicit None for each ref when Git supports worktreepath."""
+    result: dict[str, tuple[str, str] | None] = dict.fromkeys(names)
+    if not result:
+        return result
+    fields = "%(refname:lstrip=2)%09%(objectname)"
+    if worktrees is not None:
+        # Unlike refs, worktree paths can contain tabs and newlines.
+        fields += "%09%(worktreepath)%00"
+    try:
+        proc = _run(["for-each-ref", "--format=" + fields, "refs/heads"], cwd=cwd, raw=True,
+                    env_extra={"LC_ALL": "C"} if worktrees is not None else None)
+    except GitError as exc:
+        # A missing field is distinct from a supported field reporting no owner.
+        if worktrees is not None and "unknown field name" in str(exc) and "worktreepath" in str(exc):
+            return local_branch_refs(result, cwd=cwd)
+        return result
+    except OSError:
+        return result
+    branches = {}
+    for line in proc.stdout.split(b"\0\n" if worktrees is not None else b"\n"):
+        try:
+            name, _, tail = line.decode("utf-8").partition("\t")
+        except UnicodeDecodeError:
+            continue
+        oid, _, path = tail.partition("\t")
+        if _HEX_OID_RE.fullmatch(oid):
+            branches[name] = oid
+            if worktrees is not None:
+                worktrees[name] = Path(path) if path else None
+    variants: dict[str, list[str]] = {}
+    for name in branches:
+        variants.setdefault(name.lower(), []).append(name)
+    for name in result:
+        if not local_branch_candidates(name):
+            continue
+        if name in branches:
+            result[name] = name, branches[name]
+        elif candidates := variants.get(name.lower()):
+            # Only Git can decide if a case alias resolves (loose vs packed refs).
+            try:
+                ref = f"refs/heads/{name}"
+                proc = _run(["show-ref", "--verify", "--", ref], cwd=cwd)
+            except (GitError, OSError):
+                continue
+            oid, _, returned = proc.stdout.removesuffix("\n").partition(" ")
+            if proc.returncode == 0 and returned == ref:
+                matching = [canonical for canonical in candidates if branches[canonical] == oid]
+                if len(matching) == 1:
+                    result[name] = matching[0], oid
+    return result
+
+
+def local_branch_oids(
+    names: Iterable[str], cwd: str | Path | None = None,
+) -> dict[str, str | None]:
+    return {name: ref[1] if ref else None for name, ref in local_branch_refs(names, cwd).items()}
+
+
 def resolve_commits_batch(
     specs: Iterable[str], cwd: str | Path | None = None
 ) -> dict[str, str | None]:
     """Resolve multiple commit specs in one ``git cat-file --batch-check`` call."""
     ordered: list[str] = []
-    seen: set[str] = set()
     result: dict[str, str | None] = {}
-    for spec in specs:
-        if spec in seen:
-            continue
-        seen.add(spec)
-        if (
-            not isinstance(spec, str)
-            or not spec
-            or spec.startswith("-")
-            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in spec)
-        ):
+    for spec in dict.fromkeys(specs):
+        if _valid_batch_spec(spec):
+            ordered.append(spec)
+        else:
             result[spec] = None
-            continue
-        ordered.append(spec)
     if not ordered:
         return result
     payload = "".join(f"{spec}^{{commit}}\n" for spec in ordered)
@@ -266,6 +523,7 @@ def branch_snapshot(
     cwd: str | Path | None = None,
     *,
     ahead_behind: bool = False,
+    count_local_target: bool = False,
 ) -> dict[str, dict]:
     """Return one entry per local branch from a single ``git for-each-ref``.
 
@@ -277,7 +535,19 @@ def branch_snapshot(
     # Strip only refs/heads/. :short can add "heads/" for a same-named tag.
     fields = ["%(refname:lstrip=2)", "%(objectname)", "%(committerdate:unix)"]
     target_oid = None
-    if ahead_behind and target:
+    # Standup reserves its last Git call for reftable ownership verification.
+    # Exclude format syntax as well as invalid ref names before interpolation.
+    inline = None
+    if count_local_target and ahead_behind and target:
+        from .config import _valid_git_ref_name
+
+        name = target.removeprefix("refs/heads/")
+        if (not name.startswith(("-", "refs/")) and not re.search(r"[%()\s\x80-\x9f]", name)
+                and _valid_git_ref_name(f"refs/heads/{name}")):
+            inline = name
+    if inline:
+        fields.append(f"%(ahead-behind:refs/heads/{inline})")
+    elif ahead_behind and target:
         target_oid = resolve_target_commit(target, cwd)
         if target_oid is not None:
             fields.append(f"%(ahead-behind:{target_oid})")
@@ -296,14 +566,26 @@ def branch_snapshot(
         if len(parts) < 3:
             continue
         entry: dict = {"tip": parts[1], "committer_time": float(parts[2] or 0)}
-        if target_oid and len(parts) >= 4:
+        if (target_oid or inline) and len(parts) >= 4:
             counts = parts[3].split()
             if len(counts) == 2:
                 entry["target_tip"] = target_oid
                 entry["ahead"] = int(counts[0])
                 entry["behind"] = int(counts[1])
         snapshot[parts[0]] = entry
-    if target_oid:
+    if inline:
+        # The reference may have changed while Git enumerated branches. Both
+        # counts on its own row must be zero to certify the comparison OID.
+        anchor = snapshot.get(inline, {})
+        ambiguous = target != inline and target in snapshot
+        if not ambiguous and anchor.get("ahead") == anchor.get("behind") == 0:
+            for entry in snapshot.values():
+                entry["target_tip"] = anchor["tip"]
+        else:
+            for entry in snapshot.values():
+                for key in ("ahead", "behind", "target_tip"):
+                    entry.pop(key, None)
+    elif target_oid:
         name = target.removeprefix("refs/heads/")
         if name in snapshot and snapshot[name]["tip"] != target_oid:
             # The target moved between rev-parse and enumeration. The counts
@@ -550,8 +832,8 @@ def merge_tree_pairs(
     """Batch pinned commit pairs. Older Git versions fall back to single probes.
 
     With --stdin, *each record* starts with 1 for success or 0 for conflict.
-    A malformed record, missing path list or failed process needs a retry
-    individually, never a guess from the batch exit code.
+    Retry malformed output and unsupported options individually. A failure
+    to run the probe itself is an error for every pair in that batch.
     """
     results = {}
     if not all(_HEX_OID_RE.fullmatch(oid) for pair in pairs for oid in pair):
@@ -560,10 +842,15 @@ def merge_tree_pairs(
     for start in range(0, len(pairs), 128):
         group = pairs[start:start + 128]
         if batch_supported and len(group) > 1:
-            proc = _run(
-                ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--stdin"],
-                cwd=cwd, check=False, stdin="".join(f"{a} {b}\n" for a, b in group),
-            )
+            try:
+                proc = _run(
+                    ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", "--stdin"],
+                    cwd=cwd, check=False, stdin="".join(f"{a} {b}\n" for a, b in group),
+                )
+            except (GitError, OSError) as exc:
+                for pair in group:
+                    results[pair] = GitError(str(exc))
+                continue
             records = proc.stdout.split("\0\0")
             if not proc.returncode and len(records) == len(group) + 1 and not records[-1]:
                 for pair, record in zip(group, records):
@@ -582,9 +869,64 @@ def merge_tree_pairs(
         for pair in group:
             try:
                 results[pair] = merge_tree_conflicts(*pair, cwd=cwd)
-            except GitError as exc:
-                results[pair] = exc
+            except (GitError, OSError) as exc:
+                results[pair] = GitError(str(exc))
     return results
+
+
+def _nul_tokens(stream: BinaryIO, *, error: str = "truncated git diff --numstat output") -> Iterator[bytes]:
+    """Keep only the unfinished field between reads, including split UTF-8 sequences."""
+    pending = bytearray()
+    while chunk := stream.read(_CHUNK):
+        parts = chunk.split(b"\0")
+        if len(parts) == 1:
+            pending.extend(chunk)
+            continue
+        pending.extend(parts[0])
+        yield bytes(pending)
+        yield from parts[1:-1]
+        pending = bytearray(parts[-1])
+    if pending:
+        raise GitError(error)
+
+
+def structured_diffstat(
+    base: str, branch: str, cwd: str | Path | None = None,
+) -> dict[str, Any]:
+    """Stream numstat records without translating CR or LF in filenames."""
+    args = ["diff", "--numstat", "-z", "-M", revision_range(base, branch, cwd)]
+    files = []
+    added = removed = 0
+    with _git_stream(args, cwd, error="git diff --numstat failed") as proc:
+        tokens = (token.decode("utf-8", errors="replace") for token in _nul_tokens(proc.stdout))
+        for token in tokens:
+            fields = token.split("\t", 2)
+            if len(fields) != 3:
+                raise GitError("malformed git diff --numstat output")
+            ins, dels, path = fields
+            if path:
+                item = {"path": path}
+            else:
+                old_path, new_path = next(tokens, None), next(tokens, None)
+                if not old_path or not new_path:
+                    raise GitError("malformed git diff --numstat output")
+                item = {"path": new_path, "old_path": old_path}
+            binary = ins == dels == "-"
+            if not binary and not (_ASCII_DIGITS_RE.fullmatch(ins) and _ASCII_DIGITS_RE.fullmatch(dels)):
+                raise GitError("malformed git diff --numstat output")
+            try:
+                insertions = None if binary else int(ins)
+                deletions = None if binary else int(dels)
+            except ValueError as exc:
+                raise GitError("malformed git diff --numstat output") from exc
+            item.update(insertions=insertions, deletions=deletions, binary=binary)
+            files.append(item)
+            added += insertions or 0
+            removed += deletions or 0
+    return {
+        "files": files,
+        "totals": {"files": len(files), "insertions": added, "deletions": removed},
+    }
 
 
 def diff_stat(base: str, head: str, cwd: str | Path | None = None) -> str:
@@ -1131,8 +1473,13 @@ def uncommitted_entries_and_branch(
                     raise GitError("incomplete rename in git status")
                 paths.append(original)
             entries.append((fields[1].replace(".", " "), paths))
-    if branch == "(detached)":
-        return entries, GitError("not on a branch (detached HEAD)"), None
+    if branch == "(detached)" and _HEX_OID_RE.fullmatch(oid):
+        # Porcelain uses the same spelling for a legal literal branch name.
+        try:
+            with per_worktree():
+                branch = current_branch(cwd=worktree)
+        except (GitError, OSError) as exc:
+            return entries, GitError(str(exc)), None
     if oid == "(initial)":
         return entries, GitError("not on a branch (unborn HEAD)"), None
     if not branch or not _HEX_OID_RE.fullmatch(oid):

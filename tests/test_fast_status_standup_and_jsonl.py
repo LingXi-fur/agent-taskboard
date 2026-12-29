@@ -919,7 +919,7 @@ class GitReuseTests(unittest.TestCase):
         args = [call.args[0] for call in calls.call_args_list]
         return result, Counter(a[1] if a[0] == "--no-optional-locks" else a[0] for a in args)
 
-    def assert_snapshot_budget(self, calls, pairs):
+    def assert_snapshot_budget(self, calls, pairs, *, detached=0):
         try:
             gitops.branch_snapshot("main", self.repo, ahead_behind=True)
         except gitops.GitError as exc:
@@ -928,7 +928,8 @@ class GitReuseTests(unittest.TestCase):
             self.assertEqual((calls["for-each-ref"], calls["rev-list"]), (2, pairs), calls)
         else:
             self.assertEqual((calls["for-each-ref"], calls["rev-list"]), (1, 0), calls)
-        self.assertEqual(calls["symbolic-ref"] + calls["show-ref"], 0, calls)
+        self.assertEqual(calls["show-ref"], 0, calls)
+        self.assertEqual(calls["symbolic-ref"], detached, calls)
 
     def test_standup_snapshot_counts_conflicts_drift_and_review_parity(self):
         ready, one = self.task(1)
@@ -968,7 +969,7 @@ class GitReuseTests(unittest.TestCase):
         self.assertEqual([(s["id"], s["blockers"]) for s in result["blocked"]],
                          [(wrong.id, ["doctor_fail"]), (detached.id, ["doctor_fail"])])
         self.assertEqual([s["dirty"] for s in result["in_progress"]], [1, 1])
-        self.assert_snapshot_budget(calls, 4)
+        self.assert_snapshot_budget(calls, 4, detached=1)
         self.assertEqual(calls["worktree"], 0, calls)  # Board root already resolved.
         self.assertEqual(calls["status"], 5, calls)
         self.assertEqual(calls["diff"], 5, calls)  # Three tips plus two drift baselines.
@@ -985,7 +986,7 @@ class GitReuseTests(unittest.TestCase):
                   patch.object(gitops, "worktree_list", **kwargs),
                   patch.object(gitops, "current_branch", wraps=gitops.current_branch) as live):
                 self.assertEqual(collect(), result)
-                live.assert_not_called()
+                live.assert_called_once_with(cwd=three)
 
     def test_missing_target_uses_chained_base_without_show_ref(self):
         task, tree = self.task(1, "doing")
@@ -1083,7 +1084,7 @@ class GitReuseTests(unittest.TestCase):
                         lambda: standup.collect_standup(self.repo, self.cfg, [item]))
                     self.assertEqual(result["ready"], [])
                     self.assertEqual(result["blocked"][0]["blockers"], ["doctor_fail"])
-                    self.assertEqual(calls["symbolic-ref"], 0)
+                    self.assertEqual(calls["symbolic-ref"], int(state == "detached"))
                     self.assertEqual(calls["status"], int(state != "stale"))
 
     def test_live_status_preserves_rename_and_literal_paths(self):

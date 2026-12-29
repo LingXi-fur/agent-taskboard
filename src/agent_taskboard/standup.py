@@ -260,7 +260,9 @@ def _review_blockers(
     denied, outside = checks.classify_violations(all_paths, item.allow, item.deny)
     if verdict is None:
         try:
-            verdict = gitops.merge_tree_conflicts(target or cfg.target, tip, cwd=root)
+            if not target:
+                raise gitops.GitError("local target branch missing")
+            verdict = gitops.merge_tree_conflicts(target, tip, cwd=root)
         except gitops.GitError as exc:
             verdict = exc
 
@@ -280,6 +282,64 @@ def _review_blockers(
         lang="en",
     )
     return [b["code"] for b in blockers]
+
+
+def _reftable_owners(
+    candidates: list[tuple[Path, str, str, checks.CheckoutIdentity]],
+    target: tuple[str, str],
+    targets: tuple[str, ...],
+    root: Path,
+) -> dict[str, Path]:
+    """Check all linked HEADs, branch tips and the target in one batch."""
+    if not candidates:
+        return {}
+
+    def enumerate_owners() -> dict[str, Path]:
+        owners = {}
+        names = [*targets, *(branch for _, branch, _, _ in candidates)]
+        refs = gitops.local_branch_refs(names, cwd=root, worktrees=owners)
+        if gitops.unique_branch_ref(targets, refs) != target:
+            return {}
+        return {
+            branch: owners[branch] for _, branch, tip, _ in candidates
+            if refs.get(branch) == (branch, tip) and owners.get(branch) is not None
+        }
+
+    # Only enumeration can also prove the alternate full-ref name is absent.
+    if targets != (target[0],):
+        return enumerate_owners()
+    heads = []
+    refs = []
+    for worktree, branch, _, initial in candidates:
+        # Git's worktrees/<id>/HEAD syntax addresses other linked checkouts
+        # from the first one, including when two branches have the same tip.
+        if worktree == candidates[0][0]:
+            heads.append("HEAD")
+        elif initial.gitdir == initial.common:
+            heads.append("main-worktree/HEAD")
+        elif initial.gitdir.parent == initial.common / "worktrees":
+            heads.append(f"worktrees/{initial.gitdir.name}/HEAD")
+        else:
+            return {}
+        refs.append(f"refs/heads/{branch}")
+    # --symbolic-full-name affects only subsequent arguments.
+    args = ["rev-parse", *heads, *refs, f"refs/heads/{target[0]}", "--symbolic-full-name", *heads]
+    try:
+        with gitops.per_worktree():
+            output = gitops._run(args, cwd=candidates[0][0]).stdout.removesuffix("\n").split("\n")
+    except (gitops.GitError, OSError):
+        # A single deleted or renamed ref invalidates the entire rev-parse.
+        return enumerate_owners()
+    n = len(heads)
+    if len(output) != 1 + 3 * n:
+        return enumerate_owners()
+    if output[2 * n] != target[1]:
+        return {}
+    live_heads, live_refs, owners = output[:n], output[n:2 * n], output[2 * n + 1:]
+    return {
+        branch: path for i, (path, branch, tip, _) in enumerate(candidates)
+        if live_heads[i] == live_refs[i] == tip and owners[i] == refs[i]
+    }
 
 
 def collect_standup(
@@ -307,33 +367,51 @@ def collect_standup(
     from .cli import _branch_snapshot
 
     active_sheets = [s for s in filtered if s.status in checks.ACTIVE_STATUSES]
+    has_reviews = any(s.status == "review" for s in active_sheets)
+    common = None
     try:
-        branches = _branch_snapshot(cfg, root, ahead_behind=True) if active_sheets else {}
+        common = config._checkout_info(root)[1] if has_reviews else None
+        branches = _branch_snapshot(
+            cfg, root, ahead_behind=True, count_local_target=bool(common and (common / "reftable").is_dir()),
+        ) if active_sheets else {}
     except (gitops.GitError, OSError):
         branches = None
-    target_failed = False
     if branches is None:
         # Retain the distinction between a missing ref and a failed enumeration.
         entries = {}
-        for name in {cfg.target, *(s.branch for s in active_sheets)}:
+        names = {s.branch for s in active_sheets}
+        if not cfg.target.startswith("refs/heads/"):
+            names.add(cfg.target)
+        for name in names:
             if name:
                 try:
                     entries[name] = {"tip": gitops.rev_parse(f"refs/heads/{name}", cwd=root)}
                 except (gitops.GitError, OSError):
                     continue
-        target_failed = bool(cfg.target and cfg.target not in entries)
-        target_tip = entries.get(cfg.target, {}).get("tip", "")
     else:
         entries = branches
-        try:
+    target_ref = None
+    try:
+        if branches is not None and not has_reviews:
             target_tip = checks.snapshot_target_tip(cfg.target, branches, root)
-        except (gitops.GitError, OSError):
-            target_failed = True
-            target_tip = ""
+        else:
+            if branches is None and cfg.target.startswith("refs/heads/"):
+                names = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
+                target_ref = gitops.unique_branch_ref(names, gitops.local_branch_refs(names, cwd=root))
+            else:
+                target_ref = checks.resolve_snapshot_local_branch(cfg.target, entries, root)
+            target_tip = target_ref[1] if target_ref else ""
+    except (gitops.GitError, OSError):
+        target_tip = ""
+    target_failed = not target_tip
     note_dir = (cfg.repo_root if cfg.repo_root.is_absolute() else root) / ".taskboard" / "notes"
     live = {}
     review_tips = set()
     for item in active_sheets:
+        if item.status == "review" and item.branch and item.branch not in entries and branches is not None:
+            ref = checks.resolve_snapshot_local_branch(item.branch, branches, root, allow_full_ref=False)
+            if ref:
+                entries[item.branch] = dict(branches[ref[0]], canonical_branch=ref[0])
         if item.branch and item.branch in entries:
             worktree = checks.resolve_worktree(cfg, item)
             if worktree.exists():
@@ -358,6 +436,7 @@ def collect_standup(
 
     shipped: list[dict[str, Any]] = []
     ready: list[dict[str, Any]] = []
+    candidates = []
     blocked: list[dict[str, Any]] = []
     in_progress: list[dict[str, Any]] = []
     up_next: list[dict[str, Any]] = []
@@ -441,6 +520,7 @@ def collect_standup(
             try:
                 tip = branch_entry["tip"]
                 ahead, behind = checks.snapshot_counts(branch_entry, target_tip, item.base, root, count)
+                initial = checks.checkout_identity(worktree, root) if item.status == "review" else None
                 dirty_entries, actual, live_tip = status(worktree)
                 uncommitted_paths = [p for _, paths in dirty_entries for p in paths]
                 dirty_count = len(uncommitted_paths)
@@ -450,8 +530,11 @@ def collect_standup(
                 all_paths = list(dict.fromkeys(committed + uncommitted_paths))
 
                 if item.status == "review":
-                    if actual == item.branch and live_tip != tip:
-                        actual = gitops.GitError("worktree HEAD differs from the task branch tip")
+                    canonical = branch_entry.get("canonical_branch", item.branch)
+                    if actual == canonical and live_tip == tip:
+                        actual = item.branch
+                    elif isinstance(actual, str):
+                        actual = gitops.GitError("worktree HEAD differs from the task branch or tip")
                     codes = _review_blockers(
                         item, cfg, root, actual=actual, target=target_tip, tip=tip,
                         verdict=target_merges.get((target_tip, tip)),
@@ -460,10 +543,10 @@ def collect_standup(
                     if codes:
                         blocked.append({**identity, "blockers": codes, "last_note": last_note})
                     else:
-                        ready.append({
+                        candidates.append((worktree, canonical, tip, initial, {
                             **identity, "ahead": ahead, "behind": behind,
                             "files_changed": len(all_paths), "last_note": last_note,
-                        })
+                        }))
                     continue
 
                 activity = _file_activity_ts(
@@ -523,6 +606,40 @@ def collect_standup(
         if active_sheets
         else {"conflicts": [], "drift": []}
     )
+    # No candidate is final until later tasks and all conflict probes finish.
+    tables = [(path, name, tip, initial) for path, name, tip, initial, _ in candidates
+              if initial is not None and initial.head_branch is None
+              and checks.checkout_identity(path, root) == initial]
+    targets = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
+    owners = _reftable_owners(tables, target_ref, targets, root) if tables and target_ref else {}
+    if candidates and target_ref and not tables and targets != (target_ref[0],):
+        # Files: check the other spelling once for the entire digest. A case
+        # alias needs Git to confirm it still resolves to the same branch.
+        if common is None or target_ref[0] not in targets:
+            if gitops.unique_branch_ref(targets, gitops.local_branch_refs(targets, cwd=root)) != target_ref:
+                target_ref = None
+        else:
+            alternate = targets[1] if targets[0] == target_ref[0] else targets[0]
+            if (checks.local_ref_oid(common, alternate) is not None
+                    or (common / "refs/heads" / alternate).is_file()):  # symbolic loose ref
+                target_ref = None
+    for path, name, tip, initial, row in candidates:
+        valid = False
+        if initial and target_ref:
+            if initial.head_branch is None:
+                valid = checks.checkout_still_matches(
+                    path, root, name, initial, worktrees=owners, allow_git=False,
+                )
+            elif checks.checkout_still_matches(path, root, name, initial, allow_git=False):
+                valid = checks.local_tips_match(initial.common, (name, tip), target_ref)
+                if valid is None:
+                    refs = gitops.local_branch_refs([name, *targets], cwd=root)
+                    valid = refs.get(name) == (name, tip) and gitops.unique_branch_ref(targets, refs) == target_ref
+        if valid:
+            ready.append(row)
+        else:
+            identity = {key: row[key] for key in ("id", "title", "agent", "branch", "last_note")}
+            blocked.append({**identity, "blockers": ["doctor_fail"]})
     conflict_count = len(conflict_info.get("conflicts") or []) + len(
         conflict_info.get("drift") or []
     )

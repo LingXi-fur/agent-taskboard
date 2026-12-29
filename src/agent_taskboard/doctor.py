@@ -308,6 +308,7 @@ def _check_active_tasks(
     valid_sheets: list[Sheet], cfg: config.Config | None, repo_root: Path,
     *, existing_branches: set[str] | None = None,
     lower_branches: set[str] | None = None,
+    observed_branches: dict[Path, str] | None = None,
 ) -> dict[str, Any]:
     if cfg is None:
         return _check_entry(
@@ -345,7 +346,7 @@ def _check_active_tasks(
             hints.append(f"atb start {sheet.id} (or update task status)")
             continue
         try:
-            actual_branch = gitops.current_branch(cwd=wt)
+            actual_branch = (observed_branches or {}).get(wt) or gitops.current_branch(cwd=wt)
         except gitops.GitError as exc:
             problems.append(f"{sheet.id} worktree error: {exc}")
             hints.append(f"git -C {shlex.quote(str(wt))} switch {shlex.quote(sheet.branch)}")
@@ -1182,6 +1183,7 @@ def _check_adapters() -> list[dict[str, Any]]:
 
 def _run_doctor_with_context(
     repo_root: Path, *, failures_only: bool = False, task_id: str | None = None,
+    observed_branches: dict[Path, str] | None = None,
 ) -> tuple[dict[str, Any], int, config.Config | None, list[Sheet]]:
     """Run health checks once and also return the guarded config & valid sheets."""
     git_item = _check_git_version()
@@ -1198,6 +1200,7 @@ def _run_doctor_with_context(
         active = [s for s in valid_sheets if s.id == task_id]
     active_item = _check_active_tasks(
         active, cfg, repo_root, existing_branches=local_branches, lower_branches=lower_branches,
+        observed_branches=observed_branches,
     )
     upstream_item = None if failures_only else _check_upstream(cfg, repo_root)
     # Neither GC suggestions nor optional session adapters can produce a FAIL.
@@ -1445,11 +1448,11 @@ def _render_runtime_budget(budget: dict[str, Any]) -> list[str]:
 
 def run_doctor(
     repo_root: Path, *, failures_only: bool = False, task_id: str | None = None,
-    include_perf: bool = False,
+    include_perf: bool = False, observed_branches: dict[Path, str] | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Run health checks. Review callers may skip expensive advisory-only probes."""
     payload, exit_code, _cfg, _sheets = _run_doctor_with_context(
-        repo_root, failures_only=failures_only, task_id=task_id
+        repo_root, failures_only=failures_only, task_id=task_id, observed_branches=observed_branches,
     )
     if include_perf:
         payload["runtime_budget"] = collect_runtime_budget(repo_root)

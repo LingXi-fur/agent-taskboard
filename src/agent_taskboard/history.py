@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import re
-import subprocess
 from datetime import datetime, timezone
+from itertools import tee
 from pathlib import Path
 from string import Formatter
-from typing import Any
+from typing import Any, Iterable, Iterator
 
 from . import config, gitops, notes
 from .records import run_history
@@ -15,20 +15,6 @@ from .errors import AtbError
 from .sheet import TASK_ID_RE, Sheet, parse, section_lines
 
 _REWORK_LINE_RE = re.compile(r"^- \[([^\]]+)\]\s*(.*)$")
-
-
-def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        env=gitops.git_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
 
 
 def _format_local(dt: datetime) -> str:
@@ -50,15 +36,20 @@ def _parse_iso(text: str) -> datetime | None:
     return dt.astimezone()
 
 
-def _parse_commit_list(stdout: str) -> list[tuple[str, str, int, str]]:
-    """Parse ``git log --follow --name-only --format=__COMMIT__%n%H%t%h%t%ct``."""
-    entries: list[tuple[str, str, int, str]] = []
-    blocks = stdout.split("__COMMIT__\n")
-    for block in blocks:
-        lines = [line for line in block.splitlines() if line.strip()]
-        if len(lines) < 2:
+def _iter_commit_list(lines: Iterable[str]) -> Iterator[tuple[str, str, int, str]]:
+    """Only the first two nonblank lines of each --name-only block matter."""
+    block = []
+    for line in lines:
+        line = line.removesuffix("\n").removesuffix("\r")
+        if line == "__COMMIT__":
+            block.clear()
             continue
-        meta = lines[0].split("\t")
+        if len(block) == 2 or not line.strip():
+            continue
+        block.append(line)
+        if len(block) < 2:
+            continue
+        meta = block[0].split("\t")
         if len(meta) != 3:
             continue
         full_hash, short_hash, ct_raw = meta
@@ -66,70 +57,99 @@ def _parse_commit_list(stdout: str) -> list[tuple[str, str, int, str]]:
             commit_ts = int(ct_raw)
         except ValueError:
             continue
-        file_path = lines[1].strip()
-        entries.append((full_hash, short_hash, commit_ts, file_path))
-    return entries
+        yield full_hash, short_hash, commit_ts, block[1].strip()
+
+
+def _parse_commit_list(stdout: str) -> list[tuple[str, str, int, str]]:
+    return list(_iter_commit_list(stdout.split("\n")))
+
+
+def _status_paths(fields: Iterable[str]) -> Iterator[tuple[str, str, int, str]]:
+    """Git log -z emits a metadata field, then LF and the literal first path."""
+    meta = None
+    for field in fields:
+        if field.startswith("__COMMIT__\n"):
+            meta = field.removeprefix("__COMMIT__\n").split("\t")
+        elif meta is not None:
+            if len(meta) == 3 and meta[2].isascii() and meta[2].isdigit() and field.startswith("\n"):
+                yield meta[0], meta[1], int(meta[2]), field[1:]
+            meta = None
+
+
+def _status_sheet(raw: bytes | None) -> Sheet | None:
+    if raw is None:
+        return None
+    try:
+        return parse(raw.decode("utf-8"))
+    except (AtbError, UnicodeDecodeError):
+        return None
+
+
+def _status_revisions(
+    repo_root: Path, task_id: str,
+) -> Iterator[tuple[str, str, int, str, Sheet | None]]:
+    fields = gitops.log_fields([
+        "--follow", "--name-only", "--format=__COMMIT__%n%H%x09%h%x09%ct",
+        "--", f".taskboard/tasks/{task_id}.md",
+    ], repo_root)
+    # Consume the two cursors in lockstep, retaining only the current batch of metadata.
+    requests, metadata = tee(_status_paths(fields))
+    specs = (f"{sha}:{path}" for sha, _, _, path in requests)
+    blobs = gitops.iter_cat_file_frontmatter(specs, cwd=repo_root, max_header_bytes=None)
+    for _, raw in blobs:
+        revision = next(metadata)
+        sheet = _status_sheet(raw)
+        del raw  # Release this blob before the next pipe read.
+        yield (*revision, sheet)
 
 
 def _status_events(
     repo_root: Path, task_id: str
 ) -> tuple[list[dict[str, Any]], int, str | None, str | None]:
-    rel_path = f".taskboard/tasks/{task_id}.md"
-    proc = _run_git(
-        [
-            "log",
-            "--follow",
-            "--reverse",
-            "--name-only",
-            "--format=__COMMIT__%n%H%x09%h%x09%ct",
-            "--",
-            rel_path,
-        ],
-        repo_root,
-    )
-    if proc.returncode != 0:
-        return [], 0, None, None
-
     events: list[dict[str, Any]] = []
     parse_errors = 0
-    prev_status: str | None = None
     discovered_branch: str | None = None
+    # Combining --reverse with --follow can omit the newest revision when
+    # Git finds a similar sheet. Walk newest first and reverse only the events.
+    newer: tuple[str, str, int] | None = None
+    confirmed_path = f".taskboard/tasks/{task_id}.md"
+    latest_status = None
+    try:
+        for index, (_, short_hash, commit_ts, file_path, sheet) in enumerate(_status_revisions(repo_root, task_id)):
+            if sheet is not None and sheet.id != task_id and file_path != confirmed_path:
+                # --follow can cross into a different task used as a copy source.
+                break
+            if sheet is None or sheet.id != task_id:
+                parse_errors += 1
+                continue
+            confirmed_path = file_path
+            if index == 0:
+                # An older readable sheet cannot establish the state of a corrupt tip.
+                latest_status = sheet.status
+            if sheet.branch and not discovered_branch:
+                discovered_branch = sheet.branch
 
-    for full_hash, short_hash, commit_ts, file_path in _parse_commit_list(proc.stdout):
-        show = _run_git(["show", f"{full_hash}:{file_path}"], repo_root)
-        if show.returncode != 0:
-            parse_errors += 1
-            continue
-        try:
-            sheet = parse(show.stdout)
-        except AtbError:
-            parse_errors += 1
-            continue
+            if newer and sheet.status != newer[0]:
+                status, sha, timestamp = newer
+                dt = datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone()
+                time_local = _format_local(dt)
+                events.append({
+                    "kind": "status",
+                    "_sort_ts": float(timestamp),
+                    "_order": 0,
+                    "timestamp": dt.isoformat(),
+                    "time_local": time_local,
+                    "commit": sha,
+                    "from": sheet.status,
+                    "to": status,
+                    "text": f"{time_local}  {sha}  {sheet.status} → {status}",
+                })
+            newer = sheet.status, short_hash, commit_ts
+    except (OSError, gitops.GitError):
+        return [], 0, None, None
 
-        if sheet.branch:
-            discovered_branch = sheet.branch
-
-        if prev_status is None:
-            prev_status = sheet.status
-            continue
-
-        if sheet.status != prev_status:
-            dt = datetime.fromtimestamp(commit_ts, tz=timezone.utc).astimezone()
-            time_local = _format_local(dt)
-            events.append({
-                "kind": "status",
-                "_sort_ts": float(commit_ts),
-                "_order": 0,
-                "timestamp": dt.isoformat(),
-                "time_local": time_local,
-                "commit": short_hash,
-                "from": prev_status,
-                "to": sheet.status,
-                "text": f"{time_local}  {short_hash}  {prev_status} → {sheet.status}",
-            })
-            prev_status = sheet.status
-
-    return events, parse_errors, discovered_branch, prev_status
+    events.reverse()
+    return events, parse_errors, discovered_branch, latest_status
 
 
 def _test_events(
@@ -208,8 +228,12 @@ def _integration_task(subject: str, merge: bool, known: set[str], owners: dict[s
     return owners.get(branch) if branch else None
 
 
-def target_merges(root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict[str, tuple[str, str]]:
+def target_merges(
+    root: Path, cfg: config.Config, sheets: list[Sheet], *, branches: dict | None = None,
+) -> dict[str, tuple[str, str]]:
     """Newest first-parent merge or explicit squash reference per task, in one pass."""
+    from . import checks
+
     owners: dict[str, str | None] = {}
     known = {item.id for item in sheets}
     templates: dict[str, str | None] = {}
@@ -239,10 +263,13 @@ def target_merges(root: Path, cfg: config.Config, sheets: list[Sheet]) -> dict[s
     if not known:
         return {}
     result = {}
-    target = cfg.target.removeprefix("refs/heads/")
     try:
+        # Export already has a branch snapshot. Standalone readers enumerate once.
+        target_tip = checks.resolve_target_for_readiness(cfg.target, root, branches=branches)
+        if not target_tip:
+            return {}
         for line in gitops.log_lines([
-            "--first-parent", "--format=%H%x09%cI%x09%P%x09%s", f"refs/heads/{target}", "--",
+            "--first-parent", "--format=%H%x09%cI%x09%P%x09%s", target_tip, "--",
         ], root):
             parts = line.split("\t", 3)
             if len(parts) != 4:
@@ -275,65 +302,56 @@ def _subject_mentions_merge(
 def _merge_events(
     repo_root: Path, cfg: config.Config, task_id: str, branch: str | None, *, lang: str = "zh"
 ) -> list[dict[str, Any]]:
-    if not gitops.branch_exists(cfg.target, cwd=repo_root):
-        return []
-
-    branch_tip: str | None = None
-    if branch and gitops.branch_exists(branch, cwd=repo_root):
-        try:
-            branch_tip = gitops.rev_parse(f"refs/heads/{branch}", cwd=repo_root)
-        except gitops.GitError:
-            branch_tip = None
-
-    proc = _run_git(
-        [
-            "log",
-            "--reverse",
-            "--format=%H%x09%h%x09%ct%x09%P%x09%s",
-            f"refs/heads/{cfg.target}", "--",
-        ],
-        repo_root,
-    )
-    if proc.returncode != 0:
-        return []
-
     events: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
-    for line in proc.stdout.splitlines():
-        parts = line.split("\t", 4)
-        if len(parts) != 5:
-            continue
-        full_hash, short_hash, ct_raw, parents_str, subject = parts
-        if full_hash in seen_hashes:
-            continue
-        parents = parents_str.split()
-        is_merge_commit = len(parents) >= 2
-        matched_by_parent = (
-            branch_tip is not None and is_merge_commit and branch_tip in parents[1:]
-        )
-        matched_by_msg = (
-            (is_merge_commit or bool(re.match(r"(?i)^merge\b", subject)))
-            and _subject_mentions_merge(subject, task_id, branch)
-        )
-        if not (matched_by_parent or matched_by_msg):
-            continue
-        try:
-            commit_ts = int(ct_raw)
-        except ValueError:
-            continue
-        seen_hashes.add(full_hash)
-        dt = datetime.fromtimestamp(commit_ts, tz=timezone.utc).astimezone()
-        time_local = _format_local(dt)
-        events.append({
-            "kind": "merge",
-            "_sort_ts": float(commit_ts),
-            "_order": 3,
-            "timestamp": dt.isoformat(),
-            "time_local": time_local,
-            "commit": short_hash,
-            "branch": branch,
-            "text": f"{time_local}  merged ({short_hash})" if lang == "en" else f"{time_local}  已合并（{short_hash}）",
-        })
+    try:
+        targets = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
+        tasks = gitops.local_branch_candidates(branch, allow_full_ref=False) if branch else ()
+        refs = gitops.local_branch_refs([*targets, *tasks], cwd=repo_root)
+        target_ref = gitops.unique_branch_ref(targets, refs)
+        if not target_ref:
+            return []
+        task_ref = gitops.unique_branch_ref(tasks, refs)
+        branch_tip = task_ref[1] if task_ref else None
+        for line in gitops.log_lines([
+            "--reverse", "--format=%H%x09%h%x09%ct%x09%P%x09%s", target_ref[1], "--",
+        ], repo_root):
+            parts = line.split("\t", 4)
+            if len(parts) != 5:
+                continue
+            full_hash, short_hash, ct_raw, parents_str, subject = parts
+            if full_hash in seen_hashes:
+                continue
+            parents = parents_str.split()
+            is_merge_commit = len(parents) >= 2
+            matched_by_parent = (
+                branch_tip is not None and is_merge_commit and branch_tip in parents[1:]
+            )
+            matched_by_msg = (
+                (is_merge_commit or bool(re.match(r"(?i)^merge\b", subject)))
+                and _subject_mentions_merge(subject, task_id, branch)
+            )
+            if not (matched_by_parent or matched_by_msg):
+                continue
+            try:
+                commit_ts = int(ct_raw)
+            except ValueError:
+                continue
+            seen_hashes.add(full_hash)
+            dt = datetime.fromtimestamp(commit_ts, tz=timezone.utc).astimezone()
+            time_local = _format_local(dt)
+            events.append({
+                "kind": "merge",
+                "_sort_ts": float(commit_ts),
+                "_order": 3,
+                "timestamp": dt.isoformat(),
+                "time_local": time_local,
+                "commit": short_hash,
+                "branch": branch,
+                "text": f"{time_local}  merged ({short_hash})" if lang == "en" else f"{time_local}  已合并（{short_hash}）",
+            })
+    except (OSError, gitops.GitError):
+        return []
     return events
 
 

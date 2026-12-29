@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import re
 import shlex
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -82,65 +81,7 @@ def _extract_acceptance(body: str) -> list[dict[str, Any]]:
 def _structured_diffstat(
     base_ref: str, branch: str, repo_root: Path
 ) -> dict[str, Any]:
-    """Return structured per-file insertions/deletions and totals."""
-    proc = subprocess.run(
-        ["git", "diff", "--numstat", "-z", "-M", gitops.revision_range(base_ref, branch, repo_root)],
-        cwd=str(repo_root),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        env=gitops.git_env(),
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or "git diff --numstat failed"
-        raise gitops.GitError(detail)
-
-    tokens = proc.stdout.split("\0")
-    if tokens and tokens[-1] == "":
-        tokens.pop()
-
-    files: list[dict[str, Any]] = []
-    i = 0
-    while i < len(tokens):
-        entry = tokens[i]
-        i += 1
-        parts = entry.split("\t", 2)
-        if len(parts) != 3:
-            continue
-        ins_raw, del_raw, path_part = parts
-        binary = ins_raw == "-" or del_raw == "-"
-        insertions = None if binary else int(ins_raw)
-        deletions = None if binary else int(del_raw)
-        if path_part == "" and i + 1 < len(tokens):
-            old_path = tokens[i]
-            new_path = tokens[i + 1]
-            i += 2
-            files.append({
-                "path": new_path,
-                "old_path": old_path,
-                "insertions": insertions,
-                "deletions": deletions,
-                "binary": binary,
-            })
-        else:
-            files.append({
-                "path": path_part,
-                "insertions": insertions,
-                "deletions": deletions,
-                "binary": binary,
-            })
-
-    return {
-        "files": files,
-        "totals": {
-            "files": len(files),
-            "insertions": sum(f["insertions"] or 0 for f in files),
-            "deletions": sum(f["deletions"] or 0 for f in files),
-        },
-    }
+    return gitops.structured_diffstat(base_ref, branch, cwd=repo_root)
 
 
 def _md_cell(text: str) -> str:
@@ -255,23 +196,89 @@ def build_pr(
             f"task {sheet.id} has not been started yet (missing branch or base); "
             f"run `atb start {sheet.id}` first"
         )
-    if not gitops.branch_exists(sheet.branch, cwd=repo_root):
-        raise AtbError(
-            f"task {sheet.id} branch {sheet.branch!r} does not exist"
+    norm_lang = "zh" if _is_zh(lang) else "en"
+    targets = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
+    worktree = checks.resolve_worktree(cfg, sheet)
+    names = [sheet.branch, *targets]
+    refs = gitops.local_branch_refs(names, cwd=repo_root)
+    had_worktree = False
+    for attempt in range(2):
+        branch_ref = refs[sheet.branch]
+        if branch_ref is None:
+            raise AtbError(f"task {sheet.id} branch {sheet.branch!r} does not exist")
+        canonical_branch, branch_tip = branch_ref
+        target_ref = gitops.unique_branch_ref(targets, refs)
+        target_tip = target_ref[1] if target_ref else None
+        doctor_fails = []
+        uncommitted = []
+        head_moved = False
+
+        base_ref = cfg.target if target_tip else sheet.base
+        base_oid = target_tip or sheet.base
+        if not gitops._HEX_OID_RE.fullmatch(base_oid):
+            base_oid = gitops.resolve_commit(base_oid, repo_root)
+        commits = report._commits(repo_root, cfg, sheet, base_rev=base_oid, head_rev=branch_tip)
+        diffstat = _structured_diffstat(base_oid, branch_tip, repo_root)
+        committed = gitops.changed_files(base_oid, branch_tip, cwd=repo_root)
+
+        present = worktree.exists()
+        initial = checks.checkout_identity(worktree, repo_root) if present else None
+        had_worktree = had_worktree or present
+        if not present and had_worktree:
+            doctor_fails.append("worktree disappeared while refreshing the task branch tip")
+        elif present and not (worktree / ".git").exists():
+            doctor_fails.append(f"no Git worktree at {worktree}")
+        elif present:
+            try:
+                with gitops.per_worktree():
+                    entries, live_branch, live_oid = gitops.uncommitted_entries_and_branch(worktree)
+            except (gitops.GitError, OSError) as exc:
+                doctor_fails.append(f"cannot verify worktree HEAD: {exc}")
+            else:
+                uncommitted = list(dict.fromkeys(path for _, paths in entries for path in paths))
+                if isinstance(live_branch, gitops.GitError):
+                    doctor_fails.append(str(live_branch))
+                elif live_branch != canonical_branch:
+                    doctor_fails.append(f"worktree is on {live_branch!r} instead of {canonical_branch!r}")
+                elif live_oid != branch_tip:
+                    head_moved = True
+                    doctor_fails.append("worktree HEAD differs from the task branch tip")
+
+        evidence = checks.evaluate_test_evidence(
+            repo_root, cfg, sheet, current_head=branch_tip, uncommitted=uncommitted, head_resolved=True,
         )
 
-    norm_lang = "zh" if _is_zh(lang) else "en"
-    base_ref = checks.task_base_rev(sheet, cfg, repo_root)
-    commits = report._commits(repo_root, cfg, sheet)
-    diffstat = _structured_diffstat(base_ref, sheet.branch, repo_root)
+        try:
+            if not target_tip:
+                raise gitops.GitError(f"git merge-tree {cfg.target} {branch_tip} failed: local target missing")
+            target_conflicts = gitops.merge_tree_conflicts(target_tip, branch_tip, cwd=repo_root)
+            target_merge_error: str | None = None
+        except (gitops.GitError, OSError) as exc:
+            target_conflicts = []
+            target_merge_error = str(exc) or "merge-tree failed"
 
-    committed = checks.task_committed(sheet, cfg, repo_root)
-    uncommitted = checks.task_uncommitted(sheet, cfg)
+        # Reuse the verification as the retry snapshot, even without a checkout.
+        worktrees = {} if had_worktree else None
+        fresh = gitops.local_branch_refs(names, cwd=repo_root, worktrees=worktrees)
+        checkout_changed = worktree.exists() != present or (
+            had_worktree and not checks.checkout_still_matches(
+                worktree, repo_root, canonical_branch, initial, worktrees=worktrees,
+            )
+        )
+        if not head_moved and fresh == refs and not checkout_changed:
+            break
+        if attempt:
+            target_conflicts = []
+            target_merge_error = "branch or target moved while building PR"
+            if checkout_changed and not head_moved and fresh == refs:
+                target_merge_error = "worktree changed during readiness check"
+            doctor_fails.append(target_merge_error)
+        refs = fresh
+
     all_paths = list(dict.fromkeys(committed + uncommitted))
     denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
     scope_ok = not (denied or outside)
 
-    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet, uncommitted=uncommitted)
     last_test = evidence["record"]
     test_result = checks.test_status(evidence)
     last_run: dict[str, Any] | None = None
@@ -282,15 +289,6 @@ def build_pr(
             "duration": last_test.get("duration"),
             "timestamp": last_test.get("timestamp"),
         }
-
-    try:
-        target_conflicts = gitops.merge_tree_conflicts(
-            cfg.target, sheet.branch, cwd=repo_root
-        )
-        target_merge_error: str | None = None
-    except gitops.GitError as exc:
-        target_conflicts = []
-        target_merge_error = str(exc)
 
     acceptance = _extract_acceptance(sheet.body)
     task_notes = notes.load_notes(repo_root, sheet.id) if include_notes else []
@@ -305,6 +303,7 @@ def build_pr(
         target=cfg.target,
         target_conflicts=target_conflicts,
         target_merge_error=target_merge_error,
+        doctor_fails=doctor_fails,
         lang=norm_lang,
     )
 

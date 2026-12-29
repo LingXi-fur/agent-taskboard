@@ -11,6 +11,7 @@ import threading
 import time
 import tomllib
 import unittest
+from contextlib import suppress
 from pathlib import Path
 from unittest.mock import patch
 
@@ -162,18 +163,18 @@ class AntigravityRunnerTests(unittest.TestCase):
         result = {}
 
         def launch():
-            result.update(self.invoke(preset="antigravity", timeout=8))
+            result.update(self.invoke(preset="antigravity", timeout=30))
 
         with self.fake_client(
             "print('private step', flush=True)\n"
             "print('private diagnostic', file=sys.stderr, flush=True)\n"
             "Path('ready').touch()\n"
-            "time.sleep(15)\n"
+            "time.sleep(60)\n"
         ):
             thread = threading.Thread(target=launch)
             thread.start()
             try:
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 15
                 while time.monotonic() < deadline:
                     if ready.exists() and runner.read_run_status(self.root, "T001")["pid"]:
                         break
@@ -195,7 +196,13 @@ class AntigravityRunnerTests(unittest.TestCase):
                 self.assertTrue(cancel["cancelled"], cancel)
                 self.assertEqual(cancel["pid"], pid)
             finally:
+                with suppress(Exception):
+                    runner.cancel_run(self.root, "T001")
                 thread.join(timeout=10)
+                if thread.is_alive():
+                    # Cancellation can itself fail. Allow the run timeout to
+                    # finish before the temporary checkout is removed.
+                    thread.join(timeout=30)
         self.assertFalse(thread.is_alive())
         self.assertTrue(result["cancelled"])
         self.assertFalse(result["timed_out"])

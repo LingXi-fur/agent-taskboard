@@ -466,10 +466,15 @@ def _git_path_record(path: Path) -> str:
         raw = handle.read(4097)
     if len(raw) > 4096 or b"\0" in raw:
         return ""
+    # A POSIX path can itself contain newlines, including in a backlink.
     line = raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
-    if b"\n" in line or b"\r" in line:
-        return ""
     return line.decode("utf-8")
+
+
+def _git_ref_record(path: Path) -> str:
+    """Unlike a path, a loose ref must occupy exactly one line."""
+    record = _git_path_record(path)
+    return "" if "\n" in record or "\r" in record else record
 
 
 _GIT_HEAD_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -493,25 +498,29 @@ def _valid_git_ref_name(ref: str) -> bool:
 
 def _valid_head_file(path: Path) -> bool:
     try:
-        head = _git_path_record(path)
+        head = _git_ref_record(path)
     except (OSError, ValueError):
         return False
     if not head:
         return False
+    if head == "ref: refs/heads/.invalid":
+        # Reftable keeps the actual symbolic ref in its per-checkout table.
+        table = path.parent / "reftable"
+        return table.is_dir() and not table.is_symlink()
     if head.startswith("ref: "):
         return _valid_git_ref_name(head[5:].lstrip(" \t"))
     return bool(_GIT_HEAD_OID_RE.fullmatch(head))
 
 
-def _checkout_info(directory: Path) -> tuple[str, Path | None]:
-    """Classify checkout metadata and return validated common dir for linked worktrees."""
+def _checkout_info(directory: Path) -> tuple[str, Path | None, Path | None]:
+    """Return the checkout kind, validated common directory and per-checkout Git directory."""
     marker = directory / ".git"
     try:
         info = marker.lstat()
     except FileNotFoundError:
-        return "unversioned", None
+        return "unversioned", None, None
     except OSError:
-        return "invalid", None
+        return "invalid", None, None
 
     def git_dir(path: Path) -> bool:
         return (
@@ -522,31 +531,32 @@ def _checkout_info(directory: Path) -> tuple[str, Path | None]:
 
     try:
         if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            return "invalid", None
+            return "invalid", None, None
         if stat.S_ISDIR(info.st_mode):
-            return ("main", marker.resolve(strict=True)) if git_dir(marker) else ("invalid", None)
+            admin = marker.resolve(strict=True)
+            return ("main", admin, admin) if git_dir(admin) else ("invalid", None, None)
         pointer = _git_path_record(marker)
         if not pointer.startswith("gitdir: ") or not pointer[8:].strip():
-            return "invalid", None
+            return "invalid", None, None
         target = directory / pointer[8:]
         if target.is_symlink():
-            return "invalid", None
+            return "invalid", None, None
         admin = target.resolve(strict=True)
         if not admin.is_dir() or not _valid_head_file(admin / "HEAD"):
-            return "invalid", None
+            return "invalid", None, None
         try:
             record = _git_path_record(admin / "commondir")
         except FileNotFoundError:
-            return ("separate", admin) if git_dir(admin) else ("invalid", None)
+            return ("separate", admin, admin) if git_dir(admin) else ("invalid", None, None)
         backlink = _git_path_record(admin / "gitdir")
         if not record.strip() or not backlink.strip():
-            return "invalid", None
+            return "invalid", None, None
         if (admin / backlink).resolve(strict=True) != marker.resolve(strict=True):
-            return "invalid", None
+            return "invalid", None, None
         common = (admin / record).resolve(strict=True)
-        return ("linked", common) if git_dir(common) else ("invalid", None)
+        return ("linked", common, admin) if git_dir(common) else ("invalid", None, None)
     except (OSError, ValueError, RuntimeError):
-        return "invalid", None
+        return "invalid", None, None
 
 
 def checkout_kind(directory: Path) -> str:
@@ -556,7 +566,7 @@ def checkout_kind(directory: Path) -> str:
 
 def linked_coordinator_root(directory: Path) -> Path | None:
     """Return the main checkout root for a validated linked worktree with zero Git calls."""
-    kind, common = _checkout_info(directory)
+    kind, common, _ = _checkout_info(directory)
     if kind != "linked" or common is None or common.name != ".git":
         return None
     candidate = common.parent

@@ -138,6 +138,8 @@ def collect_task_entry(
     *,
     branches: dict[str, dict[str, Any]] | None = None,
     row: dict[str, Any] | None = None,
+    target_tip: str | None = None,
+    target_merge_verdict: list[str] | gitops.GitError | None = None,
 ) -> dict[str, Any]:
     """Collect read-only git and task-sheet metadata for one peer-review item."""
     worktree = checks.resolve_worktree(cfg, sheet)
@@ -164,43 +166,55 @@ def collect_task_entry(
         entry["conflict_error"] = "no_branch"
         return entry
 
-    branch_info = branches.get(sheet.branch) if branches is not None else None
-    exists = branch_info is not None if branches is not None else gitops.branch_exists(sheet.branch, cwd=repo_root)
-    if not exists:
+    if branches is None:
+        branches = _read_branches(cfg, repo_root)
+    branch_info = branches.get(sheet.branch)
+    if branch_info is None:
         entry["conflict_error"] = "branch_missing"
         return entry
 
     entry["branch_exists"] = True
-
-    if row is not None and row.get("ahead") is not None and row.get("behind") is not None:
-        entry["ahead"] = row["ahead"]
-        entry["behind"] = row["behind"]
-    elif branch_info is not None and "ahead" in branch_info:
-        entry["ahead"] = branch_info["ahead"]
-        entry["behind"] = branch_info["behind"]
-    else:
-        try:
-            ahead, behind = gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo_root)
-            entry["ahead"] = ahead
-            entry["behind"] = behind
-        except gitops.GitError:
-            pass
+    if target_tip is None:
+        target_ref = checks.resolve_snapshot_local_branch(cfg.target, branches, repo_root)
+        target_tip = target_ref[1] if target_ref else ""
+    if target_tip:
+        # Prefer the current snapshot. On older Git, reuse only proven counts
+        # for this exact pair of commits, never an unversioned Board row.
+        if ("ahead" in branch_info and "behind" in branch_info and branch_info.get("target_tip") == target_tip):
+            entry["ahead"], entry["behind"] = branch_info["ahead"], branch_info["behind"]
+        elif ("ahead" not in branch_info and "behind" not in branch_info and row is not None
+              and row.get("_count_tips") == (target_tip, branch_info["tip"])
+              and row.get("ahead") is not None and row.get("behind") is not None):
+            entry["ahead"], entry["behind"] = row["ahead"], row["behind"]
+        else:
+            try:
+                entry["ahead"], entry["behind"] = gitops.rev_list_count(target_tip, branch_info["tip"], cwd=repo_root)
+            except gitops.GitError:
+                pass
 
     commit_ts: float | None = None
-    if branch_info is not None and "committer_time" in branch_info:
+    if "committer_time" in branch_info:
         commit_ts = branch_info["committer_time"]
     else:
         try:
-            commit_ts = gitops.commit_time(sheet.branch, cwd=repo_root)
+            commit_ts = gitops.commit_time(branch_info["tip"], cwd=repo_root)
         except gitops.GitError:
             commit_ts = None
     entry["last_commit_time"] = _format_commit_time(commit_ts)
 
-    try:
-        conflicts = gitops.merge_tree_conflicts(cfg.target, sheet.branch, cwd=repo_root)
-        entry["target_conflicts"] = sorted(set(conflicts))
-    except gitops.GitError as exc:
-        entry["conflict_error"] = str(exc)
+    if target_merge_verdict is None:
+        try:
+            if not target_tip:
+                raise gitops.GitError("local target branch missing")
+            target_merge_verdict = gitops.merge_tree_conflicts(target_tip, branch_info["tip"], cwd=repo_root)
+            if gitops.resolve_local_branch(cfg.target, cwd=repo_root) != target_tip:
+                raise gitops.GitError("target branch moved while checking review")
+        except (gitops.GitError, OSError) as exc:
+            target_merge_verdict = gitops.GitError(str(exc))
+    if isinstance(target_merge_verdict, gitops.GitError):
+        entry["conflict_error"] = str(target_merge_verdict) or "merge-tree failed"
+    else:
+        entry["target_conflicts"] = sorted(set(target_merge_verdict))
 
     return entry
 
@@ -406,8 +420,25 @@ def build_peer_review(
     branches: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     """Collect read-only metadata for ``sheets`` and render the peer-review sheet."""
-    if branches is None and sheets:
-        branches = _read_branches(cfg, repo_root)
+    target_merges = {}
+    target_tip = None
+    if sheets:
+        for attempt in range(2):
+            if branches is None or attempt:
+                branches = _read_branches(cfg, repo_root)
+            snapshot = checks.snapshot_target_merges(
+                cfg, branches, repo_root, sheets, live_reviews_only=False,
+            )
+            branches, target_tip, target_merges = snapshot.branches, snapshot.target_tip, snapshot.merges
+            target_changed, moved = snapshot.changed_refs(cfg.target, repo_root)
+            if not target_changed and not moved:
+                break
+            if not attempt:
+                rows_by_id = None  # Cached counts refer to the superseded snapshot.
+                continue
+            message = ("target" if target_changed else "task") + " branch moved or unavailable while checking review"
+            for branch in target_merges if target_changed else moved:
+                target_merges[branch] = gitops.GitError(message)
     tasks = [
         collect_task_entry(
             sheet,
@@ -415,6 +446,8 @@ def build_peer_review(
             repo_root,
             branches=branches,
             row=rows_by_id.get(sheet.id) if rows_by_id else None,
+            target_tip=target_tip,
+            target_merge_verdict=target_merges.get(sheet.branch),
         )
         for sheet in sheets
     ]

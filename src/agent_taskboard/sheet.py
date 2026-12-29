@@ -162,7 +162,7 @@ def parse(text: str) -> Sheet:
     header_text, body = _split(text)
     try:
         data = tomllib.loads(header_text)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError) as exc:
         raise SheetError(f"invalid TOML header: {exc}") from exc
     if not isinstance(data, dict):
         raise SheetError("task sheet header must be a TOML table")

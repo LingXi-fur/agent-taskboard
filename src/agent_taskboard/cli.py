@@ -1122,7 +1122,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     sync_hint = ""
     try:
         _ahead, behind = gitops.rev_list_count(
-            cfg.target, sheet.branch, cwd=repo_root
+            cfg.target, f"refs/heads/{sheet.branch}", cwd=repo_root
         )
     except gitops.GitError:
         behind = 0
@@ -1200,7 +1200,7 @@ def _sync_task(
 
     try:
         ahead, behind = gitops.rev_list_count(
-            cfg.target, sheet.branch, cwd=repo_root
+            cfg.target, f"refs/heads/{sheet.branch}", cwd=repo_root
         )
     except gitops.GitError as exc:
         raise AtbError(
@@ -1215,8 +1215,8 @@ def _sync_task(
         return payload
     if dry_run:
         try:
-            conflicts = gitops.merge_tree_conflicts(sheet.branch, cfg.target, cwd=repo_root)
-        except gitops.GitError as exc:
+            conflicts = gitops.merge_tree_conflicts(f"refs/heads/{sheet.branch}", cfg.target, cwd=repo_root)
+        except (gitops.GitError, OSError) as exc:
             raise AtbError(f"cannot predict the sync: {exc}") from exc
         return {**payload, "clean": not conflicts, "conflicts": conflicts}
 
@@ -2258,7 +2258,7 @@ def _last_activity(
     that was just started does not inherit the age of its base commit.
     """
     if commit_ts is None:
-        commit_ts = gitops.commit_time(branch, cwd=repo_root)
+        commit_ts = gitops.commit_time(f"refs/heads/{branch}", cwd=repo_root)
     activity = commit_ts
     latest = gitops.latest_mtime(worktree, uncommitted_paths)
     if latest is not None:
@@ -2270,12 +2270,14 @@ def _last_activity(
     return activity
 
 
-def _branch_snapshot(cfg: config.Config, repo_root: Path, *, ahead_behind: bool):
+def _branch_snapshot(
+    cfg: config.Config, repo_root: Path, *, ahead_behind: bool, count_local_target: bool = False,
+):
     """One ``for-each-ref`` for every local branch (falls back on old git)."""
     if ahead_behind:
         try:
             return gitops.branch_snapshot(
-                cfg.target, cwd=repo_root, ahead_behind=True
+                cfg.target, cwd=repo_root, ahead_behind=True, count_local_target=count_local_target,
             )
         except gitops.GitError:
             pass
@@ -2354,6 +2356,9 @@ def _task_board_row(
     now: float | None = None,
     changes: dict[str, tuple[list[str], list[str]]] | None = None,
     evidence: dict | None = None,
+    target_merge_verdict: list[str] | gitops.GitError | None = None,
+    target_tip: str | None = None,
+    reviewed: checks.ReviewedCheckouts | None = None,
 ) -> dict:
     row: dict = {
         "id": sheet.id,
@@ -2388,6 +2393,8 @@ def _task_board_row(
             lang=lang,
         )
     worktree = checks.resolve_worktree(cfg, sheet)
+    if branches is None and sheet.status == "review":
+        branches = _branch_snapshot(cfg, repo_root, ahead_behind=False)
     entry = branches.get(sheet.branch) if (branches is not None and sheet.branch) else None
     if branches is not None:
         if entry is None or not worktree.exists():
@@ -2408,11 +2415,17 @@ def _task_board_row(
             )
         commit_ts = None
     try:
-        if branches is not None and "ahead" in entry:
-            ahead, behind = entry["ahead"], entry["behind"]
+        # A batch verifies the shared target after all rows. A standalone
+        # live probe must bracket its own merge check.
+        verify_target = sheet.status == "review" and target_merge_verdict is None and target_tip is None
+        if target_tip is None and branches is not None:
+            target_ref = checks.resolve_snapshot_local_branch(cfg.target, branches, repo_root)
+            target_tip = target_ref[1] if target_ref else ""
+        if entry:
+            ahead, behind = checks.snapshot_counts(entry, target_tip, sheet.base, repo_root, gitops.rev_list_count)
         else:
-            ahead, behind = gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo_root)
-        entries = gitops.uncommitted_entries(worktree)
+            ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
+        entries, actual_branch, initial = checks.board_checkout(worktree, sheet, entry, repo_root)
         uncommitted_paths = [path for _status, paths in entries for path in paths]
         if evidence is None:
             evidence = checks.evaluate_test_evidence(
@@ -2420,14 +2433,10 @@ def _task_board_row(
                 uncommitted=uncommitted_paths, head_resolved=branches is not None,
             )
         row["test"] = checks.test_status(evidence)
-        if branches is not None and cfg.target in branches:
-            # Pin the diff to the same tips as the batched ahead/behind counts.
-            committed = gitops.changed_files(branches[cfg.target]["tip"], entry["tip"], cwd=repo_root)
+        if entry:
+            committed = checks.snapshot_committed(entry, target_tip, sheet.base, ahead, repo_root)
         else:
-            committed = checks.task_committed(
-                sheet, cfg, repo_root,
-                existing_branches=set(branches) if branches is not None else None,
-            )
+            committed = checks.task_committed(sheet, cfg, repo_root)
         if changes is not None:
             changes[sheet.id] = (committed, uncommitted_paths)
         all_paths = list(dict.fromkeys(committed + uncommitted_paths))
@@ -2459,23 +2468,21 @@ def _task_board_row(
             now=current,
         ))
         if sheet.status == "review":
-            target_conflicts: list[str] = []
-            target_merge_error: str | None = None
-            doctor_fails: list[str] = []
-            try:
-                target_conflicts = gitops.merge_tree_conflicts(
-                    cfg.target, sheet.branch, cwd=repo_root
-                )
-            except gitops.GitError as exc:
-                target_merge_error = str(exc)
-            try:
-                actual_branch = gitops.current_branch(cwd=worktree)
-                if actual_branch != sheet.branch:
-                    doctor_fails.append(
-                        f"[active] {sheet.id} worktree is on {actual_branch!r} instead of {sheet.branch!r}"
-                    )
-            except gitops.GitError as exc:
-                doctor_fails.append(f"[active] {sheet.id} worktree error: {exc}")
+            target_conflicts, target_merge_error, doctor_fails = checks.review_checks(
+                sheet, cfg, repo_root, actual_branch, target_merge_verdict,
+                target_tip=target_tip, task_tip=entry["tip"],
+            )
+            if verify_target and (not target_tip or gitops.resolve_local_branch(cfg.target, cwd=repo_root) != target_tip):
+                target_conflicts = []
+                target_merge_error = "target moved or unavailable while checking review"
+                doctor_fails.append(target_merge_error)
+                row["target_merge_error"] = target_merge_error
+            if reviewed is not None:
+                reviewed[sheet.id] = (sheet.branch, worktree if actual_branch == sheet.branch else None, initial)
+            elif actual_branch == sheet.branch and not checks.checkout_still_matches(
+                worktree, repo_root, entry.get("canonical_branch", sheet.branch), initial,
+            ):
+                doctor_fails.append(f"[active] {sheet.id} worktree changed during readiness check")
             ready, blockers, warnings = render.evaluate_readiness(
                 task_id=sheet.id,
                 denied=denied,
@@ -2512,29 +2519,81 @@ def _build_board_rows(
     conflicts: dict | None = None,
     live: bool = False,
     session_activity: dict | None = None,
+    need_conflicts: bool = False,
+    for_peer_review: bool = False,
 ) -> tuple[list[dict], dict | None]:
     """Collect status/board rows and merge active-task conflicts into review readiness."""
-    branches = _branch_snapshot(cfg, repo_root, ahead_behind=True)
     activity = session_activity
     if activity is None:
         activity = _session_activity_by_task(cfg, repo_root, sheets)
     current = time.time()
-    # Reuse each worktree's status and diff when comparing active pairs.
-    changes = {}
-    rows = [
-        _task_board_row(
-            sheet, cfg, repo_root, branches=branches, lang=lang,
-            session_info=activity.get(sheet.id), now=current, changes=changes,
+    for attempt in range(2):
+        branches = _branch_snapshot(cfg, repo_root, ahead_behind=True)
+        snapshot = checks.snapshot_target_merges(
+            cfg, branches, repo_root, sheets, live_reviews_only=True,
         )
-        for sheet in sheets
-    ]
-    has_review = any(s.status == "review" for s in sheets)
-    if conflicts is None and (live or has_review):
-        active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
-        if has_review or len(active) > 1:
-            conflicts = checks.compute_conflicts(
-                active, cfg, repo_root, changes=changes, branches=branches,
+        branches, target_tip = snapshot.branches, snapshot.target_tip
+        # Reuse each worktree's status and diff when comparing active pairs.
+        changes = {}
+        reviewed = {}
+        rows = [
+            _task_board_row(
+                sheet, cfg, repo_root, branches=branches, lang=lang,
+                session_info=activity.get(sheet.id), now=current, changes=changes,
+                target_tip=target_tip, reviewed=reviewed,
+                target_merge_verdict=snapshot.merges.get(sheet.branch) if sheet.status == "review" else None,
             )
+            for sheet in sheets
+        ]
+        has_review = any(s.status == "review" for s in sheets)
+        if conflicts is None and (live or has_review or need_conflicts):
+            active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
+            if need_conflicts and not active:
+                conflicts = {"conflicts": [], "mergeable": [], "pending": [], "drift": [], "errors": []}
+            elif active and (need_conflicts or has_review or len(active) > 1):
+                conflicts = checks.compute_conflicts(
+                    active, cfg, repo_root, changes=changes, branches=branches, target_tip=target_tip,
+                )
+        reviews = [row for row in rows if row["status"] == "review" and not row["missing"]]
+        if for_peer_review:
+            # Only the internal --peer handoff needs provenance for legacy Git counts.
+            for row in rows:
+                if row["ahead"] is not None:
+                    row["_count_tips"] = (target_tip, branches[row["branch"]]["tip"])
+        if not reviews:
+            break
+        target_changed, moved = snapshot.changed_refs(cfg.target, repo_root, reviewed=reviewed)
+        if target_tip and not target_changed and not moved:
+            break
+        if not attempt and (target_changed or moved):
+            conflicts = None  # Even caller-supplied evidence belongs to the old tips.
+            continue
+        invalid_target = target_changed or not target_tip
+        message = ("target" if invalid_target else "task") + " branch moved or unavailable while checking review"
+        moved_ids = {s.id for s in sheets if s.branch in moved}
+        if conflicts is not None:
+            # Only pairs independent of the moving task tips remain valid.
+            conflicts = {**conflicts, "errors": list(conflicts.get("errors", []))}
+            conflicts["drift"] = [
+                d for d in conflicts.get("drift", []) if not invalid_target and d["task"] not in moved_ids
+            ]
+            for key in ("conflicts", "mergeable", "pending"):
+                conflicts[key] = [p for p in conflicts.get(key, [])
+                                  if p["a"] not in moved_ids and p["b"] not in moved_ids]
+        for row in reviews:
+            if not invalid_target and row["id"] not in moved_ids:
+                continue
+            _, blockers, _ = render.evaluate_readiness(
+                task_id=row["id"], test_result="ok", lang=lang,
+                target=cfg.target, target_merge_error=message, doctor_fails=[message],
+            )
+            row["ready"] = False
+            row["target_merge_error"] = message
+            row["blockers"] = [b for b in row["blockers"] if b["code"] != "merge_conflict"]
+            row["blockers"].extend(blockers)
+            if conflicts is not None:
+                conflicts["errors"].append({"tasks": [row["id"]], "message": message})
+        break
     if conflicts and (conflicts.get("conflicts") or conflicts.get("pending")) and has_review:
         for row in rows:
             if row["status"] != "review" or row["ready"] is None:
@@ -2817,9 +2876,13 @@ def _acceptance_text(body: str) -> str:
     return acceptance_text(body)
 
 
-def _task_doctor_fails(repo_root: Path, task_id: str) -> list[str]:
+def _task_doctor_fails(
+    repo_root: Path, task_id: str, observed_branches: dict[Path, str] | None = None,
+) -> list[str]:
     """Return doctor FAIL messages specifically mentioning ``task_id``."""
-    doc_payload, _ = doctor.run_doctor(repo_root, failures_only=True, task_id=task_id)
+    doc_payload, _ = doctor.run_doctor(
+        repo_root, failures_only=True, task_id=task_id, observed_branches=observed_branches,
+    )
     pattern = re.compile(rf"\b{re.escape(task_id)}\b")
     fails: list[str] = []
     for item in doc_payload["checks"]:
@@ -2867,12 +2930,24 @@ def _review_record(
 def _review_info(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, usage_data: dict | None = None,
     all_sheets: list[Sheet] | None = None, text_diff: bool = True,
+    base: str | None = None, branch_ref: tuple[str, str] | None = None,
 ) -> dict:
     """Gather everything the review template needs into one plain dict."""
-    committed = checks.task_committed(sheet, cfg, repo_root)
+    pinned = base is not None
+    if base is None:  # Markdown review does not compute readiness.
+        base = checks.task_base_rev(sheet, cfg, repo_root)
+        branch_ref = sheet.branch, f"refs/heads/{sheet.branch}"
+    branch_tip = branch_ref[1] if branch_ref else None
+    committed = gitops.changed_files(base, branch_tip, cwd=repo_root) if branch_tip else []
     worktree = checks.resolve_worktree(cfg, sheet)
     present = worktree.exists()
-    entries = gitops.uncommitted_entries(worktree) if present else []
+    observed = {}
+    entries = []
+    live_tip = None
+    if present:
+        entries, actual, live_tip = gitops.uncommitted_entries_and_branch(worktree, strict_paths=True)
+        if isinstance(actual, str):
+            observed[worktree] = actual
     uncommitted = list(dict.fromkeys(path for _, paths in entries for path in paths))
     all_paths = list(dict.fromkeys(committed + uncommitted))
     denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
@@ -2884,7 +2959,8 @@ def _review_info(
     ]
     result = checks.compute_conflicts(
         [sheet] + other_active, cfg, repo_root, changes={sheet.id: (committed, uncommitted)},
-        focus=sheet.id,
+        focus=sheet.id, focus_tip=branch_tip if pinned else None,
+        target_tip=base if pinned else None,
     )
     conflicts, mergeable, drift = _conflicts_for(sheet.id, result)
     # Only two values from the board row matter here. Reuse this checkout's
@@ -2892,13 +2968,22 @@ def _review_info(
     dirty = idle_seconds = None
     if present and sheet.status in checks.ACTIVE_STATUSES and sheet.branch:
         try:
-            activity = _last_activity(worktree, sheet.branch, repo_root, uncommitted)
+            activity = _last_activity(
+                worktree, sheet.branch, repo_root, uncommitted,
+                commit_ts=gitops.commit_time(branch_tip, cwd=repo_root) if pinned and branch_tip else None,
+            )
             idle_seconds = max(0, int(time.time() - activity))
             dirty = len(entries)
         except (gitops.GitError, OSError):
             pass
     idle_text = format_idle(idle_seconds) if idle_seconds is not None else "—"
-    evidence = checks.evaluate_test_evidence(repo_root, cfg, sheet, uncommitted=uncommitted)
+    evidence = checks.evaluate_test_evidence(
+        repo_root, cfg, sheet, uncommitted=uncommitted,
+        current_head=branch_tip if pinned else None, head_resolved=pinned,
+    )
+    fails = _task_doctor_fails(repo_root, sheet.id, observed)
+    if pinned and present and (observed.get(worktree), live_tip) != branch_ref:
+        fails.append(f"[active] {sheet.id} worktree HEAD differs from the task branch tip")
     return {
         **_review_record(sheet, cfg, repo_root, all_sheets, usage_data, evidence=evidence),
         "denied": denied,
@@ -2908,10 +2993,8 @@ def _review_info(
         "test_evidence": evidence,
         "idle": idle_text,
         "idle_seconds": idle_seconds,
-        "doctor_fails": _task_doctor_fails(repo_root, sheet.id),
-        "diffstat": gitops.diff_stat(
-            checks.task_base_rev(sheet, cfg, repo_root), sheet.branch, cwd=repo_root
-        ) if text_diff else "",
+        "doctor_fails": fails,
+        "diffstat": gitops.diff_stat(base, branch_tip, cwd=repo_root) if text_diff and branch_tip else "",
         "conflicts": conflicts,
         "mergeable": mergeable,
         "pending": _pending_for(sheet.id, result),
@@ -2920,82 +3003,68 @@ def _review_info(
 
 
 def _structured_diffstat(base: str, branch: str, repo_root: Path) -> dict:
-    """Return structured per-file insertions/deletions and totals."""
-    proc = subprocess.run(
-        ["git", "diff", "--numstat", "-z", "-M", gitops.revision_range(base, branch, repo_root)],
-        cwd=str(repo_root),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        env=gitops.git_env(),
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or "git diff --numstat failed"
-        raise gitops.GitError(detail)
-
-    tokens = proc.stdout.split("\0")
-    if tokens and tokens[-1] == "":
-        tokens.pop()
-    files: list[dict] = []
-    i = 0
-    while i < len(tokens):
-        entry = tokens[i]
-        i += 1
-        parts = entry.split("\t", 2)
-        if len(parts) != 3:
-            continue
-        ins_raw, del_raw, path_part = parts
-        binary = ins_raw == "-" or del_raw == "-"
-        insertions = None if binary else int(ins_raw)
-        deletions = None if binary else int(del_raw)
-        if path_part == "" and i + 1 < len(tokens):
-            old_path = tokens[i]
-            new_path = tokens[i + 1]
-            i += 2
-            files.append({
-                "path": new_path,
-                "old_path": old_path,
-                "insertions": insertions,
-                "deletions": deletions,
-                "binary": binary,
-            })
-        else:
-            files.append({
-                "path": path_part,
-                "insertions": insertions,
-                "deletions": deletions,
-                "binary": binary,
-            })
-    return {
-        "files": files,
-        "totals": {
-            "files": len(files),
-            "insertions": sum(f["insertions"] or 0 for f in files),
-            "deletions": sum(f["deletions"] or 0 for f in files),
-        },
-    }
+    return gitops.structured_diffstat(base, branch, cwd=repo_root)
 
 
 def _review_info_with_target(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, usage_data: dict | None = None,
     all_sheets: list[Sheet] | None = None, text_diff: bool = True,
 ) -> dict:
-    """``_review_info`` plus the target-conflict inputs readiness needs."""
-    info = _review_info(
-        sheet, cfg, repo_root, usage_data=usage_data, all_sheets=all_sheets, text_diff=text_diff,
-    )
-    info["target"] = cfg.target
-    try:
-        info["target_conflicts"] = gitops.merge_tree_conflicts(
-            cfg.target, sheet.branch, cwd=repo_root
+    """Compute readiness from one pair of commits, retrying a moving snapshot once."""
+    worktree = checks.resolve_worktree(cfg, sheet)
+    targets = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
+    names = [*targets, *gitops.local_branch_candidates(sheet.branch)]
+    for attempt in range(2):
+        present = worktree.exists()
+        initial = checks.checkout_identity(worktree, repo_root) if present else None
+        refs = gitops.local_branch_refs(names, cwd=repo_root)
+        target = gitops.unique_branch_ref(targets, refs)
+        branch = refs.get(sheet.branch)
+        base = target[1] if target else sheet.base
+        tip = branch[1] if branch else None
+        info = _review_info(
+            sheet, cfg, repo_root, usage_data=usage_data, all_sheets=all_sheets,
+            text_diff=text_diff, base=base, branch_ref=branch,
         )
-        info["target_merge_error"] = None
-    except gitops.GitError as exc:
+        info["target"] = cfg.target
         info["target_conflicts"] = []
-        info["target_merge_error"] = str(exc)
+        info["target_merge_error"] = None
+        if not text_diff and tip:
+            info["structured_diffstat"] = _structured_diffstat(base, tip, repo_root)
+        if attempt and (not branch or not target):
+            break
+        if not branch:
+            info["doctor_fails"].append(f"[active] {sheet.id} missing or ambiguous task branch")
+            info["target_merge_error"] = "cannot resolve local task branch"
+            return info
+        if not target:
+            reason = "ambiguous target" if any(refs.get(t) for t in targets) else "missing local target"
+            info["target_merge_error"] = f"{reason} branch {cfg.target!r}"
+            return info
+        try:
+            info["target_conflicts"] = gitops.merge_tree_conflicts(base, tip, cwd=repo_root)
+        except (gitops.GitError, OSError) as exc:
+            info["target_merge_error"] = str(exc) or "merge-tree failed"
+
+        owners = None
+        stable = None
+        if (initial and initial.head_branch and sheet.branch == branch[0]
+                and targets == (target[0],)):
+            stable = checks.local_tips_match(initial.common, branch, target)
+        if stable is None:
+            # Re-resolve aliases and full-ref alternatives together with ownership.
+            owners = {} if present else None
+            fresh = gitops.local_branch_refs(names, cwd=repo_root, worktrees=owners)
+            stable = fresh.get(sheet.branch) == branch and gitops.unique_branch_ref(targets, fresh) == target
+        if worktree.exists() != present:
+            continue
+        if stable and (not present or checks.checkout_still_matches(
+            worktree, repo_root, branch[0], initial, worktrees=owners, allow_git=False,
+        )):
+            return info
+    info["doctor_fails"].append(f"[active] {sheet.id} branch, target or worktree changed during readiness check")
+    info["target_conflicts"] = []
+    info["target_merge_error"] = "branch or target moved during readiness check"
     return info
 
 
@@ -3006,9 +3075,6 @@ def _review_payload(
 ) -> dict:
     info = _review_info_with_target(
         sheet, cfg, repo_root, usage_data=usage_data, all_sheets=all_sheets, text_diff=False,
-    )
-    info["structured_diffstat"] = _structured_diffstat(
-        checks.task_base_rev(sheet, cfg, repo_root), sheet.branch, repo_root
     )
     payload = render.build_review_json(info, lang=lang)
     if with_events:
@@ -3047,7 +3113,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         rows_by_id: dict[str, dict] | None = None
         if args.all_review:
             all_sheets = _load_tasks(repo_root)
-            rows, _ = _build_board_rows(all_sheets, cfg, repo_root, lang=lang)
+            rows, _ = _build_board_rows(all_sheets, cfg, repo_root, lang=lang, for_peer_review=True)
             rows_by_id = {row["id"]: row for row in rows}
             wanted = set(peer_review.select_reviewable_ids(rows))
             sheets = [s for s in all_sheets if s.id in wanted]
@@ -3470,10 +3536,8 @@ def cmd_board(args: argparse.Namespace) -> int:
     cfg = config.load_config(repo_root)
     lang = config.resolve_lang(args.lang, cfg)
     sheets = _load_tasks(repo_root)
-    active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
-    conflicts = checks.compute_conflicts(active, cfg, repo_root)
-    rows, _ = _build_board_rows(
-        sheets, cfg, repo_root, lang=lang, conflicts=conflicts
+    rows, conflicts = _build_board_rows(
+        sheets, cfg, repo_root, lang=lang, need_conflicts=True,
     )
     for row in rows:
         row["idle_text"] = (
@@ -3726,7 +3790,7 @@ def _watch_scan(
             failed.add(task_id)
             continue
         if branches is not None:
-            entry = branches.get(sheet.branch.removeprefix("refs/heads/"))
+            entry = branches.get(sheet.branch)
             tip = entry["tip"] if entry else None
             commit_ts = entry["committer_time"] if entry else None
         else:
@@ -3734,7 +3798,7 @@ def _watch_scan(
             commit_ts = None
             if sheet.branch and gitops.branch_exists(sheet.branch, cwd=repo_root):
                 try:
-                    tip = gitops.rev_parse(sheet.branch, cwd=repo_root)
+                    tip = gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=repo_root)
                 except gitops.GitError:
                     tip = None
         dirty, idle, activity_ts = _watch_activity(cfg, sheet, repo_root, tip, commit_ts=commit_ts)
@@ -4326,7 +4390,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         since_ts=since_ts, max_days=args.max_days,
         use_cache=not args.no_cache,
     )
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
+    sys.stdout.write("\n")
     return 0
 
 

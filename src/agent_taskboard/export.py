@@ -72,12 +72,14 @@ def _created_ts(sheet: Sheet) -> float | None:
 
 def _merge_map(
     repo_root: Path, cfg: config.Config, sheets: list[Sheet] | None = None,
+    *, branches: dict | None = None,
 ) -> dict[str, str]:
     if sheets is None:
         from .cli import _load_tasks
 
         sheets = _load_tasks(repo_root)
-    return {tid: sha for tid, (sha, _) in history.target_merges(repo_root, cfg, sheets).items()}
+    merges = history.target_merges(repo_root, cfg, sheets, branches=branches)
+    return {tid: sha for tid, (sha, _) in merges.items()}
 
 
 def _run_last_ts(repo_root: Path, task_id: str) -> float | None:
@@ -179,7 +181,6 @@ def build_export(
 
     repo_root = Path(repo_root)
     transitions, _committed = _transitions(repo_root)
-    merges = _merge_map(repo_root, cfg, sheets)
 
     scan_since = _ALL_HISTORY
     if max_days is not None and max_days > 0:
@@ -225,6 +226,7 @@ def build_export(
         except (gitops.GitError, OSError):
             pass  # Use each sheet's recorded base.
     branch_heads = _branch_heads(repo_root, base)
+    merges = _merge_map(repo_root, cfg, sheets, branches=branch_heads)
     lower_branches = {name.lower() for name in branch_heads} if branch_heads is not None else None
 
     tasks: list[dict] = []

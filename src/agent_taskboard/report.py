@@ -35,11 +35,20 @@ def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
     )
 
 
-def _commits(repo_root: Path, cfg: config.Config, sheet: Sheet) -> list[dict]:
-    if not sheet.branch:
+def _commits(
+    repo_root: Path, cfg: config.Config, sheet: Sheet, *,
+    base_rev: str | None = None, head_rev: str | None = None,
+) -> list[dict]:
+    if not sheet.branch and head_rev is None:
         return []
-    start = checks.base_ref(cfg, repo_root) or sheet.base
-    proc = _git(["log", "--format=%h%x09%s", f"{start}..refs/heads/{sheet.branch}"], repo_root)
+    base = base_rev if base_rev is not None else checks.base_ref(cfg, repo_root) or sheet.base
+    head = head_rev if head_rev is not None else f"refs/heads/{sheet.branch}"
+    if base_rev is None and head_rev is None:
+        revisions = [f"{base}..{head}"]
+    else:
+        # A three-dot log includes target-only commits unless restricted to the right side.
+        revisions = ["--right-only", gitops.revision_range(base, head, repo_root)]
+    proc = _git(["log", "--format=%h%x09%s", *revisions], repo_root)
     if proc.returncode != 0:
         return []
     commits = []
