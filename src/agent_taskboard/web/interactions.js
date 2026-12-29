@@ -39,14 +39,18 @@ const BoardUI = (() => {
 
   // Motion is a display preference. It never requests a new snapshot or
   // changes the resource mode. An explicit URL is a one-tab preview.
-  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const reduceQuery = "(prefers-reduced-motion: reduce)";
+  const reduced = window.matchMedia(reduceQuery);
+  const wideSummary = window.matchMedia("(min-width: 941px)");
   const activeEffects = new Map();
   const settle = "cubic-bezier(.2,.75,.25,1)";
   const spring = "cubic-bezier(.22,.9,.31,1.13)";
   let motion = "auto";
 
   function feedbackEnabled() {
-    return motion !== "off" && !document.hidden && !reduced.matches;
+    // A retained Firefox MediaQueryList can lag its new value until the
+    // change event. Read the current setting before starting each effect.
+    return motion !== "off" && !document.hidden && !window.matchMedia(reduceQuery).matches;
   }
 
   function canAnimate() {
@@ -187,7 +191,8 @@ const BoardUI = (() => {
     ring.hidden = !total || String(count).length > 4;
     const percent = share < 1 ? Math.min(99, Math.round(100 * share)) : 100;
     const value = ring.querySelector(".percent");
-    const old = value.textContent && !ring.hidden ? Number(value.textContent) : null;
+    const old = value.textContent && !ring.hidden && wideSummary.matches ? Number(value.textContent) : null;
+    value.classList.toggle("three-digits", percent === 100);
     roll(value, old, percent);
     ring.querySelector(".arc").setAttribute("stroke-dashoffset", 100 * (1 - share));
     return total ? t("motion.progress", { percent }) : "";
@@ -1138,6 +1143,7 @@ const BoardUI = (() => {
         { opacity: 1, transform: "none" },
       ], canAnimate() ? 180 : 110, spring);
     }
+    status?.("", false);
     indicate("busy", "clock");
     let error = "";
     try {

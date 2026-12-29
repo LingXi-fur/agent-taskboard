@@ -280,6 +280,26 @@ def motion_check(page):
     assert page.evaluate("state.lowResource && !BoardUI.canAnimate()")
     picker.select_option("full")
     assert page.evaluate("state.lowResource && BoardUI.canAnimate()")
+    assert page.evaluate("""() => {
+      const done = document.querySelector('#summary [data-status="done"]');
+      const unit = done.querySelector('.unit');
+      const x = unit.getBoundingClientRect().left;
+      const stable = [9, 10, 99, 100, 99, 9].every(count => {
+        BoardUI.progress(done, count, 100);
+        return Math.abs(unit.getBoundingClientRect().left - x) < .5 &&
+          done.querySelector('.percent').textContent === String(count);
+      });
+      BoardUI.progress(done, 1999, 2000);
+      const pending = done.querySelector('.percent').textContent === "99";
+      BoardUI.progress(done, 0, 0);
+      const empty = done.querySelector('.completion').hidden;
+      BoardUI.progress(done, 2, 8);
+      return stable && pending && empty && [...document.querySelectorAll('.stat-card')].every(card => {
+        const bar = card.querySelector('.stat-track').getBoundingClientRect();
+        const sub = card.querySelector('.stat-sub').getBoundingClientRect();
+        return bar.top >= sub.bottom + 2 && Math.abs(bar.left - sub.left) <= 1;
+      });
+    }""")
     # The switch moves a single indicator. Reversing it must not queue effects.
     assert page.evaluate("""() => {
       for (const view of ['table', 'board', 'list', 'board']) setViewMode(view);
@@ -340,6 +360,66 @@ def motion_check(page):
     picker.select_option("auto")
     assert page.evaluate("state.lowResource && !BoardUI.canAnimate()")
     print("Motion preferences, interrupted views, drop order and live digits passed", flush=True)
+
+
+def copy_check(page):
+    """Control the browser clipboard, including denial, retry and late results."""
+    page.locator('.kanban-card[data-id="T003"]').click()
+    btn = page.locator("#copy-handoff")
+    expect(btn).to_be_visible()
+    page.evaluate("""() => {
+      window.samples = [];
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true, value: { writeText: value => new Promise((resolve, reject) => {
+          samples.push(value);
+          window.failCopy = () => reject(new Error("clipboard denied"));
+          window.finishCopy = resolve;
+        }) }
+      });
+      document.queryCommandSupported = () => false;
+    }""")
+    btn.focus()
+    width = btn.bounding_box()["width"]
+    btn.press("Enter")
+    page.wait_for_function("samples.length === 1")
+    expect(btn).to_have_attribute("aria-busy", "true")
+    expect(btn).to_have_attribute("data-copy-state", "busy")
+    btn.press("Enter")
+    page.evaluate("failCopy()")
+    expect(btn).to_have_attribute("data-copy-state", "error")
+    expect(page.locator("#copy-result")).to_contain_text("clipboard denied")
+    assert page.evaluate("samples.length === 1 && samples[0].length > 0")
+    btn.press("Enter")
+    page.wait_for_function("samples.length === 2")
+    page.evaluate("finishCopy()")
+    expect(btn).to_have_attribute("data-copy-state", "ok")
+    expect(btn).to_have_attribute("aria-busy", "false")
+    expect(btn).to_be_focused()
+    assert abs(width - btn.bounding_box()["width"]) < 1
+    assert page.evaluate("samples[0] === samples[1]")
+    capture(page, "copy")
+    # Closing the drawer before a handoff resolves must not copy old text.
+    page.evaluate("""() => {
+      const read = window.fetch;
+      window.fetch = (url, ...args) => String(url).includes('/prompt') ?
+        new Promise(resolve => { window.releaseCopy = () => resolve(
+          new Response(JSON.stringify({ text: 'stale' }))); }) : read(url, ...args);
+      window.restoreFetch = () => { window.fetch = read; };
+      window.pendingCopy = copyHandoff();
+    }""")
+    expect(btn).to_have_attribute("data-copy-state", "busy")
+    page.keyboard.press("Escape")
+    expect(page.locator("#detail-sec")).to_be_hidden()
+    page.evaluate("""async () => {
+      releaseCopy();
+      await window.pendingCopy;
+      restoreFetch();
+      delete navigator.clipboard;
+      delete document.queryCommandSupported;
+      document.querySelectorAll('.toast-close').forEach(b => b.click());
+    }""")
+    assert page.evaluate('samples.length === 2 && !document.querySelector("[data-copy-state]")')
+    print("Clipboard busy, denial, retry, focus and cancelled handoff passed", flush=True)
 
 
 def feedback_check(page):
@@ -404,14 +484,16 @@ def restricted_storage_check(page, port):
     expect(root).to_have_attribute("data-theme", "contrast")
     page.locator("#view-table-btn").click()
     expect(page.locator(".table-task")).to_have_count(8)
+    page.locator("#motion-mode").select_option("full")
     page.locator("#lang-toggle").click()
     expect(root).to_have_attribute("lang", "en")
     expect(page.locator("#lang-toggle")).to_be_enabled()
-    for param in ("lang=en", "theme=contrast", "view=table", "live=0"):
+    for param in ("lang=en", "theme=contrast", "view=table", "motion=full", "live=0"):
         assert param in page.url, page.url
     page.reload()
     page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
     expect(root).to_have_attribute("lang", "en")
+    expect(page.locator("#motion-mode")).to_have_value("full")
     expect(root).to_have_attribute("data-theme", "contrast")
     expect(page.locator(".table-task")).to_have_count(8)
     page.keyboard.press("Control+k")
@@ -450,6 +532,7 @@ def interaction_check(browser, port):
         table_check(page)
         move_check(page)
         motion_check(page)
+        copy_check(page)
         import_check(page)
         feedback_check(page)
         # A narrow English screen with the OS motion setting enabled.

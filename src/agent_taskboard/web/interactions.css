@@ -124,8 +124,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
 .summary-grid .stat-card .stat-label { color: var(--ui-quiet); font-weight: 550; }
 .summary-grid .stat-card[data-status="doing"]:not(.is-zero) .stat-num { color: var(--text-primary); }
 .stat-track {
-  position: relative;
-  width: 100%;
+  position: absolute;
   height: 3px;
   border-radius: 3px;
   background: var(--ui-subtle);
@@ -178,7 +177,8 @@ body.low-resource #topbar { background: var(--ui-panel); }
   stroke: color-mix(in srgb, var(--tone) 17%, transparent);
 }
 .completion .arc { stroke: var(--tone); stroke-linecap: round; }
-.completion .percent { min-width: 2ch; font-size: 14px; font-weight: 650; text-align: right; }
+.completion .percent { width: 21px; font-size: 14px; font-weight: 650; text-align: center; }
+.completion .percent.three-digits { font-size: 11px; letter-spacing: -.03em; }
 .completion .unit { font-size: 10px; font-weight: 600; color: var(--ui-quiet); }
 @media (max-width: 940px) {
   .completion { display: none; }
@@ -321,7 +321,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
 @media (max-width: 720px) {
   .summary-grid .stat-card { border-radius: 11px; padding-bottom: 13px; }
   #view-modes .seg-btn { height: 32px; }
-  .stat-track { position: absolute; width: calc(100% - 18px); left: 9px; bottom: 6px; }
+  .stat-track { width: calc(100% - 18px); left: 9px; bottom: 6px; }
   #motion-mode { min-height: 34px; }
   #task-list-sec .card-head > div:first-child { min-width: 0; flex: 1 1 0; }
   #task-list-sub { font-size: 12px; }
@@ -340,8 +340,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
   .board-source .resource-options { display: contents; }
   .motion-picker { order: 1; margin-inline-start: auto; }
   #resource-toggle { order: 1; }
-  #activity-state { flex: 1 1 auto; }
-  #activity-state { order: 2; }
+  #activity-state { flex: 1 1 auto; order: 2; }
   #latest-update { order: 3; }
   #task-quick-actions .ctrl-btn { flex: 1; padding: 0 5px; font-size: 12px; }
   :lang(en) #task-quick-actions .ctrl-btn svg { display: none; }
@@ -398,9 +397,9 @@ body.low-resource #topbar { background: var(--ui-panel); }
   min-height: 44px;
   padding: 6px;
   border-radius: 10px;
-  border: 1.5px dashed var(--tone);
-  color: var(--text-primary);
-  background: color-mix(in srgb, var(--tone) 10%, var(--ui-panel));
+  border: 1.5px dashed var(--ui-blue);
+  color: var(--ui-blue);
+  background: var(--ui-panel);
   font-size: 12px;
   font-weight: 600;
   text-align: center;
