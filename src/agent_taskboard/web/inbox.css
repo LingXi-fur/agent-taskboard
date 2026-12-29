@@ -3,7 +3,10 @@
   padding: clamp(14px, 2vw, 22px);
   min-width: 0;
 }
-#inbox .card-head { margin-bottom: 12px; align-items: flex-start; }
+#inbox .card-head { margin-bottom: 12px; align-items: flex-start; flex-wrap: nowrap; }
+#inbox .card-head > div { flex: 1; min-width: 0; }
+#inbox-close { flex-shrink: 0; }
+#inbox-status { margin-bottom: 10px; }
 #inbox .card-sub { overflow-wrap: anywhere; line-height: 1.5; }
 .inbox-toolbar, .inbox-tabs, .inbox-page, .inbox-actions, .inbox-relations {
   display: flex;
@@ -34,7 +37,7 @@
   border-color: var(--ui-line);
   background: var(--ui-panel);
 }
-.inbox-owner { min-width: 100px; max-width: min(100%, 20em); }
+.inbox-picker { flex: 0 1 auto; max-width: min(100%, 20em); }
 .inbox-content {
   display: grid;
   grid-template-columns: minmax(0, 4fr) minmax(0, 6fr);
@@ -114,8 +117,9 @@
 @media (max-width: 720px) {
   .inbox-content { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .inbox-tabs { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
-  .inbox-owner { width: 100%; max-width: none; }
+  .inbox-picker { width: 100%; max-width: none; }
   .inbox-control, .inbox-owner, .inbox-info .ctrl-btn { min-height: 38px; padding: 5px 8px; }
+  .inbox-owner { font-size: 16px; }
   .inbox-item { padding: 7px 9px; gap: 2px 5px; }
   .inbox-subject { font-size: 13px; }
   .inbox-info { scroll-margin-top: 106px; }

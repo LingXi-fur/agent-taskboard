@@ -671,6 +671,12 @@ def touch_check(browser, port):
         expect(page.locator("#resource-toggle")).to_have_attribute("aria-checked", "true")
         assert_fits(page, "#motion-mode")
         page.locator("#inbox-toggle").tap()
+        owner = page.locator(".inbox-owner")
+        expect(owner).to_be_visible()
+        assert owner.evaluate("""el => {
+            const style = getComputedStyle(el);
+            return style.appearance === 'none' && style.color !== style.backgroundColor;
+        }""")
         page.locator('#inbox [data-key="wait"]').tap()
         expect(page.locator(".inbox-info")).to_have_attribute("data-task", "T008")
         assert_fits(page, ".inbox-info")

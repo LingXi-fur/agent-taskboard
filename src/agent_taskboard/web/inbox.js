@@ -274,7 +274,9 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
     for (const name of owners) select.add(new Option(name, name));
     select.value = agent;
     select.addEventListener("change", () => filter(group, select.value, "agent"));
-    top.append(tabs, select);
+    const picker = el("label", "agent-picker-wrap inbox-picker");
+    picker.append(select);
+    top.append(tabs, picker);
 
     const body = el("div", "inbox-content");
     const list = el("div", "inbox-list");

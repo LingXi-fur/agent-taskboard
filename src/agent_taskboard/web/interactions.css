@@ -290,7 +290,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
   display: inline-flex;
   align-items: center;
 }
-#agent-picker {
+:is(#agent-picker, .inbox-owner) {
   width: 100%;
   min-width: 0;
   padding-inline: 12px 30px;
@@ -318,7 +318,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
   .agent-picker-wrap { flex: 1 1 124px; }
 }
 @media (forced-colors: active) {
-  #agent-picker { appearance: auto; }
+  :is(#agent-picker, .inbox-owner) { appearance: auto; }
   .agent-picker-wrap::after { display: none; }
 }
 @media (min-width: 721px) {
@@ -469,6 +469,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
 }
 @media (max-width: 760px) {
   #board-lanes {
+    scroll-margin-top: 12px;
     display: grid;
     grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 5px;
