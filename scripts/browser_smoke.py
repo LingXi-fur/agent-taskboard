@@ -656,8 +656,11 @@ def cross_window(browser, port: int) -> None:
         expect(reader.locator(".run-prompt pre")).to_contain_text("Inspect <tag> & data")
         expect(reader.locator(".run-prompt tag")).to_have_count(0)
         reader.locator("#detail-close").click()
+        inbox.locator('[data-key="preview"]').click()
         reader.locator("#workspace-select").select_option("beta")
         reader.wait_for_function('state.activeRepo === "beta" && state.tasks.length === 1')
+        expect(inbox.locator(".inbox-brief")).to_have_count(0)
+        expect(inbox).not_to_contain_text("T076")
         reader.evaluate("""() => {
           const original = window.fetch;
           const wait = new Promise(resolve => { window.releaseDetail = resolve; });

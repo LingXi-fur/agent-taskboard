@@ -47,6 +47,8 @@ atb scan --target main --json          # 在脚本中读取结果
 atb scan --fail-on overlap             # 未提交重叠、自动合并重叠也返回 1
 ```
 
+**回来先看哪一项？** 在演示看板的任务总数旁打开「协作台」。先看 `T003` 和 `T004` 为什么冲突，再看 `T008` 在等谁。点进前置任务 `T002` 就能预览交接摘要。[试一遍完整流程](docs/console-interactions.md#协作台)。
+
 扫描只使用本地 Git 数据，保持工作树和索引不变，不读取助手会话记录。报告包含分支名和相对路径，分享前请检查。[扫描边界与退出码](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.zh-CN.md#扫描现有工作树) · [反馈试用体验](https://github.com/LingXi-fur/agent-taskboard/issues/new/choose)
 
 <details>

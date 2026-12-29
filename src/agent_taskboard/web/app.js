@@ -832,7 +832,7 @@ function toggleResourceMode() {
 // the assets arrive: the user may already have closed it or switched repos.
 const inbox = (() => {
   let expanded = new URLSearchParams(location.search).get("inbox") === "1";
-  let create, view, snapshot, language, loading = false, failed = false, pending = true;
+  let create, view, snapshot, language, lastPanel, loading = false, failed = false, pending = true;
 
   function load() {
     loading = true;
@@ -856,38 +856,45 @@ const inbox = (() => {
   }
 
   function render() {
-    const button = $("inbox-toggle");
-    const panel = $("inbox");
-    const body = $("inbox-view");
-    const status = $("inbox-status");
-    const offline = ["reconnecting", "stale"].includes(state.liveState);
-    // Do not re-enable a stale brief just because a reconnect started.
+    const offline = state.liveState === "reconnecting" || state.liveState === "stale";
+    // Keep the previous brief hidden through the whole reconnect.
     if (offline) pending = true;
     const available = !state.observe && Boolean(state.overview);
-    button.hidden = !available;
-    panel.hidden = !available || !expanded;
-    button.setAttribute("aria-expanded", String(!panel.hidden));
-    if (!available) return;
-    if (button.textContent !== t("inbox.title")) button.textContent = t("inbox.title");
-    if (!expanded) return;
-    $("inbox-title").textContent = t("inbox.title");
-    $("inbox-help").textContent = t("inbox.intro");
-    $("inbox-close").setAttribute("aria-label", t("inbox.close"));
-    if (!create && !loading && !failed) load();
+    const shown = available && expanded;
+    if (shown && !create && !loading && !failed) load();
     const hold = failed ? "loadError" : offline ? "outdated" :
       pending ? "checking" : !create ? "loading" : "";
-    status.hidden = !hold && liveEnabled;
-    status.textContent = status.hidden ? "" : t(`inbox.${hold || "snapshot"}`);
+    // A note-only event also updates the live indicator. Avoid writing to
+    // the DOM or announcing unchanged text when the inbox did not change.
+    const key = state.lang + (available ? (shown ? "open-" + hold : "closed") : "hidden");
+    if (lastPanel !== key) {
+      lastPanel = key;
+      const toggle = $("inbox-toggle");
+      toggle.hidden = !available;
+      toggle.setAttribute("aria-expanded", String(shown));
+      if (available) toggle.textContent = t("inbox.title");
+      $("inbox").hidden = !shown;
+      if (shown) {
+        $("inbox-title").textContent = t("inbox.title");
+        $("inbox-help").textContent = t("inbox.intro");
+        $("inbox-close").setAttribute("aria-label", t("inbox.close"));
+        const status = $("inbox-status");
+        status.hidden = !hold && liveEnabled;
+        status.textContent = status.hidden ? "" : t(`inbox.${hold || "snapshot"}`);
+      }
+    }
+    if (!shown) return;
+    const body = $("inbox-view");
     if (hold) {
       if (!body.hidden) {
-        if (body.contains(document.activeElement)) button.focus({ preventScroll: true });
+        if (body.contains(document.activeElement)) $("inbox-toggle").focus({ preventScroll: true });
         view?.invalidate();
         snapshot = null;
         body.hidden = true;
       }
       return;
     }
-    body.hidden = false;
+    if (body.hidden) body.hidden = false;
     if (!view) view = create(body, { t, openTask: openDetail, copy: BoardUI.copy, clearCopies: BoardUI.clearCopies });
     if (state.tasks !== snapshot || language !== state.lang) {
       view.update(state.tasks, state.conflicts, state.lang);
@@ -919,6 +926,12 @@ const inbox = (() => {
 
   function bind() {
     $("inbox-toggle").addEventListener("click", () => show(!expanded));
+    $("inbox-toggle").addEventListener("keydown", event => {
+      if (expanded && event.key === "Escape") {
+        event.stopPropagation();
+        show(false);
+      }
+    });
     $("inbox-close").addEventListener("click", () => show(false));
     $("inbox").addEventListener("keydown", event => {
       if (event.key !== "Escape" || event.target.tagName === "SELECT") return;

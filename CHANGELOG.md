@@ -5,6 +5,10 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Coordination inbox / 协作台
+
+- [Trace prerequisites](docs/console-interactions.md#coordination-inbox), distinguish Git conflicts from pending edits and preview a shareable brief on demand. / [查看前置关系](docs/console-interactions.md#协作台)，区分提交冲突与未提交重叠，按需生成交接预览。
+
 ### Console navigation / 看板交互
 
 - [Find tasks and commands](docs/console-interactions.md) with `@agent`, `#status` and `>`. Sort by six columns, filter creation dates and undo cleared filters. / 用命令面板搜索任务和操作，表格支持六列排序、日期筛选和撤销清除。

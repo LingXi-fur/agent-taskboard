@@ -37,6 +37,9 @@
     "open": "查看任务",
     "next": "建议下一步",
     "waits": "等待前置",
+    "jump": "先看 {id} ↗",
+    "look": "先看 {id} 的交付情况，再沿依赖顺序逐项核对。",
+    "upstream": "往前 {count} 层，最早未完成",
     "bad": "缺失或已放弃",
     "downstream": "直接依赖本项",
     "peers": "涉及任务",
@@ -107,7 +110,7 @@
     "doingSub": "开发中",
     "doingStale": "{count} 个卡住",
     "reviewSub": "待审查",
-    "reviewReady": "{count} 个可合并",
+    "reviewReady": "{count} 项本地就绪",
     "reworkSub": "待修改",
     "doneSub": "共 {count} 项任务",
     "doneMergedToday": "今日合并 {count}"
@@ -170,7 +173,7 @@
     "filterAgent": "按 Agent 筛选",
     "allAgents": "全部 Agent",
     "onlyStale": "仅卡住",
-    "onlyReady": "仅可合并"
+    "onlyReady": "本地就绪"
   },
   "tour": {
     "title": "先看冲突，再看可以交付的任务",
@@ -193,12 +196,12 @@
     "chipConflicts": "{count} 冲突",
     "chipStale": "{count} 卡住",
     "chipBlocked": "{count} 被阻塞",
-    "chipReady": "{count} 可合并",
+    "chipReady": "{count} 本地就绪",
     "attentionHeading": "跨仓库待处理",
     "kindConflict": "冲突",
     "kindStale": "卡住",
     "kindBlocked": "被阻塞",
-    "kindReady": "可合并"
+    "kindReady": "本地就绪"
   },
   "taskColumns": {
     "id": "ID",
@@ -360,7 +363,7 @@
   "historyEmpty": "暂无状态流转记录。",
   "acceptance": "验收清单",
   "acceptanceEmpty": "没有验收项。",
-  "readyYes": "可合并",
+  "readyYes": "本地就绪",
   "readyNo": "被阻塞",
   "states": {
     "working": "工作中",
@@ -467,7 +470,7 @@
     "doneTitle": "确认本地合并并完成",
     "loadingDetail": "正在刷新任务合并前检查状态…",
     "branchFlow": "{branch} → {target}",
-    "readySummary": "全部合并前检查已通过，可在本地安全合并。",
+    "readySummary": "本地检查就绪。合并前请再确认前置任务、测试版本与远端审批状态。",
     "blockedSummary": "存在未解决阻塞项，暂不可合并。",
     "notInReview": "该任务当前状态为「{status}」，仅「审查中」的任务可合并完成。",
     "localMergeReminder": "仅在本地合并到 {target} 分支，绝不会自动 push 到远程仓库。",
@@ -482,7 +485,7 @@
     "button": "站会摘要",
     "tooltip": "每日站会摘要 (s)",
     "heading": "每日站会摘要",
-    "sub": "汇总已交付任务、可合并审查、阻塞项与进行中工作",
+    "sub": "汇总已交付任务、本地就绪的审查、阻塞项与进行中工作",
     "windowLabel": "统计窗口",
     "window12h": "12 小时",
     "window24h": "24 小时",
@@ -490,7 +493,7 @@
     "window7d": "7 天",
     "generatedAt": "更新于 {time}",
     "kpiShipped": "已交付",
-    "kpiReady": "可合并",
+    "kpiReady": "本地就绪",
     "kpiBlocked": "被阻塞",
     "kpiInProgress": "进行中",
     "kpiStale": "卡住",

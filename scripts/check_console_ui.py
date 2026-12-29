@@ -536,8 +536,17 @@ def restricted_storage_check(page, port):
       }
     }""")
     page.set_viewport_size({"width": 960, "height": 740})
-    page.goto(f"http://127.0.0.1:{port}/?lang=zh&live=0")
+    # One stylesheet outage must leave the ordinary board usable.
+    suffix = "**/inbox.css"
+    page.route(suffix, lambda route: route.abort())
+    page.goto(f"http://127.0.0.1:{port}/?lang=zh&live=0&inbox=1")
     page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+    expect(page.locator("#inbox-status")).to_contain_text("协作台未能加载")
+    expect(page.locator("#inbox-view")).to_be_hidden()
+    page.unroute(suffix)
+    page.locator("#inbox-close").click()
+    page.locator("#inbox-toggle").press("Enter")
+    expect(page.locator(".inbox-info")).to_have_attribute("data-task", "T003")
     root = page.locator("html")
     expect(root).to_have_attribute("lang", "zh-CN")
     page.keyboard.press("Control+k")
@@ -554,6 +563,10 @@ def restricted_storage_check(page, port):
     page.locator("#lang-toggle").click()
     expect(root).to_have_attribute("lang", "en")
     expect(page.locator("#lang-toggle")).to_be_enabled()
+    expect(page.locator("#inbox-title")).to_have_text("Coordination inbox")
+    expect(page.locator('.inbox-actions [data-key="preview"]')).to_contain_text("Preview")
+    page.locator("#inbox-toggle").press("Escape")
+    expect(page.locator("#inbox")).to_be_hidden()
     for param in ("lang=en", "theme=contrast", "view=table", "motion=full", "live=0"):
         assert param in page.url, page.url
     page.reload()
@@ -619,6 +632,7 @@ def interaction_check(browser, port):
         assert_fits(page, ".inbox-info")
         page.locator('.inbox-actions [data-key="preview"]').click()
         assert_fits(page, ".inbox-brief pre")
+        capture(page, "inbox-contrast")
         page.locator("#inbox-close").click()
         assert "inbox=1" not in page.url
         assert_fits(page, "#view-modes")

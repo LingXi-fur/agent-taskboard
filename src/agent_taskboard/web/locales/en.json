@@ -13,7 +13,7 @@
   },
   "inbox": {
     "title": "Coordination inbox",
-    "intro": "All tasks, independent of board filters. Assignees come from task sheets, not running sessions.",
+    "intro": "Open tasks across all board filters. Task assignments do not indicate live sessions.",
     "loading": "Loading inbox…",
     "loadError": "Inbox unavailable. Close and reopen it, or reload the page.",
     "checking": "Checking tasks and Git status…",
@@ -37,6 +37,9 @@
     "open": "View task",
     "next": "Suggested next step",
     "waits": "Waiting on",
+    "jump": "Check {id} first ↗",
+    "look": "Check {id} first, then review the remaining tasks in dependency order.",
+    "upstream": "First unfinished prerequisite, {count} links back",
     "bad": "Missing or dropped",
     "downstream": "Direct dependents",
     "peers": "Related tasks",
@@ -107,7 +110,7 @@
     "doingSub": "in progress",
     "doingStale": "{count} stale",
     "reviewSub": "awaiting review",
-    "reviewReady": "{count} ready",
+    "reviewReady": "{count} locally ready",
     "reworkSub": "needs update",
     "doneSub": "of {count} tasks",
     "doneMergedToday": "{count} merged today"
@@ -170,7 +173,7 @@
     "filterAgent": "Filter by agent",
     "allAgents": "All agents",
     "onlyStale": "Stale",
-    "onlyReady": "Ready"
+    "onlyReady": "Local checks OK"
   },
   "tour": {
     "title": "From a blocked change to a ready PR",
@@ -193,12 +196,12 @@
     "chipConflicts": "{count} conflicts",
     "chipStale": "{count} stale",
     "chipBlocked": "{count} blocked",
-    "chipReady": "{count} ready",
+    "chipReady": "{count} locally ready",
     "attentionHeading": "Cross-repo attention",
     "kindConflict": "Conflict",
     "kindStale": "Stale",
     "kindBlocked": "Blocked",
-    "kindReady": "Ready"
+    "kindReady": "Locally ready"
   },
   "taskColumns": {
     "id": "ID",
@@ -360,7 +363,7 @@
   "historyEmpty": "No status events recorded.",
   "acceptance": "Acceptance checklist",
   "acceptanceEmpty": "No acceptance items.",
-  "readyYes": "Ready",
+  "readyYes": "Locally ready",
   "readyNo": "Blocked",
   "states": {
     "working": "Working",
@@ -467,7 +470,7 @@
     "doneTitle": "Confirm local merge & done",
     "loadingDetail": "Checking latest task readiness…",
     "branchFlow": "{branch} → {target}",
-    "readySummary": "All pre-merge checks passed. Ready to merge locally.",
+    "readySummary": "Local checks passed. Verify prerequisites, the tested revision and remote approvals before merging.",
     "blockedSummary": "Merge is blocked until all blockers are resolved.",
     "notInReview": "This task is currently {status}; only tasks in Review can be merged.",
     "localMergeReminder": "Merges locally into {target} — never pushes to a remote.",
@@ -482,7 +485,7 @@
     "button": "Standup",
     "tooltip": "Daily Standup Digest (s)",
     "heading": "Daily standup digest",
-    "sub": "Summary of shipped work, merge-ready reviews, blockers, and active tasks",
+    "sub": "Summary of shipped work, locally ready reviews, blockers, and active tasks",
     "windowLabel": "Time window",
     "window12h": "12h",
     "window24h": "24h",
@@ -490,7 +493,7 @@
     "window7d": "7d",
     "generatedAt": "Updated {time}",
     "kpiShipped": "Shipped",
-    "kpiReady": "Ready",
+    "kpiReady": "Locally ready",
     "kpiBlocked": "Blocked",
     "kpiInProgress": "In progress",
     "kpiStale": "Stale",

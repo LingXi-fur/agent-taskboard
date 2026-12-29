@@ -82,9 +82,24 @@ export function buildInbox(tasks, checks = {}) {
   }
   const result = Array.from(items.values());
   const collator = new Intl.Collator("en", { numeric: true });
-  result.sort((a, b) => a.rank - b.rank || b.next.length - a.next.length ||
+  const order = { act: 0, wait: 1, watch: 2 };
+  result.sort((a, b) => order[a.group] - order[b.group] ||
+    a.rank - b.rank || b.next.length - a.next.length ||
     collator.compare(a.row.id, b.row.id));
   return { result, items };
+}
+
+// Return the furthest unfinished task only on a single unambiguous path.
+// This walk runs for the selected task, not once per node on every refresh.
+export function firstPrerequisite({ items }, id) {
+  let node = items.get(id), depth = 0;
+  if (!node || node.flags.has("cycle")) return null;
+  while (node.waits.length || node.unknown.length) {
+    if (node.waits.length !== 1 || node.unknown.length) return null;
+    node = items.get(node.waits[0]);
+    depth++;
+  }
+  return depth ? { id: node.row.id, depth } : null;
 }
 
 // Keep board filters, keyboard focus and writes outside this component. No
@@ -143,7 +158,8 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
   function describe(item) {
     const { row, reason, waits, unknown, next, flags, pairs } = item;
     const seen = new Set();
-    const contacts = reason === "waiting" ? waits :
+    const first = reason === "waiting" ? firstPrerequisite(model, row.id) : null;
+    const contacts = reason === "waiting" ? (first ? [first.id] : waits) :
       [row.id, ...pairs.map(pair => pair.peer)];
     const contact = [...new Set(contacts.map(id => owner(model.items.get(id).row)))];
     const summary = values => {
@@ -165,6 +181,9 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
     if (item.drift?.length) facts.push(label("drift") + " · " + summary(item.drift));
     if (unknown.length) facts.push(label("bad") + " · " + summary(unknown));
     if (waits.length) facts.push(label("waits") + " · " + summary(waits.map(reference)));
+    if (first && first.depth > 1) {
+      facts.push(label("upstream", { count: first.depth }) + " · " + reference(first.id));
+    }
     if (next.length) facts.push(label("downstream") + " · " + summary(next.map(reference)));
     for (const code of ["cycle", "incomplete", "missing", "scope", "stale"]) {
       if (flags.has(code) && code !== reason) facts.push(label(code));
@@ -173,14 +192,16 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
       facts.push(label(row.ready ? "gatePass" : "gateFail"));
     }
     facts.push(label(row.test === "fail" ? "lastFail" : row.test === "ok" ? "lastPass" : "noTest"));
-    const step = label("step_" + reason);
+    const step = first ? label("look", { id: first.id }) : label("step_" + reason);
     const who = label("contact") + " · " + summary(contact);
     const brief = [
       [row.id, row.title, t(`summary.${row.status}`), owner(row)].join(" · "),
       who, label("context") + " · " + label(reason), ...facts,
       label("next") + " · " + step, label("source"),
     ].join("\n");
-    return { facts, who, step, brief, links: [...new Set([...waits, ...seen, ...next])].filter(id => id !== row.id) };
+    const links = new Set([...(first ? [first.id] : []), ...seen, ...waits, ...next]);
+    links.delete(row.id);
+    return { facts, who, step, brief, first, links: [...links] };
   }
 
   function details(item) {
@@ -188,7 +209,7 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
     const info = el("section", "inbox-info");
     info.setAttribute("aria-label", reference(row.id));
     info.dataset.task = row.id;
-    const { facts, who, step, brief, links } = describe(item);
+    const { facts, who, step, brief, first, links } = describe(item);
     info.append(el("div", "inbox-meta", reference(row.id) + " · " + t(`summary.${row.status}`)),
       el("h3", "", row.title || row.id));
     const callout = el("div", "inbox-next");
@@ -202,7 +223,8 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
       const related = el("div", "inbox-relations");
       related.append(el("span", "", label("peers")));
       for (const id of links.slice(0, 5)) {
-        const btn = control("link-" + id, id + " ↗", () => pick(id, true));
+        const title = first?.id === id ? label("jump", { id }) : id + " ↗";
+        const btn = control("link-" + id, title, () => pick(id, true));
         btn.setAttribute("aria-label", label("point", { id, agent: owner(model.items.get(id).row) }));
         related.append(btn);
       }
@@ -280,6 +302,8 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
 
     const body = el("div", "inbox-content");
     const list = el("div", "inbox-list");
+    list.setAttribute("role", "group");
+    list.setAttribute("aria-label", label(group));
     for (const { row, reason } of slice) {
       const choice = control("row-" + row.id, null, () => pick(row.id), "inbox-item");
       choice.dataset.task = row.id;

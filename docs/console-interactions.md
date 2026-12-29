@@ -46,6 +46,35 @@ See the [Kanban board](assets/console-dark-board.png) and
 - Changing views or motion preferences does not start another stream,
   poller or background index.
 
+## Coordination inbox
+
+Open **Coordination inbox** beside the task count, use `> inbox` in the
+command palette or add `?inbox=1` to the console URL. Try the demo above.
+
+1. Select `T003`. Codex and Gemini have a committed conflict in
+   `src/api/routes.py`. Follow `T004` to see the other side.
+2. Choose **Waiting** and select `T008`. It needs `T002`. Follow that link
+   even if the assignee filter hides `T002`. The inbox clears its own
+   filters for the jump and leaves the main board alone. If every step
+   has one unfinished prerequisite, jump straight to the earliest one.
+   Branches, missing tasks and cycles prevent this shortcut.
+3. Preview a brief and check its contents. **Copy brief** copies the
+   preview, including any task titles, assignees and file paths shown.
+   Escape closes the preview, then the inbox. No message is sent.
+
+Counts refer to open tasks. Each gets one main reason. Git conflicts,
+uncommitted overlaps, missing data and dependency problems take priority
+over local readiness. Clean committed overlaps do not trigger an alert.
+Look for other evidence, including the last recorded test, under the
+suggested step. Check that test's revision and remote status yourself.
+
+The view uses the existing task snapshot. It starts no scan, timer or extra
+event stream. A task's assignee may have stopped working. Open the task
+to check its history. When a newer task list arrives before Git checks, or
+the live connection fails, the brief disappears until a full read succeeds.
+With `?live=0`, reload the page to refresh a manual snapshot.
+This view is unavailable in session-only `--observe` mode.
+
 ## Motion and feedback
 
 **Motion** sits next to the task count. **Auto** follows Resource saver.
@@ -96,6 +125,18 @@ This URL alone leaves your stored motion setting intact.
 **日期与视图**　只有日期的记录保留原日，带时间的记录按浏览器时区换算。无日期的任务排在最后，指定日期范围时不显示。切换到列表或看板会暂时停用日期筛选。网址末尾可指定 `?view=table`、`?view=board` 或 `?view=list`。浏览器禁用本地存储时，更改语言、主题、视图会同步更新网址中的选项。刷新网页前请先保存草稿。
 
 **搜索与节能**　命令面板可跨当前筛选找任务。“全部”显示最多 6 项任务，“任务列表”最多 32 项，继续输入可缩小范围。切换视图或动效不增加事件流或轮询。
+
+## 协作台
+
+在任务总数旁点「协作台」，或在命令面板输入 `> 协作台`。也可以在看板网址末尾加 `?inbox=1`。用上方的演示仓库试一遍。
+
+1. 选择 `T003`。Codex 和 Gemini 在 `src/api/routes.py` 的提交有冲突。点 `T004` 查看另一方。
+2. 选择「等前置」里的 `T008`，可以看到它还在等 `T002`。即使被负责人筛选隐藏，也能点编号跳到 `T002`。跳转会清除协作台自身的筛选，下方看板保持原样。若每一层只有一个未完成的前置任务，可直接跳到最早的一项。遇到分叉、缺失或循环时逐项核对。
+3. 点「预览交接」，核对任务标题、负责人和文件路径后再点「复制摘要」。只复制预览文字，由你自行转发。按 Esc 可依次收起预览和协作台。
+
+数量按未完成且未放弃的任务计算。每项展示一个主要原因。提交冲突、未提交重叠、检查缺失和前置异常会排在本地就绪判断之前。提交能自动合并的重叠不会触发警报。建议下方列明其他依据，包括上次本地测试。请另行确认测试对应的版本、远端 CI 和审批。
+
+协作台复用已有任务快照，不增加扫描、定时器或事件流。负责人来自任务单，实际进度请查任务历史。收到新任务列表但 Git 检查还没回来，或实时连接中断时，摘要会收起，直到完整读取成功。`?live=0` 下是手动快照，需要刷新页面。仅观察会话的 `--observe` 模式不提供协作台。
 
 ## 动效与反馈
 

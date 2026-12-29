@@ -2,7 +2,7 @@
 
 from playwright.sync_api import expect
 
-MODEL_CHECK = """rows => {
+MODEL_CHECK = """({buildInbox: rows, firstPrerequisite: first}) => {
   const make = (id, depends = [], props = {}) => ({ id, status: "review", ready: true, depends, ...props });
   const data = [
     make("A"), make("B", ["A", "A"]), make("C", ["B"], {test: "fail"}),
@@ -29,7 +29,12 @@ MODEL_CHECK = """rows => {
   expect(items.get("A").next.join() === "B" && !items.get("A").pairs.length, "clean pair");
   expect(items.get("N").pairs[1].files[0] === "y", "verdict belongs to the right peer");
   const chain = Array.from({length: 1200}, (_, n) => make(String(n), n ? [String(n - 1)] : []));
-  expect(rows(chain).result.filter(i => i.group === "wait").length === 1199, "dependency chain");
+  const linear = rows(chain);
+  expect(linear.result[0].row.id === "0", "unblock others before waiting");
+  expect(linear.result.filter(i => i.group === "wait").length === 1199, "dependency chain");
+  expect(first(linear, "1199").depth === 1199 && first(linear, "1199").id === "0", "jump");
+  const fork = rows([...data, make("S", ["A", "B"]), make("T", ["S"]), make("U", ["J"])]);
+  for (const id of ["A", "D", "G", "S", "T", "U"]) expect(!first(fork, id), "unsafe jump " + id);
 }"""
 
 
@@ -54,7 +59,7 @@ def inbox_check(page, capture, assert_fits):
     page.locator("#inbox").evaluate("el => el.scrollIntoView({block:'center',behavior:'instant'})")
     capture(page, "inbox")
     assert assets() == 2
-    page.evaluate("async () => (" + MODEL_CHECK + ")((await import('/inbox.js')).buildInbox)")
+    page.evaluate("async () => (" + MODEL_CHECK + ")(await import('/inbox.js'))")
 
     # Neither queue navigation nor the draft needs a second board read.
     reads = []
@@ -71,6 +76,7 @@ def inbox_check(page, capture, assert_fits):
     key("wait").press("Enter")
     expect(info).to_have_attribute("data-task", "T008")
     expect(page.locator(".inbox-evidence")).to_contain_text("T002 · opencode")
+    expect(key("link-T002")).to_have_text("先看 T002 ↗")
     key("link-T002").press("Enter")
     expect(info).to_have_attribute("data-task", "T002")
     expect(key("open")).to_be_focused()
@@ -113,6 +119,14 @@ def inbox_check(page, capture, assert_fits):
     expect(info).to_be_visible()
     page.remove_listener("request", track)
     assert assets() == 2 and not reads, reads
+    page.evaluate("""() => {
+      window.churn = new MutationObserver(() => { window.inboxChanged = true; });
+      for (const id of ["inbox", "inbox-toggle"])
+        churn.observe(document.getElementById(id), {attributes: true, childList: true, subtree: true});
+      setLiveState("off");
+      setLiveState("off");
+    }""")
+    assert not page.evaluate("churn.disconnect(); Boolean(window.inboxChanged)")
     key("open").click()
     expect(page.locator("#detail-heading")).to_have_text("Refactor user profile serializer")
     page.locator("#detail-close").click()

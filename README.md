@@ -47,6 +47,8 @@ atb scan --target main --json      # machine-readable snapshot
 atb scan --fail-on overlap         # also flag pending edits and clean overlaps
 ```
 
+**Which task needs you first?** In the demo, open **Coordination inbox** beside the task count. Compare the conflict between `T003` and `T004` with `T008` waiting for `T002`. Follow the prerequisite and preview a brief before copying it. [Try the walkthrough](docs/console-interactions.md#coordination-inbox).
+
 The scanner uses local Git data, leaves worktrees and indexes alone, and skips agent logs. Reports include branch names and relative paths. Review them before sharing. [Scan limits and exit codes](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.md#scan-existing-worktrees) · [Tell us where you got stuck](https://github.com/LingXi-fur/agent-taskboard/issues/new/choose)
 
 <details>
