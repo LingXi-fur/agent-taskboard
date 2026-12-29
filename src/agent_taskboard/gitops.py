@@ -162,10 +162,9 @@ def _git_stream(
         raise GitError(error)
 
 
-def log_lines(args: list[str], cwd: Path, *, quote_paths: bool = True) -> Iterator[str]:
+def log_lines(args: list[str], cwd: Path) -> Iterator[str]:
     """Stream Git history, discarding diagnostics and rejecting partial results."""
-    cmd = ["log", *args] if quote_paths else ["-c", "core.quotePath=false", "log", *args]
-    with _git_stream(cmd, cwd, text=True, error="could not read Git history") as proc:
+    with _git_stream(["log", *args], cwd, text=True, error="could not read Git history") as proc:
         for line in proc.stdout:
             yield line.rstrip("\n")
 

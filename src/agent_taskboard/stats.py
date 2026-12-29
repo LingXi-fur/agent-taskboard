@@ -58,7 +58,7 @@ def _status_history(
         "--reverse", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv",
         "--no-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
         "-G", '^status = "', "--format=__COMMIT__%ct", "-p", "--", ".taskboard/tasks",
-    ], repo_root, quote_paths=False)
+    ], repo_root)
     try:
         return _parse_transitions(lines)
     except gitops.GitError:
