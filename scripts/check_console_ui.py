@@ -91,12 +91,14 @@ def table_check(page):
     task = page.locator('.table-task[data-id="T005"]')
     task.focus()
     handle = task.element_handle()
+    page.evaluate("window.previousNote = state.tasks.find(t => t.id === 'T005').latest_note")
     page.evaluate("""applyNoteUpdates([{id:'T005', latest_note:{
       text:'Table note <b>text</b>',timestamp:'2026-01-01T00:00:00Z'
     }}])""")
     expect(task).to_contain_text("Table note <b>text</b>")
     expect(task.locator("b")).to_have_count(0)
     assert handle.evaluate("el => el.isConnected && document.activeElement === el")
+    page.evaluate("applyNoteUpdates([{ id: 'T005', latest_note: previousNote }])")
     end = page.locator("#date-to")
     start = page.locator("#date-from")
     start.fill("2099-03-01")
@@ -362,6 +364,66 @@ def motion_check(page):
     print("Motion preferences, interrupted views, drop order and live digits passed", flush=True)
 
 
+def move_result_check(page):
+    """Control the write and refresh results without sending a POST."""
+    page.locator("#motion-mode").select_option("full")
+    page.evaluate("""() => {
+      window.originalRows = state.tasks;
+      const recent = Array.from({ length: RECENT_DONE_LIMIT }, (_, i) =>
+        ({ id: "T09" + i, title: "Recent task", status: "done" }));
+      state.tasks = [...state.tasks, ...recent];
+      state.showCompleted = false;
+      renderTaskList();
+      testDrag('.kanban-card[data-id="T003"]', 'dragstart');
+      testDrag('.kanban-col[data-status="done"]', 'dragover');
+    }""")
+    expect(page.locator(".drop-slot")).to_contain_text("隐藏")
+    page.keyboard.press("Escape")
+    expect(page.locator(".drop-slot, .is-dragging")).to_have_count(0)
+    page.evaluate("""() => {
+      state.tasks = originalRows;
+      renderTaskList();
+      const submit = window.postJSON, refresh = window.fetchAll;
+      window.restoreBoard = () => {
+        window.postJSON = submit;
+        window.fetchAll = refresh;
+        state.tasks = originalRows;
+        renderTaskList();
+        document.querySelectorAll('.toast-close').forEach(b => b.click());
+      };
+      window.attempts = [];
+      window.postJSON = async url => {
+        attempts.push(url);
+        if (attempts.length === 1) throw new Error("test rejection");
+        return {};
+      };
+      window.fetchAll = async () => {
+        state.tasks = originalRows.map(row => row.id === 'T008' ? { ...row, status: 'doing' } : row);
+        renderTaskList();
+      };
+      document.querySelector('.kanban-grid').scrollIntoView({ block: "center" });
+    }""")
+    task = page.locator('.kanban-card[data-id="T008"]')
+    trigger = page.locator('[data-move="T008"]')
+    task.press("Alt+ArrowDown")
+    page.keyboard.press("Enter")
+    expect(page.locator(".toast.is-error")).to_contain_text("test rejection")
+    expect(trigger).to_be_enabled()
+    expect(trigger).to_be_focused()
+    expect(task).to_have_attribute("data-status", "todo")
+    expect(page.locator(".drop-slot")).to_have_count(0)
+    trigger.press("Enter")
+    page.keyboard.press("Enter")
+    expect(task).to_have_attribute("data-status", "doing")
+    expect(task).to_be_focused()
+    expect(trigger).to_be_enabled()
+    assert page.evaluate("""attempts.length === 2 && attempts.every(
+      url => url.split('?')[0] === '/api/v1/tasks/T008/start')""")
+    page.evaluate("restoreBoard()")
+    page.locator("#motion-mode").select_option("auto")
+    print("Collapsed destination, Escape, keyboard rejection and retry passed", flush=True)
+
+
 def copy_check(page):
     """Control the browser clipboard, including denial, retry and late results."""
     page.locator('.kanban-card[data-id="T003"]').click()
@@ -397,6 +459,9 @@ def copy_check(page):
     expect(btn).to_be_focused()
     assert abs(width - btn.bounding_box()["width"]) < 1
     assert page.evaluate("samples[0] === samples[1]")
+    expect(page.locator("#copy-result")).not_to_contain_text("denied")
+    expect(page.locator(".toast")).to_have_count(0)
+    page.wait_for_function('!document.querySelector("#copy-handoff svg").getAnimations().length')
     capture(page, "copy")
     # Closing the drawer before a handoff resolves must not copy old text.
     page.evaluate("""() => {
@@ -532,6 +597,7 @@ def interaction_check(browser, port):
         table_check(page)
         move_check(page)
         motion_check(page)
+        move_result_check(page)
         copy_check(page)
         import_check(page)
         feedback_check(page)
@@ -594,6 +660,10 @@ def touch_check(browser, port):
         page.goto(f"http://127.0.0.1:{port}/?lang=zh&view=board&live=0")
         page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
         expect(page.locator("#resource-toggle")).to_have_attribute("aria-checked", "true")
+        assert_fits(page, "#motion-mode")
+        expect(page.locator(".completion")).to_be_hidden()
+        page.locator("#motion-mode").select_option("full")
+        assert page.evaluate("BoardUI.canAnimate() && state.lowResource")
         page.locator('.lane-step[data-status="review"]').tap()
         card = page.locator('[data-move="T002"]')
         expect(card).to_be_in_viewport()
@@ -610,6 +680,8 @@ def touch_check(browser, port):
         page.locator('.move-option[data-to="rework"]').tap()
         expect(page.locator("#dnd-rework-note")).to_be_visible()
         page.locator("#dnd-cancel").tap()
+        expect(page.locator(".drop-slot")).to_have_count(0)
+        page.locator("#motion-mode").select_option("auto")
         page.locator("#view-table-btn").tap()
         page.locator("#last-week").tap()
         expect(page.locator(".table-task")).to_have_count(8)

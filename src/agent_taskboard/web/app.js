@@ -1924,7 +1924,9 @@ async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
   if (!canDragKanban()) return;
   const version = state.repoVersion;
   const trigger = document.activeElement;
-  if (trigger?.dataset.move === taskId) trigger.parentElement.querySelector(".kanban-card")?.focus({ preventScroll: true });
+  const card = trigger?.dataset.move === taskId && trigger.parentElement.querySelector(".kanban-card");
+  // A disabled move control cannot keep keyboard focus while the write runs.
+  if (card) card.focus({ preventScroll: true });
   state.actionBusy = true;
   syncKanbanDraggable();
   try {
@@ -1938,6 +1940,7 @@ async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
     if (version === state.repoVersion) {
       state.actionBusy = false;
       syncKanbanDraggable();
+      if (card && document.activeElement === card && trigger.isConnected) trigger.focus({ preventScroll: true });
       if (state.detail) renderDetailActions(state.detail);
       if (state.detail?.id === taskId) refreshOpenDetail();
     }

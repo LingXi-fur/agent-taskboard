@@ -90,6 +90,7 @@ const BoardUI = (() => {
       motion = event.target.value;
       savePreference("motion", motion);
       syncMotion();
+      if (motion === "full" && reduced.matches) toast(t("motion.reduced"), "info");
     });
     reduced.addEventListener("change", syncMotion);
     document.addEventListener("visibilitychange", () => {
@@ -103,7 +104,7 @@ const BoardUI = (() => {
 
   function syncViews(slide = false) {
     const lens = $("view-modes").querySelector(".view-lens") || el("span", "view-lens");
-    const start = slide && canAnimate() && lens.isConnected && lens.getBoundingClientRect();
+    const start = slide && feedbackEnabled() && lens.isConnected && lens.getBoundingClientRect();
     activeEffects.get(lens)?.cancel();
     lens.setAttribute("aria-hidden", "true");
     for (const view of views) {
@@ -122,9 +123,7 @@ const BoardUI = (() => {
       if (end.width) play(lens, [
         { transform: `translateX(${start.left - end.left}px) scaleX(${start.width / end.width})` },
         { transform: "none" },
-      ], 235, spring);
-    } else if (slide) {
-      play(lens, [{ opacity: .45 }, { opacity: 1 }], 115);
+      ], canAnimate() ? 235 : 155, canAnimate() ? spring : settle);
     }
   }
 
@@ -1139,7 +1138,7 @@ const BoardUI = (() => {
       sample.innerHTML = icon(shape);
       svg.innerHTML = sample.firstElementChild.innerHTML;
       if (phase !== "busy") play(svg, [
-        { opacity: .25, transform: canAnimate() ? "scale(.65)" : "none" },
+        { opacity: .65, transform: canAnimate() ? "scale(.75)" : "none" },
         { opacity: 1, transform: "none" },
       ], canAnimate() ? 180 : 110, spring);
     }
@@ -1157,8 +1156,10 @@ const BoardUI = (() => {
     if (!current()) return;
     indicate(error ? "error" : "ok", error ? "warn" : "check");
     job.timer = setTimeout(() => resetCopy(btn), 1500);
-    status?.(error || success, Boolean(error));
-    showToast(error || success, error ? "error" : "ok");
+    // Dialogs already have a polite status region beside their controls.
+    // A second toast could cover the retry button or outlive an earlier error.
+    if (status) status(error || success, Boolean(error));
+    else showToast(error || success, error ? "error" : "ok");
   }
 
   function translate() {

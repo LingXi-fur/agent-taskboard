@@ -1631,7 +1631,9 @@ button:focus-visible,
   background: var(--status-error);
 }
 
+.chip .num { min-width: 0; overflow-wrap: anywhere; }
 .chip b {
+  flex-shrink: 0;
   font-weight: 600;
   color: var(--text-secondary);
 }
@@ -1840,6 +1842,8 @@ button:focus-visible,
 }
 
 .detail-copy-msg {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 13px;
   color: var(--text-secondary);
 }
