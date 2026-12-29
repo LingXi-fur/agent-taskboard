@@ -226,7 +226,7 @@ def build_export(
         except (gitops.GitError, OSError):
             pass  # Use each sheet's recorded base.
     branch_heads = _branch_heads(repo_root, base)
-    merges = _merge_map(repo_root, cfg, sheets, branches=branch_heads)
+    merges = _merge_map(repo_root, cfg, sheets, branches=branch_heads or None)
     lower_branches = {name.lower() for name in branch_heads} if branch_heads is not None else None
 
     tasks: list[dict] = []
