@@ -204,6 +204,18 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 3) if values else None
 
 
+def _session_in_window(session: Any, since: datetime) -> bool:
+    """Match adapter ``since`` filtering when sharing a wider session scan."""
+    ts = getattr(session, "last_active_at", None)
+    if ts is None:
+        ts = getattr(session, "started_at", None)
+    if ts is None:
+        return True
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts >= since
+
+
 def summarize(
     repo_root: Path,
     sheets: list[Sheet],
@@ -211,6 +223,8 @@ def summarize(
     since: float | None = None,
     agent: str | None = None,
     cfg=None,
+    usage_sessions=None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-agent statistics; never raises on missing history.
 
@@ -238,10 +252,10 @@ def summarize(
         scan_since = (
             datetime.fromtimestamp(since, tz=timezone.utc)
             if since is not None
-            else usage.scan_since(None)
+            else usage.scan_since(None, now=now)
         )
         per_task_usage = usage.task_usage(
-            repo_root, cfg, sheets, since=scan_since
+            repo_root, cfg, sheets, since=scan_since, usage_sessions=usage_sessions
         )
 
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -314,6 +328,74 @@ def summarize(
         "agents": agents,
         "missing_history_total": missing_total,
     }
+
+
+def summarize_with_budgets(
+    repo_root: Path,
+    cfg,
+    sheets: list[Sheet],
+    *,
+    since: float | None = None,
+    agent: str | None = None,
+    include_tokens: bool = True,
+    now: datetime | None = None,
+    tz=None,
+) -> tuple[dict[str, Any], list[dict]]:
+    """Compute per-agent stats and token budgets sharing at most ONE session scan."""
+    from . import budgets, config, sessions
+
+    sessions_on = config.sessions_enabled(cfg)
+    want_tokens = bool(include_tokens and sessions_on)
+    configured, _budget_errors = config.configured_budgets(cfg)
+    want_budgets = bool(configured and sessions_on)
+
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+
+    if want_tokens and want_budgets:
+        stats_since = (
+            datetime.fromtimestamp(since, tz=timezone.utc)
+            if since is not None
+            else usage.scan_since(None, now=moment)
+        )
+        _day_start, week_start = budgets.window_bounds(moment, tz)
+        budget_since = week_start.astimezone(timezone.utc)
+        combined_since = min(stats_since, budget_since)
+        collected, _entries = sessions.collect_sessions(combined_since, None)
+        stats_sessions = (
+            collected
+            if combined_since == stats_since
+            else [s for s in collected if _session_in_window(s, stats_since)]
+        )
+        summary = summarize(
+            repo_root,
+            sheets,
+            since=since,
+            agent=agent,
+            cfg=cfg,
+            usage_sessions=stats_sessions,
+            now=moment,
+        )
+        budget_entries = budgets.compute(
+            cfg, now=moment, tz=tz, collected=collected
+        )
+        return summary, budget_entries
+
+    summary = summarize(
+        repo_root,
+        sheets,
+        since=since,
+        agent=agent,
+        cfg=cfg if want_tokens else None,
+        now=moment,
+    )
+    budget_entries = (
+        budgets.compute(cfg, now=moment, tz=tz)
+        if configured
+        else []
+    )
+    return summary, budget_entries
 
 
 # --------------------------------------------------------------------------- #

@@ -417,6 +417,7 @@ _WRITE_TOOLS: tuple[dict[str, Any], ...] = (
     },
 )
 
+_READ_ONLY_TOOL_NAMES = frozenset(tool["name"] for tool in _READ_ONLY_TOOLS)
 _WRITE_TOOL_NAMES = frozenset(tool["name"] for tool in _WRITE_TOOLS)
 
 
@@ -507,11 +508,16 @@ class McpServer:
                                  sample=self.sample, board_root=self.repo_root)
         if self.scan_only:
             raise AtbError("Only atb_scan and atb_handoff are available in read-only scan mode.")
+        if self.read_only and name in _WRITE_TOOL_NAMES:
+            raise AtbError(f"tool {name!r} is disabled in --read-only mode")
+        if name not in _READ_ONLY_TOOL_NAMES and name not in _WRITE_TOOL_NAMES:
+            raise _UnknownToolError(f"unknown tool: {name}")
+
         cli = _cli()
         cfg = config.load_config(self.repo_root)
-        sheets = cli._load_tasks(self.repo_root)
 
         if name == "atb_status":
+            sheets = cli._load_tasks(self.repo_root)
             payload = serve._payload_tasks(self.repo_root, cfg, sheets)
             if bool(args.get("stale_only", False)):
                 payload["tasks"] = [row for row in payload["tasks"] if row.get("stale")]
@@ -519,6 +525,7 @@ class McpServer:
 
         if name == "atb_next":
             agent_filter = str(args.get("agent") or "").strip() or None
+            sheets = cli._load_tasks(self.repo_root)
             return next_cmd.collect_next(
                 self.repo_root, cfg, sheets, agent=agent_filter
             )
@@ -527,7 +534,7 @@ class McpServer:
             tid = self._validate_id(args.get("id"))
             task = cli._load_task(self.repo_root, tid)
             if task.branch and task.base:
-                return serve._payload_task(self.repo_root, cfg, tid)
+                return serve._payload_task(self.repo_root, cfg, tid, task=task)
             data = sheet.to_dict(task)
             data["body"] = task.body or ""
             return data
@@ -538,12 +545,25 @@ class McpServer:
             return serve._task_prompt(self.repo_root, cfg, tid, lang=lang)
 
         if name == "atb_conflicts":
+            sheets = cli._load_tasks(self.repo_root)
             return serve._payload_conflicts(self.repo_root, cfg, sheets)
 
         if name == "atb_lint":
             ids = args.get("ids")
+            validated_ids: list[str] | None = None
             if isinstance(ids, list) and ids:
-                targets = [cli._load_task(self.repo_root, self._validate_id(i)) for i in ids]
+                validated_ids = [self._validate_id(raw_id) for raw_id in ids]
+            sheet_files: dict[int, str] = {}
+            sheets = cli._load_tasks(self.repo_root, sheet_files=sheet_files)
+            if validated_ids is not None:
+                by_id = {
+                    s.id: s for s in sheets
+                    if sheet_files.get(id(s)) == f"{s.id}.md"
+                }
+                targets = [
+                    by_id[valid] if valid in by_id else cli._load_task(self.repo_root, valid)
+                    for valid in validated_ids
+                ]
             else:
                 targets = [s for s in sheets if s.status == "todo"]
             known_ids = {s.id for s in sheets}
@@ -578,6 +598,7 @@ class McpServer:
         if name == "atb_stats":
             since_raw = str(args.get("since") or "").strip() or None
             agent_filter = str(args.get("agent") or "").strip() or None
+            sheets = cli._load_tasks(self.repo_root)
             return serve._payload_stats(
                 self.repo_root, cfg, sheets, since_raw=since_raw, agent=agent_filter
             )
@@ -597,6 +618,7 @@ class McpServer:
             lang = str(args.get("lang") or "en")
             if lang not in ("en", "zh"):
                 lang = "en"
+            sheets = cli._load_tasks(self.repo_root)
             digest = standup.collect_standup(
                 self.repo_root, cfg, sheets, since=since_raw, agent=agent_filter
             )
@@ -606,6 +628,7 @@ class McpServer:
 
         if name == "atb_archive_list":
             before_dt, older_than_days, keep_recent = _parse_archive_filters(args)
+            sheets = cli._load_tasks(self.repo_root)
             plan = archive.collect_archive_candidates(
                 self.repo_root,
                 cfg,
@@ -767,6 +790,7 @@ class McpServer:
                     "skipped": [],
                     "errors": [],
                 }
+            sheets = cli._load_tasks(self.repo_root)
             return archive.apply_archive(
                 self.repo_root,
                 cfg,
@@ -837,23 +861,30 @@ class McpServer:
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data)}]}
         if self.scan_only:
             raise AtbError("Only atb://scan is available in read-only scan mode.")
-        cfg = config.load_config(self.repo_root)
-        sheets = _cli()._load_tasks(self.repo_root)
         if uri == "atb://status":
+            cfg = config.load_config(self.repo_root)
+            sheets = _cli()._load_tasks(self.repo_root)
             data = serve._payload_tasks(self.repo_root, cfg, sheets)
         elif uri == "atb://conflicts":
+            cfg = config.load_config(self.repo_root)
+            sheets = _cli()._load_tasks(self.repo_root)
             data = serve._payload_conflicts(self.repo_root, cfg, sheets)
         elif uri == "atb://stats":
+            cfg = config.load_config(self.repo_root)
+            sheets = _cli()._load_tasks(self.repo_root)
             data = serve._payload_stats(self.repo_root, cfg, sheets)
         elif uri == "atb://standup":
+            cfg = config.load_config(self.repo_root)
+            sheets = _cli()._load_tasks(self.repo_root)
             data = standup.collect_standup(self.repo_root, cfg, sheets, since="24h")
             data["markdown"] = standup.render_standup(data, lang="en", fmt="markdown")
             data["text"] = standup.render_standup(data, lang="en", fmt="text")
         elif uri.startswith("atb://tasks/"):
             tid = self._validate_id(uri[len("atb://tasks/"):])
+            cfg = config.load_config(self.repo_root)
             task = _cli()._load_task(self.repo_root, tid)
             data = (
-                serve._payload_task(self.repo_root, cfg, tid)
+                serve._payload_task(self.repo_root, cfg, tid, task=task)
                 if (task.branch and task.base)
                 else {**sheet.to_dict(task), "body": task.body or ""}
             )

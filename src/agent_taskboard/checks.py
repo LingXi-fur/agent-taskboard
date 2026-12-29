@@ -855,3 +855,196 @@ def compute_conflicts(
                 result["drift"].append({"task": sheet.id, "files": drift})
 
     return result
+
+
+def batch_sync_preview(
+    repo_root: Path,
+    cfg: config.Config,
+    sheets: list[Sheet],
+    *,
+    require_worktree: bool = False,
+) -> list[dict[str, Any]]:
+    """Read-only batched dry-run sync preview across ``sheets`` against ``cfg.target``.
+
+    Uses one ``for-each-ref`` snapshot (with ``%(ahead-behind:...)`` when Git
+    supports it) and one deduplicated ``git merge-tree --stdin`` batch for all
+    behind branches, falling back gracefully on older Git versions.
+    """
+    if not sheets:
+        return []
+
+    prechecked: list[tuple[Sheet, dict[str, Any] | None]] = []
+    need_git = False
+    for sheet in sheets:
+        branch = sheet.branch or ""
+        if not branch:
+            prechecked.append((sheet, {
+                "id": sheet.id,
+                "branch": "",
+                "ahead": 0,
+                "behind": 0,
+                "state": "missing",
+                "clean": False,
+                "conflicts": [],
+                "error": f"task {sheet.id} has no branch; run 'atb start {sheet.id}' first",
+            }))
+            continue
+        if require_worktree:
+            worktree = resolve_worktree(cfg, sheet, repo_root=repo_root)
+            if not worktree.is_dir():
+                prechecked.append((sheet, {
+                    "id": sheet.id,
+                    "branch": branch,
+                    "ahead": 0,
+                    "behind": 0,
+                    "state": "missing",
+                    "clean": False,
+                    "conflicts": [],
+                    "error": f"worktree {worktree} does not exist; run 'atb start {sheet.id}' first",
+                }))
+                continue
+        need_git = True
+        prechecked.append((sheet, None))
+
+    branches: dict[str, dict] | None = None
+    snapshot_error: str | None = None
+    if need_git:
+        try:
+            branches = gitops.branch_snapshot(
+                cfg.target,
+                cwd=repo_root,
+                ahead_behind=True,
+                count_local_target=True,
+            )
+        except (gitops.GitError, ValueError):
+            try:
+                branches = gitops.branch_snapshot(cwd=repo_root)
+            except (gitops.GitError, OSError, ValueError) as exc2:
+                snapshot_error = str(exc2)
+        except OSError as exc:
+            snapshot_error = str(exc)
+
+    target_tip = ""
+    target_error = snapshot_error
+    if branches is not None:
+        target_names = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
+        target_refs = _snapshot_branch_refs(target_names, branches, repo_root)
+        target_ref = gitops.unique_branch_ref(target_names, target_refs)
+        if target_ref:
+            target_tip = target_ref[1]
+        elif any(target_refs.values()):
+            target_error = f"ambiguous target branch {cfg.target!r}"
+        else:
+            target_error = f"target branch {cfg.target!r} does not exist"
+
+    items: list[dict[str, Any]] = []
+    pending: list[tuple[int, tuple[str, str]]] = []
+    probe_pairs: set[tuple[str, str]] = set()
+
+    for sheet, ready_entry in prechecked:
+        if ready_entry is not None:
+            items.append(ready_entry)
+            continue
+        branch = sheet.branch or ""
+        if branches is None or not target_tip:
+            detail = target_error or f"target branch {cfg.target!r} does not exist"
+            items.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": 0,
+                "behind": 0,
+                "state": "missing",
+                "clean": False,
+                "conflicts": [],
+                "error": f"cannot compare {branch!r} with {cfg.target!r}: {detail}",
+            })
+            continue
+        branch_ref = resolve_snapshot_local_branch(branch, branches, repo_root, allow_full_ref=False)
+        if not branch_ref:
+            items.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": 0,
+                "behind": 0,
+                "state": "missing",
+                "clean": False,
+                "conflicts": [],
+                "error": f"cannot compare {branch!r} with {cfg.target!r}: branch {branch!r} does not exist",
+            })
+            continue
+        canonical_branch, branch_tip = branch_ref
+        entry = branches[canonical_branch]
+        try:
+            if (
+                "ahead" in entry
+                and "behind" in entry
+                and entry.get("target_tip") == target_tip
+            ):
+                ahead, behind = int(entry["ahead"]), int(entry["behind"])
+            else:
+                ahead, behind = gitops.rev_list_count(target_tip, branch_tip, cwd=repo_root)
+        except (gitops.GitError, OSError) as exc:
+            items.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": 0,
+                "behind": 0,
+                "state": "missing",
+                "clean": False,
+                "conflicts": [],
+                "error": f"cannot compare {branch!r} with {cfg.target!r}: {exc}",
+            })
+            continue
+        if behind == 0:
+            items.append({
+                "id": sheet.id,
+                "branch": branch,
+                "ahead": ahead,
+                "behind": 0,
+                "state": "up_to_date",
+                "clean": True,
+                "conflicts": [],
+                "error": None,
+            })
+            continue
+        pair = (branch_tip, target_tip)
+        probe_pairs.add(pair)
+        pending.append((len(items), pair))
+        items.append({
+            "id": sheet.id,
+            "branch": branch,
+            "ahead": ahead,
+            "behind": behind,
+            "state": "missing",
+            "clean": False,
+            "conflicts": [],
+            "error": None,
+        })
+
+    if probe_pairs:
+        ordered_pairs = sorted(probe_pairs)
+        try:
+            verdicts = gitops.merge_tree_pairs(ordered_pairs, repo_root)
+        except (gitops.GitError, OSError) as exc:
+            err = exc if isinstance(exc, gitops.GitError) else gitops.GitError(str(exc))
+            verdicts = {pair: err for pair in ordered_pairs}
+        for idx, pair in pending:
+            verdict = verdicts.get(pair)
+            if verdict is None or isinstance(verdict, gitops.GitError):
+                detail = (str(verdict) or "merge-tree failed") if verdict is not None else "merge-tree failed"
+                items[idx]["state"] = "missing"
+                items[idx]["clean"] = False
+                items[idx]["conflicts"] = []
+                items[idx]["error"] = f"cannot predict the sync: {detail}"
+            elif verdict:
+                items[idx]["state"] = "conflict"
+                items[idx]["clean"] = False
+                items[idx]["conflicts"] = list(verdict)
+                items[idx]["error"] = None
+            else:
+                items[idx]["state"] = "clean"
+                items[idx]["clean"] = True
+                items[idx]["conflicts"] = []
+                items[idx]["error"] = None
+
+    return items

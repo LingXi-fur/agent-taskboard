@@ -1272,16 +1272,42 @@ def cmd_sync(args: argparse.Namespace) -> int:
         ]
         results: list[dict] = []
         any_failed = False
-        for sheet in active:
-            try:
-                payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=args.dry_run, lang=lang)
-                ok = payload["clean"]
-                if not ok:
+        if args.dry_run:
+            for item in checks.batch_sync_preview(
+                repo_root, cfg, active, require_worktree=True
+            ):
+                if item["error"]:
                     any_failed = True
-                results.append({"ok": ok, **payload})
-            except AtbError as exc:
-                any_failed = True
-                results.append({"id": sheet.id, "ok": False, "error": str(exc)})
+                    results.append({"id": item["id"], "ok": False, "error": item["error"]})
+                else:
+                    ok = bool(item["clean"])
+                    if not ok:
+                        any_failed = True
+                    results.append({
+                        "ok": ok,
+                        "id": item["id"],
+                        "branch": item["branch"],
+                        "target": cfg.target,
+                        "mode": mode,
+                        "dry_run": True,
+                        "ahead": item["ahead"],
+                        "behind": item["behind"],
+                        "up_to_date": item["behind"] == 0,
+                        "synced": False,
+                        "clean": ok,
+                        "conflicts": list(item["conflicts"]),
+                    })
+        else:
+            for sheet in active:
+                try:
+                    payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=False, lang=lang)
+                    ok = payload["clean"]
+                    if not ok:
+                        any_failed = True
+                    results.append({"ok": ok, **payload})
+                except AtbError as exc:
+                    any_failed = True
+                    results.append({"id": sheet.id, "ok": False, "error": str(exc)})
         if getattr(args, "json", False):
             print(
                 json.dumps(
@@ -4354,10 +4380,14 @@ def cmd_stats(args: argparse.Namespace) -> int:
     since = _parse_since(args.since) if args.since else None
     cfg = config.load_config(repo_root)
     lang = config.resolve_lang(args.lang, cfg)
-    summary = stats.summarize(
-        repo_root, sheets, since=since, agent=args.agent, cfg=cfg if config.sessions_enabled(cfg) else None,
+    summary, budget_entries = stats.summarize_with_budgets(
+        repo_root,
+        cfg,
+        sheets,
+        since=since,
+        agent=args.agent,
+        include_tokens=config.sessions_enabled(cfg),
     )
-    budget_entries = budgets.compute(cfg)
     if args.json:
         summary["budgets"] = budget_entries
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -5295,6 +5325,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atb",
         description="agent-taskboard: hand off and review parallel AI coding tasks.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Quick start:\n"
+            "  atb scan --demo --fail-on never   Try conflict radar without setup\n"
+            "  atb serve --demo --open           Preview the local Liquid Glass console\n"
+            "  atb scan --lines                  Scan your own repo's worktrees (read-only)\n"
+            "  atb init --detect                 Detect your project stack and test command"
+        ),
     )
     parser.add_argument(
         "--version", "-V", action=_LazyVersionAction, nargs=0, default=argparse.SUPPRESS,

@@ -433,10 +433,10 @@ def _payload_workspace(
 
 def _payload_task(
     repo_root: Path, cfg: config.Config, task_id: str, *, usage_data: dict | None = None,
-    all_sheets: list[Sheet] | None = None,
+    all_sheets: list[Sheet] | None = None, task: Sheet | None = None,
 ) -> dict:
     cli = _cli()
-    sheet = cli._load_task(repo_root, task_id)
+    sheet = task if task is not None else cli._load_task(repo_root, task_id)
     if all_sheets is None:
         all_sheets = cli._load_tasks(repo_root)
     if sheet.base and sheet.branch and gitops.branch_exists(sheet.branch, cwd=repo_root):
@@ -540,83 +540,21 @@ def _payload_batch_sync_preview(
     repo_root: Path, cfg: config.Config, sheets: list[Sheet]
 ) -> dict[str, Any]:
     """Read-only dry-run sync prediction across active tasks against ``cfg.target``."""
-    try:
-        local_branches = set(gitops.branch_snapshot(cwd=repo_root))
-    except GitError:
-        local_branches = set()
-    target_exists = bool(cfg.target) and cfg.target in local_branches
-
     active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
-    results: list[dict[str, Any]] = []
-    for sheet in active:
-        branch = sheet.branch or ""
-        if not branch or branch not in local_branches or not target_exists:
-            results.append({
-                "id": sheet.id,
-                "branch": branch,
-                "ahead": 0,
-                "behind": 0,
-                "state": "missing",
-                "conflicts": [],
-            })
-            continue
-        try:
-            ahead, behind = gitops.rev_list_count(
-                cfg.target, branch, cwd=repo_root
-            )
-        except GitError:
-            results.append({
-                "id": sheet.id,
-                "branch": branch,
-                "ahead": 0,
-                "behind": 0,
-                "state": "missing",
-                "conflicts": [],
-            })
-            continue
-        if behind == 0:
-            results.append({
-                "id": sheet.id,
-                "branch": branch,
-                "ahead": ahead,
-                "behind": 0,
-                "state": "up_to_date",
-                "conflicts": [],
-            })
-            continue
-        try:
-            conflicts = gitops.merge_tree_conflicts(
-                branch, cfg.target, cwd=repo_root
-            )
-        except GitError:
-            results.append({
-                "id": sheet.id,
-                "branch": branch,
-                "ahead": ahead,
-                "behind": behind,
-                "state": "missing",
-                "conflicts": [],
-            })
-            continue
-        if conflicts:
-            results.append({
-                "id": sheet.id,
-                "branch": branch,
-                "ahead": ahead,
-                "behind": behind,
-                "state": "conflict",
-                "conflicts": sorted(set(conflicts)),
-            })
-        else:
-            results.append({
-                "id": sheet.id,
-                "branch": branch,
-                "ahead": ahead,
-                "behind": behind,
-                "state": "clean",
-                "conflicts": [],
-            })
-
+    preview = checks.batch_sync_preview(
+        repo_root, cfg, active, require_worktree=False
+    )
+    results = [
+        {
+            "id": item["id"],
+            "branch": item["branch"],
+            "ahead": item["ahead"],
+            "behind": item["behind"],
+            "state": item["state"],
+            "conflicts": sorted(set(item["conflicts"])),
+        }
+        for item in preview
+    ]
     return {
         "target": cfg.target,
         "total": len(results),
@@ -635,18 +573,30 @@ def _payload_stats(
     since_raw: str | None = None,
     agent: str | None = None,
     include_tokens: bool = False,
+    paused: bool = False,
 ) -> dict:
     since_ts = None
     if since_raw:
         since_ts = _cli()._parse_since(since_raw)
-    summary = stats.summarize(
-        repo_root,
-        sheets,
-        since=since_ts,
-        agent=agent or None,
-        cfg=cfg if include_tokens else None,
-    )
-    summary["budgets"] = budgets.compute(cfg)
+    if paused:
+        summary = stats.summarize(
+            repo_root,
+            sheets,
+            since=since_ts,
+            agent=agent or None,
+            cfg=None,
+        )
+        summary["budgets"] = []
+    else:
+        summary, budget_entries = stats.summarize_with_budgets(
+            repo_root,
+            cfg,
+            sheets,
+            since=since_ts,
+            agent=agent or None,
+            include_tokens=include_tokens,
+        )
+        summary["budgets"] = budget_entries
     summary["generated_at"] = datetime.now(timezone.utc).isoformat()
     return summary
 
@@ -698,11 +648,24 @@ def _payload_events(
     else:
         wanted = None
 
+    if len(sheets) > 1:
+        collected_by_id = history.collect_tasks_history(
+            repo_root, cfg, sheets, skip_errors=True
+        )
+    else:
+        collected_by_id = {}
+        for sheet in sheets:
+            try:
+                collected_by_id[sheet.id] = history.collect_task_history(
+                    repo_root, cfg, sheet
+                )
+            except (AtbError, OSError):
+                continue  # one unreadable task must not break the timeline
+
     for sheet in sheets:
-        try:
-            collected = history.collect_task_history(repo_root, cfg, sheet)
-        except (AtbError, OSError):
-            continue  # one unreadable task must not break the timeline
+        collected = collected_by_id.get(sheet.id)
+        if collected is None:
+            continue
         for event in collected["events"]:
             if event.get("kind") not in (
                 "status", "test", "rework", "merge", "note"
@@ -2745,7 +2708,7 @@ class _ServeServer(ThreadingHTTPServer):
             ttl=min(1.0, max(0.05, self.poll / 2)), max_ttl=4.0,
         )
         self._stats_cache_lock = threading.Lock()
-        self._stats_cache: dict[tuple, dict] = {}
+        self._stats_cache: dict[tuple, tuple[float, dict]] = {}
         if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
             self.address_family = socket.AF_INET6
         super().__init__(address, handler)
@@ -2866,28 +2829,69 @@ class _ServeServer(ThreadingHTTPServer):
         since_raw: str | None = None,
         agent: str | None = None,
         include_tokens: bool = False,
+        paused: bool = False,
     ) -> dict:
         checksum = _state_checksum(repo_root)
+        sessions_on = config.sessions_enabled(cfg)
+        configured_budgets, _ = config.configured_budgets(cfg)
+        budgets_fp = tuple(
+            (name, spec.tokens_per_day, spec.tokens_per_week)
+            for name, spec in sorted(configured_budgets.items())
+        )
+        uses_sessions = (
+            not paused
+            and sessions_on
+            and (bool(include_tokens) or bool(configured_budgets))
+        )
+        local_day = (
+            datetime.now().astimezone().strftime("%Y-%m-%d%z")
+            if (not paused and configured_budgets)
+            else ""
+        )
+        usage_days = (
+            os.environ.get("ATB_USAGE_DAYS", "")
+            if (uses_sessions and include_tokens and not since_raw)
+            else ""
+        )
         key = (
             str(repo_root),
             checksum,
             since_raw or "",
             agent or "",
             bool(include_tokens),
-            _adapter_env_fingerprint() if include_tokens else (),
+            bool(paused),
+            bool(sessions_on),
+            budgets_fp,
+            local_day,
+            usage_days,
+            _adapter_env_fingerprint() if uses_sessions else (),
         )
+        if uses_sessions and self.sessions_ttl <= 0:
+            return self.reads.run(("stats", key), lambda: _payload_stats(
+                repo_root, cfg, sheets,
+                since_raw=since_raw, agent=agent,
+                include_tokens=include_tokens, paused=paused,
+            ))
+        now = time.monotonic()
         with self._stats_cache_lock:
             hit = self._stats_cache.get(key)
-            if hit is not None:
-                return hit
-        payload = self.reads.run(("stats", key), lambda: _payload_stats(
-            repo_root, cfg, sheets, since_raw=since_raw, agent=agent, include_tokens=include_tokens,
-        ))
-        with self._stats_cache_lock:
-            if len(self._stats_cache) > 16:
-                self._stats_cache.clear()
-            self._stats_cache[key] = payload
-        return payload
+            if hit is not None and (not uses_sessions or (now - hit[0]) < self.sessions_ttl):
+                return hit[1]
+
+        def _compute_and_store() -> dict:
+            computed_at = time.monotonic()
+            result = _payload_stats(
+                repo_root, cfg, sheets,
+                since_raw=since_raw, agent=agent,
+                include_tokens=include_tokens, paused=paused,
+            )
+            with self._stats_cache_lock:
+                if len(self._stats_cache) > 16:
+                    self._stats_cache.clear()
+                self._stats_cache[key] = (computed_at, result)
+            return result
+
+        return self.reads.run(("stats", key), _compute_and_store)
 
     def cached_events(
         self,
@@ -3215,9 +3219,9 @@ class _RequestHandler(BaseHTTPRequestHandler):
         assert self.server.repo_root is not None
         return self.server.repo_root, self.server.repo_root.name
 
-    def _context(
+    def _repo_config(
         self, query: dict[str, list[str]]
-    ) -> tuple[Path, config.Config, list[Sheet], str | None]:
+    ) -> tuple[Path, config.Config, str | None]:
         repo_root, active_name = self._resolve_repo(query)
         cfg = config.load_config(repo_root)
         if self.server.enable_antigravity:
@@ -3225,6 +3229,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
             runners = cfg.extra.setdefault("runners", {})
             if isinstance(runners, dict):
                 runners.setdefault("antigravity", runner.PRESETS["antigravity"].copy())
+        return repo_root, cfg, active_name
+
+    def _context(
+        self, query: dict[str, list[str]]
+    ) -> tuple[Path, config.Config, list[Sheet], str | None]:
+        repo_root, cfg, active_name = self._repo_config(query)
         sheets = (self.server.files[repo_root].sheets(_sheets)
                   if self.command == "GET" else _sheets(repo_root))
         return repo_root, cfg, sheets, active_name
@@ -3429,7 +3439,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     )
                 )
             elif path == "/api/v1/handoff":
-                repo_root, cfg, _sheets, _ = self._context(query)
+                repo_root, cfg, _ = self._repo_config(query)
                 finding_id = (query.get("finding") or [""])[0]
                 file_path = (query.get("file") or [""])[0]
                 owner = (query.get("owner") or [None])[0]
@@ -3488,7 +3498,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(payload, status=status)
             elif path == "/api/v1/templates":
-                repo_root, cfg, _sheets_list, _ = self._context(query)
+                repo_root, cfg, _ = self._repo_config(query)
                 self._send_json(_payload_templates(cfg))
             elif path == "/api/v1/archive":
                 repo_root, cfg, sheets, _ = self._context(query)
@@ -3497,7 +3507,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 repo_root, cfg, sheets, _ = self._context(query)
                 self._send_json(_payload_batch_sync_preview(repo_root, cfg, sheets))
             elif path == "/api/v1/runners":
-                repo_root, cfg, _sheets_list, _ = self._context(query)
+                repo_root, cfg, _ = self._repo_config(query)
                 self._send_json(_payload_runners(cfg))
             elif path == "/api/v1/standup":
                 repo_root, cfg, sheets, _ = self._context(query)
@@ -3525,6 +3535,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 since_raw = (query.get("since") or [None])[0]
                 agent_filter = (query.get("agent") or [None])[0]
                 include_tokens = (query.get("tokens") or ["0"])[0] == "1"
+                paused = query.get("activity") == ["paused"]
                 self._send_json(
                     self.server.cached_stats(
                         repo_root,
@@ -3533,6 +3544,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
                         since_raw=since_raw,
                         agent=agent_filter,
                         include_tokens=include_tokens,
+                        paused=paused,
                     )
                 )
             elif path.startswith("/api/v1/tasks/"):
@@ -3552,8 +3564,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 if not _cli()._TASK_ID_RE.fullmatch(task_id):
                     self._send_json({"error": "invalid task id"}, status=400)
                     return
-                repo_root, cfg, sheets, _ = self._context(query)
                 if sub is None:
+                    repo_root, cfg, sheets, _ = self._context(query)
                     if query.get("activity") in (["deferred"], ["paused"]):
                         if query.get("activity") == ["paused"]:
                             status, totals = "paused", {}
@@ -3566,22 +3578,24 @@ class _RequestHandler(BaseHTTPRequestHandler):
                         self._send_json(detail)
                     else:
                         self._send_json(_payload_task(repo_root, cfg, task_id, all_sheets=sheets))
-                elif sub == "prompt":
-                    lang = (query.get("lang") or ["en"])[0]
-                    self._send_json(_task_prompt(repo_root, cfg, task_id, lang=lang))
-                elif sub == "diff":
-                    file_path = (query.get("file") or [None])[0]
-                    self._send_json(
-                        _payload_diff(repo_root, cfg, task_id, file_path=file_path)
-                    )
-                elif sub == "run-log":
-                    running = self.server.is_run_active(repo_root, task_id)
-                    self._send_json(
-                        _payload_run_log(repo_root, task_id, running=running)
-                    )
-                elif sub == "pr":
-                    lang = (query.get("lang") or ["en"])[0]
-                    self._send_json(_payload_pr(repo_root, cfg, task_id, lang=lang))
+                else:
+                    repo_root, cfg, _ = self._repo_config(query)
+                    if sub == "prompt":
+                        lang = (query.get("lang") or ["en"])[0]
+                        self._send_json(_task_prompt(repo_root, cfg, task_id, lang=lang))
+                    elif sub == "diff":
+                        file_path = (query.get("file") or [None])[0]
+                        self._send_json(
+                            _payload_diff(repo_root, cfg, task_id, file_path=file_path)
+                        )
+                    elif sub == "run-log":
+                        running = self.server.is_run_active(repo_root, task_id)
+                        self._send_json(
+                            _payload_run_log(repo_root, task_id, running=running)
+                        )
+                    elif sub == "pr":
+                        lang = (query.get("lang") or ["en"])[0]
+                        self._send_json(_payload_pr(repo_root, cfg, task_id, lang=lang))
             elif path == "/api/v1/events":
                 day = (query.get("day") or [None])[0]
                 days_raw = (query.get("days") or [None])[0]

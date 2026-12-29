@@ -134,16 +134,38 @@ def collect_scan(
     if sample:
         result["demo"] = True
     workers = [r for r in active if r is not baseline]
-    pairs = [(baseline, w) for w in workers] + list(combinations(workers, 2))
     if current_only:
-        pairs = [(a, b) for a, b in pairs if a.get("current") or b.get("current")]
         if not any(row["current"] for row in rows):
             raise AtbError("cannot identify the current worktree")
         result["current_only"] = True
+
+    def _iter_pairs():
+        if current_only:
+            base_current = bool(baseline.get("current"))
+            for w in workers:
+                if base_current or w.get("current"):
+                    yield baseline, w
+            current_indices = [idx for idx, w in enumerate(workers) if w.get("current")]
+            if len(current_indices) == 1:
+                cur_idx = current_indices[0]
+                cur_row = workers[cur_idx]
+                for idx in range(cur_idx):
+                    yield workers[idx], cur_row
+                for idx in range(cur_idx + 1, len(workers)):
+                    yield cur_row, workers[idx]
+            elif len(current_indices) > 1:
+                for a, b in combinations(workers, 2):
+                    if a.get("current") or b.get("current"):
+                        yield a, b
+            return
+        for w in workers:
+            yield baseline, w
+        yield from combinations(workers, 2)
+
     # Do not prefilter on path intersection. File/directory conflicts and
     # renames can affect disjoint sets of paths. Deduplicate detached tips.
     probes: set[tuple[str, str]] = set()
-    for left, right in pairs:
+    for left, right in _iter_pairs():
         if left["head"] == right["head"]:
             continue
         if left is baseline and (not right["ahead"] or not right["behind"]):
@@ -152,24 +174,33 @@ def collect_scan(
     verdicts = gitops.merge_tree_pairs(sorted(probes), root)
 
     @lru_cache(maxsize=256)
-    def paths_since(other: str, tip: str) -> set[str]:
+    def paths_since(other: str, tip: str) -> frozenset[str]:
         if other == tip:
-            return set()
-        return set(gitops.changed_files(other, tip, cwd=root))
+            return frozenset()
+        return frozenset(gitops.changed_files(other, tip, cwd=root))
 
     # Preserve argument order. Criss-cross histories can have multiple best bases.
     @lru_cache(maxsize=None)
     def merge_base(a: str, b: str) -> str:
         return gitops.merge_base(a, b, cwd=root)
 
-    for left, right in pairs:
+    local_sets: dict[str, frozenset[str]] = {
+        row["id"]: frozenset(row["uncommitted"]) for row in active
+    }
+    committed_sets: dict[str, frozenset[str]] = {
+        row["id"]: frozenset(row["committed"]) for row in active
+    }
+    local_sets.setdefault(baseline["id"], frozenset(baseline["uncommitted"]))
+    committed_sets.setdefault(baseline["id"], frozenset(baseline["committed"]))
+
+    for left, right in _iter_pairs():
         a, b = left["id"], right["id"]
         verdict = verdicts.get((left["head"], right["head"]), [])
         if isinstance(verdict, GitError):
             result["errors"].append({"tasks": [a, b], "code": "merge_check_failed"})
             continue
-        local_a, local_b = set(left["uncommitted"]), set(right["uncommitted"])
-        paths_a, paths_b = set(left["committed"]), set(right["committed"])
+        local_a, local_b = local_sets[a], local_sets[b]
+        paths_a, paths_b = committed_sets[a], committed_sets[b]
         if left is baseline and right["behind"] and (paths_b or local_b):
             # Target changes since the worker forked can collide with its WIP.
             try:
@@ -178,8 +209,8 @@ def collect_scan(
                 result["errors"].append({"tasks": [a, b], "code": "diff_failed"})
         elif left["head"] == right["head"]:
             # Same tip (common for Codex): only local edits can overlap.
-            paths_a, paths_b = set(), set()
-        common = (paths_a | local_a) & (paths_b | local_b)
+            paths_a, paths_b = frozenset(), frozenset()
+        common = set((paths_a | local_a) & (paths_b | local_b))
         # Stacked branches may inherit the same commit. Skip history for local
         # overlaps and stop diffing at an identical tip or empty intersection.
         if (

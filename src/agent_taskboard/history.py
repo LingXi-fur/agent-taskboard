@@ -286,6 +286,9 @@ def target_merges(
     return result
 
 
+_MERGE_SUBJECT_PREFIX_RE = re.compile(r"(?i)^merge\b")
+
+
 def _subject_mentions_merge(
     subject: str, task_id: str, branch: str | None
 ) -> bool:
@@ -299,20 +302,52 @@ def _subject_mentions_merge(
     return False
 
 
-def _merge_events(
-    repo_root: Path, cfg: config.Config, task_id: str, branch: str | None, *, lang: str = "zh"
-) -> list[dict[str, Any]]:
-    events: list[dict[str, Any]] = []
-    seen_hashes: set[str] = set()
+def collect_batch_merge_events(
+    repo_root: Path,
+    cfg: config.Config,
+    task_specs: Iterable[tuple[str, str | None]],
+    *,
+    lang: str = "zh",
+) -> dict[str, list[dict[str, Any]]]:
+    """Collect chronological merge events for multiple tasks in ONE target log pass."""
+    specs = list(task_specs)
+    results: dict[str, list[dict[str, Any]]] = {tid: [] for tid, _ in specs}
+    if not specs:
+        return results
     try:
         targets = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
-        tasks = gitops.local_branch_candidates(branch, allow_full_ref=False) if branch else ()
-        refs = gitops.local_branch_refs([*targets, *tasks], cwd=repo_root)
+        if not targets:
+            return results
+        task_candidates: dict[str, tuple[str, ...]] = {}
+        lookup: list[str] = list(targets)
+        for _tid, branch in specs:
+            if branch and branch not in task_candidates:
+                cands = gitops.local_branch_candidates(branch, allow_full_ref=False)
+                task_candidates[branch] = cands
+                lookup.extend(cands)
+        refs = gitops.local_branch_refs(lookup, cwd=repo_root)
         target_ref = gitops.unique_branch_ref(targets, refs)
         if not target_ref:
-            return []
-        task_ref = gitops.unique_branch_ref(tasks, refs)
-        branch_tip = task_ref[1] if task_ref else None
+            return results
+
+        by_parent: dict[str, list[int]] = {}
+        matchers: list[tuple[str, str | None, re.Pattern[str] | None, re.Pattern[str]]] = []
+        seen_per_task: dict[str, set[str]] = {tid: set() for tid, _ in specs}
+        for idx, (tid, branch) in enumerate(specs):
+            branch_tip = None
+            if branch:
+                task_ref = gitops.unique_branch_ref(task_candidates.get(branch, ()), refs)
+                branch_tip = task_ref[1] if task_ref else None
+            if branch_tip is not None:
+                by_parent.setdefault(branch_tip, []).append(idx)
+            branch_re = (
+                re.compile(rf"(?<![\w/.-]){re.escape(branch)}(?![\w/.-])")
+                if branch
+                else None
+            )
+            task_re = re.compile(rf"\({re.escape(tid)}:")
+            matchers.append((tid, branch, branch_re, task_re))
+
         for line in gitops.log_lines([
             "--reverse", "--format=%H%x09%h%x09%ct%x09%P%x09%s", target_ref[1], "--",
         ], repo_root):
@@ -320,39 +355,62 @@ def _merge_events(
             if len(parts) != 5:
                 continue
             full_hash, short_hash, ct_raw, parents_str, subject = parts
-            if full_hash in seen_hashes:
-                continue
             parents = parents_str.split()
             is_merge_commit = len(parents) >= 2
-            matched_by_parent = (
-                branch_tip is not None and is_merge_commit and branch_tip in parents[1:]
-            )
-            matched_by_msg = (
-                (is_merge_commit or bool(re.match(r"(?i)^merge\b", subject)))
-                and _subject_mentions_merge(subject, task_id, branch)
-            )
-            if not (matched_by_parent or matched_by_msg):
+            msg_eligible = is_merge_commit or bool(_MERGE_SUBJECT_PREFIX_RE.match(subject))
+
+            matched_indices: set[int] = set()
+            if is_merge_commit and by_parent:
+                for parent in parents[1:]:
+                    if parent in by_parent:
+                        matched_indices.update(by_parent[parent])
+            if msg_eligible:
+                for idx, (tid, _branch, branch_re, task_re) in enumerate(matchers):
+                    if idx in matched_indices or full_hash in seen_per_task[tid]:
+                        continue
+                    if (branch_re is not None and branch_re.search(subject)) or task_re.search(subject):
+                        matched_indices.add(idx)
+            if not matched_indices:
                 continue
             try:
                 commit_ts = int(ct_raw)
             except ValueError:
                 continue
-            seen_hashes.add(full_hash)
             dt = datetime.fromtimestamp(commit_ts, tz=timezone.utc).astimezone()
             time_local = _format_local(dt)
-            events.append({
-                "kind": "merge",
-                "_sort_ts": float(commit_ts),
-                "_order": 3,
-                "timestamp": dt.isoformat(),
-                "time_local": time_local,
-                "commit": short_hash,
-                "branch": branch,
-                "text": f"{time_local}  merged ({short_hash})" if lang == "en" else f"{time_local}  已合并（{short_hash}）",
-            })
+            text = (
+                f"{time_local}  merged ({short_hash})"
+                if lang == "en"
+                else f"{time_local}  已合并（{short_hash}）"
+            )
+            iso_stamp = dt.isoformat()
+            sort_ts = float(commit_ts)
+            for idx in sorted(matched_indices):
+                tid, branch, _, _ = matchers[idx]
+                if full_hash in seen_per_task[tid]:
+                    continue
+                seen_per_task[tid].add(full_hash)
+                results[tid].append({
+                    "kind": "merge",
+                    "_sort_ts": sort_ts,
+                    "_order": 3,
+                    "timestamp": iso_stamp,
+                    "time_local": time_local,
+                    "commit": short_hash,
+                    "branch": branch,
+                    "text": text,
+                })
     except (OSError, gitops.GitError):
-        return []
-    return events
+        return {tid: [] for tid, _ in specs}
+    return results
+
+
+def _merge_events(
+    repo_root: Path, cfg: config.Config, task_id: str, branch: str | None, *, lang: str = "zh"
+) -> list[dict[str, Any]]:
+    return collect_batch_merge_events(
+        repo_root, cfg, [(task_id, branch)], lang=lang,
+    ).get(task_id, [])
 
 
 def _rework_events(
@@ -415,15 +473,14 @@ def rework_count(sheet: Sheet) -> int:
     return len(notes)
 
 
-def collect_task_history(
+def _collect_local_task_parts(
     repo_root: Path,
-    cfg: config.Config,
     sheet: Sheet,
     *,
     verbose: bool = False,
     lang: str = "zh",
-) -> dict[str, Any]:
-    """Collect chronological history events for ``sheet`` without writing anything."""
+) -> tuple[list[dict[str, Any]], int, str | None, list[dict[str, str]]]:
+    """Collect non-merge task history pieces and effective branch for ``sheet``."""
     status_evts, parse_errors, hist_branch, last_committed_status = _status_events(
         repo_root, sheet.id
     )
@@ -447,9 +504,19 @@ def collect_task_history(
     test_evts = _test_events(repo_root, sheet.id, verbose=verbose, lang=lang)
     rework_evts, rework_notes = _rework_events(sheet, lang=lang)
     note_evts = _note_events(repo_root, sheet.id, lang=lang)
-    merge_evts = _merge_events(repo_root, cfg, sheet.id, branch, lang=lang)
+    return status_evts + test_evts + note_evts + rework_evts, parse_errors, branch, rework_notes
 
-    combined = status_evts + test_evts + note_evts + rework_evts + merge_evts
+
+def _assemble_task_history(
+    sheet: Sheet,
+    local_evts: list[dict[str, Any]],
+    merge_evts: list[dict[str, Any]],
+    *,
+    branch: str | None,
+    rework_notes: list[dict[str, str]],
+    parse_errors: int,
+) -> dict[str, Any]:
+    combined = local_evts + merge_evts
     combined.sort(key=lambda item: (item["_sort_ts"], item["_order"]))
 
     clean_events: list[dict[str, Any]] = []
@@ -466,6 +533,75 @@ def collect_task_history(
         "rework_count": len(rework_notes),
         "rework_notes": rework_notes,
         "parse_errors": parse_errors,
+    }
+
+
+def collect_task_history(
+    repo_root: Path,
+    cfg: config.Config,
+    sheet: Sheet,
+    *,
+    verbose: bool = False,
+    lang: str = "zh",
+    merge_events: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Collect chronological history events for ``sheet`` without writing anything."""
+    local_evts, parse_errors, branch, rework_notes = _collect_local_task_parts(
+        repo_root, sheet, verbose=verbose, lang=lang,
+    )
+    merge_evts = (
+        list(merge_events)
+        if merge_events is not None
+        else _merge_events(repo_root, cfg, sheet.id, branch, lang=lang)
+    )
+    return _assemble_task_history(
+        sheet,
+        local_evts,
+        merge_evts,
+        branch=branch,
+        rework_notes=rework_notes,
+        parse_errors=parse_errors,
+    )
+
+
+def collect_tasks_history(
+    repo_root: Path,
+    cfg: config.Config,
+    sheets: list[Sheet],
+    *,
+    verbose: bool = False,
+    lang: str = "zh",
+    skip_errors: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Collect history for multiple tasks sharing ONE target-branch merge-log scan."""
+    collected_parts: list[tuple[Sheet, list[dict[str, Any]], int, str | None, list[dict[str, str]]]] = []
+    for sheet in sheets:
+        try:
+            local_evts, parse_errors, branch, rework_notes = _collect_local_task_parts(
+                repo_root, sheet, verbose=verbose, lang=lang,
+            )
+        except (AtbError, OSError):
+            if skip_errors:
+                continue
+            raise
+        collected_parts.append((sheet, local_evts, parse_errors, branch, rework_notes))
+
+    merge_map = collect_batch_merge_events(
+        repo_root,
+        cfg,
+        [(sheet.id, branch) for sheet, _evts, _errs, branch, _notes in collected_parts],
+        lang=lang,
+    )
+    return {
+        sheet.id: _assemble_task_history(
+            sheet,
+            local_evts,
+            merge_map.get(sheet.id, []),
+            branch=branch,
+            rework_notes=rework_notes,
+            parse_errors=parse_errors,
+        )
+        for sheet, local_evts, parse_errors, branch, rework_notes in collected_parts
     }
 
 
