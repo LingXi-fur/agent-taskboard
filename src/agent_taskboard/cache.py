@@ -221,7 +221,9 @@ def _validate_meta(raw: Any) -> dict[str, Any]:
 
 
 def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
-    """Write ``payload`` as UTF-8 JSON via a 0600 temp file and ``os.replace``."""
+    """Write ``payload`` as UTF-8 JSON via a 0600 temp file and atomic replace."""
+    from .storage import replace_atomic
+
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=".tmp-", suffix=".json", dir=str(target.parent)
@@ -234,7 +236,7 @@ def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
             os.chmod(tmp_path, 0o600)
         except OSError:
             pass
-        os.replace(tmp_path, target)
+        replace_atomic(tmp_path, target)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)

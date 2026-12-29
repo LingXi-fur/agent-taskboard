@@ -122,13 +122,19 @@ def _format_commit_time(ts: float | None) -> str | None:
 
 
 def _read_branches(cfg: config.Config, repo_root: Path) -> dict[str, dict[str, Any]]:
-    version = config.git_version()
-    if version is not None and version >= (2, 41):
-        try:
-            return gitops.branch_snapshot(cfg.target, cwd=repo_root, ahead_behind=True)
-        except gitops.GitError:
-            pass
-    return gitops.branch_snapshot(cfg.target, cwd=repo_root, ahead_behind=False)
+    try:
+        return gitops.branch_snapshot(
+            cfg.target, cwd=repo_root, ahead_behind=True, count_local_target=True
+        )
+    except gitops.GitError as exc:
+        if not gitops.is_unsupported_ahead_behind(exc):
+            try:
+                return gitops.branch_snapshot(
+                    cfg.target, cwd=repo_root, ahead_behind=True, count_local_target=False
+                )
+            except gitops.GitError:
+                pass
+        return gitops.branch_snapshot(cfg.target, cwd=repo_root, ahead_behind=False)
 
 
 def collect_task_entry(

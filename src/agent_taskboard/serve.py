@@ -462,8 +462,7 @@ def _payload_task(
     )
     runners_map, _errs = runner.configured_runners(cfg)
     payload["has_runner"] = bool(runners_map.get(sheet.agent))
-    run_info = runner.read_last_run_log(repo_root, task_id)
-    payload["last_agent_run"] = run_info["last_run"]
+    payload["last_agent_run"] = runner.last_run_record(repo_root, task_id)
     issue, issue_url = _extract_issue_meta(sheet)
     payload["issue"] = issue
     payload["issue_url"] = issue_url
@@ -1569,12 +1568,13 @@ def _action_done_task(
 
     if not gitops.is_main_worktree(repo_root):
         raise AtbError("merge must be run from the main worktree")
+    target_branch = cfg.target.removeprefix("refs/heads/")
     current = gitops.current_branch(cwd=repo_root)
-    if current != cfg.target:
+    if current != target_branch:
         raise AtbError(
-            f"merge requires current branch {cfg.target!r} (currently on {current!r})"
+            f"merge requires current branch {target_branch!r} (currently on {current!r})"
         )
-    target_head = gitops.rev_parse(cfg.target, cwd=repo_root)
+    target_head = gitops.rev_parse(f"refs/heads/{target_branch}", cwd=repo_root)
     merge_files = gitops.changed_files(target_head, task_head, cwd=repo_root)
     dirty = gitops.uncommitted_files(repo_root)
     overlap = sorted(set(merge_files) & set(dirty))
@@ -1714,6 +1714,7 @@ def _action_edit_task(
     }
 
 
+@gitops.per_worktree()
 def _action_sync_task(
     repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
 ) -> tuple[int, dict]:
@@ -1732,6 +1733,36 @@ def _action_sync_task(
     dry_run = _parse_bool(data, "dry_run", False)
 
     if not dry_run:
+        if not (worktree / ".git").exists():
+            return 409, {
+                "error": f"no Git worktree at {worktree}",
+                "id": sheet.id,
+            }
+        _, _, git_dir = config._checkout_info(worktree)
+        if git_dir is None:
+            try:
+                raw_gd = gitops._run(
+                    ["rev-parse", "--absolute-git-dir"], cwd=worktree
+                ).stdout.strip()
+                git_dir = Path(raw_gd) if raw_gd else None
+            except (GitError, OSError):
+                git_dir = None
+        if git_dir is None:
+            return 409, {
+                "error": f"no Git worktree at {worktree}",
+                "id": sheet.id,
+            }
+        for marker, operation in (
+            ("MERGE_HEAD", "merge"),
+            ("rebase-merge", "rebase"),
+            ("rebase-apply", "rebase"),
+        ):
+            if (git_dir / marker).exists():
+                return 409, {
+                    "error": f"cannot sync {task_id}: {operation} already in progress in worktree",
+                    "id": sheet.id,
+                    "in_progress": operation,
+                }
         try:
             checked_out = gitops.current_branch(cwd=worktree)
         except GitError:
@@ -1755,7 +1786,8 @@ def _action_sync_task(
                 "current_branch": checked_out,
             }
 
-    ahead, behind = gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo_root)
+    branch_ref = f"refs/heads/{sheet.branch}"
+    ahead, behind = gitops.rev_list_count(cfg.target, branch_ref, cwd=repo_root)
     if behind == 0:
         return 200, {
             "id": sheet.id,
@@ -1772,7 +1804,7 @@ def _action_sync_task(
         }
 
     if dry_run:
-        conflicts = gitops.merge_tree_conflicts(sheet.branch, cfg.target, cwd=repo_root)
+        conflicts = gitops.merge_tree_conflicts(branch_ref, cfg.target, cwd=repo_root)
         return 200, {
             "id": sheet.id,
             "branch": sheet.branch,
@@ -1801,11 +1833,14 @@ def _action_sync_task(
         else gitops.merge_branch(cfg.target, cwd=worktree)
     )
     if proc.returncode != 0:
-        conflicts = gitops.conflicted_files(cwd=worktree)
-        if mode == "rebase":
-            gitops.rebase_abort(cwd=worktree)
-        else:
-            gitops.merge_abort(cwd=worktree)
+        conflicts: list[str] = []
+        try:
+            conflicts = gitops.conflicted_files(cwd=worktree)
+        finally:
+            if mode == "rebase":
+                gitops.rebase_abort(cwd=worktree)
+            else:
+                gitops.merge_abort(cwd=worktree)
         restored = gitops.rev_parse("HEAD", cwd=worktree) == before
         return 409, {
             "error": f"{mode} of {cfg.target!r} into {sheet.branch!r} conflicted; aborted",

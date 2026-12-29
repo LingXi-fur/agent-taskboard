@@ -1184,8 +1184,10 @@ def cmd_prompt(args: argparse.Namespace) -> int:
 # sync
 # --------------------------------------------------------------------------- #
 
+@gitops.per_worktree()
 def _sync_task(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *, mode: str, dry_run: bool, lang: str = "zh",
+    counts: tuple[int, int] | None = None,
 ) -> dict:
     if not sheet.branch:
         raise AtbError(f"task {sheet.id} has no branch; run 'atb start {sheet.id}' first")
@@ -1198,14 +1200,17 @@ def _sync_task(
     if not dry_run:
         gitops.require_sync_branch(worktree, sheet.branch)
 
-    try:
-        ahead, behind = gitops.rev_list_count(
-            cfg.target, f"refs/heads/{sheet.branch}", cwd=repo_root
-        )
-    except gitops.GitError as exc:
-        raise AtbError(
-            f"cannot compare {sheet.branch!r} with {cfg.target!r}: {exc}"
-        ) from exc
+    if counts is not None:
+        ahead, behind = counts
+    else:
+        try:
+            ahead, behind = gitops.rev_list_count(
+                cfg.target, f"refs/heads/{sheet.branch}", cwd=repo_root
+            )
+        except gitops.GitError as exc:
+            raise AtbError(
+                f"cannot compare {sheet.branch!r} with {cfg.target!r}: {exc}"
+            ) from exc
     payload = {
         "id": sheet.id, "branch": sheet.branch, "target": cfg.target, "mode": mode,
         "dry_run": dry_run, "ahead": ahead, "behind": behind, "up_to_date": behind == 0,
@@ -1238,11 +1243,14 @@ def _sync_task(
     else:
         proc = gitops.merge_branch(cfg.target, cwd=worktree)
     if proc.returncode != 0:
-        conflicts = gitops.conflicted_files(cwd=worktree)
-        if mode == "rebase":
-            gitops.rebase_abort(cwd=worktree)
-        else:
-            gitops.merge_abort(cwd=worktree)
+        conflicts: list[str] = []
+        try:
+            conflicts = gitops.conflicted_files(cwd=worktree)
+        finally:
+            if mode == "rebase":
+                gitops.rebase_abort(cwd=worktree)
+            else:
+                gitops.merge_abort(cwd=worktree)
         restored = gitops.rev_parse("HEAD", cwd=worktree) == before
         return {
             **payload, "clean": False, "conflicts": conflicts, "restored": restored,
@@ -1254,6 +1262,7 @@ def _sync_task(
     return {**payload, "synced": True, "before": before[:12], "after": after[:12]}
 
 
+@gitops.per_worktree()
 def cmd_sync(args: argparse.Namespace) -> int:
     """Bring the task branch up to date with the target (in its worktree)."""
     repo_root = config.find_board_root()
@@ -1298,9 +1307,25 @@ def cmd_sync(args: argparse.Namespace) -> int:
                         "conflicts": list(item["conflicts"]),
                     })
         else:
-            for sheet in active:
+            branches: dict[str, dict] = {}
+            if active:
                 try:
-                    payload = _sync_task(repo_root, cfg, sheet, mode=mode, dry_run=False, lang=lang)
+                    branches = _branch_snapshot(
+                        cfg, repo_root, ahead_behind=True, count_local_target=True
+                    )
+                except gitops.GitError:
+                    branches = {}
+            for sheet in active:
+                entry = branches.get(sheet.branch) if sheet.branch else None
+                counts = (
+                    (entry["ahead"], entry["behind"])
+                    if entry is not None and "ahead" in entry and "behind" in entry
+                    else None
+                )
+                try:
+                    payload = _sync_task(
+                        repo_root, cfg, sheet, mode=mode, dry_run=False, lang=lang, counts=counts
+                    )
                     ok = payload["clean"]
                     if not ok:
                         any_failed = True
@@ -2305,8 +2330,14 @@ def _branch_snapshot(
             return gitops.branch_snapshot(
                 cfg.target, cwd=repo_root, ahead_behind=True, count_local_target=count_local_target,
             )
-        except gitops.GitError:
-            pass
+        except gitops.GitError as exc:
+            if count_local_target and not gitops.is_unsupported_ahead_behind(exc):
+                try:
+                    return gitops.branch_snapshot(
+                        cfg.target, cwd=repo_root, ahead_behind=True, count_local_target=False,
+                    )
+                except gitops.GitError:
+                    pass
     return gitops.branch_snapshot(cfg.target, cwd=repo_root, ahead_behind=False)
 
 
@@ -2971,6 +3002,7 @@ def _review_info(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, usage_data: dict | None = None,
     all_sheets: list[Sheet] | None = None, text_diff: bool = True,
     base: str | None = None, branch_ref: tuple[str, str] | None = None,
+    readiness_only: bool = False,
 ) -> dict:
     """Gather everything the review template needs into one plain dict."""
     pinned = base is not None
@@ -2997,12 +3029,41 @@ def _review_info(
         s for s in all_sheets
         if s.status in checks.ACTIVE_STATUSES and s.id != sheet.id
     ]
-    result = checks.compute_conflicts(
-        [sheet] + other_active, cfg, repo_root, changes={sheet.id: (committed, uncommitted)},
-        focus=sheet.id, focus_tip=branch_tip if pinned else None,
-        target_tip=base if pinned else None,
+    if readiness_only and not other_active:
+        conflicts: list = []
+        mergeable: list = []
+        drift: list = []
+        pending: list = []
+    else:
+        result = checks.compute_conflicts(
+            [sheet] + other_active, cfg, repo_root, changes={sheet.id: (committed, uncommitted)},
+            focus=sheet.id, focus_tip=branch_tip if pinned else None,
+            target_tip=base if pinned else None,
+        )
+        conflicts, mergeable, drift = _conflicts_for(sheet.id, result)
+        pending = _pending_for(sheet.id, result)
+    evidence = checks.evaluate_test_evidence(
+        repo_root, cfg, sheet, uncommitted=uncommitted,
+        current_head=branch_tip if pinned else None, head_resolved=pinned,
     )
-    conflicts, mergeable, drift = _conflicts_for(sheet.id, result)
+    fails = _task_doctor_fails(repo_root, sheet.id, observed)
+    if pinned and present and (observed.get(worktree), live_tip) != branch_ref:
+        fails.append(f"[active] {sheet.id} worktree HEAD differs from the task branch tip")
+    if readiness_only:
+        return {
+            "id": sheet.id,
+            "test": checks.test_status(evidence),
+            "test_command": checks.effective_test_command(sheet, cfg),
+            "test_evidence": evidence,
+            "denied": denied,
+            "outside": outside,
+            "uncommitted": uncommitted,
+            "doctor_fails": fails,
+            "conflicts": conflicts,
+            "mergeable": mergeable,
+            "pending": pending,
+            "drift": drift,
+        }
     # Only two values from the board row matter here. Reuse this checkout's
     # status and skip a second diff, ahead/behind and target merge simulation.
     dirty = idle_seconds = None
@@ -3017,13 +3078,6 @@ def _review_info(
         except (gitops.GitError, OSError):
             pass
     idle_text = format_idle(idle_seconds) if idle_seconds is not None else "—"
-    evidence = checks.evaluate_test_evidence(
-        repo_root, cfg, sheet, uncommitted=uncommitted,
-        current_head=branch_tip if pinned else None, head_resolved=pinned,
-    )
-    fails = _task_doctor_fails(repo_root, sheet.id, observed)
-    if pinned and present and (observed.get(worktree), live_tip) != branch_ref:
-        fails.append(f"[active] {sheet.id} worktree HEAD differs from the task branch tip")
     return {
         **_review_record(sheet, cfg, repo_root, all_sheets, usage_data, evidence=evidence),
         "denied": denied,
@@ -3037,7 +3091,7 @@ def _review_info(
         "diffstat": gitops.diff_stat(base, branch_tip, cwd=repo_root) if text_diff and branch_tip else "",
         "conflicts": conflicts,
         "mergeable": mergeable,
-        "pending": _pending_for(sheet.id, result),
+        "pending": pending,
         "drift": drift,
     }
 
@@ -3049,6 +3103,7 @@ def _structured_diffstat(base: str, branch: str, repo_root: Path) -> dict:
 def _review_info_with_target(
     sheet: Sheet, cfg: config.Config, repo_root: Path, *, usage_data: dict | None = None,
     all_sheets: list[Sheet] | None = None, text_diff: bool = True,
+    readiness_only: bool = False,
 ) -> dict:
     """Compute readiness from one pair of commits, retrying a moving snapshot once."""
     worktree = checks.resolve_worktree(cfg, sheet)
@@ -3065,11 +3120,12 @@ def _review_info_with_target(
         info = _review_info(
             sheet, cfg, repo_root, usage_data=usage_data, all_sheets=all_sheets,
             text_diff=text_diff, base=base, branch_ref=branch,
+            readiness_only=readiness_only,
         )
         info["target"] = cfg.target
         info["target_conflicts"] = []
         info["target_merge_error"] = None
-        if not text_diff and tip:
+        if not readiness_only and not text_diff and tip:
             info["structured_diffstat"] = _structured_diffstat(base, tip, repo_root)
         if attempt and (not branch or not target):
             break
@@ -3171,10 +3227,11 @@ def cmd_review(args: argparse.Namespace) -> int:
             rows_by_id=rows_by_id,
         )
         if args.out:
+            out_path = Path(args.out).expanduser()
             try:
-                Path(args.out).write_text(output_text + "\n", encoding="utf-8")
+                out_path.write_text(output_text + "\n", encoding="utf-8")
             except OSError as exc:
-                raise AtbError(f"cannot write {args.out}: {exc}") from exc
+                raise AtbError(f"cannot write {out_path}: {exc}") from exc
             print(f"review written to {args.out}")
         else:
             print(output_text)
@@ -3213,7 +3270,11 @@ def cmd_review(args: argparse.Namespace) -> int:
         storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
 
     if args.out:
-        Path(args.out).write_text(output_text + "\n", encoding="utf-8")
+        out_path = Path(args.out).expanduser()
+        try:
+            out_path.write_text(output_text + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise AtbError(f"cannot write review output to {out_path}: {exc}") from exc
         print(f"review written to {args.out}")
     else:
         print(output_text)
@@ -3296,7 +3357,7 @@ def _done_readiness(
     overlaps with other active tasks are warnings.
     """
     _, blockers, warnings = render.readiness_from_info(
-        _review_info_with_target(sheet, cfg, repo_root), lang=lang
+        _review_info_with_target(sheet, cfg, repo_root, readiness_only=True), lang=lang
     )
     return blockers, warnings
 
@@ -3473,10 +3534,11 @@ def cmd_done(args: argparse.Namespace) -> int:
             )
 
     # --merge preconditions
+    target_branch = cfg.target.removeprefix("refs/heads/")
     current = gitops.current_branch(cwd=checkout_root)
-    if current != cfg.target:
+    if current != target_branch:
         raise AtbError(
-            f"--merge requires the current branch to be {cfg.target!r} "
+            f"--merge requires the current branch to be {target_branch!r} "
             f"(currently on {current!r})"
         )
 
@@ -3487,7 +3549,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         push_target = gitops.push_target(cfg.target, cwd=checkout_root)
         push_url = gitops._single_push_url_bytes(push_target[0], cwd=checkout_root)
         push_rewrites = gitops._url_rewrite_snapshot(checkout_root)
-    target_head = gitops.rev_parse(f"refs/heads/{cfg.target}", cwd=checkout_root)
+    target_head = gitops.rev_parse(f"refs/heads/{target_branch}", cwd=checkout_root)
     merge_files = gitops.changed_files(target_head, task_head, cwd=checkout_root)
     dirty = gitops.uncommitted_files(checkout_root)
     overlap = sorted(set(merge_files) & set(dirty))
@@ -3520,7 +3582,7 @@ def cmd_done(args: argparse.Namespace) -> int:
         merge_oid = gitops.verified_merge_oid(target_head, task_head, cwd=checkout_root)
         refspec = f"{merge_oid}:refs/heads/{destination}"
         _check_task_revision(board_root, sheet.id, expected_revision)
-        if not gitops.head_matches(cfg.target, merge_oid, cwd=checkout_root):
+        if not gitops.head_matches(target_branch, merge_oid, cwd=checkout_root):
             raise CheckError("target changed after merge; refusing to push")
         push_proc = gitops.push(
             remote,
@@ -3528,7 +3590,7 @@ def cmd_done(args: argparse.Namespace) -> int:
             cwd=checkout_root,
             expected_url=push_url,
             expected_rewrites=push_rewrites,
-            verify_target=(cfg.target, remote, destination),
+            verify_target=(target_branch, remote, destination),
         )
         if push_proc.returncode != 0:
             detail = push_proc.stderr.strip() or "push rejected"
@@ -3538,7 +3600,7 @@ def cmd_done(args: argparse.Namespace) -> int:
                 f"({detail})"
             )
         pushed = True
-        if not gitops.head_matches(cfg.target, merge_oid, cwd=checkout_root):
+        if not gitops.head_matches(target_branch, merge_oid, cwd=checkout_root):
             raise CheckError(
                 f"pushed {merge_oid} to {remote}/{destination} but local target changed; "
                 f"leaving {sheet.id} unchanged"
@@ -3781,7 +3843,7 @@ def _watch_activity(cfg, sheet, repo_root, tip, commit_ts=None):
     if tip is None:
         return None, None, None
     worktree = checks.resolve_worktree(cfg, sheet)
-    if not worktree.exists():
+    if not (worktree / ".git").exists():
         return None, None, None
     try:
         entries = gitops.uncommitted_entries(worktree)
@@ -3825,6 +3887,7 @@ def _watch_scan(
     branches = (
         _branch_snapshot(cfg, repo_root, ahead_behind=False) if use_snapshot else None
     )
+    has_runs_dir = (repo_root / ".taskboard" / "runs").is_dir()
     for task_id, sheet in _watch_sheets(repo_root):
         if sheet is None:
             failed.add(task_id)
@@ -3841,8 +3904,13 @@ def _watch_scan(
                     tip = gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=repo_root)
                 except gitops.GitError:
                     tip = None
-        dirty, idle, activity_ts = _watch_activity(cfg, sheet, repo_root, tip, commit_ts=commit_ts)
-        last_run = checks.last_test_record(repo_root, task_id)
+        if sheet.status in checks.ACTIVE_STATUSES:
+            dirty, idle, activity_ts = _watch_activity(
+                cfg, sheet, repo_root, tip, commit_ts=commit_ts
+            )
+        else:
+            dirty = idle = activity_ts = None
+        last_run = checks.last_test_record(repo_root, task_id) if has_runs_dir else None
         last_test = (
             (str(last_run.get("timestamp") or ""), last_run.get("exit_code"))
             if last_run is not None
@@ -3937,6 +4005,7 @@ def _watch_changes(
     reported_test_fail: set[tuple[str, str]] | None = None,
     failed_ids: set[str] | None = None,
     lang: str = "zh",
+    subjects: dict[str, str] | None = None,
 ) -> list[dict]:
     en = lang == "en"
     changes: list[dict] = []
@@ -3960,25 +4029,18 @@ def _watch_changes(
         has_new_commit = False
         if before["tip"] and after["tip"] and before["tip"] != after["tip"]:
             try:
-                fast_forward = (
-                    gitops.merge_base(before["tip"], after["tip"], cwd=repo_root)
-                    == before["tip"]
+                ahead, behind = gitops.rev_list_count(
+                    before["tip"], after["tip"], cwd=repo_root
                 )
             except gitops.GitError:
-                fast_forward = False
-            if fast_forward:
-                try:
-                    count = gitops.rev_list_count(
-                        before["tip"], after["tip"], cwd=repo_root
-                    )[0]
-                except gitops.GitError:
-                    count = 0
-                if count > 0:
+                ahead, behind = 0, 1
+            if behind == 0:
+                if ahead > 0:
                     has_new_commit = True
                     changes.append(_change(
                         task_id, "commits",
-                        f"{task_id} {count} new commits ({after['tip'][:7]})" if en else
-                        f"{task_id} 新提交 {count} 个（{after['tip'][:7]}）",
+                        f"{task_id} {ahead} new commits ({after['tip'][:7]})" if en else
+                        f"{task_id} 新提交 {ahead} 个（{after['tip'][:7]}）",
                         source=before["tip"], target=after["tip"],
                     ))
             else:
@@ -4002,9 +4064,15 @@ def _watch_changes(
             and (reported_ready is None or (task_id, after["tip"]) not in reported_ready)
         )
         if awaiting_ready and after["dirty"] == 0:
-            subject = watch.commit_subject(after["tip"], repo_root)
+            rev = after["tip"]
+            if subjects is not None and rev in subjects:
+                subject = subjects[rev]
+            else:
+                subject = watch.commit_subject(rev, repo_root)
+                if subjects is not None:
+                    subjects[rev] = subject
             ready_detail = (
-                after["tip"][:7] + (": " if en else "：") + subject if subject else after["tip"][:7]
+                rev[:7] + (": " if en else "：") + subject if subject else rev[:7]
             )
             changes.append(_change(
                 task_id, "ready",
@@ -4060,6 +4128,7 @@ def _watch_report(
     repo_root: Path | None = None,
     notify_on: set[str] | None = None,
     streaming: bool = False,
+    subjects: dict[str, str] | None = None,
 ) -> int:
     if args.json:
         payload = {"changed": True, "changes": changes, "timeout": False}
@@ -4082,6 +4151,7 @@ def _watch_report(
             repo_root=repo_root,
             notify_on=notify_on,
             lang=getattr(args, "lang", "zh"),
+            subjects=subjects,
         )
     return 0
 
@@ -4097,6 +4167,7 @@ def _watch_timeout(args: argparse.Namespace, *, streaming: bool = False) -> int:
     return 3
 
 
+@gitops.per_worktree()
 def cmd_watch(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
@@ -4208,6 +4279,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
             for task_id in failed:
                 failure_counts[task_id] = failure_counts.get(task_id, 0) + 1
 
+            subjects: dict[str, str] = {}
             changes = _watch_changes(
                 previous, current, repo_root,
                 stall_seconds=stall_seconds,
@@ -4218,6 +4290,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 pending_ready=pending_ready,
                 reported_test_fail=reported_test_fail,
                 failed_ids=failed, lang=args.lang,
+                subjects=subjects,
             )
             known_ids.update(current)
             for task_id in sorted(failed):
@@ -4232,7 +4305,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 _watch_report(
                     args, changes,
                     snapshot=current, repo_root=repo_root, notify_on=notify_on,
-                    streaming=loop_mode,
+                    streaming=loop_mode, subjects=subjects,
                 )
                 any_reported = True
                 if not loop_mode:
@@ -5040,12 +5113,20 @@ def cmd_pr(args: argparse.Namespace) -> int:
 
     if args.out:
         out_path = Path(args.out).expanduser()
-        out_path.write_text(markdown + "\n", encoding="utf-8")
+        try:
+            out_path.write_text(markdown + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise AtbError(f"cannot write PR output to {out_path}: {exc}") from exc
 
     if args.copy:
-        copied_ok, err_msg = clipboard.copy_text(markdown)
-        if not copied_ok:
-            print(f"warning: clipboard copy failed: {err_msg}", file=sys.stderr)
+        clip = clipboard.copy_text(markdown, stream=sys.stderr if args.json else None)
+        if not clip.ok:
+            msg = (
+                "warning: 未找到可用剪贴板后端，未能复制到剪贴板"
+                if lang == "zh"
+                else "warning: clipboard copy failed (no supported clipboard backend available)"
+            )
+            print(msg, file=sys.stderr)
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -5259,9 +5340,14 @@ def cmd_standup(args: argparse.Namespace) -> int:
     chosen_output = rendered_md if args.format == "markdown" else rendered_txt
 
     if args.copy:
-        copied_ok, err_msg = clipboard.copy_text(chosen_output)
-        if not copied_ok:
-            print(f"warning: clipboard copy failed: {err_msg}", file=sys.stderr)
+        clip = clipboard.copy_text(chosen_output, stream=sys.stderr if args.json else None)
+        if not clip.ok:
+            msg = (
+                "warning: 未找到可用剪贴板后端，未能复制到剪贴板"
+                if lang == "zh"
+                else "warning: clipboard copy failed (no supported clipboard backend available)"
+            )
+            print(msg, file=sys.stderr)
 
     if args.json:
         full_payload = {

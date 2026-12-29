@@ -33,6 +33,7 @@ ACTIVE_STATUSES = ("doing", "review", "rework")
 
 _COMMIT_LINE_RE = re.compile(r"^__COMMIT__(?P<ct>\d+)$")
 _DIFF_LINE_RE = re.compile(r"^diff --git a/(?P<a>\S+) b/(?P<b>\S+)$")
+_HUNK_LINE_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(?P<new_start>\d+)(?:,\d+)? @@")
 _TASK_PATH_RE = re.compile(r"^\.taskboard/tasks/(?P<task>.+)\.md$")
 _STATUS_LINE_RE = re.compile(r'^[+-]status = "(?P<status>[a-z]+)"$')
 
@@ -54,8 +55,10 @@ def _status_history(
     detected and not recorded twice.
     """
     lines = gitops.log_lines([
-        "--reverse", "--unified=0", "--format=__COMMIT__%ct", "-p", "--", ".taskboard/tasks",
-    ], repo_root)
+        "--reverse", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--no-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
+        "-G", '^status = "', "--format=__COMMIT__%ct", "-p", "--", ".taskboard/tasks",
+    ], repo_root, quote_paths=False)
     try:
         return _parse_transitions(lines)
     except gitops.GitError:
@@ -68,27 +71,66 @@ def _parse_transitions(lines):
 
     timestamp: float | None = None
     task: str | None = None
+    new_file = False
+    new_fences = 0
+    hunk_removed_status = False
+    hunk_new_line = 0
     for line in lines:
         commit = _COMMIT_LINE_RE.match(line)
         if commit is not None:
             timestamp = float(commit.group("ct"))
             task = None
+            new_file = False
+            new_fences = 0
+            hunk_removed_status = False
+            hunk_new_line = 0
             continue
         diff = _DIFF_LINE_RE.match(line)
         if diff is not None:
             path = _TASK_PATH_RE.match(diff.group("a"))
             task = path.group("task") if path is not None else None
+            new_file = False
+            new_fences = 0
+            hunk_removed_status = False
+            hunk_new_line = 0
+            continue
+        if task is None or timestamp is None:
+            continue
+        if line.startswith("new file mode "):
+            new_file = True
+            new_fences = 0
+            continue
+        hunk = _HUNK_LINE_RE.match(line)
+        if hunk is not None:
+            hunk_removed_status = False
+            hunk_new_line = int(hunk.group("new_start"))
+            continue
+        if new_file and line in ("++++", "+\ufeff+++"):
+            new_fences += 1
             continue
         status = _STATUS_LINE_RE.match(line)
-        if status is None or timestamp is None or task is None:
+        if status is None:
             continue
-        new = status.group("status")
-        if new not in STATUSES or line[0] != "+":
+        val = status.group("status")
+        if val not in STATUSES:
+            continue
+        if line[0] == "-":
+            hunk_removed_status = True
+            continue
+        # Only accept frontmatter status lines: inside a new file's +++ fence,
+        # paired with a removed -status line in the same hunk, or a first-seen
+        # frontmatter status near the top of an existing sheet.
+        if new_file:
+            if new_fences != 1:
+                continue
+        elif hunk_removed_status:
+            hunk_removed_status = False
+        elif not (committed.get(task) is None and 0 < hunk_new_line <= 25):
             continue
         previous = committed.get(task)
-        if previous is not None and previous != new:
-            transitions.setdefault(task, []).append((timestamp, previous, new))
-        committed[task] = new
+        if previous is not None and previous != val:
+            transitions.setdefault(task, []).append((timestamp, previous, val))
+        committed[task] = val
     return transitions, committed
 
 

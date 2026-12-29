@@ -28,6 +28,28 @@ def sheet_revision(path: Path) -> str:
         return ""
 
 
+def replace_atomic(
+    src: str | os.PathLike,
+    dst: str | os.PathLike,
+    *,
+    retries: int = 20,
+    delay: float = 0.01,
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows sharing errors."""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if winerror not in (5, 32, 33) or attempt + 1 >= max(1, retries):
+                raise
+            time.sleep(delay)
+
+
 def _wait_for_lock(deadline: float) -> None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -51,11 +73,6 @@ def _directory_lock(directory: Path, *, timeout: float | None = None) -> Iterato
                 fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY)
                 break
             except (FileExistsError, PermissionError) as exc:
-                if timeout is None:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.01)
-                    continue
                 if isinstance(exc, PermissionError):
                     winerror = getattr(exc, "winerror", None)
                     if winerror == 5 and not os.path.lexists(lock):
@@ -69,6 +86,12 @@ def _directory_lock(directory: Path, *, timeout: float | None = None) -> Iterato
                         # Sharing/lock violations and O_TEMPORARY lock contention
                         # can clear. Directory-level access denied cannot.
                         raise
+                retried_absent_access_denied = False
+                if timeout is None:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+                    continue
                 _wait_for_lock(deadline)
     else:
         import fcntl
@@ -110,7 +133,7 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> N
             if os.name != "nt" and path.is_file() and not path.is_symlink():
                 os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
             os.fsync(temp.fileno())
-        os.replace(tmp, path)  # Close the temporary file first on Windows.
+        replace_atomic(tmp, path)  # Close the temporary file first on Windows.
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise

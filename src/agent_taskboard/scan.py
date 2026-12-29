@@ -20,6 +20,14 @@ def _target(root: Path, entries: list[dict], ref: str | None) -> tuple[str, str]
     if ref:
         return ref, gitops.resolve_commit(ref, root)
     first = entries[0]
+    if (
+        not first.get("prunable")
+        and not first.get("detached")
+        and first.get("branch")
+        and first.get("head")
+        and first["head"].strip("0")
+    ):
+        return first["branch"], first["head"]
     # A linked checkout's current topic is not the coordinator's default.
     branch = config.detect_target_branch(Path(first["path"]))
     if gitops.branch_exists(branch, cwd=root):

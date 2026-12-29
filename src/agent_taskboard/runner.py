@@ -510,8 +510,14 @@ def _write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
+        if os.name != "nt":
+            # Create the temp file as 0600 before writing any content so
+            # active records and prompts are never briefly world-readable,
+            # while still writing via Path.write_text().
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        storage.replace_atomic(tmp, path)
     finally:
         if tmp.exists():
             try:
@@ -1433,6 +1439,40 @@ def execute_run(
                         sel.close()
                     except OSError:
                         pass
+                return
+
+        if os.name == "nt":
+            handle = None
+            fd = None
+            try:
+                import _winapi
+                import msvcrt
+
+                fd = stream.fileno()
+                handle = msvcrt.get_osfhandle(fd)
+                _winapi.PeekNamedPipe(handle)
+            except (AttributeError, OSError, ValueError):
+                handle = None
+            if handle is not None and fd is not None:
+                try:
+                    while True:
+                        try:
+                            available, _ = _winapi.PeekNamedPipe(handle)
+                        except BrokenPipeError:
+                            break
+                        if available:
+                            chunk = os.read(fd, min(4096, available))
+                            if not chunk:
+                                break
+                            _consume_chunk(chunk)
+                            if stop_reading.is_set() and time.monotonic() >= drain_deadline[0]:
+                                break
+                            continue
+                        if stop_reading.is_set():
+                            break
+                        time.sleep(0.01)
+                except (OSError, ValueError):
+                    pass
                 return
 
         read_fn = getattr(stream, "read1", stream.read)

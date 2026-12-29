@@ -436,6 +436,7 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
             ["git", "rev-parse", "--show-toplevel"],
             cwd=str(start),
             env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -958,6 +959,7 @@ def git_version() -> tuple[int, int] | None:
         proc = subprocess.run(
             ["git", "--version"],
             env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

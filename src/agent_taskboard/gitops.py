@@ -108,6 +108,7 @@ def _run(
         ["git", *args],
         cwd=str(cwd) if cwd is not None else None,
         env=env,
+        stdin=subprocess.DEVNULL if stdin is None else None,
         input=stdin.encode() if binary and stdin is not None else stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -139,7 +140,7 @@ def _git_stream(
     """Close both ends before waiting, even if the reader stops mid-record."""
     with subprocess.Popen(
         ["git", *args], cwd=str(cwd) if cwd is not None else None, env=git_env(),
-        stdin=subprocess.PIPE if interactive else None, stdout=subprocess.PIPE,
+        stdin=subprocess.PIPE if interactive else subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, encoding="utf-8" if text else None,
         errors="replace" if text else None,
     ) as proc:
@@ -161,9 +162,10 @@ def _git_stream(
         raise GitError(error)
 
 
-def log_lines(args: list[str], cwd: Path) -> Iterator[str]:
+def log_lines(args: list[str], cwd: Path, *, quote_paths: bool = True) -> Iterator[str]:
     """Stream Git history, discarding diagnostics and rejecting partial results."""
-    with _git_stream(["log", *args], cwd, text=True, error="could not read Git history") as proc:
+    cmd = ["log", *args] if quote_paths else ["-c", "core.quotePath=false", "log", *args]
+    with _git_stream(cmd, cwd, text=True, error="could not read Git history") as proc:
         for line in proc.stdout:
             yield line.rstrip("\n")
 
@@ -207,8 +209,10 @@ def resolve_target_commit(target: str, cwd: str | Path | None = None) -> str | N
     """Pin a target to a commit, preferring a local branch over a same-named tag."""
     if not isinstance(target, str) or not target or "\x00" in target or target.startswith("-"):
         return None
-    refs = (target,) if target.startswith("refs/") or target in ("HEAD", "@") else (
-        f"refs/heads/{target}", target,
+    refs = (
+        (target,)
+        if target.startswith("refs/") or target in ("HEAD", "@") or _HEX_OID_RE.fullmatch(target)
+        else (f"refs/heads/{target}", target)
     )
     for ref in refs:
         try:
@@ -553,7 +557,9 @@ def branch_snapshot(
             fields.append(f"%(ahead-behind:{target_oid})")
     proc = _run(
         ["for-each-ref", "--format=" + "\t".join(fields), "refs/heads"],
-        cwd=cwd, raw=True,
+        cwd=cwd,
+        raw=True,
+        env_extra={"LC_ALL": "C"} if (inline or target_oid) else None,
     )
     try:
         output = proc.stdout.decode("utf-8")
@@ -594,6 +600,14 @@ def branch_snapshot(
                 for key in ("ahead", "behind", "target_tip"):
                     entry.pop(key, None)
     return snapshot
+
+
+def is_unsupported_ahead_behind(exc: GitError) -> bool:
+    """Return True when ``for-each-ref`` rejected ``%(ahead-behind:...)`` as unsupported."""
+    detail = str(exc).lower()
+    if " failed: " in detail:
+        detail = detail.split(" failed: ", 1)[1]
+    return "unknown field name" in detail or "unsupported" in detail
 
 
 def local_branch_names(cwd: str | Path | None = None) -> set[str] | None:
@@ -895,8 +909,8 @@ def structured_diffstat(
 ) -> dict[str, Any]:
     """Stream numstat records without translating CR or LF in filenames."""
     args = [
-        "diff", "--no-ext-diff", "--no-textconv", "--numstat", "-z", "-M",
-        revision_range(base, branch, cwd),
+        "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+        "--numstat", "-z", "-M", revision_range(base, branch, cwd),
     ]
     files = []
     added = removed = 0
@@ -934,7 +948,13 @@ def structured_diffstat(
 
 def diff_stat(base: str, head: str, cwd: str | Path | None = None) -> str:
     """Return the ``git diff --stat base...head`` output."""
-    proc = _run(["diff", "--stat", revision_range(base, head, cwd)], cwd=cwd)
+    proc = _run(
+        [
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+            "--stat", revision_range(base, head, cwd),
+        ],
+        cwd=cwd,
+    )
     return proc.stdout.rstrip("\n")
 
 
@@ -1018,9 +1038,17 @@ def merge_branch(
 def conflicted_files(cwd: str | Path | None = None) -> list[str]:
     """Return the unmerged paths of an in-progress rebase or merge."""
     proc = _run(
-        ["diff", "--name-only", "--diff-filter=U"], cwd=cwd, check=False
+        [
+            "-c", "core.quotePath=false",
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+            "--name-only", "--diff-filter=U", "-z",
+        ],
+        cwd=cwd,
+        raw=True,
+        check=False,
     )
-    return [line for line in proc.stdout.splitlines() if line.strip()]
+    decoded = proc.stdout.decode("utf-8", errors="replace")
+    return [path for path in decoded.split("\0") if path]
 
 
 def remote_tracking_name(
@@ -1050,8 +1078,11 @@ def branch_delete(name: str, cwd: str | Path | None = None) -> None:
 
 def upstream_ref(target: str, cwd: str | Path | None = None) -> str | None:
     """Resolve the full upstream ref even when a tag shadows its short name."""
+    branch = target.removeprefix("refs/heads/")
+    if not branch:
+        return None
     proc = _run(
-        ["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", f"{target}@{{upstream}}"],
+        ["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", f"{branch}@{{upstream}}"],
         cwd=cwd,
         check=False,
     )
@@ -1184,8 +1215,9 @@ def upstream_status(target: str, cwd: str | Path | None = None) -> dict:
     ref = upstream_ref(target, cwd=cwd)
     if not ref or not ref.startswith("refs/remotes/"):
         return {"target": target, "upstream": None, "ahead": None, "behind": None}
+    branch = target.removeprefix("refs/heads/")
     proc = _run(
-        ["rev-list", "--count", "--left-right", f"refs/heads/{target}...{ref}"],
+        ["rev-list", "--count", "--left-right", f"refs/heads/{branch}...{ref}"],
         cwd=cwd,
     )
     parts = proc.stdout.split()
@@ -1417,7 +1449,10 @@ def changed_files(
     old and new paths are returned.
     """
     proc = _run(
-        ["diff", "--no-ext-diff", "--no-textconv", "--name-status", "-z", "-M", revision_range(base, head, cwd)],
+        [
+            "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
+            "--name-status", "-z", "-M", revision_range(base, head, cwd),
+        ],
         cwd=cwd,
     )
     tokens = proc.stdout.split("\0")
