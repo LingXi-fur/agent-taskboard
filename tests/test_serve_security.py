@@ -320,6 +320,30 @@ class ServeSecurityTests(unittest.TestCase):
     # Fix 2: security headers, Origin, Sec-Fetch-Site, Server, Host+method
     # ------------------------------------------------------------------ #
 
+    def test_static_revalidation_does_not_cover_dynamic_responses(self):
+        code, meta, source = self._raw_request("GET", "/app.js")
+        self.assertEqual(code, 200)
+        self.assertIn("EventSource", source)
+        self.assertEqual(meta["Cache-Control"], "private, no-cache")
+        self.assertIn("Accept-Encoding", meta["Vary"])
+        check = {"If-None-Match": meta["ETag"]}
+        code, headers, body = self._raw_request("GET", "/app.js", headers=check)
+        self.assertEqual((code, body), (304, ""))
+        self.assertEqual(headers["ETag"], meta["ETag"])
+        self.assertNotIn("Content-Length", headers)
+        self._assert_security_headers(headers, "asset revalidation")
+        cross = dict(check, Origin="https://example.invalid")
+        self.assertEqual(self._raw_request("GET", "/app.js", headers=cross)[0], 403)
+        for path in ("/", "/api/v1/workspace", "/api/v1/tasks?activity=paused"):
+            headers = {"If-None-Match": "*", "Accept-Encoding": "gzip"}
+            code, meta, body = self._raw_request("GET", path, headers=headers)
+            self.assertEqual(code, 200, path)
+            self.assertEqual(meta["Cache-Control"], "no-store", path)
+            self.assertNotIn("ETag", meta)
+            self.assertNotIn("Content-Encoding", meta)
+            self.assertTrue(body)
+            self._assert_security_headers(meta, path)
+
     def test_fix2_security_headers_and_server_on_all_endpoints(self):
         for path in ("/", "/app.js", "/api/v1/overview", "/api/v1/unknown"):
             status, headers, _ = self._raw_request("GET", path)

@@ -8,11 +8,13 @@ home session stores, task bodies or captured HTTP responses go into the report.
 from __future__ import annotations
 
 import argparse
+import gzip
 import http.client
 import json
 import os
 import statistics
 import sys
+import tempfile
 import threading
 import time
 import tracemalloc
@@ -22,7 +24,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_taskboard import cli, config, demo, notes, runner, serve, sessions, sheet
+from agent_taskboard import cli, config, demo, gitops, notes, runner, serve, sessions, sheet
 
 
 def read_note_event(response, marker: str) -> dict:
@@ -48,6 +50,103 @@ def read_note_event(response, marker: str) -> dict:
     raise AssertionError("no note in stream")
 
 
+def measure_checkout_scale(counts: Counter) -> dict:
+    """Isolate the status step. One registered tree below and above the scan cap."""
+    with tempfile.TemporaryDirectory(prefix="atb-checkout-cost-") as tmp:
+        root = Path(tmp).resolve()
+        repo, tree = root / "repo", root / "checkout"
+        repo.mkdir()
+        env = gitops.git_env()
+        env.update(GIT_AUTHOR_NAME="Demo", GIT_AUTHOR_EMAIL="demo@example.invalid",
+                   GIT_COMMITTER_NAME="Demo", GIT_COMMITTER_EMAIL="demo@example.invalid")
+        demo._git(repo, env, "init", "-q", "-b", "main")
+        demo._git(repo, env, "commit", "-qm", "Synthetic base", "--allow-empty")
+        gitops.worktree_add(tree, "feature", "main", cwd=repo)
+        sample = {}
+        prior = 0
+        for size in (320, 900):
+            for i in range(prior, size):
+                target = tree / f"group-{i // 40}" / f"file-{i}.txt"
+                if i % 40 == 0:
+                    target.parent.mkdir()
+                target.write_bytes(b"sample\n")
+            prior = size
+            demo._git(tree, env, "add", "--all")
+            demo._git(tree, env, "commit", "-qm", "Synthetic files")
+            if hasattr(serve, "QuietCheckouts"):
+                cache = serve.QuietCheckouts(repo)
+                cache.begin(gitops.worktree_list(cwd=repo), [tree])
+                read = cache.entries
+            else:
+                read = gitops.uncommitted_entries
+            assert not read(tree)
+            before = counts.copy()
+            times = []
+            for _ in range(7):
+                start = time.perf_counter()
+                assert not read(tree)
+                times.append(round((time.perf_counter() - start) * 1000, 3))
+            sample[str(size)] = {
+                "git": counts["git"] - before["git"],
+                "scandir": counts["scandir"] - before["scandir"],
+                "ms_median": statistics.median(times), "ms_samples": times,
+            }
+            # A first save of an existing clean file must invalidate reuse.
+            target.write_bytes(b"modified\n")
+            assert read(tree) == gitops.uncommitted_entries(tree) and read(tree)
+            target.write_bytes(b"sample\n")
+        return sample
+
+
+def measure_transfer(server, baseline: bool) -> dict:
+    """Read identical bytes before/after decoding, then revalidate as a browser would."""
+    def read(path, headers):
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
+        try:
+            conn.request("GET", path, headers=headers)
+            with conn.getresponse() as response:
+                return response.status, response.headers, response.read()
+        finally:
+            conn.close()
+
+    assets = [
+        ("/", b"</head>"), ("/app.js", b"EventSource"), ("/style.css", b":root"),
+        ("/locales/zh.json", b'"appTitle"'), ("/locales/en.json", b'"appTitle"'),
+    ]
+    if not baseline or "/interactions.js" in serve.STATIC_FILES:
+        assets.extend([("/interactions.js", b"const BoardUI"), ("/interactions.css", b".task-table")])
+    raw, cold, repeat = {}, {}, {}
+    for path, needle in assets:
+        code, _, body = read(path, {})
+        assert code == 200 and needle in body
+        if path == "/" and getattr(server, "low_resource", False):
+            assert b'name="atb-low-resource"' in body
+        headers = {"Accept-Encoding": "gzip, deflate"}
+        code, meta, wire = read(path, headers)
+        zipped = meta.get("Content-Encoding") == "gzip"
+        assert code == 200 and (gzip.decompress(wire) if zipped else wire) == body
+        if path == "/":
+            assert meta["Cache-Control"] == "no-store" and not zipped and "ETag" not in meta
+        if "ETag" in meta:
+            headers["If-None-Match"] = meta["ETag"]
+        status, _, data = read(path, headers)
+        assert status in (200, 304)
+        if status == 304:
+            assert not data and path != "/" and "If-None-Match" in headers
+        else:
+            assert data == wire
+        if not baseline and path != "/":
+            assert zipped and len(wire) < len(body) and status == 304
+        raw[path], cold[path], repeat[path] = len(body), len(wire), len(data)
+
+    def zh(files):
+        return sum(files.values()) - files["/locales/en.json"]
+
+    return {"asset_bytes": raw, "console_zh_bytes": zh(raw),
+            "first_zh_bytes": zh(cold), "reload_zh_bytes": zh(repeat),
+            "not_modified": sum(n == 0 for n in repeat.values())}
+
+
 def measure(baseline: bool) -> dict:
     counts = Counter()
     collect = sessions.collect_sessions
@@ -55,6 +154,8 @@ def measure(baseline: bool) -> dict:
     def track(event, args):
         if event == "subprocess.Popen" and args[0] == "git":
             counts["git"] += 1
+        elif event == "os.scandir":
+            counts["scandir"] += 1
 
     def scan(*args, **kwargs):
         counts["scans"] += 1
@@ -86,6 +187,8 @@ def measure(baseline: bool) -> dict:
         stack.callback(server.server_close)
         stack.callback(server.shutdown)
 
+        response_sizes = {}
+
         def request(path):
             conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=25)
             try:
@@ -93,43 +196,24 @@ def measure(baseline: bool) -> dict:
                 with conn.getresponse() as response:
                     if response.status != 200:
                         raise RuntimeError(f"response {response.status} for {path}")
-                    return json.load(response)
+                    body = response.read()
+                    response_sizes[path] = len(body)
+                    return json.loads(body)
             finally:
                 conn.close()
 
-        # Exercise packaged resources, including the default set by the server,
-        # before measuring Git commands or allocations.
-        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=15)
-        try:
-            assets = [
-                ("/", b"</head>"), ("/app.js", b"EventSource"), ("/style.css", b":root"),
-                ("/locales/zh.json", b'"appTitle"'), ("/locales/en.json", b'"appTitle"'),
-            ]
-            if not baseline or "/interactions.js" in serve.STATIC_FILES:
-                assets.extend([("/interactions.js", b"const BoardUI"), ("/interactions.css", b".task-table")])
-            asset_bytes = {}
-            for path, needle in assets:
-                conn.request("GET", path)
-                with conn.getresponse() as response:
-                    body = response.read()
-                    assert response.status == 200 and needle in body
-                    asset_bytes[path] = len(body)
-                    if path == "/" and saver:
-                        assert b'name="atb-low-resource"' in body
-        finally:
-            conn.close()
+        report = measure_transfer(server, baseline)
         sys.addaudithook(track)
+        report["checkout"] = measure_checkout_scale(counts)
         mode = "paused" if saver else "deferred"
         request("overview" + ("?activity=paused" if saver else ""))
         board = request("tasks?activity=" + mode)
         detail = request("tasks/T002?activity=" + mode)
         assert len(board["tasks"]) == 80 and detail["issue"] == "#42"
         assert board["conflicts"]["conflicts"]
-        report = {
-            "tasks": len(board["tasks"]), "automatic_session_scans": counts["scans"],
-            "asset_bytes": asset_bytes,
-            "console_zh_bytes": sum(asset_bytes.values()) - asset_bytes["/locales/en.json"],
-        }
+        report["tasks"] = len(board["tasks"])
+        report["automatic_session_scans"] = counts["scans"]
+        report["board_json_bytes"] = response_sizes["tasks?activity=" + mode]
         report["activity"] = mode
         if saver:
             assert board["activity_state"] == detail["usage_state"] == "paused"
@@ -203,6 +287,17 @@ def measure(baseline: bool) -> dict:
             # One worktree list and one status per active checkout.
             assert report["worktree_probe_git"] == 6
 
+        # Probe an unchanged fixture twice, separately from the stream's cache.
+        opts = {"quiet": serve.QuietCheckouts(env.repo_root)} if hasattr(serve, "QuietCheckouts") else {}
+        first = serve._worktree_checksum(env.repo_root, cfg, **opts)
+        before = counts["git"]
+        second = serve._worktree_checksum(env.repo_root, cfg, **opts)
+        report["repeat_probe_git"] = counts["git"] - before
+        if not baseline:
+            assert first == second
+            # One worktree listing plus the checkout with a draft.
+            assert 1 <= report["repeat_probe_git"] < report["worktree_probe_git"]
+
         # Exercise real, staggered SSE clients. Read a complete event and
         # leave each socket open during a common fixed idle window.
         streams = []
@@ -256,12 +351,21 @@ def main():
             for label, path in (
                 ("Board activity mode", ["activity"]),
                 ("Console HTML, styles, scripts and Chinese locale, bytes", ["console_zh_bytes"]),
+                ("First load incl. HTML with gzip offered, bytes", ["first_zh_bytes"]),
+                ("Reload incl. HTML using validators, bytes", ["reload_zh_bytes"]),
+                ("Static resources returning HTTP 304 across both locales", ["not_modified"]),
+                ("Board JSON body, bytes", ["board_json_bytes"]),
                 ("Rows per note update per tab", ["note", "rows"]),
                 ("SSE bytes for one note update per tab", ["note", "event_bytes"]),
                 ("Automatic session scans for list and drawer", ["automatic_session_scans"]),
                 ("Git calls to reread recent notes in an open drawer", ["history", "git_median"]),
                 ("HTTP median to reread recent notes, ms", ["history", "ms_median"]),
                 ("Git calls per uncached worktree check", ["worktree_probe_git"]),
+                ("Git calls per repeat worktree check", ["repeat_probe_git"]),
+                ("Git status calls over 7 clean checks, 320 files", ["checkout", "320", "git"]),
+                ("Median status check, 320 files, ms", ["checkout", "320", "ms_median"]),
+                ("Python directory scans over 7 checks, 900 files", ["checkout", "900", "scandir"]),
+                ("Median status check, 900 files, ms", ["checkout", "900", "ms_median"]),
                 ("Git calls, 3 idle tabs over 15 s", ["idle", "git_calls"]),
                 ("Server and child CPU seconds, idle", ["idle", "cpu_seconds"]),
                 ("Git calls per board read", ["board", "git_median"]),
@@ -280,14 +384,19 @@ def main():
                     return obj
                 print(f"| {label} | {value(old)} | {value(report)} |", file=f)
             print("\nFive HTTP reads per median. Timings describe this runner. "
-                  "Console sizes are raw response bodies before browser caching. "
+                  "Console sizes are response bodies only. The Chinese page uses one locale. "
                   "Three tabs received identical note frames. SSE bytes exclude refresh and heartbeat events. "
                   "Full detail uses the same URL in both. "
                   "Log memory is peak allocation during one isolated read, not total RSS.", file=f)
     # Count work, without failing on wall time or CPU speed. A 15-second
     # idle window has room for at most eight full probes of this fixture.
     assert 0 < report["idle"]["git_calls"] <= 8 * 8
-    assert report["history"]["git_median"] <= 1
+    assert report["checkout"]["320"]["git"] == 0
+    assert report["checkout"]["900"]["git"] == 7
+    assert report["checkout"]["900"]["scandir"] == 0
+    assert report["history"]["git_median"] == 0
+    assert report["reload_zh_bytes"] == report["asset_bytes"]["/"]
+    assert report["first_zh_bytes"] < report["console_zh_bytes"] // 2
     if old:
         assert report["detail"]["git_median"] <= old["detail"]["git_median"]
 

@@ -181,6 +181,19 @@ by the adapters; starting the server with `atb serve --redact` sets
 `null` (matching `atb sessions --redact`). Without `--redact`, `"redacted"`
 is `false` and the API returns the truncated summaries as before.
 
+## Console transfers
+
+The HTML entry page can contain an action token. It and JSON API responses use
+`Cache-Control: no-store`. API JSON uses compact separators, with the same fields.
+The stream keeps its separate event framing and cache policy.
+
+Only packaged scripts, styles and translations use private revalidation. With
+gzip enabled, the server keeps one compressed copy per file up to 256 KiB.
+The [weak validator](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2)
+identifies the decoded bytes. A matching `If-None-Match` produces HTTP 304
+without a body. Changed assets receive a new validator. The server retains
+neither the page nor task responses in this asset cache.
+
 ## `GET /api/v1/stream`
 
 Server-sent events. The server re-checks `.taskboard/` (file mtimes/sizes)
@@ -211,6 +224,19 @@ checks file metadata before its first event, even within an existing tab's
 poll interval. Repeated identical Git probes
 can wait up to four seconds before the next polling tick schedules a new
 probe. Task and note notifications remain independent of those probes.
+
+On a server started with `--low-resource`, the progress stream reuses only
+clean results from Git. It still checks registered branches and metadata for
+saves, additions, deletions and staging at the normal probe interval. Reuse
+expires after 30 seconds even if unchanged. This limit is independent of
+task and note delivery. The check covers up to eight registered active
+checkouts with up to 512 entries each and indexes up to 64 KiB. Dirty,
+large, linked-through-symlink and uncertain layouts use Git directly.
+Task lists, reviews, and mutations always perform their own checks.
+The resource-saving progress stream samples task sheets, eligible notes
+and test receipts separately. For the remaining metadata it checks files
+directly under `.taskboard/`, `agent-runs/` and `archive/`. Unrelated
+nested exports and build directories do not trigger board refreshes.
 
 ### Incremental note previews
 
