@@ -182,8 +182,11 @@ class ServeTests(unittest.TestCase):
         self.assertIn("text/html", content_type)
         for marker in ('id="summary"', 'id="swimlanes"', 'id="task-rows"',
                        'id="detail"', 'id="theme-toggle"', 'id="view-table-btn"',
+                       'id="inbox-toggle"', 'id="inbox-view"',
                        "/interactions.js", "/interactions.css", "/app.js", "/style.css"):
             self.assertIn(marker, body)
+        for path in ("/inbox.js", "/inbox.css"):
+            self.assertNotIn(path, body)  # Only fetch these on demand.
 
     def test_static_assets_and_locales(self):
         status, js, content_type = self._get("/app.js")
@@ -192,11 +195,13 @@ class ServeTests(unittest.TestCase):
         self.assertIn("EventSource", js)  # live updates without any CDN
         self.assertNotIn("http://", js.replace("http://127.0.0.1", ""))
 
-        for ext, mime, marker in (
-            ("js", "text/javascript", "const BoardUI"),
-            ("css", "text/css", ".task-table"),
+        for path, mime, marker in (
+            ("/interactions.js", "text/javascript", "const BoardUI"),
+            ("/interactions.css", "text/css", ".task-table"),
+            ("/inbox.js", "text/javascript", "export function buildInbox"),
+            ("/inbox.css", "text/css", ".inbox-list"),
         ):
-            status, asset, content_type = self._get(f"/interactions.{ext}")
+            status, asset, content_type = self._get(path)
             self.assertEqual(status, 200)
             self.assertIn(mime, content_type)
             self.assertIn(marker, asset)

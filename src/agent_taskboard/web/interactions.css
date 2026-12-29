@@ -42,6 +42,32 @@ button, input, textarea { font-family: var(--font-sans); }
 }
 :is(.plain-btn, .toast-mark, .move-option, .dep-chip) svg { flex-shrink: 0; }
 
+#inbox-toggle {
+  color: var(--ui-blue);
+  background: var(--accent-tint);
+  border: 1px solid transparent;
+  border-radius: 9px;
+  font: inherit;
+  font-weight: 600;
+  min-height: 30px;
+  padding: 4px 11px;
+  cursor: pointer;
+}
+#inbox-toggle::after {
+  display: inline-block;
+  content: "";
+  margin: 0 2px 3px 10px;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid;
+  border-bottom: 1.5px solid;
+  transform: rotate(45deg);
+}
+#inbox-toggle[aria-expanded=true]::after { transform: translateY(3px) rotate(225deg); }
+#inbox-toggle:is(:hover,[aria-expanded=true]) { border-color: var(--ui-blue); }
+#inbox-close { font-size: 23px; align-self: flex-start; }
+#inbox-status { color: var(--ui-quiet); font-size: 13px; }
+
 .topbar, .page { max-width: 1240px; }
 .topbar {
   top: 8px;
