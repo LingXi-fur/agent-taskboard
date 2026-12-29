@@ -126,7 +126,7 @@ class DecoderTests(TempStore):
         usage = {"input": 200, "output": 3, "cache_read": 4, "total": 207}
         self.assertEqual(parsed, ag._Parsed(
             "example", datetime.fromtimestamp(start, timezone.utc), end, "demo", usage,
-            [SessionEvent(end, "read_file /repo/a b", usage)],
+            [SessionEvent(end, 'read_file "/repo/a b"', usage)],
         ))
 
     def test_deep_tool_json_keeps_time_tool_and_sibling(self):

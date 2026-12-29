@@ -156,7 +156,7 @@ def _strip_file_uri(raw: str) -> str:
         path = f"//{parsed.netloc}{path}" if path.strip("/") else ""
     elif not path.strip("/"):
         path = ""
-    elif re.match(r"^/+[A-Za-z]:[\\/]", path):
+    elif re.match(r"^/+[A-Za-z](?::|%3[Aa])[\\/]", path):
         path = path.lstrip("/")
     return path or " "
 

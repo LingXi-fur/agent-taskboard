@@ -663,7 +663,7 @@ class BoardTests(BoardFixture):
               patch.object(cli.gitops, "uncommitted_files", return_value=[]),
               patch.object(cli.subprocess, "Popen", side_effect=AssertionError("must not spawn"))):
             for cmd in ("mvnw.cmd test", "gradlew.bat test", "./mytool.exe test"):
-                res = cli._run_test(cmd, self.repo, 5)
+                res = cli._run_test(cmd, self.repo, 5, lang="en")
                 self.assertEqual(res["exit_code"], 127, cmd)
                 self.assertIn("not found in worktree", res["output"])
         # Uppercase T1.MD preserves exact filename in GitHub annotations and SARIF URIs,

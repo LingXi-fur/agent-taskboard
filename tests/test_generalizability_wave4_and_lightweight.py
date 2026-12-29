@@ -148,7 +148,11 @@ class BoardTests(unittest.TestCase):
         spaced_uri = "file://" + ("/" if not path.as_posix().startswith("/") else "") + urlquote(path.as_posix()) + "#L1"
         tool_msg = _pb_bytes(2, b"view_file") + _pb_bytes(3, json.dumps({"TargetFile": spaced_uri}).encode("utf-8"))
         _, pb_evidence = agy_adapter._step_info(_pb_bytes(4, tool_msg))
-        self.assertEqual(list(sessions._evidence_paths(pb_evidence)), [str(path)])
+        self.assertEqual(list(sessions._evidence_paths(pb_evidence)), [path.as_posix()])
+        self.assertEqual(
+            agy_adapter._clean_text("file:///C%3A/My%20Repo/my%20file%232.md#L1"),
+            "C:/My Repo/my file#2.md",
+        )
         pb_sess = Session(
             "antigravity", "agy-spaced", branch="", started_at=now, last_active_at=now,
             usage={"total": 42}, events=[SessionEvent(now, pb_evidence, {"total": 42})],
@@ -173,7 +177,7 @@ class BoardTests(unittest.TestCase):
         ):
             cmd_tool = _pb_bytes(2, b"run_command") + _pb_bytes(3, json.dumps({"CommandLine": cmd_payload}).encode("utf-8"))
             _, cmd_ev = agy_adapter._step_info(_pb_bytes(4, cmd_tool))
-            self.assertEqual(list(sessions._evidence_paths(cmd_ev)), [str(path)], cmd_payload)
+            self.assertEqual(list(sessions._evidence_paths(cmd_ev)), [path.as_posix()], cmd_payload)
             for branch_val in ("", "topic"):
                 cmd_sess = Session(
                     "antigravity", "agy-cmd-uri", branch=branch_val, started_at=now, last_active_at=now,
@@ -210,7 +214,7 @@ class BoardTests(unittest.TestCase):
             amp_uri = "file://" + ("/" if not amp_path.as_posix().startswith("/") else "") + urlquote(amp_path.as_posix()) + "#L1"
             amp_tool = _pb_bytes(2, b"view_file") + _pb_bytes(3, json.dumps({"TargetFile": amp_uri}).encode("utf-8"))
             _, amp_pb_ev = agy_adapter._step_info(_pb_bytes(4, amp_tool))
-            self.assertEqual(list(sessions._evidence_paths(amp_pb_ev)), [str(amp_path)], amp_name)
+            self.assertEqual(list(sessions._evidence_paths(amp_pb_ev)), [amp_path.as_posix()], amp_name)
             self.assertEqual(
                 list(sessions._evidence_paths(adapter_base.evidence_text("read_file", {"file_path": str(amp_path)}))),
                 [str(amp_path)],
@@ -276,7 +280,7 @@ class BoardTests(unittest.TestCase):
                 3, json.dumps({"CommandLine": f"open {root_prefix} {ipv6_local_uri}"}).encode("utf-8")
             )
             _, ipv6_ev = agy_adapter._step_info(_pb_bytes(4, ipv6_tool))
-            self.assertEqual(list(sessions._evidence_paths(ipv6_ev)), [str(local)], root_prefix)
+            self.assertEqual(list(sessions._evidence_paths(ipv6_ev)), [local.as_posix()], root_prefix)
             ipv6_sess = Session(
                 "antigravity", "agy-ipv6-local", branch="", started_at=now, last_active_at=now,
                 usage={"total": 42}, events=[SessionEvent(now, ipv6_ev, {"total": 42})],
@@ -591,6 +595,8 @@ class BoardTests(unittest.TestCase):
         alternate = self.base / "alt metadata"
         alternate.mkdir()
         (alternate / "commondir").write_text("../sample repo/.git\n", encoding="utf-8")
+        # Git marks .git hidden on Windows; unlink before rewriting to avoid PermissionError.
+        (linked / ".git").unlink()
         (linked / ".git").write_text("gitdir: ../alt metadata\n", encoding="utf-8")
         with patch.object(subprocess, "Popen", side_effect=AssertionError):
             self.assertFalse(workspace._is_linked_worktree(linked))
