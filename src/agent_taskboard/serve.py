@@ -944,6 +944,7 @@ def _doctor_replacements(
     sheets: list[Sheet] | None = None,
     *,
     demo: bool = False,
+    worktree_entries: list[dict[str, str]] | None = None,
 ) -> list[tuple[str, str]]:
     """Build longest-first host-path replacements for doctor API diagnostics."""
     pairs: list[tuple[str, str]] = []
@@ -976,7 +977,12 @@ def _doctor_replacements(
             except (OSError, ValueError):
                 pass
     try:
-        for entry in gitops.worktree_list(cwd=repo_root):
+        entries = (
+            worktree_entries
+            if worktree_entries is not None
+            else gitops.worktree_list(cwd=repo_root)
+        )
+        for entry in entries:
             wt_path = entry.get("path")
             if wt_path:
                 p = Path(wt_path)
@@ -1020,12 +1026,21 @@ def _payload_doctor(
     demo: bool = False,
 ) -> dict[str, Any]:
     """Run read-only repository & adapter health checks in a single pass."""
-    raw, exit_code, loaded_cfg, loaded_sheets = doctor._run_doctor_with_context(repo_root)
+    worktree_entries: list[dict[str, str]] = []
+    raw, exit_code, loaded_cfg, loaded_sheets = doctor._run_doctor_with_context(
+        repo_root, worktrees_out=worktree_entries,
+    )
     if cfg is None:
         cfg = loaded_cfg
     if sheets is None:
         sheets = loaded_sheets
-    replacements = _doctor_replacements(repo_root, cfg, sheets, demo=demo)
+    replacements = _doctor_replacements(
+        repo_root,
+        cfg,
+        sheets,
+        demo=demo,
+        worktree_entries=worktree_entries if loaded_cfg is not None else None,
+    )
     checks_out: list[dict[str, Any]] = []
     adapters_out: list[dict[str, Any]] = []
     ok_count = info_count = warn_count = fail_count = 0
@@ -1371,46 +1386,71 @@ def _action_check_task(
     data: dict[str, Any],
     *,
     write_lock: threading.Lock | None = None,
+    sheet: Sheet | None = None,
+    branches: dict[str, dict] | None = None,
+    target_tip: str | None = None,
+    commits_verified: bool = False,
 ) -> tuple[int, dict]:
     cli = _cli()
-    cli._require_commits(repo_root)
-    sheet = cli._load_task(repo_root, task_id)
+    if not commits_verified:
+        cli._require_commits(repo_root)
+    if sheet is None:
+        sheet = cli._load_task(repo_root, task_id)
     if not sheet.base or not sheet.branch:
         raise AtbError(f"task {task_id} is not started yet")
 
-    worktree = checks.resolve_worktree(cfg, sheet)
-    committed = checks.task_committed(sheet, cfg, repo_root)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+    branch_entry = None
+    if branches is not None:
+        branch_ref = checks.resolve_snapshot_local_branch(
+            sheet.branch, branches, repo_root, allow_full_ref=False
+        )
+        if branch_ref is not None:
+            branch_entry = branches[branch_ref[0]]
+    if branch_entry is not None:
+        ahead, behind = checks.snapshot_counts(
+            branch_entry, target_tip or "", sheet.base, repo_root, gitops.rev_list_count
+        )
+        committed = checks.snapshot_committed(
+            branch_entry, target_tip or "", sheet.base, ahead, repo_root
+        )
+    else:
+        committed = checks.task_committed(sheet, cfg, repo_root)
+        ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
     uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
     all_paths = cli._dedup(committed + uncommitted)
     classification = scope.classify(all_paths, sheet.allow, sheet.deny)
     denied = [p for p in all_paths if classification[p] == "denied"]
     outside = [p for p in all_paths if classification[p] == "outside"]
-    ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
 
     ok = not (denied or outside)
     run_tests = _parse_bool(data, "run_tests", False)
     strict = _parse_bool(data, "strict", False)
     test_result: dict | None = None
+    test_skipped: str | None = None
     if run_tests:
         if not worktree.exists():
             raise AtbError(f"worktree for {task_id} does not exist")
-        command = sheet.test or cfg.test
-        if cfg.isolate_home:
-            test_result, home_files = cli._run_test_isolated(
-                command, worktree, cfg.test_timeout
-            )
-            test_result["home_writes"] = bool(home_files)
-            test_result["home_files"] = home_files[:20]
-            test_result["home_files_more"] = max(0, len(home_files) - 20)
+        command = checks.effective_test_command(sheet, cfg)
+        if not command:
+            test_skipped = "no test command configured"
         else:
-            test_result = cli._run_test(command, worktree, cfg.test_timeout)
-        if write_lock is not None:
-            with write_lock:
+            if cfg.isolate_home:
+                test_result, home_files = cli._run_test_isolated(
+                    command, worktree, cfg.test_timeout
+                )
+                test_result["home_writes"] = bool(home_files)
+                test_result["home_files"] = home_files[:20]
+                test_result["home_files_more"] = max(0, len(home_files) - 20)
+            else:
+                test_result = cli._run_test(command, worktree, cfg.test_timeout)
+            if write_lock is not None:
+                with write_lock:
+                    cli._append_run(repo_root, sheet.id, command, test_result)
+            else:
                 cli._append_run(repo_root, sheet.id, command, test_result)
-        else:
-            cli._append_run(repo_root, sheet.id, command, test_result)
-        if test_result["exit_code"] != 0 or test_result.get("home_writes"):
-            ok = False
+            if test_result["exit_code"] != 0 or test_result.get("home_writes"):
+                ok = False
 
     if uncommitted and strict:
         ok = False
@@ -1427,6 +1467,8 @@ def _action_check_task(
     }
     if test_result is not None:
         payload["test"] = test_result
+    if test_skipped is not None:
+        payload["test_skipped"] = test_skipped
     return 200, payload
 
 
@@ -1878,13 +1920,46 @@ def _action_batch_check(
     *,
     write_lock: threading.Lock | None = None,
 ) -> tuple[int, dict[str, Any]]:
+    cli = _cli()
     run_tests = _parse_bool(data, "run_tests", False)
     strict = _parse_bool(data, "strict", False)
-    sheets = _sheets(repo_root)
+    sheet_files: dict[int, str] = {}
+    sheets = cli._load_tasks(repo_root, match_id=True, sheet_files=sheet_files)
     active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
+
+    commits_verified = False
+    branches: dict[str, dict] | None = None
+    target_tip: str | None = None
+    if active:
+        try:
+            commits_verified = gitops.has_commits(repo_root)
+        except (GitError, OSError):
+            commits_verified = False
+    if commits_verified and not run_tests:
+        try:
+            branches = gitops.branch_snapshot(
+                cfg.target,
+                cwd=repo_root,
+                ahead_behind=True,
+                count_local_target=True,
+            )
+        except (GitError, ValueError):
+            try:
+                branches = gitops.branch_snapshot(cwd=repo_root)
+            except (GitError, OSError, ValueError):
+                branches = None
+        except OSError:
+            branches = None
+        if branches is not None:
+            try:
+                target_tip = checks.snapshot_target_tip(cfg.target, branches, repo_root)
+            except (GitError, OSError):
+                branches = None
+                target_tip = None
 
     results: list[dict[str, Any]] = []
     for sheet in active:
+        canonical = sheet if sheet_files.get(id(sheet)) == f"{sheet.id}.md" else None
         try:
             _status_code, payload = _action_check_task(
                 repo_root,
@@ -1892,6 +1967,10 @@ def _action_batch_check(
                 sheet.id,
                 {"run_tests": run_tests, "strict": strict},
                 write_lock=write_lock,
+                sheet=canonical,
+                branches=branches,
+                target_tip=target_tip,
+                commits_verified=commits_verified,
             )
             entry: dict[str, Any] = {
                 "id": sheet.id,
@@ -1907,6 +1986,8 @@ def _action_batch_check(
             }
             if "test" in payload:
                 entry["test"] = payload["test"]
+            if "test_skipped" in payload:
+                entry["test_skipped"] = payload["test_skipped"]
             results.append(entry)
         except (AtbError, GitError) as exc:
             msg = str(exc)
@@ -3702,7 +3783,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_json_body()
-            repo_root, cfg, _sheets_list, _ = self._context(query)
+            repo_root, cfg, _ = self._repo_config(query)
             if path == "/api/v1/issues/preview":
                 status, payload = _action_preview_issue(self.server, repo_root, body)
                 self._send_json(payload, status=status)

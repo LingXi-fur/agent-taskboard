@@ -998,8 +998,8 @@ Resource saver pauses automatic session attribution, idle alerts, usage and budg
 
 Both modes include these optimizations by default.
 
-- **Liquid Glass** renders the background orbs once and keeps the live indicator still, so neither triggers GPU repaints at idle (0 fps). Only the top bar, drawer, modals and toasts use backdrop blur.
-- **Built-in gzip** cuts the initial console asset transfer from about 515 KB to 108 KB. On reload, matching `ETag` values let the server return `304 Not Modified` without resending unchanged assets.
+- **Liquid Glass** renders the background orbs once and keeps the live indicator still, so neither triggers GPU repaints at idle (0 fps). Interactive motion (inline SVG glass refraction, sliding segmented controls, FLIP reflow, rolling KPI counters, and tactile drag-and-drop) uses zero third-party bundles and respects `prefers-reduced-motion` and `?theme=contrast`. Only the top bar, drawer, modals and toasts use backdrop blur.
+- **Built-in gzip** cuts the initial console asset transfer from about 530 KB to 113 KB. On reload, matching `ETag` values let the server return `304 Not Modified` without resending unchanged assets.
 
 In either mode, hiding a live page closes its stream and suspends scheduled reads. Returning to it reconnects and reconciles the board without discarding draft notes. Sheets and notes retain the `--poll` cadence. Git-only edits can take a few more seconds after an idle period as unchanged probes back off. Click the live indicator to refresh immediately.
 

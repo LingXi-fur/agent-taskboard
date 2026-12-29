@@ -257,6 +257,7 @@ def _pointer_path(base: Path, value: str) -> Path:
 
 
 _GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
+_REFTABLE_HEAD = "ref: refs/heads/.invalid"
 _MAX_SYMREF_DEPTH = 8
 _MAX_EXTRA_REFS = 256
 
@@ -265,6 +266,7 @@ def _is_valid_ref(ref: str) -> bool:
     names = ref.split("/", 32)
     return not (
         not ref.startswith("refs/")
+        or ref == "refs/heads/.invalid"
         or len(names) > 32
         or "\\" in ref
         or ":" in ref
@@ -429,14 +431,33 @@ def repo_fingerprint(
                 return  # The loose ref may be absent or packed.
         raise ValueError("symbolic ref chain too deep")
 
-    def checkout(directory: _Directory) -> None:
+    reftable_seen: set[Path] = set()
+
+    def reftable_stamp(directory: _Directory) -> None:
+        if directory.path in reftable_seen:
+            return
+        with directory_ctx(directory.path / "reftable", directory) as rdir:
+            info = rdir.info("tables.list")
+            if info is None or not stat.S_ISREG(info.st_mode):
+                raise ValueError("missing or unsafe reftable/tables.list")
+            raw = rdir.read_regular("tables.list", 64 * 1024)
+            if raw is None:
+                raise ValueError("unreadable reftable/tables.list")
+            parts.append((rdir.path / "tables.list", *_signature(info), raw))
+        reftable_seen.add(directory.path)
+
+    def checkout(directory: _Directory) -> bool:
         stamp(directory, "index")
         stamp(directory, "HEAD")
         head = git_line_fn(directory.path / "HEAD", directory)
+        if head == _REFTABLE_HEAD:
+            reftable_stamp(directory)
+            return True
         if not _is_valid_head(head):
             raise ValueError("invalid or unreadable HEAD")
         if head.startswith("ref: "):
             refs.add(head[5:])
+        return False
 
     def matches_pointer(base: Path, value: str, expected: Path) -> bool:
         # Git writes "../.." in commondir and may use relative worktree
@@ -498,8 +519,15 @@ def repo_fingerprint(
                     if not matches_pointer(gitdir, git_line_fn(gitdir / "gitdir", linked), marker):
                         return None
                     stamp(linked, "commondir")
+                shared_head = git_line_fn(shared / "HEAD", common)
                 if not (
-                    _is_valid_head(git_line_fn(shared / "HEAD", common))
+                    (
+                        _is_valid_head(shared_head)
+                        or (
+                            shared_head == _REFTABLE_HEAD
+                            and _is_directory(shared / "reftable", common, directory_ctx=directory_ctx)
+                        )
+                    )
                     and _is_directory(shared / "objects", common, directory_ctx=directory_ctx)
                     and _is_directory(shared / "refs", common, directory_ctx=directory_ctx)
                 ):
@@ -512,7 +540,9 @@ def repo_fingerprint(
 
             parts.append((common.path, info.st_dev, info.st_ino))
             stamp(common, "packed-refs")
-            checkout(common)
+            is_reftable_common = checkout(common)
+            if common.info("reftable") is not None:
+                reftable_stamp(common)
             if common.info("worktrees") is not None:
                 with directory_ctx(common.path / "worktrees", common) as worktrees:
                     for name in worktrees.names(128):
@@ -520,8 +550,9 @@ def repo_fingerprint(
                             parts.append(name)
                             stamp(directory, "gitdir")
                             checkout(directory)
-            for ref in sorted(refs):
-                ref_stamp(common, ref)
+            if not is_reftable_common:
+                for ref in sorted(refs):
+                    ref_stamp(common, ref)
             return tuple(parts)
     except (OSError, ValueError, NotImplementedError):
         return None

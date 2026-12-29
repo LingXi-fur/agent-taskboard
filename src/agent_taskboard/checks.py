@@ -42,8 +42,12 @@ class RegisteredWorktrees:
 
     def _common(self, path: Path) -> Path:
         if path not in self.common:
-            value = gitops._run(["rev-parse", "--git-common-dir"], cwd=path).stdout
-            self.common[path] = (path / value.removesuffix("\n")).resolve(strict=True)
+            kind, common, _gitdir = config._checkout_info(path)
+            if kind in ("main", "linked", "separate") and common is not None:
+                self.common[path] = common
+            else:
+                value = gitops._run(["rev-parse", "--git-common-dir"], cwd=path).stdout
+                self.common[path] = (path / value.removesuffix("\n")).resolve(strict=True)
         return self.common[path]
 
     @gitops.per_worktree()

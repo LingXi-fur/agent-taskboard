@@ -346,7 +346,16 @@ def _check_active_tasks(
             hints.append(f"atb start {sheet.id} (or update task status)")
             continue
         try:
-            actual_branch = (observed_branches or {}).get(wt) or gitops.current_branch(cwd=wt)
+            actual_branch = None
+            if observed_branches:
+                actual_branch = observed_branches.get(wt)
+                if not actual_branch:
+                    try:
+                        actual_branch = observed_branches.get(wt.resolve())
+                    except OSError:
+                        actual_branch = None
+            if not actual_branch:
+                actual_branch = gitops.current_branch(cwd=wt)
         except gitops.GitError as exc:
             problems.append(f"{sheet.id} worktree error: {exc}")
             hints.append(f"git -C {shlex.quote(str(wt))} switch {shlex.quote(sheet.branch)}")
@@ -397,7 +406,12 @@ def _check_gc_leftovers(
 
 
 def _check_orphan_worktrees(
-    valid_sheets: list[Sheet], cfg: config.Config | None, repo_root: Path
+    valid_sheets: list[Sheet],
+    cfg: config.Config | None,
+    repo_root: Path,
+    *,
+    worktree_entries: list[dict[str, str]] | None = None,
+    worktree_error: gitops.GitError | None = None,
 ) -> dict[str, Any]:
     if cfg is None:
         return _check_entry(
@@ -414,12 +428,19 @@ def _check_orphan_worktrees(
     if tasks_dir.is_dir():
         for sheet_path in tasks_dir.glob("*.md"):
             known_wts.add((wt_root / sheet_path.stem).resolve())
-    try:
-        entries = gitops.worktree_list(cwd=repo_root)
-    except gitops.GitError as exc:
+    if worktree_error is not None:
         return _check_entry(
-            "orphans", "FAIL", f"cannot list worktrees: {exc}", "check git worktree list"
+            "orphans", "FAIL", f"cannot list worktrees: {worktree_error}", "check git worktree list"
         )
+    if worktree_entries is not None:
+        entries = worktree_entries
+    else:
+        try:
+            entries = gitops.worktree_list(cwd=repo_root)
+        except gitops.GitError as exc:
+            return _check_entry(
+                "orphans", "FAIL", f"cannot list worktrees: {exc}", "check git worktree list"
+            )
 
     main_path = Path(entries[0]["path"]).resolve() if entries else None
     orphans: list[str] = []
@@ -976,9 +997,13 @@ def _check_hooks(repo_root: Path) -> dict[str, Any]:
     )
 
 
-def _check_gitignore(repo_root: Path) -> dict[str, Any]:
+def _check_gitignore(
+    repo_root: Path, *, ignored: dict[str, bool] | None = None
+) -> dict[str, Any]:
     """WARN when local-only .taskboard state could be committed by mistake."""
-    if _is_path_gitignored(repo_root, ".taskboard/notes/T001.jsonl"):
+    rel = ".taskboard/notes/T001.jsonl"
+    is_ignored = ignored[rel] if (ignored is not None and rel in ignored) else _is_path_gitignored(repo_root, rel)
+    if is_ignored:
         return _check_entry(
             "gitignore", "OK", ".taskboard/notes/ is ignored by git"
         )
@@ -988,6 +1013,41 @@ def _check_gitignore(repo_root: Path) -> dict[str, Any]:
         ".taskboard/notes/ is not in .gitignore (atb note stores notes there)",
         "echo '.taskboard/notes/' >> .gitignore (atb init does this for new repos)",
     )
+
+
+def _gitignored_paths(repo_root: Path, rel_paths: list[str]) -> dict[str, bool]:
+    """Check multiple paths in ONE ``git check-ignore -z --stdin`` call."""
+    if not rel_paths:
+        return {}
+    if len(rel_paths) == 1:
+        return {rel_paths[0]: _is_path_gitignored(repo_root, rel_paths[0])}
+    try:
+        payload = ("\0".join(rel_paths) + "\0").encode("utf-8")
+        proc = subprocess.run(
+            ["git", "check-ignore", "-z", "--stdin"],
+            cwd=str(repo_root),
+            env=gitops.git_env(),
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if proc.returncode == 1:
+            return {p: False for p in rel_paths}
+        if proc.returncode == 0:
+            raw_hits = {
+                item.decode("utf-8", errors="replace")
+                for item in proc.stdout.split(b"\0")
+                if item
+            }
+            norm_hits = {item.rstrip("/") for item in raw_hits}
+            return {
+                p: (p in raw_hits or p.rstrip("/") in norm_hits)
+                for p in rel_paths
+            }
+    except OSError:
+        pass
+    return {p: _is_path_gitignored(repo_root, p) for p in rel_paths}
 
 
 def _is_path_gitignored(repo_root: Path, rel_path: str) -> bool:
@@ -1027,7 +1087,10 @@ def _is_path_gitignored(repo_root: Path, rel_path: str) -> bool:
 
 
 def _check_agent_runs_gitignore(
-    repo_root: Path, cfg: config.Config | None
+    repo_root: Path,
+    cfg: config.Config | None,
+    *,
+    ignored: dict[str, bool] | None = None,
 ) -> dict[str, Any] | None:
     """WARN when ``.taskboard/agent-runs/`` exists (or ``[runners]`` is configured) and is not gitignored."""
     runs_dir = repo_root / ".taskboard" / "agent-runs"
@@ -1036,7 +1099,9 @@ def _check_agent_runs_gitignore(
     has_runners = isinstance(raw_runners, dict) and bool(raw_runners)
     if not runs_exists and not has_runners:
         return None
-    if _is_path_gitignored(repo_root, ".taskboard/agent-runs/"):
+    rel = ".taskboard/agent-runs/"
+    is_ignored = ignored[rel] if (ignored is not None and rel in ignored) else _is_path_gitignored(repo_root, rel)
+    if is_ignored:
         return _check_entry(
             "agent-runs",
             "OK",
@@ -1184,6 +1249,7 @@ def _check_adapters() -> list[dict[str, Any]]:
 def _run_doctor_with_context(
     repo_root: Path, *, failures_only: bool = False, task_id: str | None = None,
     observed_branches: dict[Path, str] | None = None,
+    worktrees_out: list[dict[str, str]] | None = None,
 ) -> tuple[dict[str, Any], int, config.Config | None, list[Sheet]]:
     """Run health checks once and also return the guarded config & valid sheets."""
     git_item = _check_git_version()
@@ -1193,6 +1259,50 @@ def _run_doctor_with_context(
         repo_root, existing_branches=local_branches, lower_branches=lower_branches,
     )
     sheets_item, valid_sheets = _check_sheets(repo_root)
+
+    worktree_entries: list[dict[str, str]] | None = None
+    worktree_error: gitops.GitError | None = None
+    caller_observed: dict[Path, str] = {}
+    if observed_branches:
+        for obs_path, obs_branch in observed_branches.items():
+            if not obs_branch:
+                continue
+            caller_observed[obs_path] = obs_branch
+            try:
+                caller_observed[obs_path.resolve()] = obs_branch
+            except OSError:
+                pass
+    merged_observed: dict[Path, str] | None = caller_observed or None
+    if cfg is not None:
+        try:
+            worktree_entries = gitops.worktree_list(cwd=repo_root)
+        except gitops.GitError as exc:
+            worktree_error = exc
+        if worktrees_out is not None and worktree_entries is not None:
+            worktrees_out.extend(worktree_entries)
+        if worktree_entries:
+            _, repo_common, _ = config._checkout_info(repo_root)
+            if repo_common is not None:
+                inferred: dict[Path, str] = {}
+                for entry in worktree_entries:
+                    if entry.get("bare") or entry.get("prunable") or entry.get("detached"):
+                        continue
+                    wt_branch = entry.get("branch")
+                    wt_path_raw = entry.get("path")
+                    if not wt_branch or not wt_path_raw:
+                        continue
+                    try:
+                        wt_path = Path(wt_path_raw).resolve()
+                    except OSError:
+                        continue
+                    kind, common, _gitdir = config._checkout_info(wt_path)
+                    if kind in ("main", "linked", "separate") and common == repo_common:
+                        inferred[wt_path] = wt_branch
+                if inferred:
+                    if caller_observed:
+                        inferred.update(caller_observed)
+                    merged_observed = inferred
+
     # The review drawer reports only failures for its selected task. Sheet
     # and dependency validation above still covers the entire repository.
     active = valid_sheets
@@ -1200,21 +1310,39 @@ def _run_doctor_with_context(
         active = [s for s in valid_sheets if s.id == task_id]
     active_item = _check_active_tasks(
         active, cfg, repo_root, existing_branches=local_branches, lower_branches=lower_branches,
-        observed_branches=observed_branches,
+        observed_branches=merged_observed,
     )
     upstream_item = None if failures_only else _check_upstream(cfg, repo_root)
     # Neither GC suggestions nor optional session adapters can produce a FAIL.
     leftover_item = None if failures_only else _check_gc_leftovers(
         valid_sheets, cfg, repo_root, existing_branches=local_branches, lower_branches=lower_branches,
     )
-    orphan_item = _check_orphan_worktrees(valid_sheets, cfg, repo_root)
-    gitignore_item = None if failures_only else _check_gitignore(repo_root)
-    agent_runs_item = _check_agent_runs_gitignore(repo_root, cfg)
+    orphan_item = _check_orphan_worktrees(
+        valid_sheets, cfg, repo_root,
+        worktree_entries=worktree_entries, worktree_error=worktree_error,
+    )
+    if failures_only:
+        gitignore_item = None
+        agent_runs_item = None
+    else:
+        runs_dir = repo_root / ".taskboard" / "agent-runs"
+        raw_runners = cfg.extra.get("runners") if cfg is not None else None
+        need_agent_runs = (
+            runs_dir.exists()
+            or runs_dir.is_symlink()
+            or (isinstance(raw_runners, dict) and bool(raw_runners))
+        )
+        ignore_targets = [".taskboard/notes/T001.jsonl"]
+        if need_agent_runs:
+            ignore_targets.append(".taskboard/agent-runs/")
+        ignored_map = _gitignored_paths(repo_root, ignore_targets)
+        gitignore_item = _check_gitignore(repo_root, ignored=ignored_map)
+        agent_runs_item = _check_agent_runs_gitignore(repo_root, cfg, ignored=ignored_map)
     archive_item = _check_archive(repo_root)
     budget_item = _check_budgets(cfg)
     templates_item = _check_templates(cfg)
-    runner_items = _check_runners(cfg)
-    hooks_item = _check_hooks(repo_root)
+    runner_items = [] if failures_only else _check_runners(cfg)
+    hooks_item = None if failures_only else _check_hooks(repo_root)
     adapter_items = [] if failures_only or not config.sessions_enabled(cfg) else _check_adapters()
 
     items = [
@@ -1236,7 +1364,8 @@ def _run_doctor_with_context(
         templates_item,
     ])
     items.extend(runner_items)
-    items.append(hooks_item)
+    if hooks_item is not None:
+        items.append(hooks_item)
     items.extend(adapter_items)
     has_fail = any(item["status"] == "FAIL" for item in items)
     has_warn = any(item["status"] == "WARN" for item in items)

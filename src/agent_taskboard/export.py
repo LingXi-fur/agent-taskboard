@@ -273,10 +273,26 @@ def build_export(
         merged = sheet.id in merges
         session_info = _segment_session_info(segments)
         branch_entry = branch_heads.get(sheet.branch) if branch_heads is not None else None
+        uncommitted_paths: list[str] | None = None
+        if sheet.status in checks.ACTIVE_STATUSES and sheet.branch:
+            worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+            if worktree.exists():
+                uncommitted_paths = (
+                    list(dict.fromkeys(
+                        path
+                        for _status, paths in stale.uncommitted_entries(
+                            sheet, cfg, repo_root=repo_root
+                        )
+                        for path in paths
+                    ))
+                    if (worktree / ".git").exists()
+                    else []
+                )
         file_ts = (
             stale.file_activity_at(
                 sheet, cfg, repo_root,
                 commit_ts=branch_entry.get("committer_time") if branch_entry else None,
+                uncommitted_paths=uncommitted_paths,
             )
             if sheet.status in checks.ACTIVE_STATUSES
             else None
@@ -295,29 +311,38 @@ def build_export(
                     has_branch = sheet.status == "doing" and gitops.branch_exists(sheet.branch, cwd=repo_root)
                 if sheet.status == "doing" and has_branch:
                     start = base if base is not None else sheet.base
-                    all_paths = checks.task_changed_paths(sheet, cfg, repo_root, base=start)
-                    if branch_entry is not None and "ahead" in branch_entry:
+                    if base is not None and branch_entry is not None and "ahead" in branch_entry:
                         ahead = branch_entry["ahead"]
                     else:
                         ahead, _ = checks.task_ahead_behind(sheet, cfg, repo_root, base=start)
+                    if base is not None and branch_entry is not None and ahead == 0 and "ahead" in branch_entry:
+                        committed: list[str] = []
+                    else:
+                        committed = checks.task_committed(sheet, cfg, repo_root, base=start)
+                    all_paths = list(dict.fromkeys(committed + (uncommitted_paths or [])))
             except (gitops.GitError, OSError):
                 # A branch may have disappeared since for-each-ref. Verify evidence live.
                 branch_entry = None
                 head_resolved = False
                 all_paths = []
                 ahead = None
-        evidence = checks.evaluate_test_evidence(
-            repo_root, cfg, sheet,
-            current_head=branch_entry["tip"] if branch_entry is not None else None,
-            head_resolved=head_resolved,
-        )
+        test_result: str | None = None
+        if sheet.status in checks.ACTIVE_STATUSES:
+            evidence = checks.evaluate_test_evidence(
+                repo_root, cfg, sheet,
+                current_head=branch_entry["tip"] if branch_entry is not None else None,
+                uncommitted=uncommitted_paths,
+                head_resolved=head_resolved,
+            )
+            test_result = checks.test_status(evidence)
         activity_fields = stale.stale_fields(
             sheet, cfg, repo_root,
             file_ts=file_ts,
             session_info=session_info,
             ahead=ahead,
-            test_result=checks.test_status(evidence),
+            test_result=test_result,
             all_paths=all_paths,
+            uncommitted_paths=uncommitted_paths,
         )
         tasks.append({
             "id": sheet.id,

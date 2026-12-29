@@ -42,8 +42,25 @@ _NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+#: Explicit "new file" cues safe for whole-body detection (Chinese + specific English phrases).
+_NEW_FILE_BODY_RE = re.compile(
+    r"(?:新文件|新建|\bnew\s+files?\b|"
+    r"\bcreate(?:d|s|ing)?\s+(?:a\s+|the\s+)?(?:new\s+)?(?:file|module|script|test|doc|sheet|page|component)s?\b|"
+    r"\badd(?:ed|s|ing)?\s+(?:a\s+)?new\s+(?:file|module|script|test|doc|sheet|page|component)s?\b)",
+    re.IGNORECASE,
+)
+
+#: Broader creation verbs recognized when appearing on the exact line mentioning the path.
+_NEW_FILE_LINE_RE = re.compile(
+    r"(?:新文件|新建|\bnew\s+files?\b|\bcreate(?:d|s|ing)?\b|\badd(?:ed|s|ing)?\s+(?:a\s+)?new\b|\bintroduce(?:d|s|ing)?\b)",
+    re.IGNORECASE,
+)
+
 #: Explicit "modify existing" verbs used to avoid over-broad "new file" suppression.
-_EDIT_ONLY_RE = re.compile(r"(?:修改|改动|更新)")
+_EDIT_ONLY_RE = re.compile(
+    r"(?:修改|改动|更新|\b(?:edit|edits|edited|editing|modify|modifies|modified|modifying|update|updates|updated|updating)\b)",
+    re.IGNORECASE,
+)
 
 @dataclass(frozen=True)
 class Finding:
@@ -164,8 +181,8 @@ def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
 
 
 def _body_marks_path_new(body: str, path: str) -> bool:
-    """Return whether ``body`` mentions ``path`` alongside '新文件' or '新建'."""
-    if "新文件" not in body and "新建" not in body:
+    """Return whether ``body`` marks ``path`` as a newly created file (zh/en)."""
+    if not _NEW_FILE_LINE_RE.search(body):
         return False
     norm = path.strip("/")
     if not norm:
@@ -175,17 +192,20 @@ def _body_marks_path_new(body: str, path: str) -> bool:
     if norm not in body:
         if basename and "." in basename:
             return any(
-                basename in line and ("新文件" in line or "新建" in line)
+                basename in line and bool(_NEW_FILE_LINE_RE.search(line))
                 for line in lines
             )
         return False
 
     path_lines = [line for line in lines if norm in line]
-    if any("新文件" in line or "新建" in line for line in path_lines):
+    if any(_NEW_FILE_LINE_RE.search(line) for line in path_lines):
         return True
+    # Only apply whole-body new-file suppression when the body contains a
+    # specific file-creation cue (avoiding generic prose like "create a PR").
+    if not _NEW_FILE_BODY_RE.search(body):
+        return False
     # If every mention of the path explicitly says "modify/update" without
-    # mentioning "新文件"/"新建", treat it as an edit of an expected existing
-    # file rather than a new file.
+    # mentioning creation, treat it as an edit of an expected existing file.
     if path_lines and all(_EDIT_ONLY_RE.search(line) for line in path_lines):
         return False
     return True
@@ -296,11 +316,14 @@ def _extract_rule_chunks(body: str) -> list[str]:
 
 
 def _extract_rule_paths(
-    body: str, tree: tuple[set[str], set[str]] | None
+    body: str,
+    tree: tuple[set[str], set[str]] | None,
+    *,
+    chunks: list[str] | None = None,
 ) -> list[str]:
     """Extract backticked paths to be edited from rule / only-edit sections."""
     paths: list[str] = []
-    for chunk in _extract_rule_chunks(body):
+    for chunk in (chunks if chunks is not None else _extract_rule_chunks(body)):
         negated_indent: int | None = None
         for line in chunk.splitlines():
             stripped = line.strip()
@@ -330,18 +353,22 @@ def _extract_rule_paths(
 
 
 def _check_body_path_not_allowed(
-    sheet: Sheet, tree: tuple[set[str], set[str]] | None
+    sheet: Sheet,
+    tree: tuple[set[str], set[str]] | None,
+    *,
+    chunks: list[str] | None = None,
 ) -> list[Finding]:
     """Warn when paths listed in rule / only-edit sections are not allowed.
 
     Reuses :func:`scope.classify` (which delegates to :func:`scope.match`) so
     lint matches ``atb check`` exactly.
     """
-    paths = _extract_rule_paths(sheet.body, tree)
+    paths = _extract_rule_paths(sheet.body, tree, chunks=chunks)
     if not paths:
         return []
     classification = scope.classify(paths, sheet.allow, sheet.deny)
     files, dirs = tree if tree is not None else (set(), set())
+    by_basename: dict[str, list[str]] | None = None
     findings: list[Finding] = []
     for path in paths:
         status = classification[path]
@@ -356,8 +383,12 @@ def _check_body_path_not_allowed(
                 and path not in files
                 and path not in dirs
             ):
-                suffix = "/" + path
-                sub_matches = [f for f in files if f.endswith(suffix)]
+                if by_basename is None:
+                    by_basename = {}
+                    for tracked in files:
+                        if "/" in tracked:
+                            by_basename.setdefault(tracked.rsplit("/", 1)[1], []).append(tracked)
+                sub_matches = by_basename.get(path, [])
                 if sub_matches and all(
                     v == "ok"
                     for v in scope.classify(sub_matches, sheet.allow, sheet.deny).values()
@@ -481,19 +512,25 @@ def lint_sheet(
         known_ids = (
             {p.stem for p in tasks_dir.glob("*.md")} if tasks_dir.is_dir() else set()
         )
+    rule_chunks = _extract_rule_chunks(sheet.body)
+    needs_tree = any(
+        not _is_glob(entry) and entry.strip("/") for entry in sheet.allow
+    ) or any("`" in chunk for chunk in rule_chunks)
     ref = sheet.base or "HEAD"
     ref_label = sheet.base[:12] if sheet.base else "HEAD"
-    if tree_cache is not None:
-        if ref not in tree_cache:
-            tree_cache[ref] = _git_tree_paths(repo_root, ref)
-        tree = tree_cache[ref]
-    else:
-        tree = _git_tree_paths(repo_root, ref)
+    tree: tuple[set[str], set[str]] | None = None
+    if needs_tree:
+        if tree_cache is not None:
+            if ref not in tree_cache:
+                tree_cache[ref] = _git_tree_paths(repo_root, ref)
+            tree = tree_cache[ref]
+        else:
+            tree = _git_tree_paths(repo_root, ref)
 
     findings: list[Finding] = []
     findings.extend(_check_id_mismatch(sheet, id_prefix=id_prefix))
     findings.extend(_check_allow_missing_path(sheet, tree, ref_label))
-    findings.extend(_check_body_path_not_allowed(sheet, tree))
+    findings.extend(_check_body_path_not_allowed(sheet, tree, chunks=rule_chunks))
     findings.extend(_check_allow_deny_overlap(sheet))
     findings.extend(_check_no_acceptance(sheet, lang=lang))
     findings.extend(_check_depends_missing(sheet, known_ids))

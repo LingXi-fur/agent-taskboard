@@ -567,12 +567,13 @@ class McpServer:
             else:
                 targets = [s for s in sheets if s.status == "todo"]
             known_ids = {s.id for s in sheets}
+            tree_cache: dict[str, tuple[set[str], set[str]] | None] = {}
             lint_issues = []
             for task in targets:
                 lint_issues.extend(
                     lint.lint_sheet(
                         task, self.repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix,
-                        lang=config.resolve_lang(cfg=cfg)
+                        lang=config.resolve_lang(cfg=cfg), tree_cache=tree_cache,
                     )
                 )
             return {
