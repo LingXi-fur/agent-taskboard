@@ -273,17 +273,15 @@
             <span id="detail-id-badge" class="detail-id num"></span>
             <span id="detail-status-slot"></span>
             <a id="detail-pr-link" class="text-action" target="_blank" rel="noopener noreferrer" hidden></a>
+            <button id="check-pr" class="text-action" type="button" aria-controls="pr-checks" aria-expanded="false" hidden></button>
           </div>
           <h2 id="detail-heading" class="detail-title"></h2>
         </div>
-        <button id="detail-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="detail-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
+      <section id="pr-checks" class="detail-body" hidden></section>
       <div id="detail" class="detail-body"></div>
-      <div class="detail-foot">
+      <div id="detail-foot" class="detail-foot">
         <div id="detail-actions" class="detail-actions"></div>
         <div id="rework-box" class="inline-form" hidden>
           <textarea id="rework-note-input" class="form-textarea" rows="2"></textarea>
@@ -306,11 +304,7 @@
     <div class="modal-card" tabindex="-1">
       <div class="detail-head">
         <h2 id="create-heading" class="detail-title"></h2>
-        <button id="create-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="create-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <form id="create-form" class="modal-body">
         <div id="issue-import-field" class="form-field issue-import-bar" hidden>
@@ -405,11 +399,7 @@
     <div class="modal-card help-card" tabindex="-1">
       <div class="detail-head">
         <h2 id="help-heading" class="detail-title"></h2>
-        <button id="help-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="help-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <div id="help-body" class="modal-body"></div>
     </div>
@@ -423,11 +413,7 @@
           <div id="dnd-meta" class="detail-head-meta"></div>
           <h2 id="dnd-heading" class="detail-title"></h2>
         </div>
-        <button id="dnd-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="dnd-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <div id="dnd-body" class="modal-body"></div>
     </div>
@@ -441,11 +427,7 @@
           <h2 id="standup-heading" class="detail-title"></h2>
           <p id="standup-sub" class="card-sub"></p>
         </div>
-        <button id="standup-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="standup-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <div class="modal-body standup-body">
         <div class="standup-controls">
@@ -476,11 +458,7 @@
           <h2 id="archive-heading" class="detail-title"></h2>
           <p id="archive-sub" class="card-sub"></p>
         </div>
-        <button id="archive-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="archive-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <div class="modal-body archive-body">
         <p id="archive-error" class="form-error" hidden></p>
@@ -512,11 +490,7 @@
             <button id="pr-lang-en" class="seg-btn pr-lang-btn" type="button" aria-pressed="true">EN</button>
             <button id="pr-lang-zh" class="seg-btn pr-lang-btn" type="button" aria-pressed="false">中文</button>
           </div>
-          <button id="pr-close" class="icon-btn" type="button" aria-label="Close">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-              <path d="M4 4l8 8M12 4l-8 8"/>
-            </svg>
-          </button>
+          <button id="pr-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
         </div>
       </div>
       <div id="pr-body" class="modal-body pr-body">

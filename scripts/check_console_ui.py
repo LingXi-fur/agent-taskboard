@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from check_inbox import assert_inbox_contrast, inbox_check
+from check_pr_checks import lookup_check, sample_check
 from playwright.sync_api import expect
 
 
@@ -608,6 +609,16 @@ def interaction_check(browser, port):
         page.goto(f"http://127.0.0.1:{port}/?lang=zh&view=list&theme=light&live=0")
         page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
         inbox_check(page, capture, assert_fits)
+        page.locator("#inbox-toggle").click()
+        page.locator('#inbox [data-key="wait"]').click()
+        page.locator('#inbox [data-key="link-T002"]').click()
+        sample_check(page, capture, assert_fits)
+        page.locator("#inbox-close").click()
+        lookup_check(page, capture, assert_fits)
+        # Reload discards the intercepted response and the transient lookup.
+        page.reload()
+        page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+        expect(page.locator("#pr-checks")).to_be_empty()
         palette_check(page)
         table_check(page)
         move_check(page)
@@ -634,6 +645,13 @@ def interaction_check(browser, port):
         assert_fits(page, ".inbox-brief pre")
         assert_inbox_contrast(page)
         capture(page, "inbox-contrast")
+        page.locator('.inbox-actions [data-key="open"]').click()
+        page.locator("#check-pr").click()
+        expect(page.locator(".checks-history")).to_contain_text("Passed after retry")
+        assert_fits(page, ".checks-source")
+        assert page.locator(".checks-run").first.evaluate("el => !el.getAnimations().length")
+        capture(page, "checks-contrast")
+        page.locator("#detail-close").click()
         page.locator("#inbox-close").click()
         assert "inbox=1" not in page.url
         assert_fits(page, "#view-modes")
@@ -700,6 +718,7 @@ def touch_check(browser, port):
         capture(page, "inbox-mobile")
         page.locator('#inbox [data-key="link-T002"]').tap()
         expect(page.locator(".inbox-info")).to_have_attribute("data-task", "T002")
+        sample_check(page, capture, assert_fits, touch=True)
         page.locator("#inbox-close").tap()
         expect(page.locator(".completion")).to_be_hidden()
         page.locator("#motion-mode").select_option("full")

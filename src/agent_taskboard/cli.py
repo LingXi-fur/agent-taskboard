@@ -4569,6 +4569,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="branch to inspect (default: repository default branch)",
     )
     p_ci.add_argument(
+        "--pr", metavar="URL", help="inspect GitHub Actions for this pull request's current head",
+    )
+    p_ci.add_argument(
         "--limit",
         type=int,
         default=10,

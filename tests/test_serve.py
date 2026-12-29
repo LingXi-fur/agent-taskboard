@@ -182,10 +182,10 @@ class ServeTests(unittest.TestCase):
         self.assertIn("text/html", content_type)
         for marker in ('id="summary"', 'id="swimlanes"', 'id="task-rows"',
                        'id="detail"', 'id="theme-toggle"', 'id="view-table-btn"',
-                       'id="inbox-toggle"', 'id="inbox-view"',
+                       'id="inbox-toggle"', 'id="inbox-view"', 'id="check-pr"', 'id="pr-checks"',
                        "/interactions.js", "/interactions.css", "/app.js", "/style.css"):
             self.assertIn(marker, body)
-        for path in ("/inbox.js", "/inbox.css"):
+        for path in ("/inbox.js", "/inbox.css", "/pr-checks.js", "/pr-checks.css"):
             self.assertNotIn(path, body)  # Only fetch these on demand.
 
     def test_static_assets_and_locales(self):
@@ -200,6 +200,8 @@ class ServeTests(unittest.TestCase):
             ("/interactions.css", "text/css", ".task-table"),
             ("/inbox.js", "text/javascript", "export function buildInbox"),
             ("/inbox.css", "text/css", ".inbox-list"),
+            ("/pr-checks.js", "text/javascript", "export function mountChecks"),
+            ("/pr-checks.css", "text/css", ".checks-run"),
         ):
             status, asset, content_type = self._get(path)
             self.assertEqual(status, 200)

@@ -148,12 +148,12 @@ async function fetchJSON(url, signal) {
   return response.json();
 }
 
-async function postJSON(url, body) {
+async function postJSON(url, body, signal) {
   const headers = { "Content-Type": "application/json" };
   if (state.actionToken) headers["X-ATB-Token"] = state.actionToken;
   const response = await fetch(url, {
     method: "POST",
-    headers,
+    headers, signal,
     body: JSON.stringify(body || {}),
   });
   let payload = {};
@@ -828,6 +828,100 @@ function toggleResourceMode() {
   fetchAll().catch(showError);
 }
 
+// Requests for CSS and the module start together. Keep one successful load
+// per feature and let a missing stylesheet be retried without a page reload.
+const panels = new Map();
+function loadPanel(name) {
+  if (panels.has(name)) return panels.get(name);
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = "/" + name + ".css";
+  const style = new Promise((resolve, reject) => {
+    link.onload = resolve;
+    link.onerror = reject;
+  });
+  document.head.append(link);
+  const ready = Promise.all([import("./" + name + ".js"), style])
+    .then(([module]) => module).catch(error => {
+      link.remove();
+      panels.delete(name);
+      throw error;
+    });
+  panels.set(name, ready);
+  return ready;
+}
+
+const prChecks = (() => {
+  const button = $("check-pr");
+  const host = $("pr-checks");
+  let active;
+
+  function available() {
+    return !state.observe && (state.demo || (!state.workspace?.redacted && !state.readOnly && state.actionToken));
+  }
+
+  function identity(task) {
+    return JSON.stringify([state.repoVersion, state.lang, task?.id, task?.pr_url,
+      task?.review_head, task?.branch || "", task?.status]);
+  }
+
+  function sync() {
+    const task = state.detail;
+    const changed = task && identity(task) !== identity(state.tasks.find(row => row.id === task.id));
+    const offline = ["reconnecting", "stale"].includes(state.liveState);
+    if (active && (offline || changed || !available() || active.key !== identity(task))) return hide();
+    button.hidden = !task || !available();
+    button.disabled = Boolean(offline || changed);
+    button.setAttribute("aria-expanded", String(Boolean(active)));
+    const label = t(active ? "prChecks.back" : state.demo ? "prChecks.example" : "prChecks.title");
+    if (button.textContent !== label) button.textContent = label;
+  }
+
+  function hide() {
+    if (!active) return;
+    active.request.abort();
+    BoardUI.clearCopies(host);
+    active = null;
+    host.replaceChildren();
+    host.hidden = true;
+    $("detail").hidden = false;
+    $("detail-foot").hidden = false;
+    sync();
+    if (button.hidden || button.disabled) $("detail-close").focus();
+    else button.focus({ preventScroll: true });
+  }
+
+  async function show() {
+    const task = state.detail;
+    if (!task || !available() || button.hidden || button.disabled || active) return;
+    const current = active = { key: identity(task), request: new AbortController() };
+    const url = apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/pr-checks`);
+    $("detail").hidden = true;
+    $("detail-foot").hidden = true;
+    host.hidden = false;
+    host.setAttribute("aria-label", t("prChecks.title"));
+    host.textContent = t("prChecks.loading");
+    host.scrollTop = 0;
+    sync();
+    button.focus({ preventScroll: true });
+    try {
+      const module = await loadPanel("pr-checks");
+      if (active !== current) return;
+      module.mountChecks(host, {
+        lang: state.lang, demo: state.demo, link: task.pr_url, recorded: task.review_head,
+        read: value => postJSON(url, { url: value, linked: Boolean(task.pr_url),
+          review_head: task.review_head }, current.request.signal),
+        signal: current.request.signal, copy: BoardUI.copy, clearCopies: BoardUI.clearCopies,
+      });
+    } catch {
+      if (active === current) host.textContent = t("prChecks.loadError");
+    }
+  }
+
+  button.addEventListener("click", () => active ? hide() : show());
+  return { sync, show, hide, available, isOpen: () => Boolean(active) };
+})();
+
 // On-demand, read-only view of the same board. Recheck current state when
 // the assets arrive: the user may already have closed it or switched repos.
 const inbox = (() => {
@@ -836,18 +930,9 @@ const inbox = (() => {
 
   function load() {
     loading = true;
-    const link = document.createElement("link");
-    link.rel = "stylesheet";
-    link.href = "/inbox.css";
-    const css = new Promise((resolve, reject) => {
-      link.onload = resolve;
-      link.onerror = reject;
-    });
-    document.head.append(link);
-    Promise.all([import("./inbox.js"), css]).then(([module]) => {
+    loadPanel("inbox").then(module => {
       create = module.createInbox;
     }).catch(() => {
-      link.remove();
       failed = true;
     }).finally(() => {
       loading = false;
@@ -895,7 +980,10 @@ const inbox = (() => {
       return;
     }
     if (body.hidden) body.hidden = false;
-    if (!view) view = create(body, { t, openTask: openDetail, copy: BoardUI.copy, clearCopies: BoardUI.clearCopies });
+    if (!view) view = create(body, {
+      t, openTask: openDetail, copy: BoardUI.copy, clearCopies: BoardUI.clearCopies,
+      showChecks: prChecks.available() ? (id, el) => openDetail(id, el, true) : null,
+    });
     if (state.tasks !== snapshot || language !== state.lang) {
       view.update(state.tasks, state.conflicts, state.lang);
       snapshot = state.tasks;
@@ -953,7 +1041,7 @@ function showProgress() {
     // A note can keep the existing Git badges. A status/branch transition
     // must wait for a fresh readiness calculation.
     return old && old.status === row.status && old.branch === row.branch
-      ? { ...old, ...row } : row;
+      ? { ...old, ...row, review_head: row.review_head } : row;
   });
   state.overview.summary = null;
   $("summary-sec").hidden = false;
@@ -1081,6 +1169,7 @@ function syncTime() {
 
 function setLiveState(mode) {
   state.liveState = mode;
+  if (prChecks.isOpen() || state.detail) prChecks.sync();
   inbox.render();
   const pill = $("live-indicator");
   pill.hidden = !mode || mode === "off";
@@ -2586,6 +2675,7 @@ function updateSelectionHighlight(id) {
 }
 
 function renderDetailHeader(row) {
+  prChecks.sync();
   $("detail-id-badge").textContent = row.id;
   $("detail-status-slot").replaceChildren();
   if (row.status) $("detail-status-slot").append(statusBadge(row.status));
@@ -2627,7 +2717,7 @@ function pendingDetail(id) {
   $("detail-close").focus();
 }
 
-function openDetail(id, triggerEl) {
+function openDetail(id, triggerEl, checks = false) {
   closeStandupModal();
   closeArchiveModal();
   closePrModal({ skipFocus: true });
@@ -2649,7 +2739,7 @@ function openDetail(id, triggerEl) {
   updateSelectionHighlight(id);
   $("rework-box").hidden = true;
   if (state.detail?.id !== id) pendingDetail(id);
-  renderDetail(id, { preserveFocus: false });
+  renderDetail(id, { preserveFocus: false, checks });
 }
 
 function safeGitHubUrl(rawUrl) {
@@ -3553,6 +3643,7 @@ async function renderDetail(id, options) {
   document.body.style.overflow = "hidden";
 
   renderDetailHeader(detail);
+  if (options?.checks) prChecks.show();
   $("copy-handoff").hidden = false;
   const copyPrBtn = $("copy-pr");
   if (copyPrBtn) copyPrBtn.hidden = !detail.branch || detail.history_only;
@@ -4132,7 +4223,7 @@ async function renderDetail(id, options) {
   }
 
   if (noteRevision !== state.noteRevision) refreshNoteHistory(id);
-  if (!preserveFocus) {
+  if (!preserveFocus && !prChecks.isOpen()) {
     $("detail-close").focus();
   }
 }
@@ -4457,6 +4548,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
+  prChecks.hide();
   BoardUI.clearCopies($("detail-sec"));
   cancelNoteRead();
   cancelDetailRefresh();
@@ -6276,7 +6368,7 @@ function renderSessions() {
 function trapFocusInContainer(container, event) {
   if (!container) return;
   const focusables = [...container.querySelectorAll(
-    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    'button:not([disabled]), [href], summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
   )].filter((el) => el.tabIndex >= 0 && el.offsetParent !== null);
   if (!focusables.length) return;
   const first = focusables[0];
@@ -6378,6 +6470,14 @@ function onKeyDown(event) {
       event.preventDefault();
       closeCreateModal();
     }
+    return;
+  }
+
+  if (prChecks.isOpen()) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      prChecks.hide();
+    } else if (event.key === "Tab") trapDetailFocus(event);
     return;
   }
 

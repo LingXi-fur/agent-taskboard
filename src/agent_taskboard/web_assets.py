@@ -71,7 +71,7 @@ class AssetStore:
             if zipped is None:
                 import gzip
 
-                zipped = gzip.compress(raw, compresslevel=4, mtime=0)
+                zipped = gzip.compress(raw, compresslevel=5, mtime=0)
                 if len(zipped) <= 256 * 1024:
                     self._cache[filename] = version, tag, zipped
             return tag, zipped

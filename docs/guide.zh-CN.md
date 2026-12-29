@@ -629,6 +629,21 @@ main 当前：绿
 - **混合失败判定**：只要有任何 job/step 真失败，即使同次运行里混有 runner 容量取消，也一律判为 `real-failure`，并列出最多 3 个失败的 `job / step`。
 - **只读与出错提示**：绝不触发 rerun 或 cancel；未安装 `gh`、未登录、断网或不在 git 仓库且未给 `--repo` 时，给出清晰提示并以退出码 2 退出，不抛堆栈。
 
+#### 核对 PR 提交
+
+使用完整的 github.com 链接和本机 `gh` 账号。账号需要能读取该 PR 及其 Actions。
+
+```bash
+atb ci --pr https://github.com/OWNER/REPO/pull/42
+atb ci --pr https://github.com/OWNER/REPO/pull/42 --limit 5 --json
+```
+
+每行对应 PR 当前提交上的一次工作流运行。重试归入同一行。同一提交上由其他事件触发的运行仍独立显示，一次重试成功不会掩盖另一个工作流的失败。可点原始运行核对作业详情。结果不覆盖分支保护、外部检查、模拟合并产生的其他提交和审批。
+
+默认读取 10 次运行，可选 1–20。最多读取两次运行的作业历史，优先检查失败项。历史不全或列表为空时无法断定通过。结束前再次核对 PR 的提交和状态。`--pr` 与 `--repo`、`--branch` 分开使用。
+
+如需把 PR 关联到任务，可在任务单的 TOML 头部填写 `pr_url` 和可选的 `review_head`（40 位小写十六进制提交号）。[网页](console-interactions.md#核对-pr)也支持临时查询，链接不落盘。查询不会改动任务或重跑工作流。
+
 ---
 
 ## 状态机
@@ -703,6 +718,7 @@ stateDiagram-v2
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | 带 schema 版本的只读 JSON 导出：任务、原生 agent 会话 ID 与 token 用量（见 `docs/export.zh-CN.md`）。 |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | 导出单文件静态 HTML 看板（默认 `zh`，卡住阈值默认 `120` 分钟）。 |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | 启动本地交互控制台（液态玻璃顶栏含 SSE 实时连接胶囊、门禁看板拖拽、`+ 新建任务` GitHub Issue 快速导入、Linear/Raycast 键盘导航 `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`、只读磨砂液态玻璃 PR 描述预览弹窗 `p`、零活跃/全完成液态玻璃空态主卡片、归档管理弹窗、一键批量检查与同步预演、抽屉内安全配置化 Runner 预演/启动与「运行中…」实时状态、可点击 GitHub Issue 卡片、按 `s` / `⌘K` 打开每日站会摘要弹窗、内联 Diff、依赖 DAG、升级版 `--demo` 演示仓库、窄屏响应式布局）和 JSON API v1（只用标准库，无 CDN）；`--observe` 只显示本机 agent 会话；`--redact` 完全隐藏会话消息摘要。 |
+| `atb ci --pr URL [--limit N] [--json] [--lang zh\|en]` | 只读核对 PR 当前提交上的 GitHub Actions。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | 只读查询本机 `gh` 的近期 CI 运行，区分 `real-failure`（列最多 3 个失败 job/step）、`runner-capacity`、`superseded`、`running`、`ok`、`unknown` 并标注 rerun 首次结果。 |
 | `atb completion zsh\|bash\|fish` | 动态生成命令行补全脚本（支持实时任务号补全）。 |
 

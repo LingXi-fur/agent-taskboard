@@ -43,7 +43,8 @@ repository and no `.taskboard/` are needed.
 - Every task endpoint (`/api/v1/tasks`, `/api/v1/tasks/{id}`,
   `/api/v1/tasks/{id}/prompt`, `/api/v1/tasks/{id}/diff`,
   `/api/v1/tasks/{id}/pr`, `/api/v1/tasks/{id}/run-log`,
-  `/api/v1/tasks/{id}/run`, `/api/v1/issues/preview`, `/api/v1/conflicts`,
+  `/api/v1/tasks/{id}/run`, `/api/v1/tasks/{id}/pr-checks`,
+  `/api/v1/issues/preview`, `/api/v1/conflicts`,
   `/api/v1/templates`, `/api/v1/standup`, `/api/v1/stats`, `/api/v1/events`,
   `/api/v1/archive`, `/api/v1/archive/restore`, `/api/v1/batch/check`,
   `/api/v1/batch/sync-preview`, `/api/v1/runners` —
@@ -423,6 +424,8 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
 `X-ATB-Token` alongside the existing Host, Origin, and `Sec-Fetch-Site` checks
 (and supports `?repo=<name>` in workspace mode):
 
+- `POST /api/v1/tasks/{id}/pr-checks` — [read a PR snapshot](#pr-checks) using local
+  `gh`. Requires the current action token. No task write or workflow operation.
 - `POST /api/v1/issues/preview` — fetch a strictly read-only GitHub Issue
   preview via local `gh issue view` for the `+ New task` quick-import bar
   (CSRF-protected, loopback-only, returns `404` in observe mode, `501` under
@@ -858,6 +861,51 @@ Object: `repo`, `branch`, `limit`, `summary` (`{branch, status, text}`),
 `runs`. Each run: `id`, `number`, `workflow`, `branch`, `event`, `status`,
 `conclusion`, `created_at`, `updated_at`, `attempt`, `reruns`, `category`,
 `first_attempt_category`, `failures` (`[{job, step}]`), `url`.
+
+## PR checks
+
+`atb ci --pr URL --json` reads a snapshot for one GitHub PR head. The same
+reader powers `POST /api/v1/tasks/{id}/pr-checks`. Only canonical github.com
+PR URLs are supported. The HTTP request body for a linked task is
+
+```json
+{
+  "url": "https://github.com/OWNER/REPO/pull/42",
+  "linked": true,
+  "review_head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+```
+
+Send the exact task URL and its optional recorded SHA from the detail endpoint.
+For a task without a link, send `linked: false` with a URL for one lookup. The
+server never persists the pasted URL. A mismatched task or a changing PR returns
+`409`. Other responses include `400` for invalid input, `403` for demo, redaction
+or invalid token, `429` if a lookup is already running and `502` on a failed
+upstream read. The standard observe and read-only restrictions apply.
+
+The snapshot includes `url`, `head`, `state`, `checked_at` (UTC), `total`,
+`partial` and `runs`. HTTP also returns `linked` and nullable `review_head` and
+`local_head`. The latter two are null for a temporary lookup. The local branch
+ref is resolved locally, without uploading any task content.
+
+- Each run includes `id`, `name`, `event`, `attempt`, `url`, `conclusion`,
+  `outcome`, `history` and `limited`. Outcomes are `passed`, `failed`,
+  `unassigned`, `running`, `action`, `skipped`, `cancelled`, `neutral` or `unknown`.
+  History summarizes job evidence by attempt. A failure can include the first
+  observed failing `job` and `step`. A cancellation with no assigned runner
+  and no steps can include `runner_job` and the `unassigned` count. This does
+  not establish the cause of cancellation.
+- The reader makes at most five `gh api` GET calls with a shared 20-second
+  subprocess budget. Two PR reads bracket a [run listing filtered by head SHA](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository)
+  and up to two [job listings across attempts](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)
+  (one page of 100 jobs per run). It displays up to eight attempts per run.
+  `partial` flags omitted runs. `limited` flags missing or truncated job details
+  for a run selected for inspection. No logs, automatic retries or polling.
+  Comparing an optional notification commit ID happens entirely in the browser.
+  Jobs copied to later attempts are never summed as independent tests.
+- A snapshot covers GitHub Actions visible on the requested commit. It can
+  include other events on that commit and excludes PR approvals, third-party
+  statuses and checks attached only to another SHA.
 
 ## `atb diff --json`
 
