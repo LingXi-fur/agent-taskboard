@@ -154,7 +154,7 @@ class BoardTest(unittest.TestCase):
         self.exercise_english()
 
     def test_board_english(self):
-        with self.cfg.open("a") as handle:
+        with self.cfg.open("a", encoding="utf-8") as handle:
             handle.write('lang = "en"\n')
         self.exercise_english()
 

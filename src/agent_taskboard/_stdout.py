@@ -40,7 +40,7 @@ def deliver(command, argv):
         if output.closed_pipe and output.stream is sys.__stdout__:
             # Avoid another failed flush (exit 120) during Python shutdown.
             try:
-                with open(os.devnull, "w") as sink:
+                with open(os.devnull, "w", encoding="utf-8") as sink:
                     os.dup2(sink.fileno(), output.stream.fileno())
             except OSError:
                 # A closed descriptor or unavailable devnull must not replace

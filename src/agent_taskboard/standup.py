@@ -11,13 +11,14 @@ from __future__ import annotations
 import functools
 import json
 import re
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from . import checks, config, gitops, notes, render, stale
 from .errors import AtbError
-from .sheet import Sheet, validate_task_id
+from .sheet import TASK_ID_RE, Sheet, scan_markdown, validate_task_id
 
 _REL_SPEC_RE = re.compile(r"^\s*(\d+)\s*([mhdwMHDW])\s*$")
 _SUPPORTED_FORMATS = ("text", "markdown")
@@ -109,8 +110,39 @@ def _last_note_for(note_dir: Path | None, task_id: str) -> dict[str, str] | None
         return None
 
 
+def _done_event(rec: Any) -> datetime | None:
+    if not isinstance(rec, dict):
+        return None
+    status = rec.get("to") or rec.get("status") or rec.get("event") or rec.get("kind") or rec.get("type")
+    if status == "done":
+        return _parse_iso_utc(rec.get("timestamp") or rec.get("at") or rec.get("ts"))
+    return None
+
+
+# Timestamp-led history entries only, optionally with a list marker or commit ID.
+_DONE_LINE = re.compile(
+    r"\s*(?:[-*+]\s+)?(?P<bracket>\[)?"
+    r"(?P<stamp>\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?)"
+    r"(?(bracket)\])\s+(?:[0-9a-f]{7,64}\s+)?"
+    r"(?:(?:todo|doing|review|rework|dropped)\s*(?:->|→|\bto\b)|status\s*[:=])\s*done\s*",
+    re.I,
+)
+
+
+def _sheet_transitions(item: Sheet) -> Iterator[datetime]:
+    history = item.extra.get("history", [])
+    if isinstance(history, list):
+        for record in history:
+            if stamp := _done_event(record):
+                yield stamp
+    for line in scan_markdown(item.body):
+        if not line.fenced and (match := _DONE_LINE.fullmatch(line.text)):
+            if stamp := _parse_iso_utc(match["stamp"]):
+                yield stamp
+
+
 def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
-    """Read last recorded timestamp per task ID from ``.taskboard/events.jsonl`` if present."""
+    """Read latest done transition per task ID from ``.taskboard/events.jsonl`` if present."""
     events_path = Path(repo_root) / ".taskboard" / "events.jsonl"
     result: dict[str, datetime] = {}
     if not events_path.is_file() or events_path.is_symlink():
@@ -129,12 +161,76 @@ def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
             continue
         if not isinstance(rec, dict):
             continue
-        tid = rec.get("task") or rec.get("id")
-        ts = _parse_iso_utc(rec.get("timestamp") or rec.get("at") or rec.get("ts"))
+        tid = rec.get("task") or rec.get("task_id") or rec.get("id")
+        ts = _done_event(rec)
         if isinstance(tid, str) and ts is not None:
             prev = result.get(tid)
             if prev is None or ts > prev:
                 result[tid] = ts
+    return result
+
+
+@gitops.per_worktree()
+def _completion_times(
+    root: Path, cfg: config.Config, items: list[Sheet], owners: dict[str, str | None]
+) -> dict[str, datetime]:
+    """Resolve all shipped times with at most two history passes per board."""
+    result = {}
+    pending = {}
+    for item in items:
+        if item.status != "done":
+            continue
+        stamp = _parse_iso_utc(item.extra.get("done_at")) or _parse_iso_utc(item.extra.get("completed_at"))
+        if stamp:
+            result[item.id] = stamp
+        else:
+            pending[item.id] = item
+    if not pending:
+        return result
+
+    from .stats import _status_history
+
+    events = _done_activity_map(root)
+    try:
+        transitions, _ = _status_history(root)
+    except OSError:
+        transitions = {}
+    for tid, item in pending.items():
+        times = list(_sheet_transitions(item))
+        if tid in events:
+            times.append(events[tid])
+        for ts, _, to in transitions.get(tid, []):
+            if to == "done":
+                times.append(datetime.fromtimestamp(ts, timezone.utc))
+        if times:
+            result[tid] = max(times)
+
+    missing = pending.keys() - result.keys()
+    if not missing:
+        return result
+    target = cfg.target.removeprefix("refs/heads/")
+    try:
+        log = gitops._run(
+            ["log", "--merges", "--format=%cI%x09%s", f"refs/heads/{target}", "--"], cwd=root,
+        )
+    except (OSError, gitops.GitError):
+        return result
+    # A task ID in the merge subject is stronger evidence than a reused branch.
+    task = re.compile(rf"\(({TASK_ID_RE.pattern}):")
+    branch = re.compile(r"^Merge (?:branch )?['\"]?([^'\"\s]+)")
+    for line in log.stdout.splitlines():
+        raw, _, subject = line.partition("\t")
+        if match := task.search(subject):
+            tid = match[1]
+        elif match := branch.match(subject):
+            tid = owners.get(match[1])
+        else:
+            continue
+        if tid in missing and (stamp := _parse_iso_utc(raw)):
+            result[tid] = stamp
+            missing.remove(tid)
+            if not missing:
+                break
     return result
 
 
@@ -222,6 +318,11 @@ def collect_standup(
     agent_filter = agent.strip() if isinstance(agent, str) and agent.strip() else None
     done_ids = {s.id for s in sheets if s.status == "done"}
 
+    # A branch-only merge stays ambiguous even when one owner is filtered out.
+    owners: dict[str, str | None] = {}
+    for item in sheets:
+        if item.branch:
+            owners[item.branch] = None if item.branch in owners else item.id
     filtered = [
         s for s in sheets if agent_filter is None or s.agent == agent_filter
     ]
@@ -276,7 +377,7 @@ def collect_standup(
     status = functools.cache(gitops.uncommitted_entries_and_branch)
     count = functools.cache(gitops.rev_list_count)
 
-    event_ts_by_id = _done_activity_map(root)
+    event_ts_by_id = _completion_times(root, cfg, filtered, owners)
 
     shipped: list[dict[str, Any]] = []
     ready: list[dict[str, Any]] = []
@@ -289,10 +390,10 @@ def collect_standup(
         if item.status == "done":
             done_dt = (
                 event_ts_by_id.get(item.id)
-                or _parse_iso_utc(item.created)
                 or _sheet_mtime_utc(root, item.id)
+                or _parse_iso_utc(item.created)
             )
-            if done_dt is not None and done_dt >= since_dt:
+            if done_dt is not None and since_dt <= done_dt <= now_dt:
                 shipped.append(
                     {
                         "id": item.id,

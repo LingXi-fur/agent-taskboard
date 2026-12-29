@@ -142,8 +142,7 @@ def task_committed(
     existing_branches: set[str] | None = None,
 ) -> list[str]:
     if base is None:
-        start = task_base_rev(sheet, cfg, repo_root, existing_branches=existing_branches)
-        return gitops.changed_files(start, sheet.branch, cwd=repo_root)
+        base = base_ref(cfg, repo_root, existing_branches=existing_branches) or sheet.base
     return gitops.changed_files(base, f"refs/heads/{sheet.branch}", cwd=repo_root)
 
 
@@ -153,8 +152,7 @@ def task_ahead_behind(
 ) -> tuple[int, int]:
     """Return ``(ahead, behind)`` of the task branch relative to the target."""
     if base is None:
-        start = task_base_rev(sheet, cfg, repo_root, existing_branches=existing_branches)
-        return gitops.rev_list_count(start, sheet.branch, cwd=repo_root)
+        base = base_ref(cfg, repo_root, existing_branches=existing_branches) or sheet.base
     return gitops.rev_list_count(base, f"refs/heads/{sheet.branch}", cwd=repo_root)
 
 

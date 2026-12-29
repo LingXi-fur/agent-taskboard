@@ -18,7 +18,7 @@ atb scan --html worktrees.html --lang zh
 atb scan --json --fail-on overlap
 ```
 
-- `--target REF` 指定本地已有的比较目标。默认依次使用本地 `main`、`master` 和主工作树的当前提交。使用 `develop` 等分支的项目请核对输出首行。远端跟踪引用需要自行更新。
+- `--target REF` 指定本地已有的比较目标。默认检测主工作树的分支，包括 `trunk` 和 `develop`。请核对输出首行的比较目标。远端跟踪引用需要自行更新。
 - `--lang en|zh` 设置终端和离线报告的初始语言。`--json` 输出[结构化快照](api.md#atb-scan---json)。`--html FILE` 同时新建报告，不覆盖已有文件。将报告保存在仓库外可以避免引入未跟踪文件。
 - 公开反馈可以使用 `--summary`（可配合 `--json`）或在报告里点 **只复制统计**。两者都统计全部结果，不受筛选影响，省略工作树名、路径、分支和提交编号。**复制详情** 会包含当前筛选结果的名称与路径。HTML 内含完整数据，因此 `--summary` 不能与 `--html` 同用。
 - `--share` 是 `--summary` 的别名。
@@ -74,7 +74,7 @@ atb scan --file src/cart.ts --with-tasks --handoff ID --owner W2 --lang zh
 `atb adopt WORKTREE --agent AGENT [--title TITLE] [--allow GLOB ...] [--deny GLOB ...] [--depends ID ...] [--dry-run] [--lang en|zh] [--json]`
 
 已有进行中的工作时，先执行 `atb init`，然后用接管代替 `atb new` 和 `atb start`。
-路径可写绝对路径，也可相对于仓库根目录。
+路径可写绝对路径，也可相对于仓库根目录。新任务单优先保存相对于看板根目录的路径，以 `/` 分隔。旧的绝对路径和跨盘工作树仍可使用。`scan` 和 `adopt` 均设置 `GIT_NO_LAZY_FETCH=1`，便于离线检查。
 
 ```bash
 atb adopt ../payments --agent codex --dry-run --lang zh
@@ -245,6 +245,10 @@ atb dispatch --copy
 两个命令都支持 `--copy`：直接把原本要打印的文本复制到剪贴板，终端只输出一行确认（macOS 用 `pbcopy`，Windows 用 UTF-16LE 的 `clip.exe` 或 PowerShell `Set-Clipboard`，Linux 依次尝试 `wl-copy` → `xclip` → `xsel`，交互式 SSH 会话支持 OSC 52）。没有可用剪贴板工具时退出码仍为 0，照常把全文打印出来并在 stderr 提示。`atb prompt ID --copy` 复制成功后还会在任务备注/历史里记一条带时间的“提示词已复制”，方便通过 `atb log ID` 回溯派活时间。
 
 ### 4. 盯进度（`atb watch`、`atb status`、`atb board`）
+
+**纯人工看板**可在 `.taskboard/config.toml` 顶层设置 `sessions = false`，也可临时运行 `ATB_NO_SESSIONS=1 atb status`。环境变量还接受 `true`、`yes` 和 `on`。状态、审查、站会、统计和导出会跳过会话存储及用量采集，保留 Git 和任务检查。`atb sessions --json` 返回空列表和 `"disabled": true`。
+
+终端不足 85 列时，`status` 自动精简表格，`--stale` 会单独一行显示空闲时长和已知原因。可用 `--json` 查看完整内容。测试输出优先按 UTF-8 解码，失败时回退到本地编码。Linux 容器缺少 `/bin/ps` 时，执行器可通过 `/proc` 核实进程身份。
 
 窗口干活期间，推荐在主会话终端运行 `atb watch`，既能抓到 Agent 刚开始改文件，也能第一时间抓住悄悄停住的窗口：
 
@@ -510,9 +514,9 @@ atb review --peer --all-review --lang en
 - `--spec FILE` 指定审查者应先读的规则文件；`--result FILE` 指定审查者写结论的文件（之后可交给下文的 `atb done --reviewed`）。
 - `--peer` 不支持 `--json`；`--out FILE` 把审查单写入文件。
 
-#### 一键生成带证据的 GitHub PR 描述（`atb pr`）
+#### 生成合并请求描述（`atb pr`）
 
-当团队通过 GitHub Pull Request 合入代码时，`atb pr` 以严格只读方式汇总任务的提交记录、逐文件 diffstat、范围判定、最近一次测试结果、`git merge-tree` 合并预检、工作区干净状态、验收清单与可选进度备注，输出可直接发 PR 的 Markdown 正文：
+`atb pr` 以严格只读方式汇总任务的提交记录、逐文件 diffstat、范围判定、最近一次测试结果、`git merge-tree` 合并预检、工作区干净状态、验收清单与可选进度备注，输出可直接发 PR 的 Markdown 正文：
 
 ```bash
 atb pr T002
@@ -521,7 +525,7 @@ atb pr T002 --out pr-body.md --no-notes
 atb pr T002 --json
 ```
 
-- **严格只读**：绝不执行 `gh`、绝不 push、绝不修改任务状态或任何 worktree。stderr 会附带一条已做好 shell 转义的 `gh pr create --base ... --head ... --title ... --body-file -` 命令提示，由你核对后手动执行。
+- `atb pr` 只提示命令，由你手动执行。文本模式根据推送地址为 GitHub 提示 `gh pr create`，为 GitLab 提示 `glab mr create`，为 Gitea、Forgejo 和 Bitbucket 提示 `git push`。没有远端时会提示先配置。配置了上游时，GitHub 和 GitLab 的命令建议使用上游目标分支。JSON 的 `gh_command` 字段仍使用本地目标分支。
 - **自动剥离内部返工记录**：正文里的 `## 返工` / `## Rework` 小节会被自动剔除，避免内部协调沟通泄露到公开 PR 中。
 - **自动关联关闭 GitHub Issue（`Closes #N`）**：当任务单关联了 GitHub Issue（通过 `atb new --from-issue` 创建或头部带有 `issue` / `issue_url`）时，`atb pr` 会自动在 Markdown 正文追加 `Closes #42`（或 `Closes owner/repo#42`），并在 `--json` 中返回 `"closes"` 字段。
 - **阻塞项高亮警示**：当分支未达可合并状态（`ready: false`）时，顶部自动插入 GitHub `> [!WARNING]` 警示块列出所有阻塞代码与说明。
@@ -550,7 +554,9 @@ marked T002 done; task sheet updated — commit it yourself (never pushed)
 
 测试记录包含任务提交（`head_sha`）和工作树是否有未提交改动。新增提交或上次测试时有本地改动，都需要在干净的任务分支上重新运行 `atb check T001 --test`。
 
-默认情况下，`atb done --merge` 检查范围、未提交变更和当前任务提交对应的测试通过记录。配合 `--clean` 可在合并后移除工作树和分支。合并默认留在本地（`--no-push`）。旧配置 `push_after_done` 已弃用，即使为 true 也会被忽略。只有在 `--merge` 时显式加上 `--push` 才会推送目标分支到上游或 `origin`。推送被拒时保留本地合并。
+默认情况下，`atb done --merge` 检查范围、未提交变更和当前任务提交对应的测试通过记录。配合 `--clean` 可在合并后移除工作树和分支。合并默认留在本地（`--no-push`）。旧配置 `push_after_done` 已弃用，即使为 true 也会被忽略。显式加上 `--push` 时，如果跟踪配置不完整、有歧义，或推送地址数量不等于一个，命令会在合并前停止。
+
+本地 `develop` 跟踪 `upstream/trunk` 时，默认推送到 `upstream` 的 `trunk` 分支。没有跟踪关系时，使用 `origin` 或唯一远端上的同名分支。若指定了推送远端，优先采用 `branch.<target>.pushRemote`，其次采用 `remote.pushDefault`。推送使用已核验的合并提交，并关闭自动跟随标签。推送被拒时保留本地合并。如果推送成功但期间本地目标分支发生移动，`atb` 会报告已推送的提交，保留任务原状态和工作树。
 
 ### 8. 清理遗留 worktree 与分支（`atb gc`）
 
@@ -733,7 +739,7 @@ stateDiagram-v2
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | 监听状态/提交/可审/测试失败/新增任务变化或 stall/activity 告警（`--loop` 持续监听并在 `--json` 下输出流式 NDJSON）；支持中英桌面通知（`--notify-on` 可选 `ready`/`review`/`stall`/`test_fail`/`activity`/`all`，默认 `ready`）。 |
 | `atb check (ID \| --all) [--test] [--strict] [--isolate-home] [--format FORMAT] [--json]` | 范围检查单个任务或 `--all` 全部活跃任务；可选在隔离的临时 `HOME` 运行测试。 |
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | 终端彩色 unified diff 或 `--stat` 汇总表，自动标注 `[ok]` / `[OUTSIDE]` / `[DENIED]` 范围徽章。 |
-| `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | 严格只读生成带验证证据的 GitHub PR Markdown 描述（自动剥离返工记录、为关联 Issue 任务单自动附加 `Closes #N`、阻塞时插入 `[!WARNING]`、打印可复制的 `gh pr create` 提示，绝不 push）。 |
+| `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | 严格只读生成带验证证据的合并请求 Markdown 描述（自动剥离返工记录、为关联 Issue 任务单自动附加 `Closes #N`、阻塞时插入 `[!WARNING]`、按托管平台提示命令，绝不 push）。 |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | 可选的 worktree 感知 git `pre-commit` 范围守卫与 `pre-push` 防误推钩子（主 worktree 零开销直通）。 |
 | `atb report ID [--json] [--output FILE]` | 从任务单生成可填写的 Markdown 回报骨架，含范围检查与最近测试记录。 |
 | `atb status [--json] [--stale]` | 看板指标、`DIRTY`、`IDLE`（卡住的 `doing` 任务带 `⚠` 和原因）、最近测试、`READY`（`ready`/`blockers`）、上游未推送状态；对落后目标的前三个任务给出 `atb sync` 建议；`--stale` 只列卡住的任务。 |
@@ -983,7 +989,7 @@ atb standup --format markdown --lang zh --copy  # 生成 GitHub/Slack Markdown �
 atb standup --agent claude --since 12h --json   # 按单个 Agent 过滤并输出结构化 JSON
 ```
 
-- **严格只读**：绝不修改任何任务单、git 状态或 worktree。
+- `atb done` 会记录 `done_at`。站会依次采用 `done_at` 或 `completed_at`、最近一次转为 `done` 的时间、匹配的合并提交时间、任务单修改时间，最后才用创建时间。
 - **选项说明**：
   - `--since SPEC` — 统计已交付（`done`）任务的时间窗口，支持 `12h`、`24h`、`3d`、`7d`、`YYYY-MM-DD` 或 ISO-8601 时间戳（默认 `24h`）。
   - `--agent NAME` — 仅统计指定 Agent 负责的任务。
@@ -1195,7 +1201,7 @@ SARIF 改为定位到任务单 `.taskboard/tasks/<id>.md`，仓库级错误或�
 `atb check --all` 会警告无法读取或格式错误的任务单，以及缺少 `base`、`branch` 或工作树（worktree）的活跃任务。使用 `--strict` 时这些情况均导致失败，使用 `--test` 时缺失工作树也会导致失败。
 要完整把关 PR，请同时运行 `atb doctor`，并用 `atb status --json` 拦截尚未满足合并条件的待审任务。
 
-切换格式不影响退出码。只有警告时 lint 仍通过。未提交改动会触发警告，仅在加上 `--strict` 时导致检查失败。
+切换格式不影响退出码。只有警告时 lint 仍通过。未提交改动默认触发警告。加上 `--strict` 后检查失败，GitHub 和 SARIF 均报错。
 范围越界或测试失败时，命令先输出报告，再以退出码 1 结束。只读模板中的 SARIF 示例默认注释，启用后只生成文件。
 如需发布到 Code Scanning，请另设有上传权限的步骤，并确保检查失败后该步骤仍能执行。
 

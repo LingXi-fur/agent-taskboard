@@ -502,7 +502,7 @@ class OpenCodeTests(unittest.TestCase):
     def test_window_protection_and_full_prune(self):
         self.populate()
         other = self.cache_dir / "codex__unrelated.json"
-        other.write_text("{}")
+        other.write_text("{}", encoding="utf-8")
         cache = ParseCache(self.cache_dir)
         self.assertEqual(set(self.read(cache, datetime.fromtimestamp(2, timezone.utc))), {"a"})
         cache.mark_adapter_complete("opencode")  # windowed export

@@ -351,7 +351,7 @@ class HooksTests(unittest.TestCase):
                     env=self._env(base, {"PATH": str(stripped), "PROBES": str(log)}),
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(log.read_text().splitlines(), ["-c import agent_taskboard"] * 2)
+                self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["-c import agent_taskboard"] * 2)
 
     def test_stripped_path_uses_quoted_installer_paths(self):
         with tempfile.TemporaryDirectory() as tmp:

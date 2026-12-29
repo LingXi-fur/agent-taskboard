@@ -210,33 +210,37 @@ def build_export(
         from datetime import timedelta
 
         scan_since = datetime.now(timezone.utc) - timedelta(days=max_days)
-    parse_cache = cache_mod.open_cache(enabled=use_cache)
-    try:
-        collected, _entries = sessions.collect_sessions(
-            scan_since, None, cache=parse_cache
-        )
-        worktrees, branches = sessions.session_task_maps(cfg, sheets)
-        windows = _windows(transitions, sheets)
-        known_ids = {sheet.id for sheet in sheets}
-        allowed_roots = sessions.evidence_roots(
-            [repo_root] + [path for path, _id in worktrees]
-        )
-        evidence_cache: dict[str, bool | None] = {}
-        by_task = sessions.task_segments(
-            collected, worktrees, branches, windows, known_ids,
-            repo_root=repo_root, allowed_roots=allowed_roots,
-            path_cache=evidence_cache,
-        )
-        excluded = sessions.off_repo_time_window_exclusions(
-            collected, worktrees, windows, known_ids, allowed_roots,
-            path_cache=evidence_cache,
-        )
-    finally:
-        if parse_cache is not None:
-            if scan_since == _ALL_HISTORY:
-                parse_cache.finish()
-            else:
-                parse_cache.flush()
+    if not config.sessions_enabled(cfg):
+        by_task = {}
+        excluded = {"sessions": 0, "segments": 0, "usage": None}
+    else:
+        parse_cache = cache_mod.open_cache(enabled=use_cache)
+        try:
+            collected, _entries = sessions.collect_sessions(
+                scan_since, None, cache=parse_cache
+            )
+            worktrees, branches = sessions.session_task_maps(cfg, sheets)
+            windows = _windows(transitions, sheets)
+            known_ids = {sheet.id for sheet in sheets}
+            allowed_roots = sessions.evidence_roots(
+                [repo_root] + [path for path, _id in worktrees]
+            )
+            evidence_cache: dict[str, bool | None] = {}
+            by_task = sessions.task_segments(
+                collected, worktrees, branches, windows, known_ids,
+                repo_root=repo_root, allowed_roots=allowed_roots,
+                path_cache=evidence_cache,
+            )
+            excluded = sessions.off_repo_time_window_exclusions(
+                collected, worktrees, windows, known_ids, allowed_roots,
+                path_cache=evidence_cache,
+            )
+        finally:
+            if parse_cache is not None:
+                if scan_since == _ALL_HISTORY:
+                    parse_cache.finish()
+                else:
+                    parse_cache.flush()
 
     base = None
     if any(s.status == "doing" and s.branch for s in sheets):

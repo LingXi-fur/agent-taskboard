@@ -248,25 +248,25 @@ class FingerprintTests(unittest.TestCase):
                 path = self.root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if name == ".git/HEAD":
-                    path.write_text("ref: refs/heads/feature/topic\n")
+                    path.write_text("ref: refs/heads/feature/topic\n", encoding="utf-8")
                 elif name == ".git/worktrees/w/HEAD":
-                    path.write_text(oid_a)
+                    path.write_text(oid_a, encoding="utf-8")
                 elif name == ".git/refs/heads/feature/topic":
-                    path.write_text(oid_a)
+                    path.write_text(oid_a, encoding="utf-8")
                 else:
-                    path.write_text("a")
+                    path.write_text("a", encoding="utf-8")
                 before = self.fp()
                 self.assertIsNotNone(before)
                 self.assertEqual(before, self.fp())
                 if name in (".git/HEAD", ".git/worktrees/w/HEAD", ".git/refs/heads/feature/topic"):
-                    path.write_text(oid_b)
+                    path.write_text(oid_b, encoding="utf-8")
                 else:
-                    path.write_text("new")
+                    path.write_text("new", encoding="utf-8")
                 self.assertNotEqual(before, self.fp())
                 if name == ".git/HEAD":
-                    path.write_text("ref: refs/heads/feature/topic\n")
+                    path.write_text("ref: refs/heads/feature/topic\n", encoding="utf-8")
         before = self.fp()
-        (self.root / ".taskboard/tasks/temp.txt").write_text("ignored")
+        (self.root / ".taskboard/tasks/temp.txt").write_text("ignored", encoding="utf-8")
         self.assertEqual(before, self.fp())
         with mock.patch("os.scandir", side_effect=PermissionError):
             self.assertIsNone(self.fp())
@@ -308,11 +308,11 @@ class FingerprintTests(unittest.TestCase):
         gitdir.mkdir(parents=True)
         (common / "objects").mkdir()
         (common / "refs/heads").mkdir(parents=True)
-        (common / "HEAD").write_text("ref: refs/heads/main\n")
-        (gitdir / "HEAD").write_text("ref: refs/heads/topic\n")
-        (checkout / ".git").write_text(f"gitdir: {gitdir}\n")
-        (gitdir / "commondir").write_text("../..\n")
-        (gitdir / "gitdir").write_text(f"{checkout / '.git'}\n")
+        (common / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (gitdir / "HEAD").write_text("ref: refs/heads/topic\n", encoding="utf-8")
+        (checkout / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+        (gitdir / "gitdir").write_text(f"{checkout / '.git'}\n", encoding="utf-8")
         return checkout, common, gitdir
 
     def test_linked_checkout_relative_and_absolute_pointers(self):
@@ -321,25 +321,25 @@ class FingerprintTests(unittest.TestCase):
         # Without startup-verified trusted_git, external pointers are never probed.
         self.assertIsNone(self.fp(checkout))
         for pointer, shared in (("../main/.git/worktrees/linked", "../.."), (gitdir, common)):
-            (checkout / ".git").write_text(f"gitdir: {pointer}\n")
-            (gitdir / "commondir").write_text(f"{shared}\n")
+            (checkout / ".git").write_text(f"gitdir: {pointer}\n", encoding="utf-8")
+            (gitdir / "commondir").write_text(f"{shared}\n", encoding="utf-8")
             for path in (common / "refs/heads/topic", common / "index", gitdir / "index",
                          common.parent / ".taskboard/notes/T001.jsonl", common / ".taskboard/runs/T001.jsonl"):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 is_ref = path == common / "refs/heads/topic"
-                path.write_text("a" * 40 + "\n" if is_ref else "a")
+                path.write_text("a" * 40 + "\n" if is_ref else "a", encoding="utf-8")
                 before = self.fp(checkout, trusted_git=trusted)
                 self.assertIsNotNone(before)
-                path.write_text("b" * 40 + "\n" if is_ref else "updated")
+                path.write_text("b" * 40 + "\n" if is_ref else "updated", encoding="utf-8")
                 self.assertNotEqual(before, self.fp(checkout, trusted_git=trusted), path)
 
     def test_other_worktree_symbolic_branch_changes(self):
         _, common, _ = self.linked_checkout()
         topic = common / "refs/heads/topic"
-        topic.write_text("1" * 40 + "\n")
+        topic.write_text("1" * 40 + "\n", encoding="utf-8")
         before = self.fp(common.parent)
         self.assertIsNotNone(before)
-        topic.write_text("2" * 40 + "\n")
+        topic.write_text("2" * 40 + "\n", encoding="utf-8")
         self.assertIsNotNone(self.fp(common.parent))
         self.assertNotEqual(before, self.fp(common.parent))
 
@@ -348,22 +348,22 @@ class FingerprintTests(unittest.TestCase):
         trusted = (gitdir, common)
         alias = common / "refs/heads/topic"
         real = common / "refs/heads/real-topic"
-        alias.write_text("ref: refs/heads/real-topic\n")
-        real.write_text("1" * 40 + "\n")
+        alias.write_text("ref: refs/heads/real-topic\n", encoding="utf-8")
+        real.write_text("1" * 40 + "\n", encoding="utf-8")
         before = self.fp(checkout, trusted_git=trusted)
         self.assertIsNotNone(before)
-        real.write_text("2" * 40 + "\n")
+        real.write_text("2" * 40 + "\n", encoding="utf-8")
         after = self.fp(checkout, trusted_git=trusted)
         self.assertIsNotNone(after)
         self.assertNotEqual(before, after)
         # Cyclic symbolic ref fails open.
-        real.write_text("ref: refs/heads/topic\n")
+        real.write_text("ref: refs/heads/topic\n", encoding="utf-8")
         self.assertIsNone(self.fp(checkout, trusted_git=trusted))
-        real.write_text("2" * 40 + "\n")
+        real.write_text("2" * 40 + "\n", encoding="utf-8")
         # Nonempty invalid HEAD (not a ref or 40/64-hex OID) fails open.
-        (common / "HEAD").write_text("not-a-valid-head\n")
+        (common / "HEAD").write_text("not-a-valid-head\n", encoding="utf-8")
         self.assertIsNone(self.fp(checkout, trusted_git=trusted))
-        (common / "HEAD").write_text("ref: refs/heads/main\n")
+        (common / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         # Missing/unreadable linked HEAD fails open.
         (gitdir / "HEAD").unlink()
         self.assertIsNone(self.fp(common.parent))
@@ -386,11 +386,11 @@ class FingerprintTests(unittest.TestCase):
             (checkout / ".git", f"gitdir: {self.root / 'outside'}"),
         ):
             with self.subTest(pointer=value):
-                original = file.read_text()
-                file.write_text(value)
+                original = file.read_text(encoding="utf-8")
+                file.write_text(value, encoding="utf-8")
                 self.assertIsNone(self.fp(checkout, trusted_git=trusted))
-                file.write_text(original)
-        (common / "commondir").write_text(str(self.root))
+                file.write_text(original, encoding="utf-8")
+        (common / "commondir").write_text(str(self.root), encoding="utf-8")
         self.assertIsNone(self.fp(common.parent))
 
     def test_linked_root_and_pointer_replacements_reject_symlinks(self):
@@ -444,10 +444,10 @@ class FingerprintTests(unittest.TestCase):
 
         with mock.patch.object(top_tui, "_USE_DIR_FD", False), mock.patch.object(Path, "lstat", no_sibling_probe):
             self.assertIsNone(self.fp(checkout))
-            prev_git = (checkout / ".git").read_text()
-            (checkout / ".git").write_text("gitdir: worktrees/example\n")
+            prev_git = (checkout / ".git").read_text(encoding="utf-8")
+            (checkout / ".git").write_text("gitdir: worktrees/example\n", encoding="utf-8")
             self.assertIsNone(self.fp(checkout))
-            (checkout / ".git").write_text(prev_git)
+            (checkout / ".git").write_text(prev_git, encoding="utf-8")
 
         with mock.patch.object(top_tui, "_USE_DIR_FD", False), mock.patch.object(Path, "lstat", checked):
             for root, file, value, tg in (
@@ -458,13 +458,13 @@ class FingerprintTests(unittest.TestCase):
                 (checkout, checkout / ".git", f"gitdir: {outside / 'repo/.git/worktrees/linked'}", trusted),
             ):
                 with self.subTest(pointer=file):
-                    previous = file.read_text() if file.exists() else None
-                    file.write_text(value)
+                    previous = file.read_text(encoding="utf-8") if file.exists() else None
+                    file.write_text(value, encoding="utf-8")
                     self.assertIsNone(self.fp(root, trusted_git=tg))
                     if previous is None:
                         file.unlink()
                     else:
-                        file.write_text(previous)
+                        file.write_text(previous, encoding="utf-8")
 
     def test_resolve_trusted_git_handles_linked_worktree_via_rev_parse(self):
         checkout, common, gitdir = self.linked_checkout()
@@ -482,9 +482,9 @@ class FingerprintTests(unittest.TestCase):
                 folder.mkdir(parents=True)
                 cap = 128 if git else 512
                 if git:
-                    (repo / ".git/HEAD").write_text("ref: refs/heads/main\n")
+                    (repo / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
                     (folder / "linked").mkdir()
-                    (folder / "linked/HEAD").write_text("ref: refs/heads/topic\n")
+                    (folder / "linked/HEAD").write_text("ref: refs/heads/topic\n", encoding="utf-8")
                 else:
                     (folder / "ignored.txt").touch()
                 with os.scandir(folder) as actual:
@@ -515,9 +515,9 @@ class FingerprintTests(unittest.TestCase):
         except OSError as exc:
             self.skipTest(str(exc))
         for ref in ("refs/alias/file", "refs/../../../outside/file", str(outside / "file")):
-            (git / "HEAD").write_text(f"ref: {ref}\n")
+            (git / "HEAD").write_text(f"ref: {ref}\n", encoding="utf-8")
             self.assertIsNone(self.fp(repo))
-        (git / "HEAD").write_text("ref: refs/heads/main")
+        (git / "HEAD").write_text("ref: refs/heads/main", encoding="utf-8")
         for folder in (repo / ".taskboard/notes", git / "worktrees"):
             self.assertIsNotNone(self.fp(repo))
             folder.symlink_to(outside, target_is_directory=True)
@@ -661,16 +661,16 @@ class TopLoopTests(unittest.TestCase):
         board = repo / ".taskboard"
         board.mkdir()
         path = board / "config.toml"
-        path.write_text('target = "main"\n')
+        path.write_text('target = "main"\n', encoding="utf-8")
 
         def keys():
             yield "r"
-            path.write_text('target = "release"\nstale_hours = 5\n')
+            path.write_text('target = "release"\nstale_hours = 5\n', encoding="utf-8")
             yield 2
-            path.write_text('target = "unfinished')
+            path.write_text('target = "unfinished', encoding="utf-8")
             yield 2
             yield "R"
-            path.write_text('target = "next"\n')
+            path.write_text('target = "next"\n', encoding="utf-8")
             yield " "
             yield "q"
 
@@ -791,7 +791,7 @@ class TopLoopTests(unittest.TestCase):
         board.mkdir()
         cfg_path = board / "config.toml"
         outside = repo / "secret.toml"
-        outside.write_text('target = "hijacked"\n')
+        outside.write_text('target = "hijacked"\n', encoding="utf-8")
         base_cfg = config.Config(target="main")
 
         # Symlink config.toml must be ignored cleanly.
@@ -810,7 +810,7 @@ class TopLoopTests(unittest.TestCase):
             cfg_path.unlink()
 
         # Concurrent second save during target reload cannot skip next poll.
-        cfg_path.write_text('target = "release"\n')
+        cfg_path.write_text('target = "release"\n', encoding="utf-8")
         calls = {"n": 0}
         real_safe = top_tui._safe_load_config
 
@@ -819,7 +819,7 @@ class TopLoopTests(unittest.TestCase):
             res = real_safe(root, fallback)
             if calls["n"] == 1:
                 # Second edit lands right after first load before re-sampling fp.
-                cfg_path.write_text('target = "release"\nstale_hours = 9\n')
+                cfg_path.write_text('target = "release"\nstale_hours = 9\n', encoding="utf-8")
             return res
 
         with mock.patch.object(top_tui, "_safe_load_config", side_effect=racing_load):

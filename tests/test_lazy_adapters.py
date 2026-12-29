@@ -137,7 +137,7 @@ def check_cold(expected=()):
                         "commit", "-q", "--allow-empty", "-m", "fixture"],
                        cwd=self.home, env=self.env, check=True, timeout=5)
         (self.home / ".taskboard/tasks").mkdir(parents=True)
-        (self.home / ".taskboard/config.toml").write_text('target = "main"\n')
+        (self.home / ".taskboard/config.toml").write_text('target = "main"\n', encoding="utf-8")
 
     def test_sessions_cli_only_reads_installed_parser(self):
         self.init_board()

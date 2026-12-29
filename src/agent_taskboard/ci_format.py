@@ -50,9 +50,9 @@ def _safe_rel_path(raw: str) -> str | None:
     start = raw.lstrip()
     if start.startswith(("=", "/")) or start.lower().startswith("file:"):
         return None
-    if ".." in raw or _HOST_PATH.search(raw):
+    if _HOST_PATH.search(raw):
         return None
-    if any(part.strip() in ("", ".") or _DRIVE.match(part.lstrip()) for part in raw.split("/")):
+    if any(part.strip() in ("", ".", "..") or _DRIVE.match(part.lstrip()) for part in raw.split("/")):
         return None
     return raw
 
@@ -111,7 +111,7 @@ def _lint_findings(result: dict[str, Any]) -> Iterator[_Finding]:
         yield _Finding(task_id, rule, level, f"{task_id} {rule}: {message}", path)
 
 
-def _check_findings(payload: dict[str, Any]) -> Iterator[_Finding]:
+def _check_findings(payload: dict[str, Any], *, strict: bool = False) -> Iterator[_Finding]:
     for item in (*payload.get("tasks", [payload]), *payload.get("skipped", [])):
         task_id, sheet = _task(item["id"], item.get("sheet_file"))
         for key, reason in (("denied", "denied by scope"), ("outside", "outside allowed scope")):
@@ -138,7 +138,7 @@ def _check_findings(payload: dict[str, Any]) -> Iterator[_Finding]:
             yield _Finding(task_id, "incomplete-coverage", "warning", f"{task_id}: {message}", sheet)
         if item.get("uncommitted"):
             message = f"{task_id}: uncommitted changes in {len(item['uncommitted'])} file(s)"
-            yield _Finding(task_id, "uncommitted", "warning", message, sheet)
+            yield _Finding(task_id, "uncommitted", "error" if strict else "warning", message, sheet)
 
 
 def _github(command: str, findings: Iterable[_Finding]) -> str:
@@ -208,9 +208,9 @@ def render_lint_sarif(result: dict[str, Any]) -> str:
     return _sarif("lint", _lint_findings(result))
 
 
-def render_check_github(payload: dict[str, Any]) -> str:
-    return _github("check", _check_findings(payload))
+def render_check_github(payload: dict[str, Any], *, strict: bool = False) -> str:
+    return _github("check", _check_findings(payload, strict=strict))
 
 
-def render_check_sarif(payload: dict[str, Any]) -> str:
-    return _sarif("check", _check_findings(payload))
+def render_check_sarif(payload: dict[str, Any], *, strict: bool = False) -> str:
+    return _sarif("check", _check_findings(payload, strict=strict))

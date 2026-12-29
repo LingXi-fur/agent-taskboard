@@ -357,7 +357,7 @@ class McpScanTests(WorktreeFixture):
     def test_paged_detailed_findings_preserve_the_total(self):
         for i in range(13):
             for tree in (self.a, self.b):
-                (tree / f"shared-{i}.txt").write_text("private")
+                (tree / f"shared-{i}.txt").write_text("private", encoding="utf-8")
         server = mcp_server.McpServer(self.a)
         first = success(invoke(server, "atb_scan", details=True))
         self.assertEqual(first["next_offset"], 10)
@@ -390,7 +390,7 @@ class McpScanTests(WorktreeFixture):
             self.edit(tree, 12)
             self.commit(tree)
             for i in range(20):
-                (tree / f"shared-{i}.txt").write_text("private")
+                (tree / f"shared-{i}.txt").write_text("private", encoding="utf-8")
         server = mcp_server.McpServer(self.a)
         with patch.object(handoff, "REVIEW_LIMIT", 3):
             first = success(invoke(server, "atb_scan", details=True))

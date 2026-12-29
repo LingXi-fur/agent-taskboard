@@ -97,6 +97,8 @@ def task_usage(
     console collects them once for the whole page); otherwise the adapters
     are scanned with ``since`` (or the task's lifetime).
     """
+    if not config.sessions_enabled(cfg):
+        return summarize_usage(()) if task_id is not None else {}
     sheets = list(sheets)
     reference = next(
         (sheet for sheet in sheets if sheet.id == task_id), None

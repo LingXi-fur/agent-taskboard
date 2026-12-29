@@ -18,7 +18,7 @@ atb scan --html worktrees.html
 atb scan --json --fail-on overlap
 ```
 
-- `--target REF` selects a local revision. Defaults to the local `main`, then `master`, then the primary checkout tip. Verify the target printed at the top, especially for projects using `develop`. Refresh remote-tracking refs yourself when needed.
+- `--target REF` selects a local revision. By default, `scan` detects the branch of the primary checkout, including `trunk` or `develop`. Verify the target on the first line. Refresh remote-tracking refs yourself when needed.
 - `--lang en|zh` controls terminal text and the initial language of the offline report. `--json` returns a [structured snapshot](api.md#atb-scan---json). `--html FILE` additionally creates a new file. Existing files are never overwritten. Use a location outside the repository if you want to keep its untracked set unchanged.
 - To share counts, use `--summary` (with or without `--json`) or select **Copy counts only** in the report. These counts cover the whole scan, regardless of filters. No worktree names, paths, refs or commit IDs are included. **Copy details** includes names and file paths for your current selection. The HTML file contains the entire scan, so `--summary` and `--html` cannot be used together.
 - `--share` is an alias for `--summary`.
@@ -74,7 +74,7 @@ Replace `ID` and `W2` with the finding ID and an eligible worktree from the firs
 `atb adopt WORKTREE --agent AGENT [--title TITLE] [--allow GLOB ...] [--deny GLOB ...] [--depends ID ...] [--dry-run] [--lang en|zh] [--json]`
 
 After `atb init`, use adoption instead of `atb new` and `atb start` for work already in progress.
-Use an absolute path or a path relative to the repository root.
+Use an absolute path or a path relative to the repository root. New sheets store board-relative paths with `/` separators when possible. Existing absolute paths and worktrees on other drives still work. Both `scan` and `adopt` set `GIT_NO_LAZY_FETCH=1` for offline inspection.
 
 ```bash
 atb adopt ../payments --agent codex --dry-run
@@ -246,6 +246,10 @@ Real `atb dispatch` output:
 Pass `--copy` to either command to copy the exact output straight to your clipboard and print a one-line confirmation instead (macOS `pbcopy`, Windows `clip.exe` in UTF-16LE / PowerShell `Set-Clipboard`, Linux `wl-copy` → `xclip` → `xsel`, and OSC 52 in interactive SSH sessions). When no clipboard tool is available, `atb` still exits 0, prints the full text as usual, and notifies you on stderr. A successful `atb prompt ID --copy` also appends a timestamped note to the task's notes/history (`atb log ID`).
 
 ### 4. Watch progress (`atb watch`, `atb status`, `atb board`)
+
+For a **human-only board**, put `sessions = false` at the top level of `.taskboard/config.toml` or run `ATB_NO_SESSIONS=1 atb status`. The environment also accepts `true`, `yes` and `on`. Status, review, standup, stats and export skip session stores and token collection. Git and task checks still run. `atb sessions --json` returns empty lists and `"disabled": true`.
+
+Below 85 columns, `status` shortens the table. In `--stale` mode each task gets a separate line for idle time and any known reason. Use `--json` for full values. Test output uses UTF-8 first, then the local encoding. Linux runners can verify process identity through `/proc` when `/bin/ps` is missing.
 
 While agent windows are working, run the recommended coordinator watcher so you catch both newly started edits and quiet stalls:
 
@@ -528,9 +532,9 @@ atb review --peer --all-review --lang en
 - `--json` is not supported with `--peer`; `--out FILE` writes the sheet to a file.
 - `--spec FILE` names a review-rules file the reviewer should read first; `--result FILE` names where the reviewer should write the verdicts (use that file with `atb done --reviewed`, below).
 
-#### Generate a GitHub PR description (`atb pr`)
+#### Generate a pull or merge request description (`atb pr`)
 
-When your team merges through GitHub Pull Requests, `atb pr` builds a strictly read-only, evidence-backed PR Markdown description from the task's commits, structured diffstat, scope verdict, latest recorded test run, `git merge-tree` check, working-tree cleanliness, acceptance checklist, and optional progress notes:
+`atb pr` builds a strictly read-only, evidence-backed PR Markdown description from the task's commits, structured diffstat, scope verdict, latest recorded test run, `git merge-tree` check, working-tree cleanliness, acceptance checklist, and optional progress notes:
 
 ```bash
 atb pr T002
@@ -539,7 +543,7 @@ atb pr T002 --out pr-body.md --no-notes
 atb pr T002 --json
 ```
 
-- **Strictly read-only**: `atb pr` never runs `gh`, never pushes, and never modifies task status or worktrees. On stderr it prints a shell-quoted `gh pr create --base ... --head ... --title ... --body-file -` hint that you can inspect and run yourself.
+- `atb pr` only prints suggestions. Its text output uses the push URL to suggest `gh pr create` for GitHub, `glab mr create` for GitLab or `git push` for Gitea, Forgejo and Bitbucket. Local-only repositories get setup guidance. GitHub and GitLab suggestions use the upstream base branch when configured. JSON retains the local target in the legacy `gh_command` field.
 - **Public-safe summary**: Internal `## 返工` / `## Rework` sections are automatically stripped so coordinator rework chatter never leaks into public PR descriptions.
 - **Automatic GitHub Issue closing (`Closes #N`)**: When a task sheet links a GitHub issue (created via `atb new --from-issue` or containing `issue` / `issue_url` in its TOML header), `atb pr` automatically emits `Closes #42` (or `Closes owner/repo#42`) in the Markdown body and populates `"closes"` in `--json`.
 - **Prominent blocker warning**: When the branch is not merge-ready (`ready: false`), `atb pr` prepends a GitHub `> [!WARNING]` callout listing every blocker code and message.
@@ -568,7 +572,9 @@ marked T002 done; task sheet updated — commit it yourself (never pushed)
 
 Test records include the task commit (`head_sha`) and whether the checkout was dirty. After a new commit or a test run with local edits, rerun `atb check T001 --test` on the clean task branch.
 
-By default `atb done --merge` checks scope, uncommitted changes and passing test evidence for the current task commit. Use `--clean` with `--merge` to remove the worktree and branch after merging. Merges stay local (`--no-push`). Legacy `push_after_done` is deprecated and ignored, even when true. Only explicit `--push` with `--merge` pushes the target branch to its upstream or `origin`. A rejected push leaves the local merge intact.
+By default `atb done --merge` checks scope, uncommitted changes and passing test evidence for the current task commit. Use `--clean` with `--merge` to remove the worktree and branch after merging. Merges stay local (`--no-push`). Legacy `push_after_done` is deprecated and ignored, even when true. With explicit `--push`, incomplete or ambiguous tracking settings and remotes without exactly one push URL are rejected before merging.
+
+Local `develop` tracking `upstream/trunk` pushes to `trunk` on `upstream`. Without tracking, `atb` uses the local branch name on `origin` or the sole remote. A configured `branch.<target>.pushRemote` overrides the remote, followed in priority by `remote.pushDefault`. The push uses the verified merge commit and disables automatic tag following. A rejected push leaves the local merge intact. If the local target moves during a successful push, `atb` reports the published commit and leaves the task and worktree in place.
 
 ### 8. Clean up leftover worktrees and branches (`atb gc`)
 
@@ -771,7 +777,7 @@ Notes:
 | `atb watch [--interval S] [--timeout S] [--stall MIN] [--activity] [--loop] [--notify] [--notify-on LIST] [--lang zh\|en] [--json]` | Wait for status/commits/ready/test_fail/new-task changes, stalls, or activity changes (`--loop` streams continuously and emits NDJSON with `--json`); optional localized desktop notifications (`--notify-on`: `ready`, `review`, `stall`, `test_fail`, `activity`, or `all`; default `ready`). |
 | `atb check (ID \| --all) [--test] [--strict] [--isolate-home] [--format FORMAT] [--json]` | Scope check one task or `--all` active tasks; optionally run tests (isolated `HOME` option). |
 | `atb diff ID [FILE] [--stat] [--committed \| --uncommitted] [--no-color] [--max-lines N] [--json]` | Show colorized terminal unified diff or `--stat` diffstat table with `[ok]` / `[OUTSIDE]` / `[DENIED]` scope badges. |
-| `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | Read-only evidence-backed GitHub PR Markdown description (strips internal rework notes, auto-emits `Closes #N` for issue-linked sheets, warns on blockers, prints copyable `gh pr create` hint; never pushes). |
+| `atb pr ID [--lang en\|zh] [--copy] [--out FILE] [--no-notes] [--json]` | Read-only PR Markdown description (strips internal rework notes, auto-emits `Closes #N` for issue-linked sheets, warns on blockers, suggests a command for your host and never pushes). |
 | `atb hooks (install \| uninstall \| status \| run [pre-commit\|pre-push]) [--pre-commit-only] [--no-push-guard] [--append \| --force] [--json]` | Opt-in worktree-aware git `pre-commit` scope guard and `pre-push` protection (instant no-op on main worktree). |
 | `atb report ID [--json] [--output FILE]` | Fill-in Markdown report skeleton from the sheet, check scope and last test record. |
 | `atb status [--json] [--stale]` | Board metrics, `DIRTY`, `IDLE` (with `⚠` and a reason for stuck `doing` tasks), last test, `READY` (`ready`/`blockers`), upstream state, and a `sync` suggestion for the first three tasks behind target; `--stale` lists only stuck tasks. |
@@ -1037,7 +1043,7 @@ atb standup --format markdown --copy            # copy GitHub/Slack-ready Markdo
 atb standup --agent claude --since 12h --json   # filter to one agent and emit structured JSON
 ```
 
-- **Strictly read-only**: never mutates task sheets, git state, or worktrees.
+- `atb done` records `done_at`. Standup uses `done_at` or `completed_at`, then the latest recorded transition to `done`, a matching merge, the sheet modification time and finally the creation time.
 - **Options**:
   - `--since SPEC` — activity window for shipped (`done`) tasks: `12h`, `24h`, `3d`, `7d`, `YYYY-MM-DD`, or an ISO-8601 timestamp (default: `24h`).
   - `--agent NAME` — include only tasks assigned to `NAME`.
@@ -1257,7 +1263,7 @@ A missing worktree also fails `--test`. For complete PR enforcement, pair the sc
 `atb doctor` and a readiness gate that blocks unready reviews using `atb status --json`.
 
 Format selection preserves exit codes. Lint warnings alone pass. Uncommitted
-changes produce a warning and fail the check only with `--strict`. Scope violations
+changes produce a warning by default. With `--strict`, they fail the check and appear as errors in GitHub and SARIF. Scope violations
 and failing tests produce a report and exit 1. To publish findings to Code Scanning,
 arrange a separate authorized upload step that can run even when the check fails.
 The read-only template only generates the report if you enable the commented step.

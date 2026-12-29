@@ -34,14 +34,14 @@ class BoardFixture(unittest.TestCase):
         self.repo.mkdir()
         self.enterContext(chdir(self.repo))
         self.git("init", "-q", "-b", "main")
-        (self.repo / ".git/info/exclude").write_text(".taskboard/\npyproject.toml\n")
+        (self.repo / ".git/info/exclude").write_text(".taskboard/\npyproject.toml\n", encoding="utf-8")
         self.tree = self.git("write-tree")
         self.advance()
         self.board = self.repo / ".taskboard"
         self.path = self.board / "tasks/T001.md"
         self.path.parent.mkdir(parents=True)
         self.cfg = self.board / "config.toml"
-        self.cfg.write_text('target = "main"\n')
+        self.cfg.write_text('target = "main"\n', encoding="utf-8")
         self.task = sheet.Sheet("T001", "Example", "doing", agent="test", branch="main",
                                 extra={"worktree": "."})
         self.path.write_text(sheet.dump(self.task), encoding="utf-8")
@@ -110,7 +110,7 @@ class WatchTests(BoardFixture):
     def test_unchecked_task_branch_wakes_on_each_loose_ref_change(self):
         self.task.branch = "topic/unattached"
         self.task.extra.clear()
-        self.path.write_text(sheet.dump(self.task))
+        self.path.write_text(sheet.dump(self.task), encoding="utf-8")
         ref = "refs/heads/" + self.task.branch
         forward = self.git("commit-tree", self.tree, "-p", self.tip, "-m", "next")
         for kind, old, new in (("commits", self.tip, forward),
@@ -140,16 +140,16 @@ class WatchTests(BoardFixture):
         for bad in ("../outside", "refs/../file", "bad:stream", r"bad\path", "NUL"):
             self.assertIsNone(sample(bad))
         heads = self.repo / ".git/refs/heads"
-        (heads / "alias").write_text("ref: refs/heads/middle\n")
-        (heads / "middle").write_text("ref: refs/heads/real\n")
+        (heads / "alias").write_text("ref: refs/heads/middle\n", encoding="utf-8")
+        (heads / "middle").write_text("ref: refs/heads/real\n", encoding="utf-8")
         before = sample("alias")
         self.assertIsNotNone(before)
-        (heads / "real").write_text(self.tip + "\n")
+        (heads / "real").write_text(self.tip + "\n", encoding="utf-8")
         self.assertNotEqual(sample("alias"), before)
 
     def test_review_commit_does_not_keep_polling(self):
         self.task.status = "review"
-        self.path.write_text(sheet.dump(self.task))
+        self.path.write_text(sheet.dump(self.task), encoding="utf-8")
 
         def mutate(tick):
             if tick == 1:
@@ -221,13 +221,13 @@ class WatchTests(BoardFixture):
         def mutate(tick):
             if tick == 2:
                 self.task.status = "rework"
-                self.path.write_text(sheet.dump(self.task))
+                self.path.write_text(sheet.dump(self.task), encoding="utf-8")
             if tick == 4:
                 (self.board / "notes").mkdir()
-                (self.board / "notes/T001.jsonl").write_text('{"text":"hello"}\n')
+                (self.board / "notes/T001.jsonl").write_text('{"text":"hello"}\n', encoding="utf-8")
             if tick == 6:
                 (self.board / "runs").mkdir()
-                (self.board / "runs/T001.jsonl").write_text('{"timestamp":"now","exit_code":1}\n')
+                (self.board / "runs/T001.jsonl").write_text('{"timestamp":"now","exit_code":1}\n', encoding="utf-8")
 
         self.assertEqual(self.drive("--loop", ticks=7, mutate=mutate, expected=0),
                          ["status", "test_fail"])
@@ -239,7 +239,7 @@ class WatchTests(BoardFixture):
         def mutate(tick):
             if tick == 2:
                 self.advance()
-                dirty.write_text("editing")
+                dirty.write_text("editing", encoding="utf-8")
             if tick == 3:
                 dirty.unlink()  # No index or ref change on the confirmation poll.
 
@@ -272,7 +272,7 @@ class WatchTests(BoardFixture):
     def test_three_failed_rounds_without_more_writes(self):
         def break_sheet(tick):
             if tick == 1:
-                self.path.write_text("incomplete")
+                self.path.write_text("incomplete", encoding="utf-8")
 
         self.assertEqual(self.drive(mutate=break_sheet, expected=0), ["sheet_error"])
         self.assertEqual(self.scans, [0, 1, 2, 3])
@@ -304,7 +304,7 @@ class WatchTests(BoardFixture):
         self.path.mkdir()
         self.assert_rejected_sheet()
         self.path.rmdir()
-        self.path.write_text(sheet.dump(self.task) + "x" * (256 * 1024))
+        self.path.write_text(sheet.dump(self.task) + "x" * (256 * 1024), encoding="utf-8")
         self.assertEqual(cli._watch_scan(self.repo, config.load_config(self.repo)), ({}, {"T001"}))
 
     def test_windows_markdown_suffix_matches_scan_and_fingerprint(self):
@@ -315,7 +315,7 @@ class WatchTests(BoardFixture):
         def mutate(tick):
             if tick == 2:
                 self.task.status = "review"
-                self.path.write_text(sheet.dump(self.task))
+                self.path.write_text(sheet.dump(self.task), encoding="utf-8")
 
         with patch.object(_fingerprint, "os", windows):
             self.assertEqual(self.drive(mutate=mutate, expected=0), ["status"])
@@ -349,7 +349,7 @@ class WatchTests(BoardFixture):
                 raise OSError(errno.ENOTSUP, "descriptor unavailable")
             return original(path, flags, *args, **kwargs)
 
-        self.cfg.write_text('target = "release"\n')
+        self.cfg.write_text('target = "release"\n', encoding="utf-8")
         with patch.object(os, "open", unsupported):
             self.drive(ticks=2)
         self.assertEqual(self.scans, [0, 1, 2])
@@ -361,7 +361,7 @@ class WatchTests(BoardFixture):
 
         def race(root, cfg, **kwargs):
             if not sampled:
-                self.cfg.write_text('target = "release"\nstale_hours = 7\n')
+                self.cfg.write_text('target = "release"\nstale_hours = 7\n', encoding="utf-8")
             sampled.append(cfg.target)
             return real(root, cfg, **kwargs)
 
@@ -373,7 +373,7 @@ class WatchTests(BoardFixture):
 
     def test_initial_top_snapshot_reloads_after_first_sample(self):
         cfg = config.load_config(self.repo)
-        self.cfg.write_text('target = "new-target"\nstale_hours = 8\n')
+        self.cfg.write_text('target = "new-target"\nstale_hours = 8\n', encoding="utf-8")
         stream = io.StringIO()
         stream.isatty = lambda: True
         stream.fileno = lambda: 0
@@ -395,7 +395,7 @@ class WatchTests(BoardFixture):
 
     def test_config_reload_keeps_last_safe_value_and_paths(self):
         outside = self.repo.parent / "other.toml"
-        outside.write_text('target = "outside"')
+        outside.write_text('target = "outside"', encoding="utf-8")
         try:
             (self.repo / "link").symlink_to(outside)
         except OSError as exc:
@@ -403,7 +403,7 @@ class WatchTests(BoardFixture):
 
         def mutate(tick):
             if tick == 1:
-                self.cfg.write_text('target = "release"\nstale_hours = 2')
+                self.cfg.write_text('target = "release"\nstale_hours = 2', encoding="utf-8")
             if tick == 2:
                 self.cfg.unlink()
                 self.cfg.symlink_to(outside)
@@ -423,12 +423,12 @@ class WatchTests(BoardFixture):
         def race(*args, **kwargs):
             cfg = load(*args, **kwargs)
             if cfg.target == "first":
-                self.cfg.write_text('target = "second"')
+                self.cfg.write_text('target = "second"', encoding="utf-8")
             return cfg
 
         def edit(tick):
             if tick == 1:
-                self.cfg.write_text('target = "first"')
+                self.cfg.write_text('target = "first"', encoding="utf-8")
 
         with patch.object(_fingerprint, "safe_load_config", race):
             self.drive(mutate=edit)
@@ -510,7 +510,7 @@ class RuntimeTests(BoardFixture):
 
     def test_inspected_project_cannot_spoof_runtime_dependencies(self):
         (self.repo / "pyproject.toml").write_text(
-            '[project]\nname = "agent-taskboard"\ndependencies = ["evil-dep"]\n'
+            '[project]\nname = "agent-taskboard"\ndependencies = ["evil-dep"]\n', encoding="utf-8"
         )
         with patch.object(metadata, "requires", side_effect=metadata.PackageNotFoundError):
             budget = json.loads(self.command("--perf", "--json"))["runtime_budget"]
@@ -537,11 +537,11 @@ class RuntimeTests(BoardFixture):
         self.enterContext(patch.object(metadata, "requires", side_effect=metadata.PackageNotFoundError))
         path = source / "pyproject.toml"
         data = '[project]\nname="agent-taskboard"\ndependencies=["sample @ file:///private/test"]\n'
-        path.write_text(data)
+        path.write_text(data, encoding="utf-8")
         self.assertEqual(doctor._collect_dependencies()["source"], "unavailable")
         (package / "__init__.py").touch()
         self.assertEqual(doctor._collect_dependencies()["runtime"], ["sample"])
-        path.write_text(data + "#" * 65536)
+        path.write_text(data + "#" * 65536, encoding="utf-8")
         self.assertEqual(doctor._collect_dependencies()["source"], "unavailable")
         path.unlink()
         if hasattr(os, "mkfifo"):
@@ -549,7 +549,7 @@ class RuntimeTests(BoardFixture):
             self.assertEqual(doctor._collect_dependencies()["source"], "unavailable")
             path.unlink()
         outside = self.repo.parent / "outside"
-        outside.write_text(data)
+        outside.write_text(data, encoding="utf-8")
         try:
             path.symlink_to(outside)
         except OSError as exc:
@@ -592,7 +592,7 @@ class FinalRegressionEdgeCaseTests(unittest.TestCase):
             vendored_doc = project / "vendor/agent_taskboard/doctor.py"
             vendored_doc.touch()
             (project / "pyproject.toml").write_text(
-                '[project]\nname = "agent-taskboard"\ndependencies = ["spoofed"]\n'
+                '[project]\nname = "agent-taskboard"\ndependencies = ["spoofed"]\n', encoding="utf-8"
             )
             try:
                 (project / "src/agent_taskboard/doctor.py").symlink_to(vendored_doc)
@@ -609,14 +609,14 @@ class FinalRegressionEdgeCaseTests(unittest.TestCase):
             repo = Path(tmp).resolve()
             git = repo / ".git"
             (git / "refs/heads/refs").mkdir(parents=True)
-            (git / "HEAD").write_text("ref: refs/heads/main\n")
-            (git / "refs/heads/main").write_text("0" * 40 + "\n")
+            (git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (git / "refs/heads/main").write_text("0" * 40 + "\n", encoding="utf-8")
             target_ref = git / "refs/heads/refs/topic"
-            target_ref.write_text("a" * 40 + "\n")
+            target_ref.write_text("a" * 40 + "\n", encoding="utf-8")
             cfg = config.Config(target="main", repo_root=repo)
             fp1 = _fingerprint.repo_fingerprint(repo, cfg, extra_refs=("refs/topic",))
             self.assertIsNotNone(fp1)
-            target_ref.write_text("b" * 40 + "\n")
+            target_ref.write_text("b" * 40 + "\n", encoding="utf-8")
             fp2 = _fingerprint.repo_fingerprint(repo, cfg, extra_refs=("refs/topic",))
             self.assertNotEqual(fp1, fp2)
 

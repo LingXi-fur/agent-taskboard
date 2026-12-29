@@ -38,8 +38,8 @@ def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
 def _commits(repo_root: Path, cfg: config.Config, sheet: Sheet) -> list[dict]:
     if not sheet.branch:
         return []
-    start = checks.task_base_rev(sheet, cfg, repo_root)
-    proc = _git(["log", "--format=%h%x09%s", f"{start}..{sheet.branch}"], repo_root)
+    start = checks.base_ref(cfg, repo_root) or sheet.base
+    proc = _git(["log", "--format=%h%x09%s", f"{start}..refs/heads/{sheet.branch}"], repo_root)
     if proc.returncode != 0:
         return []
     commits = []
@@ -53,8 +53,8 @@ def _commits(repo_root: Path, cfg: config.Config, sheet: Sheet) -> list[dict]:
 def _diffstat(repo_root: Path, cfg: config.Config, sheet: Sheet) -> dict:
     if not sheet.branch:
         return {"files": 0, "insertions": 0, "deletions": 0}
-    start = checks.task_base_rev(sheet, cfg, repo_root)
-    proc = _git(["diff", "--numstat", f"{start}...{sheet.branch}"], repo_root)
+    start = checks.base_ref(cfg, repo_root) or sheet.base
+    proc = _git(["diff", "--numstat", f"{start}...refs/heads/{sheet.branch}"], repo_root)
     if proc.returncode != 0:
         return {"files": 0, "insertions": 0, "deletions": 0}
     files = insertions = deletions = 0

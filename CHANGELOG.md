@@ -5,6 +5,12 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 28 · Human-only boards and portable Git workflows / 第 28 轮 · 纯人工看板与跨平台 Git 工作流
+
+- Set `sessions = false` or `ATB_NO_SESSIONS=1` to skip CLI session scans. Budgets recognize adapter aliases and standup uses completion times. / 可关闭命令行会话扫描。预算识别代理别名，站会按完成时间统计交付。
+- Push preflight checks the target’s remote and respects its upstream branch. Scan and adopt work offline with portable paths. PR hints follow the hosting provider. / 推送前校验远端并使用实际的上游分支。扫描与接管支持离线操作和相对路径，合并请求提示适配不同托管平台。
+- Added compact status tables, legacy test output decoding, Linux process checks without `ps`, and consistent strict CI errors. / 支持窄屏状态表、旧编码测试输出和无 `ps` 的 Linux 容器，严格模式下 CI 错误等级保持一致。
+
 ### Iteration 27 · Portable boards and runners / 第 27 轮 · 跨平台看板与执行器
 
 - Batch checks report incomplete coverage and fail it under `--strict`. Runners validate commands before start and verify the checkout before launch. Windows presets support stdin. / 批量检查报告漏检项，严格模式下漏检即失败。执行器在开工前校验命令，启动前核实工作树与分支，Windows 预设支持标准输入。

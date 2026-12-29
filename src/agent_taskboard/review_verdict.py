@@ -44,7 +44,7 @@ _POST_COMMIT_RE = re.compile(
     r"(?:审后提交|post-review\s+commit|reviewed\s+commit)"
     r"\s*(?:\*\*|__)?\s*[：:=]?\s*(?:\*\*|__)?\s*"
     r"[`'\"]?"
-    r"([0-9a-fA-F]{7,40})"
+    r"([0-9a-fA-F]{7,64})"
     r"(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )

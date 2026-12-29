@@ -450,11 +450,16 @@ def _check_upstream(cfg: config.Config | None, repo_root: Path) -> dict[str, Any
         )
     info = gitops.upstream_status(cfg.target, cwd=repo_root)
     if info["upstream"] is None:
+        remote = gitops.preferred_remote(repo_root)
+        if not remote:
+            return _check_entry(
+                "upstream", "INFO", f"target branch {cfg.target!r} has no upstream (local-only)",
+            )
         return _check_entry(
             "upstream",
             "INFO",
             f"target branch {cfg.target!r} has no upstream (push is optional)",
-            f"git branch --set-upstream-to={shlex.quote(f'origin/{cfg.target}')} {shlex.quote(cfg.target)}",
+            f"git branch --set-upstream-to={shlex.quote(f'{remote}/{cfg.target}')} {shlex.quote(cfg.target)}",
         )
     if info["ahead"] and info["ahead"] > 0:
         return _check_entry(
@@ -972,17 +977,7 @@ def _check_hooks(repo_root: Path) -> dict[str, Any]:
 
 def _check_gitignore(repo_root: Path) -> dict[str, Any]:
     """WARN when local-only .taskboard state could be committed by mistake."""
-    path = repo_root / ".gitignore"
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        text = ""
-    lines = {line.strip() for line in text.splitlines()}
-    if (
-        ".taskboard/notes/" in lines
-        or ".taskboard/" in lines
-        or ".taskboard/*" in lines
-    ):
+    if _is_path_gitignored(repo_root, ".taskboard/notes/T001.jsonl"):
         return _check_entry(
             "gitignore", "OK", ".taskboard/notes/ is ignored by git"
         )
@@ -998,7 +993,7 @@ def _is_path_gitignored(repo_root: Path, rel_path: str) -> bool:
     """Return True if ``rel_path`` is ignored by git in ``repo_root``."""
     try:
         proc = subprocess.run(
-            ["git", "check-ignore", "-q", rel_path],
+            ["git", "check-ignore", "-q", "--", rel_path],
             cwd=str(repo_root),
             env=gitops.git_env(),
             stdout=subprocess.PIPE,
@@ -1016,18 +1011,18 @@ def _is_path_gitignored(repo_root: Path, rel_path: str) -> bool:
         text = gitignore.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    normalized = rel_path.rstrip("/")
-    accepted = {
-        normalized,
-        f"{normalized}/",
-        f"/{normalized}",
-        f"/{normalized}/",
-        ".taskboard/",
-        "/.taskboard/",
-        ".taskboard/*",
-        "/.taskboard/*",
-    }
-    return any(line.strip() in accepted for line in text.splitlines())
+    # Without Git, recognize the common directory and file rules only.
+    directory, _, filename = rel_path.rpartition("/")
+    accepted = {directory, f"{directory}/", ".taskboard/", ".taskboard/*"}
+    if filename:
+        suffix = Path(filename).suffix
+        accepted.update({rel_path, f"{directory}/*", f"{directory}/*{suffix}", f"*{suffix}"})
+    ignored = False
+    for line in text.splitlines():
+        pattern = line.strip()
+        if pattern.removeprefix("!").removeprefix("/") in accepted:
+            ignored = not pattern.startswith("!")
+    return ignored
 
 
 def _check_agent_runs_gitignore(
@@ -1217,7 +1212,7 @@ def _run_doctor_with_context(
     templates_item = _check_templates(cfg)
     runner_items = _check_runners(cfg)
     hooks_item = _check_hooks(repo_root)
-    adapter_items = [] if failures_only else _check_adapters()
+    adapter_items = [] if failures_only or not config.sessions_enabled(cfg) else _check_adapters()
 
     items = [
         git_item,

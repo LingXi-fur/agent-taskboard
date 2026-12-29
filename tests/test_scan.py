@@ -32,7 +32,7 @@ class ScanTests(unittest.TestCase):
         self.git(self.repo, "config", "user.name", "fixture")
         self.git(self.repo, "config", "user.email", "fixture@example.org")
         self.file = "路径 name.txt"
-        (self.repo / self.file).write_text("one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n")
+        (self.repo / self.file).write_text("one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n", encoding="utf-8")
         self.commit(self.repo)
 
     def git(self, root, *args):
@@ -97,13 +97,13 @@ class ScanTests(unittest.TestCase):
 
         worker = self.checkout("worker", "codex/fix")
         for path in (self.repo, worker):
-            (path / self.file).write_text(path.name)
+            (path / self.file).write_text(path.name, encoding="utf-8")
             self.commit(path)
         (worker / "draft").touch()
         text = self.cli(expect=1).stdout
         self.assertEqual(text.splitlines()[-1], "Next: atb adopt ../worker --agent codex --dry-run")
         result = self.cli("--json", expect=1)
-        self.assertEqual(_shape(json.loads(result.stdout)), json.loads((FIXTURES / "scan.json").read_text()))
+        self.assertEqual(_shape(json.loads(result.stdout)), json.loads((FIXTURES / "scan.json").read_text(encoding="utf-8")))
         self.assertNotIn(str(self.base), result.stdout)
         self.assertNotIn("atb adopt", result.stdout)
 
@@ -111,10 +111,10 @@ class ScanTests(unittest.TestCase):
         wt = self.checkout("树 with spaces")
         self.git(self.repo, "worktree", "lock", str(wt))
         for path in (self.repo, wt):
-            (path / "local.py").write_text("private contents")
-            (path / self.file).write_text("uncommitted")
+            (path / "local.py").write_text("private contents", encoding="utf-8")
+            (path / self.file).write_text("uncommitted", encoding="utf-8")
             (path / "ignored.log").touch()
-        (self.repo / ".git/info/exclude").write_text("*.log\n")
+        (self.repo / ".git/info/exclude").write_text("*.log\n", encoding="utf-8")
         self.git(wt, "add", self.file)
         index = Path(self.git(wt, "rev-parse", "--git-path", "index").decode().strip())
         before = (index.stat().st_mtime_ns, index.read_bytes())
@@ -134,9 +134,9 @@ class ScanTests(unittest.TestCase):
 
     def test_git_hook_overrides_cannot_redirect_other_worktrees(self):
         wt = self.checkout("linked")
-        (wt / "worker.txt").write_text("worker")
+        (wt / "worker.txt").write_text("worker", encoding="utf-8")
         self.git(wt, "add", "worker.txt")
-        (self.repo / "local.txt").write_text("primary")
+        (self.repo / "local.txt").write_text("primary", encoding="utf-8")
         overrides = {
             "GIT_DIR": str(self.repo / ".git"),
             "GIT_WORK_TREE": str(self.repo),
@@ -153,7 +153,7 @@ class ScanTests(unittest.TestCase):
     def test_summary_allows_only_counts_and_preserves_exit_policy(self):
         worker = self.checkout("private-directory", "private-branch")
         for path in (self.repo, worker):
-            (path / "private-name.txt").write_text("uncommitted")
+            (path / "private-name.txt").write_text("uncommitted", encoding="utf-8")
         counts = {
             "worktrees": 2, "conflicting_pairs": 0, "pending_pairs": 1, "mergeable_pairs": 0,
             "unmerged_worktrees": 0, "errors": 0,
@@ -210,7 +210,7 @@ class ScanTests(unittest.TestCase):
         a, b, c = self.checkout("a", "feature/a"), self.checkout("b"), self.checkout("c", "feature/c")
         for wt, old in ((a, "one"), (b, "one"), (c, "ten")):
             file = wt / self.file
-            file.write_text(file.read_text().replace(old, wt.name))
+            file.write_text(file.read_text(encoding="utf-8").replace(old, wt.name), encoding="utf-8")
             self.commit(wt)
         payload = json.loads(self.cli("--json", expect=1).stdout)
         self.assertEqual(payload["conflicts"], [{"a": "W2", "b": "W3", "files": [self.file]}])
@@ -222,8 +222,8 @@ class ScanTests(unittest.TestCase):
 
     def test_drift_dirty_then_committed_vs_target_without_checkout(self):
         wt = self.checkout("work", "agent")
-        (wt / self.file).write_text("worker")
-        (self.repo / self.file).write_text("target")
+        (wt / self.file).write_text("worker", encoding="utf-8")
+        (self.repo / self.file).write_text("target", encoding="utf-8")
         self.commit(self.repo)
         self.git(self.repo, "tag", "integration")
         data = scan.collect_scan(self.repo)
@@ -236,24 +236,24 @@ class ScanTests(unittest.TestCase):
 
     def test_stacked_branches_do_not_report_inherited_commits(self):
         a = self.checkout("parent", "topic")
-        (a / self.file).write_text("shared history")
+        (a / self.file).write_text("shared history", encoding="utf-8")
         self.commit(a)
         child = self.base / "child"
         self.git(a, "worktree", "add", "-q", "-b", "next", str(child), "HEAD")
-        (child / "other").write_text("child only")
+        (child / "other").write_text("child only", encoding="utf-8")
         self.commit(child)
-        (child / self.file).write_text("draft on top of parent")
+        (child / self.file).write_text("draft on top of parent", encoding="utf-8")
         result = json.loads(self.cli("--fail-on", "overlap", "--json").stdout)
         self.assertEqual(result["pending"], [])
         self.assertEqual(result["mergeable"], [])
-        (a / self.file).write_text("another draft")
+        (a / self.file).write_text("another draft", encoding="utf-8")
         self.cli("--fail-on", "overlap", expect=1)
 
     def test_file_directory_collision_without_common_path(self):
         a, b = self.checkout("a"), self.checkout("b")
-        (a / "new").write_text("a")
+        (a / "new").write_text("a", encoding="utf-8")
         (b / "new").mkdir()
-        (b / "new/b").write_text("b")
+        (b / "new/b").write_text("b", encoding="utf-8")
         for path in (a, b):
             self.commit(path)
         data = json.loads(self.cli("--json", expect=1).stdout)
@@ -310,7 +310,7 @@ class ScanTests(unittest.TestCase):
     def test_live_merge_conflict_inside_checkout_blocks_default_exit(self):
         worker = self.checkout("other", "agent")
         for path in (self.repo, worker):
-            (path / self.file).write_text(path.name)
+            (path / self.file).write_text(path.name, encoding="utf-8")
             self.commit(path)
         self.git(worker, "config", "commit.gpgSign", "false")
         proc = subprocess.run(["git", "merge", "main"], cwd=worker, capture_output=True)

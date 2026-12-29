@@ -38,6 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "require_ready_for_done": True,
     "stale_hours": 3,
     "lang": "",
+    "sessions": True,
 }
 
 #: The known keys and the type each one must have.
@@ -53,6 +54,7 @@ TYPES: dict[str, type] = {
     "require_ready_for_done": bool,
     "stale_hours": int,
     "lang": str,
+    "sessions": bool,
 }
 
 #: Text written by ``atb init`` when no config exists yet.
@@ -89,6 +91,7 @@ def render_config_toml(
     *,
     target: str = DEFAULTS["target"],
     test: str = DEFAULTS["test"],
+    sessions: bool = DEFAULTS["sessions"],
 ) -> str:
     """Render a starter ``.taskboard/config.toml`` with properly quoted values."""
     return (
@@ -102,6 +105,7 @@ def render_config_toml(
         'isolate_home = false\n'
         'require_ready_for_done = true\n'
         'stale_hours = 3\n'
+        + ('sessions = false\n' if sessions is False else '')
     )
 
 
@@ -462,10 +466,17 @@ class Config:
     repo_root: Path = field(default_factory=Path)
     config_path: Path = field(default_factory=Path)
     lang: str = ""
+    sessions: bool = DEFAULTS["sessions"]
 
     def __post_init__(self) -> None:
         if self.lang not in ("", "en", "zh"):
             raise ConfigError("config key 'lang' must be 'en', 'zh' or empty")
+
+
+def sessions_enabled(cfg: Config | None = None) -> bool:
+    """The environment can opt out even without a loaded board."""
+    disabled = os.environ.get("ATB_NO_SESSIONS", "").strip().lower()
+    return disabled not in {"1", "true", "yes", "on"} and (cfg is None or cfg.sessions)
 
 
 def normalize_lang(value: str) -> str:
@@ -733,6 +744,7 @@ def parse_config(repo_root: Path, raw: bytes) -> Config:
         require_ready_for_done=merged["require_ready_for_done"],
         stale_hours=merged["stale_hours"],
         lang=merged["lang"],
+        sessions=merged["sessions"],
         extra=extra,
         repo_root=repo_root,
         config_path=config_path,

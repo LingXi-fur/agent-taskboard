@@ -92,14 +92,18 @@ def _run(
     check: bool = True,
     stdin: str | None = None,
     raw: bool = False,
+    env_extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess:
     # Universal newline conversion can silently alias two distinct Git paths
     # (CR versus LF). Preserve bytes until after reading a NUL-delimited list.
     binary = raw or "-z" in args
+    env = git_env()
+    if env_extra:
+        env.update(env_extra)
     proc = subprocess.run(
         ["git", *args],
         cwd=str(cwd) if cwd is not None else None,
-        env=git_env(),
+        env=env,
         input=stdin.encode() if binary and stdin is not None else stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -123,14 +127,26 @@ def _run(
     return proc
 
 
+def local_branch_ref(branch: str, cwd: str | Path | None = None) -> str:
+    """Prefer a local branch to a tag. Pinned OIDs need no extra Git call."""
+    if branch.startswith("refs/") or branch in ("HEAD", "@") or _HEX_OID_RE.fullmatch(branch):
+        return branch
+    return f"refs/heads/{branch}" if branch_exists(branch, cwd) else branch
+
+
+def revision_range(base: str, head: str, cwd: str | Path | None = None) -> str:
+    return f"{local_branch_ref(base, cwd)}...{local_branch_ref(head, cwd)}"
+
+
 def rev_parse(rev: str, cwd: str | Path | None = None) -> str:
     """Return the full object name (SHA) of ``rev``."""
-    proc = _run(["rev-parse", "--verify", rev], cwd=cwd)
+    proc = _run(["rev-parse", "--verify", "--end-of-options", local_branch_ref(rev, cwd)], cwd=cwd)
     return proc.stdout.strip()
 
 
 def resolve_commit(ref: str, cwd: Path) -> str:
     """Resolve a user-selected revision to one immutable commit, never an option."""
+    ref = local_branch_ref(ref, cwd)
     proc = _run(["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"],
                 cwd=cwd, check=False)
     oid = proc.stdout.strip()
@@ -317,14 +333,14 @@ def rev_list_count(
     ``ahead`` is the number of commits reachable from ``b`` but not ``a``;
     ``behind`` is the number reachable from ``a`` but not ``b``.
     """
-    counts = _run(["rev-list", "--left-right", "--count", f"{a}...{b}"], cwd=cwd)
+    counts = _run(["rev-list", "--left-right", "--count", revision_range(a, b, cwd)], cwd=cwd)
     behind, ahead = counts.stdout.split()
     return int(ahead), int(behind)
 
 
 def merge_base(a: str, b: str, cwd: str | Path | None = None) -> str:
     """Return the merge base of revs ``a`` and ``b``."""
-    proc = _run(["merge-base", a, b], cwd=cwd)
+    proc = _run(["merge-base", local_branch_ref(a, cwd), local_branch_ref(b, cwd)], cwd=cwd)
     return proc.stdout.strip()
 
 
@@ -387,7 +403,8 @@ def merge_tree_conflicts(
     :class:`GitError` carrying git's stderr.
     """
     proc = _run(
-        ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", a, b],
+        ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
+         local_branch_ref(a, cwd), local_branch_ref(b, cwd)],
         cwd=cwd,
         check=False,
     )
@@ -448,16 +465,16 @@ def merge_tree_pairs(
 
 def diff_stat(base: str, head: str, cwd: str | Path | None = None) -> str:
     """Return the ``git diff --stat base...head`` output."""
-    proc = _run(["diff", "--stat", f"{base}...{head}"], cwd=cwd)
+    proc = _run(["diff", "--stat", revision_range(base, head, cwd)], cwd=cwd)
     return proc.stdout.rstrip("\n")
 
 
 def current_branch(cwd: str | Path | None = None) -> str:
     """Return the current branch name, raising :class:`GitError` if detached."""
-    proc = _run(["symbolic-ref", "--short", "-q", "HEAD"], cwd=cwd, check=False)
+    proc = _run(["symbolic-ref", "-q", "HEAD"], cwd=cwd, check=False)
     if proc.returncode != 0:
         raise GitError("not on a branch (detached HEAD)")
-    return proc.stdout.strip()
+    return proc.stdout.strip().removeprefix("refs/heads/")
 
 
 def require_sync_branch(worktree: Path, expected: str) -> None:
@@ -511,7 +528,7 @@ def merge_abort(cwd: str | Path | None = None) -> None:
 
 def rebase(target: str, cwd: str | Path | None = None) -> subprocess.CompletedProcess:
     """Run ``git rebase <target>`` without raising."""
-    return _run(["rebase", target], cwd=cwd, check=False)
+    return _run(["rebase", local_branch_ref(target, cwd)], cwd=cwd, check=False)
 
 
 def rebase_abort(cwd: str | Path | None = None) -> None:
@@ -523,7 +540,7 @@ def merge_branch(
     target: str, cwd: str | Path | None = None
 ) -> subprocess.CompletedProcess:
     """Run ``git merge <target> --no-edit`` without raising."""
-    return _run(["merge", target, "--no-edit"], cwd=cwd, check=False)
+    return _run(["merge", local_branch_ref(target, cwd), "--no-edit"], cwd=cwd, check=False)
 
 
 def conflicted_files(cwd: str | Path | None = None) -> list[str]:
@@ -559,10 +576,10 @@ def branch_delete(name: str, cwd: str | Path | None = None) -> None:
     _run(["branch", "-d", name], cwd=cwd)
 
 
-def upstream_name(target: str, cwd: str | Path | None = None) -> str | None:
-    """Return ``target``'s configured upstream (e.g. ``origin/main``) or None."""
+def upstream_ref(target: str, cwd: str | Path | None = None) -> str | None:
+    """Resolve the full upstream ref even when a tag shadows its short name."""
     proc = _run(
-        ["rev-parse", "--abbrev-ref", f"{target}@{{upstream}}"],
+        ["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", f"{target}@{{upstream}}"],
         cwd=cwd,
         check=False,
     )
@@ -571,10 +588,121 @@ def upstream_name(target: str, cwd: str | Path | None = None) -> str | None:
     return proc.stdout.strip() or None
 
 
+def upstream_name(target: str, cwd: str | Path | None = None) -> str | None:
+    """Short display name for the upstream."""
+    ref = upstream_ref(target, cwd)
+    return ref.removeprefix("refs/remotes/") if ref else None
+
+
+def preferred_remote(cwd: str | Path | None = None) -> str | None:
+    """Use origin if present, otherwise only an unambiguous single remote."""
+    names = _run(["remote"], cwd=cwd, check=False).stdout.splitlines()
+    if "origin" in names:
+        return "origin"
+    return names[0] if len(names) == 1 else None
+
+
+def config_value(key: str, cwd: str | Path | None = None) -> str | None:
+    """Read a single routing value. Only an absent key permits fallback."""
+    proc = _run(["config", "--get-all", "-z", key], cwd=cwd, check=False, raw=True)
+    if proc.returncode == 1 and not proc.stdout and not proc.stderr:
+        return None
+    if proc.returncode or not proc.stdout.endswith(b"\0"):
+        raise GitError(f"cannot read git config {key}")
+    if proc.stdout.count(b"\0") != 1:
+        raise GitError(f"multiple values for {key}")
+    try:
+        value = proc.stdout[:-1].decode("utf-8")
+    except UnicodeDecodeError:
+        raise GitError(f"invalid encoding for {key}") from None
+    if not value.strip() or value == ".":
+        raise GitError(f"invalid push configuration for {key}")
+    return value
+
+
+def _validate_remote_name(remote: str, label: str, cwd: str | Path | None = None) -> str:
+    if not remote or remote == "." or any(ch.isspace() or ch == "\x00" for ch in remote):
+        raise GitError(f"invalid remote name for {label}")
+    if _run(["check-ref-format", f"refs/remotes/{remote}/HEAD"], cwd=cwd, check=False).returncode:
+        raise GitError(f"invalid remote name for {label}")
+    return remote
+
+
+def tracking_target(branch: str, cwd: str | Path | None = None) -> tuple[str, str] | None:
+    """Read a complete tracking pair even before the first fetch."""
+    remote = config_value(f"branch.{branch}.remote", cwd)
+    merge = config_value(f"branch.{branch}.merge", cwd)
+    if remote is None and merge is None:
+        return None
+    if remote is None or merge is None:
+        raise GitError(f"incomplete upstream configuration for {branch!r}")
+    _validate_remote_name(remote, f"branch.{branch}.remote", cwd)
+    if not merge.startswith("refs/heads/") or merge == "refs/heads/HEAD" or _run(
+        ["check-ref-format", merge], cwd=cwd, check=False
+    ).returncode:
+        raise GitError(f"invalid upstream branch for {branch!r}")
+    return remote, merge.removeprefix("refs/heads/")
+
+
 def remote_exists(name: str, cwd: str | Path | None = None) -> bool:
     """Return whether a git remote named ``name`` is configured."""
-    proc = _run(["config", "--get", f"remote.{name}.url"], cwd=cwd, check=False)
-    return proc.returncode == 0
+    proc = _run(["remote", "get-url", "--", name], cwd=cwd, check=False)
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def _single_push_url_bytes(remote: str, cwd: str | Path | None = None) -> bytes:
+    """Read the sole effective push URL as exact raw bytes (no lossy text decoding)."""
+    proc = _run(["remote", "get-url", "--push", "--all", "--", remote], cwd=cwd, check=False, raw=True)
+    if proc.returncode:
+        raise GitError(f"push remote {remote!r} does not exist")
+    raw = proc.stdout
+    if os.name == "nt" and raw.endswith(b"\r\n"):
+        raw = raw[:-2]
+    elif raw.endswith(b"\n"):
+        raw = raw[:-1]
+    urls = raw.split(b"\n")
+    if len(urls) != 1 or not urls[0].strip():
+        raise GitError(f"remote {remote!r} must have exactly one push URL")
+    url = urls[0]
+    if b"\x00" in url or b"\r" in url:
+        raise GitError(f"remote {remote!r} has invalid push URL")
+    try:
+        decoded = url.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GitError(f"remote {remote!r} has invalid push URL encoding") from None
+    # Git can synthesize the remote name itself for a fetch-only config.
+    if decoded == remote:
+        has_cfg = False
+        for key in (f"remote.{remote}.pushurl", f"remote.{remote}.url"):
+            cfg_proc = _run(["config", "--get-all", "-z", key], cwd=cwd, check=False, raw=True)
+            if cfg_proc.returncode == 0 and cfg_proc.stdout:
+                has_cfg = True
+                break
+        if not has_cfg:
+            raise GitError(f"remote {remote!r} has no push URL")
+    return url
+
+
+def single_push_url(remote: str, cwd: str | Path | None = None) -> str:
+    """Check every effective push URL without exposing credentials in errors."""
+    return _single_push_url_bytes(remote, cwd).decode("utf-8")
+
+
+def push_target(target: str, cwd: str | Path | None = None) -> tuple[str, str]:
+    """Follow Git's push-remote precedence with an explicit destination branch."""
+    branch = target.removeprefix("refs/heads/")
+    tracking = tracking_target(branch, cwd)
+    override = config_value(f"branch.{branch}.pushRemote", cwd)
+    if override is not None:
+        _validate_remote_name(override, f"branch.{branch}.pushRemote", cwd)
+    default = config_value("remote.pushDefault", cwd)
+    if default is not None:
+        _validate_remote_name(default, "remote.pushDefault", cwd)
+    remote = override or default or (tracking[0] if tracking else preferred_remote(cwd))
+    if not remote:
+        raise GitError(f"push remote for {branch!r} does not exist or is ambiguous")
+    single_push_url(remote, cwd)
+    return remote, tracking[1] if tracking else branch
 
 
 def upstream_status(target: str, cwd: str | Path | None = None) -> dict:
@@ -583,31 +711,220 @@ def upstream_status(target: str, cwd: str | Path | None = None) -> dict:
     ``upstream`` is ``None`` when the branch has no configured upstream or when
     its remote-tracking ref does not exist locally (we never fetch here).
     """
-    name = upstream_name(target, cwd=cwd)
-    if name is None:
-        return {"target": target, "upstream": None, "ahead": None, "behind": None}
-    tracking = _run(
-        ["rev-parse", "--verify", "--quiet", f"refs/remotes/{name}"],
-        cwd=cwd,
-        check=False,
-    )
-    if tracking.returncode != 0:
+    ref = upstream_ref(target, cwd=cwd)
+    if not ref or not ref.startswith("refs/remotes/"):
         return {"target": target, "upstream": None, "ahead": None, "behind": None}
     proc = _run(
-        ["rev-list", "--count", "--left-right", f"{target}...{name}"],
+        ["rev-list", "--count", "--left-right", f"refs/heads/{target}...{ref}"],
         cwd=cwd,
     )
     parts = proc.stdout.split()
     ahead = int(parts[0]) if len(parts) == 2 else 0
     behind = int(parts[1]) if len(parts) == 2 else 0
-    return {"target": target, "upstream": name, "ahead": ahead, "behind": behind}
+    return {"target": target, "upstream": ref.removeprefix("refs/remotes/"), "ahead": ahead, "behind": behind}
+
+
+def verified_merge_oid(
+    target_head: str, task_head: str, cwd: str | Path | None = None
+) -> str:
+    """Require a new two-parent merge of precisely the two checked commits and expected tree."""
+    fields = _run(
+        ["--no-replace-objects", "rev-list", "-1", "--parents", "HEAD", "--"], cwd=cwd
+    ).stdout.split()
+    if fields[1:] != [target_head, task_head] or not _HEX_OID_RE.fullmatch(fields[0]):
+        raise GitError("cannot verify merge parents; refusing to push")
+    merge_oid = fields[0]
+    tree_proc = _run(
+        ["--no-replace-objects", "merge-tree", "--write-tree", "--no-messages", target_head, task_head],
+        cwd=cwd,
+        check=False,
+    )
+    if tree_proc.returncode != 0:
+        raise GitError("cannot verify merge tree; refusing to push")
+    lines = tree_proc.stdout.splitlines()
+    expected_tree = lines[0].strip() if lines else ""
+    if not _HEX_OID_RE.fullmatch(expected_tree):
+        raise GitError("cannot verify merge tree; refusing to push")
+    actual_tree = _run(
+        ["--no-replace-objects", "rev-parse", "--verify", f"{merge_oid}^{{tree}}"],
+        cwd=cwd,
+    ).stdout.strip()
+    if actual_tree != expected_tree:
+        raise GitError("merge tree does not match checked commits; refusing to push")
+    return merge_oid
+
+
+def head_matches(branch: str, oid: str, cwd: str | Path | None = None) -> bool:
+    """A detached or unreadable HEAD cannot confirm the coordinator's tip."""
+    try:
+        return current_branch(cwd) == branch and rev_parse("HEAD", cwd) == oid
+    except GitError:
+        return False
+
+
+def _url_rewrite_snapshot(cwd: str | Path | None = None) -> bytes:
+    """Snapshot all configured url.*.insteadOf / url.*.pushInsteadOf rules as raw bytes."""
+    proc = _run(
+        ["config", "--get-regexp", "-z", r"^url\..*\.(insteadOf|pushInsteadOf)$"],
+        cwd=cwd,
+        check=False,
+        raw=True,
+    )
+    if proc.returncode == 1 and not proc.stdout and not proc.stderr:
+        return b""
+    if proc.returncode:
+        raise GitError("cannot read git url rewrite configuration")
+    return proc.stdout
+
+
+def _instead_of_prefixes(snapshot: bytes) -> list[bytes]:
+    prefixes: list[bytes] = []
+    for entry in snapshot.split(b"\0"):
+        if not entry or b"\n" not in entry:
+            continue
+        key, _, value = entry.partition(b"\n")
+        if key.lower().endswith(b".insteadof"):
+            # Empty insteadOf prefixes are accepted by Git and match every URL.
+            prefixes.append(value)
+    return prefixes
+
+
+def _refspec_matches(pattern: str, ref: str) -> bool:
+    if "*" not in pattern:
+        return pattern == ref
+    head, _, tail = pattern.partition("*")
+    if "*" in tail:
+        return False
+    return ref.startswith(head) and ref.endswith(tail) and len(ref) >= len(head) + len(tail)
+
+
+def _mapped_tracking_ref(
+    remote: str, dest_branch: str, src_oid: str, cwd: str | Path | None = None,
+) -> tuple[str, str] | None:
+    """Resolve ``(tracking_ref, expected_old_oid)`` from ``remote.<remote>.fetch`` fail-closed."""
+    if not dest_branch or dest_branch == "HEAD":
+        return None
+    proc = _run(["config", "--get-all", "-z", f"remote.{remote}.fetch"], cwd=cwd, check=False, raw=True)
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    target_src = f"refs/heads/{dest_branch}"
+    negatives: list[str] = []
+    positives: list[tuple[str, str]] = []
+    for raw_spec in proc.stdout.split(b"\0"):
+        if not raw_spec:
+            continue
+        try:
+            spec = raw_spec.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if spec.startswith("^"):
+            negatives.append(spec[1:])
+            continue
+        clean = spec.lstrip("+")
+        if ":" not in clean:
+            continue
+        src, _, dst = clean.partition(":")
+        positives.append((src, dst))
+    if any(_refspec_matches(neg, target_src) for neg in negatives):
+        return None
+    mapped: str | None = None
+    for src, dst in positives:
+        if src == target_src:
+            mapped = dst
+            break
+        if src == "refs/heads/*" and dst.endswith("/*") and "*" not in dst[:-2]:
+            mapped = dst[:-1] + dest_branch
+            break
+    if not mapped or not mapped.startswith("refs/remotes/"):
+        return None
+    if _run(["check-ref-format", mapped], cwd=cwd, check=False).returncode:
+        return None
+    # Fail closed: only proceed when symbolic-ref confirms exit 1 with empty stderr
+    # (meaning mapped is definitively NOT a symbolic ref and inspection did not error).
+    sym = _run(["symbolic-ref", "-q", mapped], cwd=cwd, check=False)
+    if sym.returncode != 1 or sym.stderr.strip():
+        return None
+    cur = _run(["show-ref", "--verify", "--", mapped], cwd=cwd, check=False)
+    if cur.returncode == 0:
+        old_oid = (cur.stdout.split() or [""])[0]
+        if not _HEX_OID_RE.fullmatch(old_oid):
+            return None
+        return mapped, old_oid
+    exists = _run(["show-ref", "--exists", "--", mapped], cwd=cwd, check=False)
+    if exists.returncode == 2:
+        return mapped, "0" * len(src_oid)
+    if exists.returncode == 129 and cur.returncode == 128 and "not a valid ref" in cur.stderr:
+        return mapped, "0" * len(src_oid)
+    return None
+
+
+def _ephemeral_push_env(verified_url: str, ephemeral: str, nonce: str) -> dict[str, str]:
+    """Bind ephemeral remote exclusively to ``verified_url`` via a random nonce."""
+    base = git_env()
+    try:
+        count = max(0, int(base.get("GIT_CONFIG_COUNT", "0")))
+    except ValueError:
+        count = 0
+    entries = (
+        (f"url.{verified_url}.insteadOf", nonce),
+        (f"url.{verified_url}.pushInsteadOf", nonce),
+        (f"remote.{ephemeral}.url", nonce),
+        (f"remote.{ephemeral}.pushurl", nonce),
+    )
+    extra: dict[str, str] = {"GIT_CONFIG_COUNT": str(count + len(entries))}
+    for offset, (key, val) in enumerate(entries):
+        extra[f"GIT_CONFIG_KEY_{count + offset}"] = key
+        extra[f"GIT_CONFIG_VALUE_{count + offset}"] = val
+    return extra
 
 
 def push(
-    remote: str, ref: str, cwd: str | Path | None = None
+    remote: str,
+    ref: str,
+    cwd: str | Path | None = None,
+    *,
+    expected_url: bytes | str | None = None,
+    expected_rewrites: bytes | None = None,
+    verify_target: tuple[str, str, str] | None = None,
 ) -> subprocess.CompletedProcess:
-    """Push ``ref`` to ``remote`` without raising (never forces)."""
-    return _run(["push", remote, ref], cwd=cwd, check=False)
+    """Revalidate routing, URL rewrites, and exact push URL, then push via a nonce-pinned remote."""
+    if verify_target is not None:
+        branch, expected_remote, expected_dest = verify_target
+        if push_target(branch, cwd) != (expected_remote, expected_dest):
+            raise GitError("push target configuration changed after preflight; refusing to push")
+    rewrites = _url_rewrite_snapshot(cwd)
+    if expected_rewrites is not None and rewrites != expected_rewrites:
+        raise GitError("git url rewrite configuration changed after preflight; refusing to push")
+    current_url = _single_push_url_bytes(remote, cwd)
+    if expected_url is not None:
+        expected_bytes = (
+            expected_url if isinstance(expected_url, bytes) else expected_url.encode("utf-8")
+        )
+        if current_url != expected_bytes:
+            raise GitError(f"push URL for remote {remote!r} changed after preflight; refusing to push")
+    if any(current_url.startswith(prefix) for prefix in _instead_of_prefixes(rewrites)):
+        raise GitError("push URL would be rewritten again by url.*.insteadOf; refusing to push")
+    verified_url = current_url.decode("utf-8")
+    # Pin verified_url behind a one-time random nonce so Git ignores every local/global
+    # url.*.insteadOf, url.*.pushInsteadOf, mutable remote.* config, and remote-name collision.
+    nonce = f"__atb_url_{os.urandom(12).hex()}://"
+    ephemeral = f"__atb_push_{os.urandom(8).hex()}"
+    env_extra = _ephemeral_push_env(verified_url, ephemeral, nonce)
+    proc = _run(
+        ["push", "--no-follow-tags", "--", ephemeral, ref],
+        cwd=cwd,
+        check=False,
+        env_extra=env_extra,
+    )
+    if proc.returncode == 0 and ":refs/heads/" in ref:
+        src_oid, _, dest_ref = ref.partition(":")
+        dest_branch = dest_ref.removeprefix("refs/heads/")
+        if _HEX_OID_RE.fullmatch(src_oid):
+            resolved = _mapped_tracking_ref(remote, dest_branch, src_oid, cwd)
+            if resolved:
+                tracking_ref, old_oid = resolved
+                _run(["update-ref", "--no-deref", tracking_ref, src_oid, old_oid], cwd=cwd, check=False)
+    return proc
 
 
 def _dedup(paths: Iterable[str]) -> list[str]:
@@ -629,7 +946,7 @@ def changed_files(
     Uses ``git diff --name-status -z -M`` so renames are detected and both the
     old and new paths are returned.
     """
-    proc = _run(["diff", "--name-status", "-z", "-M", f"{base}...{head}"], cwd=cwd)
+    proc = _run(["diff", "--name-status", "-z", "-M", revision_range(base, head, cwd)], cwd=cwd)
     tokens = proc.stdout.split("\0")
     if tokens and tokens[-1] == "":
         tokens.pop()
@@ -739,7 +1056,7 @@ def uncommitted_files(
 
 def commit_time(ref: str, cwd: str | Path | None = None) -> float:
     """Return the committer timestamp (Unix seconds) of ``ref``'s tip commit."""
-    out = _run(["log", "-1", "--format=%ct", ref], cwd=cwd).stdout.strip()
+    out = _run(["log", "-1", "--format=%ct", local_branch_ref(ref, cwd)], cwd=cwd).stdout.strip()
     return float(out) if out else 0.0
 
 

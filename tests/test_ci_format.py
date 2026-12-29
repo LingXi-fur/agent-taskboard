@@ -383,7 +383,7 @@ class CliTests(SarifAssertions, BoardFixture):
                 "blocked.txt", "%E4%BD%A0%E5%A5%BD%20world.txt", ".taskboard/tasks/T001.md",
             ])
 
-    def test_test_failure_and_strict_warning(self):
+    def test_test_failure_and_strict_severity(self):
         self.task.test = f'"{sys.executable}" -c "raise SystemExit(7)"'
         self.save()
         for target in ("T001", "--all"):
@@ -394,8 +394,9 @@ class CliTests(SarifAssertions, BoardFixture):
         (self.repo / "src/file").touch()
         for strict, code in (([], 0), (["--strict"], 1)):
             lines, results = self.formats(code, "check", "T001", *strict)
-            self.assertTrue(lines.startswith("::warning "))
-            self.assertEqual(results[0]["level"], "warning")
+            level = "error" if strict else "warning"
+            self.assertTrue(lines.startswith(f"::{level} "))
+            self.assertEqual(results[0]["level"], level)
 
     @unittest.skipIf(os.name == "nt", "Windows forbids colons and newlines in filenames")
     def test_workflow_command_in_git_filename(self):

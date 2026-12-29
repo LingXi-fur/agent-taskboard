@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -165,6 +166,7 @@ def inspect_worktree(
     }
 
 
+@gitops.per_worktree()
 def adopt_worktree(
     repo_root: Path,
     cfg: config.Config,
@@ -191,6 +193,10 @@ def adopt_worktree(
         return {**plan, "dry_run": True, "adopted": False, "id": None, "path": None}
 
     path = Path(plan["worktree"])
+    try:
+        saved_path = Path(os.path.relpath(path, repo_root.resolve())).as_posix()
+    except ValueError:  # Different Windows drives.
+        saved_path = path.as_posix()
     branch = plan["branch"]
     head = plan["head"]
 
@@ -206,11 +212,11 @@ def adopt_worktree(
         return Sheet(
             id=task_id, title=plan["title"], status="doing", agent=agent,
             branch=branch, base=plan["base"], allow=plan["allow"], deny=plan["deny"],
-            depends=plan["depends"], extra={"worktree": str(path)},
+            depends=plan["depends"], extra={"worktree": saved_path},
             created=datetime.now(timezone.utc).replace(microsecond=0),
             body=(
                 f"\n## {background}\n\n"
-                f"Adopted branch `{branch}` from the existing worktree `{path.as_posix()}`.\n\n"
+                f"Adopted branch `{branch}` from the existing worktree `{saved_path}`.\n\n"
                 f"## {acceptance}\n\n"
                 "- [ ] Describe the expected behavior and verify it.\n"
                 f"- [ ] Run `atb check {task_id} --test`.\n"

@@ -124,7 +124,7 @@ class PushTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(self._bare_main(base), self._git(repo, "rev-parse", "main").strip())
 
-    def test_missing_remote_keeps_merge(self):
+    def test_missing_remote_prevents_merge(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             repo = self._setup(base, remote=False)  # no remote at all
@@ -134,8 +134,8 @@ class PushTests(unittest.TestCase):
             result = self._atb(repo, "done", "T001", "--merge", "--push")
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn("does not exist", result.stderr)
-            # the merge itself is kept and the task is re-runnable
-            self.assertNotEqual(self._git(repo, "rev-parse", "main").strip(), before)
+            # Preflight must leave the target and task untouched.
+            self.assertEqual(self._git(repo, "rev-parse", "main").strip(), before)
             self.assertEqual(self._status_of(repo, "T001"), "review")
 
     def test_push_rejected_keeps_merge_and_hints_rebase(self):

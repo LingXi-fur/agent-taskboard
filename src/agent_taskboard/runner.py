@@ -553,6 +553,32 @@ def _windows_process_start(pid: int) -> str | None:
         kernel.CloseHandle(handle)
 
 
+_PROC_DEAD_STATES = frozenset({"Z", "X", "x"})
+
+
+def _proc_fields(pid: int) -> list[str]:
+    # comm is parenthesized and may itself contain spaces and closing parentheses.
+    text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    return text.rpartition(")")[2].split() if ")" in text else []
+
+
+def _linux_identity(pid: int) -> dict[str, Any]:
+    try:
+        fields = _proc_fields(pid)
+        if len(fields) < 20 or fields[0] in _PROC_DEAD_STATES or not fields[19].isdigit():
+            return {}
+        # Field 3 is state. Field 22 is ticks since boot, unlike ps lstart.
+        root = Path(f"/proc/{pid}")
+        uid = root.stat().st_uid
+        args = (root / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace")
+        current = _proc_fields(pid)
+        if len(current) >= 20 and current[0] not in _PROC_DEAD_STATES and current[19] == fields[19]:
+            return {"proc_start": "ticks:" + fields[19], "proc_uid": uid, "proc_args": args.strip()}
+    except OSError:
+        pass
+    return {}
+
+
 def _process_identity(pid: int) -> dict[str, Any]:
     """Capture comparable birth data. A missing fingerprint never authorizes a kill."""
     try:
@@ -562,22 +588,41 @@ def _process_identity(pid: int) -> dict[str, Any]:
         # Use the system ps, independent of the configured runner PATH and
         # the caller's locale/TZ. GNU and BSD ps pad lstart differently.
         result = subprocess.run(
-            ["/bin/ps", "-ww", "-p", str(pid), "-o", "uid=,lstart=,args="],
+            ["/bin/ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "uid=,lstart=,args="],
             env={"LC_ALL": "C", "TZ": "UTC", "PATH": os.defpath},
             capture_output=True, text=True, check=False, timeout=2,
         )
         if result.returncode:
+            return _linux_identity(pid) if sys.platform.startswith("linux") else {}
+        line = result.stdout.rstrip("\n").strip()
+        if not line:
             return {}
-        fields = result.stdout.rstrip("\n").split(maxsplit=6)
+        head, _, tail = line.partition(" ")
+        if head and not head.isdigit():
+            if head[0] in _PROC_DEAD_STATES:
+                return {}
+            fields = tail.lstrip().split(maxsplit=6)
+        else:
+            fields = line.split(maxsplit=6)
         if len(fields) == 7:
+            args = fields[6]
+            if args.rstrip().endswith("<defunct>"):
+                return {}
+            if sys.platform.startswith("linux"):
+                try:
+                    pfields = _proc_fields(pid)
+                    if pfields and pfields[0] in _PROC_DEAD_STATES:
+                        return {}
+                except OSError:
+                    pass
             return {
                 "proc_uid": int(fields[0]),
                 "proc_start": " ".join(fields[1:6]),
-                "proc_args": fields[6],
+                "proc_args": args,
             }
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return {}
+    return _linux_identity(pid) if os.name != "nt" and sys.platform.startswith("linux") else {}
 
 
 def _pid_alive(pid: int) -> bool:
@@ -599,17 +644,13 @@ def _pid_alive(pid: int) -> bool:
         return True
 
     # On Linux, os.kill(pid, 0) still succeeds for unreaped zombies.
-    proc_stat = Path(f"/proc/{pid}/stat")
-    if proc_stat.is_file():
+    if sys.platform.startswith("linux"):
         try:
-            content = proc_stat.read_text(encoding="ascii", errors="ignore")
-            rparen = content.rfind(")")
-            if rparen != -1:
-                fields = content[rparen + 2 :].split()
-                if fields and fields[0] == "Z":
-                    return False
+            fields = _proc_fields(pid)
+            if fields and fields[0] in _PROC_DEAD_STATES:
+                return False
         except OSError:
-            pass
+            pass  # Without procfs, keep the successful kill(pid, 0) result.
     return True
 
 
@@ -626,6 +667,27 @@ def _pgid_alive(pgid: int) -> bool:
         return True  # Access errors cannot confirm that the group exited.
 
 
+def _proc_group_only_zombies(pgid: int) -> bool:
+    found = False
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                fields = _proc_fields(int(entry.name))
+            except FileNotFoundError:
+                continue  # Exited during enumeration.
+            if len(fields) < 3:
+                return False
+            if fields[2] == str(pgid):
+                if fields[0] not in _PROC_DEAD_STATES:
+                    return False
+                found = True
+    except OSError:
+        return False
+    return found
+
+
 def _linux_group_only_zombies(pgid: int) -> bool:
     """A container's PID 1 may leave dead, orphaned group members unreaped."""
     try:
@@ -634,16 +696,16 @@ def _linux_group_only_zombies(pgid: int) -> bool:
             capture_output=True, text=True, check=False, timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
+        return _proc_group_only_zombies(pgid)
     if result.returncode:
-        return False
+        return _proc_group_only_zombies(pgid)
     found = False
     for line in result.stdout.splitlines():
         fields = line.split()
         if len(fields) != 2:
             return False
         if fields[0] == str(pgid):
-            if not fields[1].startswith("Z"):
+            if fields[1][0] not in _PROC_DEAD_STATES:
                 return False
             found = True
     return found

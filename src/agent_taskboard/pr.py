@@ -1,4 +1,4 @@
-"""Read-only evidence-backed GitHub PR description generator (``atb pr``).
+"""Read-only evidence-backed PR description generator (``atb pr``).
 
 This module is strictly read-only: it never runs ``gh``, never pushes, and
 never modifies any worktree, index, or task sheet.  It gathers git commits,
@@ -11,6 +11,7 @@ command that the user can review and run themselves.
 
 from __future__ import annotations
 
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -83,7 +84,7 @@ def _structured_diffstat(
 ) -> dict[str, Any]:
     """Return structured per-file insertions/deletions and totals."""
     proc = subprocess.run(
-        ["git", "diff", "--numstat", "-z", "-M", f"{base_ref}...{branch}"],
+        ["git", "diff", "--numstat", "-z", "-M", gitops.revision_range(base_ref, branch, repo_root)],
         cwd=str(repo_root),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -186,6 +187,57 @@ def _extract_closes_ref(sheet: Sheet) -> str | None:
     return None
 
 
+def _provider(url: str) -> str:
+    """Recognize URL and scp-like hosts without exposing credentials or paths."""
+    from urllib.parse import urlsplit
+
+    if "://" in url:
+        try:
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            return "other"
+    else:
+        match = re.match(r"^(?:[^@/]+@)?([^/:]+):", url)
+        host = match[1] if match else ""
+    host = host.lower()
+    if host == "codeberg.org":
+        return "forgejo"
+    return next((name for name in ("github", "gitlab", "gitea", "forgejo", "bitbucket")
+                 if name in host.split(".")), "other")
+
+
+def _gh_command(target: str, branch: str, title: str) -> str:
+    return shlex.join(["gh", "pr", "create", "--base", target, "--head", branch,
+                       "--title", title, "--body-file", "-"])
+
+
+def creation_hint(root: Path, data: dict[str, Any], *, lang: str = "en") -> str:
+    """Render host-specific CLI advice. The legacy JSON gh_command stays stable."""
+    branch, target = data["branch"], data["target"]
+    try:
+        tracking = gitops.tracking_target(target, root)
+        remote = (gitops.config_value(f"branch.{branch}.pushRemote", root)
+                  or gitops.config_value("remote.pushDefault", root)
+                  or gitops.config_value(f"branch.{branch}.remote", root)
+                  or (tracking[0] if tracking else gitops.preferred_remote(root)))
+        url = gitops.single_push_url(remote, root) if remote else None
+    except gitops.GitError:
+        return ("请先检查上游分支和推送远程仓库配置。" if lang == "zh" else
+                "Check the upstream branch and push remote configuration first.")
+    if not url:
+        return ("请先配置推送远程仓库，再运行 " if lang == "zh" else
+                "Configure a push remote first, then run ") + shlex.join(["git", "push", "-u", "REMOTE", branch])
+    if tracking:
+        target = tracking[1]
+    provider = _provider(url)
+    if provider == "github":
+        return _gh_command(target, branch, data["pr_title"])
+    if provider == "gitlab":
+        return shlex.join(["glab", "mr", "create", "--target-branch", target,
+                           "--source-branch", branch, "--title", data["pr_title"]])
+    return shlex.join(["git", "push", "-u", "--", remote, f"refs/heads/{branch}:refs/heads/{branch}"])
+
+
 def build_pr(
     repo_root: Path,
     cfg: config.Config,
@@ -254,19 +306,7 @@ def build_pr(
     )
 
     pr_title = f"{sheet.id}: {sheet.title}"
-    gh_command = shlex.join([
-        "gh",
-        "pr",
-        "create",
-        "--base",
-        cfg.target,
-        "--head",
-        sheet.branch,
-        "--title",
-        pr_title,
-        "--body-file",
-        "-",
-    ])
+    gh_command = _gh_command(cfg.target, sheet.branch, pr_title)
     summary = _extract_summary_markdown(sheet.body)
     closes = _extract_closes_ref(sheet)
 

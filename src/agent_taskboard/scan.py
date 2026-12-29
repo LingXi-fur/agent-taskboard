@@ -19,10 +19,11 @@ from .errors import AtbError, GitError
 def _target(root: Path, entries: list[dict], ref: str | None) -> tuple[str, str]:
     if ref:
         return ref, gitops.resolve_commit(ref, root)
-    for branch in ("main", "master"):
-        if gitops.branch_exists(branch, cwd=root):
-            return branch, gitops.resolve_commit(f"refs/heads/{branch}", root)
     first = entries[0]
+    # A linked checkout's current topic is not the coordinator's default.
+    branch = config.detect_target_branch(Path(first["path"]))
+    if gitops.branch_exists(branch, cwd=root):
+        return branch, gitops.resolve_commit(f"refs/heads/{branch}", root)
     if not first.get("head") or not first["head"].strip("0"):
         raise GitError("no commits in the primary checkout. Specify --target or make a commit first.")
     return first.get("branch") or first["head"][:12], first["head"]
@@ -255,7 +256,8 @@ def _adopt_hint(data: dict, paths: dict[str, str], zh: bool) -> str | None:
     conflicts = {pair[key] for pair in data["conflicts"] for key in ("a", "b")}
     for row in rows[1:]:  # Git lists the primary checkout first.
         branch = row["branch"]
-        if row["error"] or not branch or branch == "main" or row["id"] == data["target"]["id"]:
+        if (row["error"] or not branch or row["id"] == data["target"]["id"]
+                or branch == data["target"]["ref"].removeprefix("refs/heads/")):
             continue
         if not (row["committed"] or row["uncommitted"] or row["unmerged"] or row["id"] in conflicts):
             continue

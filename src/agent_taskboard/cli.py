@@ -733,6 +733,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     return 0
 
 
+@gitops.per_worktree()
 def cmd_adopt(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
@@ -1390,6 +1391,16 @@ def _stop_test_group(proc: subprocess.Popen) -> None:
             raise
 
 
+def _decode_test_output(raw: bytes) -> str:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        import locale
+
+        text = raw.decode(locale.getpreferredencoding(False), errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) -> dict:
     try:
         argv = _split_test_command(command)
@@ -1423,9 +1434,6 @@ def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) 
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
         )
     except FileNotFoundError:
         return {
@@ -1433,10 +1441,12 @@ def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) 
             "duration": round(time.monotonic() - start, 3),
             "output": f"command not found: {argv[0]}",
         }
+    timed_out = False
     try:
         out, _ = proc.communicate(timeout=timeout)
         code = proc.returncode
     except subprocess.TimeoutExpired:
+        timed_out = True
         _stop_test_group(proc)
         try:
             out, _ = proc.communicate(timeout=3)
@@ -1444,13 +1454,15 @@ def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) 
             # An escaped process may still own a copy of the output pipe.
             proc.kill()
             proc.wait()
-            out = (exc.output or b"").decode("utf-8", errors="replace")
-        out = (out or "") + f"\n[timeout after {timeout}s]"
+            out = exc.output
         code = -1
+    output = _decode_test_output(out or b"")
+    if timed_out:
+        output += f"\n[timeout after {timeout}s]"
     return {
         "exit_code": code,
         "duration": round(time.monotonic() - start, 3),
-        "output": out or "",
+        "output": output,
     }
 
 
@@ -1656,12 +1668,12 @@ def _report_format(args: argparse.Namespace) -> str:
     return "json" if args.json else fmt or "text"
 
 
-def _print_report(command: str, fmt: str, payload: dict) -> None:
+def _print_report(command: str, fmt: str, payload: dict, *, strict: bool = False) -> None:
     if fmt == "json":
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
     render_report = getattr(ci_format, f"render_{command}_{fmt}")
-    output = render_report(payload)
+    output = render_report(payload, strict=strict) if command == "check" else render_report(payload)
     if output:
         print(output)
 
@@ -1745,7 +1757,7 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
             report = {"tasks": results, "ok": not any_failed}
             if skipped:
                 report["skipped"] = skipped
-            _print_report("check", fmt, report)
+            _print_report("check", fmt, report, strict=args.strict)
         elif not results and not skipped:
             print("No active tasks to check" if lang == "en" else "没有活跃任务可检查")
         else:
@@ -1793,7 +1805,7 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
         return exc.exit_code if isinstance(exc, AtbError) else 2
     uncommitted = payload.get("uncommitted", [])
     if fmt != "text":
-        _print_report("check", fmt, payload)
+        _print_report("check", fmt, payload, strict=args.strict)
     elif payload.get("error") and "changed_files" not in payload:
         print(f"✗ {sheet.id}: {payload['error']}")
     else:
@@ -1939,6 +1951,8 @@ def _mark_missing_row(
 
 def _session_activity_by_task(cfg: config.Config, repo_root: Path, sheets: list[Sheet]) -> dict:
     """Latest session segment per task, bounded to the last 30 days."""
+    if not config.sessions_enabled(cfg):
+        return {}
     if not any(sheet.status in checks.ACTIVE_STATUSES for sheet in sheets):
         return {}
     from . import cache
@@ -2260,6 +2274,33 @@ def _format_upstream(info: dict, lang: str = "en") -> str:
     return f"{target}: " + ", ".join(parts)
 
 
+def _compact_status(
+    headers: tuple[str, ...], rows: list[tuple[str, ...]], width: int, *, stale: bool = False
+) -> str:
+    # Reserve room for identity and state. Split the remaining columns between
+    # the title and branch, dropping lower-priority fields on very small screens.
+    fields = [0, 1, 2, 3, 4, 11] if width >= 48 else [0, 1, 3]
+    if stale:
+        fields = [0, 1, 2, 3] if width >= 48 else [0, 1, 3]
+    sizes = {0: min(10, max([5] + [_display_width(row[0]) for row in rows])),
+             1: 7, 2: min(12, width // 6), 11: 5}
+    free = width - len(fields) + 1 - sum(sizes.get(i, 0) for i in fields)
+    sizes[4] = free // 2 if 4 in fields else 0
+    sizes[3] = max(1, free - sizes[4])
+
+    def line(row: tuple[str, ...]) -> str:
+        cells = (_pad(_truncate_width(row[i], sizes[i]), sizes[i]) for i in fields)
+        return _truncate_width(" ".join(cells).rstrip(), width)
+
+    lines = [line(headers)]
+    for row in rows:
+        lines.append(line(row))
+        if stale:
+            # Give the reason its own line so it needn't compete with the title.
+            lines.append(_truncate_width(f"  {headers[9]} {row[9]}", width))
+    return "\n".join(lines)
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
@@ -2284,20 +2325,35 @@ def cmd_status(args: argparse.Namespace) -> int:
             ensure_ascii=False, indent=2,
         ))
     else:
-        print(_format_upstream(upstream, lang=lang or "en"))
+        width = shutil.get_terminal_size(fallback=(100, 24)).columns
+        upstream_text = _format_upstream(upstream, lang=lang or "en")
+        print(_truncate_width(upstream_text, width) if width < 85 else upstream_text)
         headers = ("ID", "STATUS", "AGENT", "TITLE", "BRANCH", "AHEAD/BEHIND", "FILES", "DIRTY", "VIOL", "IDLE", "TEST", "READY")
         if lang == "zh":
             headers = ("ID", "状态", "代理", "标题", "分支", "领先/落后", "文件", "未提交", "违规", "空闲", "测试", "就绪")
-        print(_render_columns(headers, [_status_cells(row, lang) for row in rows]))
-        print("  ".join(f"{status}: {summary[status]}" for status in STATUSES))
-        _print_sync_hint(rows, lang=lang)
+        cells = [_status_cells(row, lang) for row in rows]
+        totals = "  ".join(f"{status}: {summary[status]}" for status in STATUSES)
+        if width < 85:
+            import textwrap
+
+            print(_compact_status(headers, cells, width, stale=getattr(args, "stale", False)))
+            compact_totals = " ".join(f"{status}:{summary[status]}" for status in STATUSES)
+            print(textwrap.fill(compact_totals, width=width))
+        else:
+            print(_render_columns(headers, cells))
+            print(totals)
+        _print_sync_hint(rows, lang=lang, width=width)
     return 0
 
 
-def _print_sync_hint(rows: list[dict], lang: str = "zh") -> None:
+def _print_sync_hint(rows: list[dict], lang: str = "zh", *, width: int = 100) -> None:
     """Suggest `atb sync` for the first three tasks behind the target."""
     behind = [row for row in rows if (row.get("behind") or 0) > 0]
     if not behind:
+        return
+    if width < 85:
+        hint = "落后目标" if lang != "en" else "Behind target"
+        print(_truncate_width(f"{hint}: atb sync {behind[0]['id']}", width))
         return
     shown = behind[:3]
     if lang == "en":
@@ -2345,6 +2401,7 @@ def _optional_board_lang(explicit: str | None, *, default: str) -> str:
         return default
 
 
+@gitops.per_worktree()
 def cmd_scan(args: argparse.Namespace) -> int:
     args.lang = _optional_board_lang(args.lang, default="en")
     from .scan import run_scan
@@ -2419,6 +2476,8 @@ def _review_record(
     usage_data: dict | None, *, evidence: dict | None = None,
 ) -> dict:
     """Evidence that survives branch cleanup and also exists for non-code tasks."""
+    if not config.sessions_enabled(cfg):
+        usage_data = usage.summarize_usage(())
     hist = history.collect_task_history(repo_root, cfg, sheet)
     status_events = [e for e in hist["events"] if e["kind"] == "status"][-10:]
     test_events = [e for e in hist["events"] if e["kind"] == "test"]
@@ -2503,7 +2562,7 @@ def _review_info(
 def _structured_diffstat(base: str, branch: str, repo_root: Path) -> dict:
     """Return structured per-file insertions/deletions and totals."""
     proc = subprocess.run(
-        ["git", "diff", "--numstat", "-z", "-M", f"{base}...{branch}"],
+        ["git", "diff", "--numstat", "-z", "-M", gitops.revision_range(base, branch, repo_root)],
         cwd=str(repo_root),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2733,6 +2792,8 @@ def cmd_rework(args: argparse.Namespace) -> int:
 
 def _write_status(repo_root: Path, sheet: Sheet, status: str, *, expected_revision: str) -> None:
     sheet.status = status
+    if status == "done":
+        sheet.extra["done_at"] = datetime.now(timezone.utc).replace(microsecond=0)
     path = _tasks_dir(repo_root) / f"{sheet.id}.md"
     storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
 
@@ -2953,7 +3014,14 @@ def cmd_done(args: argparse.Namespace) -> int:
             f"(currently on {current!r})"
         )
 
-    target_head = gitops.rev_parse(cfg.target, cwd=checkout_root)
+    push_target = None
+    push_url = None
+    push_rewrites = None
+    if args.push and not args.no_push:
+        push_target = gitops.push_target(cfg.target, cwd=checkout_root)
+        push_url = gitops._single_push_url_bytes(push_target[0], cwd=checkout_root)
+        push_rewrites = gitops._url_rewrite_snapshot(checkout_root)
+    target_head = gitops.rev_parse(f"refs/heads/{cfg.target}", cwd=checkout_root)
     merge_files = gitops.changed_files(target_head, task_head, cwd=checkout_root)
     dirty = gitops.uncommitted_files(checkout_root)
     overlap = sorted(set(merge_files) & set(dirty))
@@ -2980,18 +3048,22 @@ def cmd_done(args: argparse.Namespace) -> int:
             f"merge of {sheet.branch!r} into {cfg.target!r} failed (conflict?); aborted"
         )
 
-    push_enabled = bool(args.push) and not bool(args.no_push)
     pushed = False
-    if push_enabled:
-        upstream = gitops.upstream_name(cfg.target, cwd=checkout_root)
-        remote = upstream.split("/", 1)[0] if upstream else "origin"
-        if not gitops.remote_exists(remote, cwd=checkout_root):
-            raise AtbError(
-                f"cannot push {cfg.target!r}: remote {remote!r} does not exist; "
-                "merge kept — push manually"
-            )
+    if push_target:
+        remote, destination = push_target
+        merge_oid = gitops.verified_merge_oid(target_head, task_head, cwd=checkout_root)
+        refspec = f"{merge_oid}:refs/heads/{destination}"
         _check_task_revision(board_root, sheet.id, expected_revision)
-        push_proc = gitops.push(remote, cfg.target, cwd=checkout_root)
+        if not gitops.head_matches(cfg.target, merge_oid, cwd=checkout_root):
+            raise CheckError("target changed after merge; refusing to push")
+        push_proc = gitops.push(
+            remote,
+            refspec,
+            cwd=checkout_root,
+            expected_url=push_url,
+            expected_rewrites=push_rewrites,
+            verify_target=(cfg.target, remote, destination),
+        )
         if push_proc.returncode != 0:
             detail = push_proc.stderr.strip() or "push rejected"
             raise CheckError(
@@ -3000,6 +3072,11 @@ def cmd_done(args: argparse.Namespace) -> int:
                 f"({detail})"
             )
         pushed = True
+        if not gitops.head_matches(cfg.target, merge_oid, cwd=checkout_root):
+            raise CheckError(
+                f"pushed {merge_oid} to {remote}/{destination} but local target changed; "
+                f"leaving {sheet.id} unchanged"
+            )
 
     if args.clean:
         _check_task_revision(board_root, sheet.id, expected_revision)
@@ -3857,7 +3934,7 @@ def cmd_stats(args: argparse.Namespace) -> int:
     cfg = config.load_config(repo_root)
     lang = config.resolve_lang(args.lang, cfg)
     summary = stats.summarize(
-        repo_root, sheets, since=since, agent=args.agent, cfg=cfg,
+        repo_root, sheets, since=since, agent=args.agent, cfg=cfg if config.sessions_enabled(cfg) else None,
     )
     budget_entries = budgets.compute(cfg)
     if args.json:
@@ -3955,6 +4032,8 @@ def _fmt_session_tokens(usage: dict | None) -> str:
 
 _SESSION_TEXTS = {
     "zh": {
+        "disabled": "已关闭会话扫描（纯人工模式）。",
+        "no_stores": "未检测到会话存储。纯人工模式可设置 sessions = false。",
         "title": "Agent 会话（最近 {spec}，共 {count} 个）",
         "empty": "Agent 会话（最近 {spec}）：没有会话",
         "headers": ("adapter", "状态", "任务", "活动", "模型", "tokens"),
@@ -3972,6 +4051,8 @@ _SESSION_TEXTS = {
         },
     },
     "en": {
+        "disabled": "Session scanning disabled (human-only mode).",
+        "no_stores": "No session stores found. Set sessions = false for human-only mode.",
         "title": "Agent sessions (last {spec}, {count} total)",
         "empty": "Agent sessions (last {spec}): none",
         "headers": ("adapter", "state", "task", "active", "model", "tokens"),
@@ -4089,11 +4170,18 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     lang = config.resolve_lang(args.lang, cfg)
     since, spec = _parse_sessions_since(args.since)
 
-    sessions, adapter_entries = _collect_sessions(since, args.adapter)
-    sheets = _load_tasks(repo_root)
-    worktrees, branches = _session_task_maps(cfg, sheets)
-
-    allowed_roots = _evidence_roots([repo_root, *(path for path, _ in worktrees)])
+    enabled = config.sessions_enabled(cfg)
+    sessions, adapter_entries = _collect_sessions(since, args.adapter) if enabled else ([], [])
+    if not args.json and not sessions:
+        if not enabled:
+            print(_SESSION_TEXTS[lang]["disabled"])
+            return 0
+        if not args.adapter and not any(e["available"] or e["error"] for e in adapter_entries):
+            print(_SESSION_TEXTS[lang]["no_stores"])
+            return 0
+    if sessions:
+        worktrees, branches = _session_task_maps(cfg, _load_tasks(repo_root))
+        allowed_roots = _evidence_roots([repo_root, *(path for path, _ in worktrees)])
     path_cache: dict[str, bool | None] = {}
     rows = []
     for session in sorted(
@@ -4113,6 +4201,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
         payload = {
             "since": since.isoformat(),
             "since_spec": spec,
+            **({} if enabled else {"disabled": True}),
             "redacted": bool(args.redact),
             "adapters": adapter_entries,
             "sessions": rows,
@@ -4485,8 +4574,9 @@ def cmd_pr(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(markdown)
-        if payload.get("gh_command"):
-            print(f"\n# Create PR manually (atb never pushes):\n# {payload['gh_command']}", file=sys.stderr)
+        hint = pr.creation_hint(repo_root, payload, lang=lang)
+        label = "手动创建合并请求（atb 不会推送）" if lang == "zh" else "Create PR manually (atb never pushes)"
+        print(f"\n# {label}\n# {hint}", file=sys.stderr)
     return 0
 
 
@@ -4776,7 +4866,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_scan = sub.add_parser("scan", help="check existing Git worktrees for collisions without atb init")
     p_scan.add_argument("--demo", action="store_true", help="try line hints on five disposable sample worktrees")
-    p_scan.add_argument("--target", type=_nonempty_arg, help="local comparison ref (default: main, master or primary checkout)")
+    p_scan.add_argument("--target", type=_nonempty_arg, help="local comparison ref (default: detected primary checkout branch)")
     _add_lang(p_scan)
     p_scan.add_argument("--json", action="store_true", help="emit machine-readable results")
     p_scan.add_argument("--summary", "--share", action="store_true", help="only show counts, without names, paths or commit IDs")
@@ -5384,7 +5474,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pr = sub.add_parser(
         "pr",
-        help="generate an evidence-backed GitHub PR Markdown description (read-only)",
+        help="generate an evidence-backed PR Markdown description (read-only)",
     )
     p_pr.add_argument("id", help="task id, e.g. T001")
     _add_lang(p_pr, "PR description language (default: en)")

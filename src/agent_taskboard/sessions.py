@@ -43,6 +43,8 @@ def collect_sessions(
     older ``atb export`` cache entries. Passing ``cache=None`` explicitly
     disables caching.
     """
+    if not config.sessions_enabled():
+        return [], []
     owned_cache = False
     if cache is _CACHE_UNSET:
         from . import cache as cache_mod
@@ -200,6 +202,8 @@ def sessions_for_task(
     since,
 ) -> list:
     """Every session mapped to ``task_id`` (read-only)."""
+    if not config.sessions_enabled(cfg):
+        return []
     collected, _entries = collect_sessions(since, None)
     worktrees, branches = session_task_maps(cfg, sheets)
     return [
