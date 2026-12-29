@@ -15,7 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import config, gitops, sheet as sheet_mod, storage
+from . import checks, config, gitops, sheet as sheet_mod, storage
 from .errors import AtbError
 from .sheet import Sheet
 
@@ -263,7 +263,6 @@ def collect_archive_candidates(
         filtered.append((sheet, ref_dt))
 
     # Evaluate safety guardrails #2 and #3 on filtered finished sheets.
-    worktree_root = config.resolve_worktree_root(cfg, repo_root=root)
     local_branches = _local_branches(root) if any(s.branch for s, _ in filtered) else set()
 
     eligible: list[tuple[Sheet, datetime | None]] = []
@@ -278,7 +277,7 @@ def collect_archive_candidates(
             )
             continue
 
-        worktree_path = worktree_root / sheet.id
+        worktree_path = checks.resolve_worktree(cfg, sheet, repo_root=root)
         has_worktree = worktree_path.exists()
         if sheet.branch and local_branches is None:
             skipped.append(

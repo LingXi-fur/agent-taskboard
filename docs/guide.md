@@ -106,6 +106,8 @@ All example outputs below were captured by running the commands in a temporary r
 
 ### 0. Initialize a repository (`atb init`)
 
+Use `atb init --detect` to preview first-run settings and see whether the config already exists. The preview writes no files and accepts `--lang en` or `--lang zh`. Omit `--json`, `--hooks` and `--agent-rules`. With detached HEAD, detection prefers a local branch matching the remote default and works offline.
+
 ```bash
 atb init
 atb init --target main --test "pytest -q" --agent-rules --hooks
@@ -1268,6 +1270,7 @@ atb check --all --format sarif > atb-check.sarif
 
 GitHub Actions annotations point to the task sheet for lint findings, failed tests,
 task errors and uncommitted changes. Scope violations point to each affected file.
+When the source is clear, both formats include the sheet line or the first added or modified line in the affected file. Deleted files, binary files and ambiguous changes have no line number. Running `atb lint` without IDs also reports malformed or unreadable sheets as errors.
 All locations are repository-relative. For unsafe or ambiguous paths (including
 literal backslashes and control characters), GitHub annotations omit `file`.
 SARIF uses `.taskboard/tasks/<id>.md` instead, or `.taskboard/config.toml` for

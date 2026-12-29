@@ -28,6 +28,7 @@
 `atb init` auto-detects your default branch and test runner (`pytest`, `unittest`, `cargo test`, `go test ./...`, `npm`/`pnpm`/`yarn`/`bun test`, `make test`). Passing `--agent-rules` writes an idempotent workflow rules block into `AGENTS.md` (or pass `--agent-rules CLAUDE.md`), and `--hooks` installs worktree-aware `pre-commit` scope-guard and `pre-push` protection hooks that remain an instant no-op on your main worktree:
 
 ```bash
+atb init --detect --lang en
 atb init --agent-rules --hooks
 ```
 
@@ -42,6 +43,8 @@ atb new --from-issue 42 --agent claude --allow "src/**" --allow "tests/**" --den
 *(Also accepts `#42`, `owner/repo#42`, or a full GitHub issue URL, and composes cleanly with `--issue-repo OWNER/REPO`, `--template`, `--like`, and `--dry-run`.)*
 
 ### 3. Start an isolated worktree and hand off the prompt
+
+Review the imported acceptance items in `.taskboard/tasks/T001.md`. If they are empty, add a reproducible expected result before starting.
 
 ```bash
 atb start T001

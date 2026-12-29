@@ -52,7 +52,7 @@ def location(path: str) -> str:
 
 def test_command(command: str) -> str:
     """Use the same argv as check --test, with no additional shell expansion."""
-    from .cli import _split_test_command
+    from .cli import _WINDOWS_WRAPPERS, _split_test_command
 
     windows = shell_name() == "powershell"
     try:
@@ -61,6 +61,8 @@ def test_command(command: str) -> str:
         raise AtbError(f"invalid test command: {exc}") from exc
     if not argv:
         return ""
+    if windows and argv[0].lower() in _WINDOWS_WRAPPERS:
+        argv[0] = ".\\" + argv[0]
     return ("& " if windows else "") + " ".join(quote_path(arg) for arg in argv)
 
 

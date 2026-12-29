@@ -105,6 +105,8 @@ atb adopt ../payments --agent codex --title "支付重试" --allow "src/pay/**" 
 
 ### 0. 初始化仓库（`atb init`）
 
+用 `atb init --detect` 查看首次初始化会选用的目标分支、技术栈、测试命令及配置文件是否已存在。它只输出文本，不修改文件。可用 `--lang zh`，请勿与 `--json`、`--hooks` 或 `--agent-rules` 合用。HEAD 游离时，优先使用本地已有的远端默认分支，识别过程无需联网。
+
 ```bash
 atb init
 atb init --target main --test "pytest -q" --agent-rules --hooks
@@ -1212,6 +1214,7 @@ atb check --all --format sarif > atb-check.sarif
 ```
 
 GitHub Actions 在任务单上标注 lint 问题、测试失败、任务检查错误和未提交改动，在每个越界文件上标注范围违规。
+能确定位置时，两种格式都会标出任务单行号或越界文件中首个新增或修改的行号。已删除文件、二进制文件和位置不明确的改动不标行号。未指定编号时，`atb lint` 也会把格式错误或无法读取的任务单报告为错误。
 定位只使用仓库相对路径。遇到不安全或有歧义的路径（如含反斜杠或控制字符），GitHub 注解省略 `file`。
 SARIF 改为定位到任务单 `.taskboard/tasks/<id>.md`，仓库级错误或任务 ID 无效时定位到 `.taskboard/config.toml`。
 没有发现问题时，GitHub 格式不输出内容，SARIF 2.1.0 报告的 `results` 为空数组。配置无效等预检错误会先输出报告，再以退出码 2 结束。

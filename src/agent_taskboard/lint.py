@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import re
 import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import gitops, scope
 from .errors import AtbError
-from .sheet import TASK_ID_RE, Sheet, acceptance_items, parse, scan_markdown
+from .sheet import TASK_ID_RE, Sheet, _split, acceptance_items, parse, scan_markdown
 
 #: File extensions recognized for root-level paths without a ``/``.
 _KNOWN_EXTENSIONS = frozenset({
@@ -52,8 +53,9 @@ class Finding:
     id: str
     rule: str
     message: str
+    excerpt: str = ""
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "level": self.level,
             "id": self.id,
@@ -154,6 +156,7 @@ def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
                 level="error",
                 id=sheet.id,
                 rule="id-mismatch",
+                excerpt=snippets[0],
                 message=f"body references {wrong_id} instead of {sheet.id} ({shown})",
             )
         )
@@ -365,6 +368,7 @@ def _check_body_path_not_allowed(
                     level="warn",
                     id=sheet.id,
                     rule="body-path-not-allowed",
+                    excerpt=path,
                     message=f"`{path}` is not allowed by scope ({status})",
                 )
             )
@@ -497,11 +501,63 @@ def lint_sheet(
     return findings
 
 
+def header_line(text: str, key: str) -> int | None:
+    """Locate a root TOML key, ignoring lookalikes in strings and tables."""
+    header, _ = _split(text)
+    pattern = rf"""(?m)^[ \t]*(?:{key}|"{key}"|'{key}')[ \t]*="""
+    matches = list(re.finditer(pattern, header))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    try:
+        # A truncated multiline value is invalid. A table's key is nested.
+        prefix = tomllib.loads(header[:match.end()] + " 0")
+    except (ValueError, RecursionError):
+        return None
+    if prefix.get(key) == 0:
+        return header.count("\n", 0, match.start()) + 2
+    return None
+
+
+def invalid_line(text: str, exc: Exception) -> int | None:
+    """Only point at an invalid field when the sheet parser identified it."""
+    field = re.match(r"field '([a-z_]+)' must ", str(exc))
+    if field:
+        return header_line(text, field[1])
+    if str(exc).startswith("invalid status "):
+        return header_line(text, "status")
+    if str(exc) == "task id does not match its filename":
+        return header_line(text, "id")
+    return None
+
+
+def _finding_line(text: str, finding: Finding) -> int | None:
+    key = {
+        "depends-missing": "depends", "empty-allow": "allow",
+        "allow-missing-path": "allow", "allow-deny-overlap": "deny",
+    }.get(finding.rule)
+    if key:
+        return header_line(text, key)
+    header, body = _split(text)
+    first = header.count("\n") + 4
+    rows = enumerate(scan_markdown(body), first)
+    if finding.rule == "no-acceptance":
+        return next((n for n, row in rows if row.level and row.section == "acceptance"), None)
+    if finding.excerpt:
+        hits = [n for n, row in rows if not row.fenced and row.section != "background"
+                and finding.excerpt in row.text]
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
 def run_lint(
     repo_root: Path,
     sheets: Iterable[Sheet],
     *,
     all_known_ids: set[str] | None = None,
+    sources: dict[int, tuple[str, str]] | None = None,
+    invalid_files: list[tuple[str, str, int | None]] | None = None,
     id_prefix: str = "T",
     lang: str = "zh",
 ) -> tuple[dict[str, Any], int]:
@@ -519,20 +575,32 @@ def run_lint(
         all_known_ids = known
 
     tree_cache: dict[str, tuple[set[str], set[str]] | None] = {}
-    findings: list[Finding] = []
+    items: list[dict[str, Any]] = []
     for sheet in target_sheets:
-        findings.extend(
-            lint_sheet(
-                sheet,
-                repo_root,
-                known_ids=all_known_ids,
-                id_prefix=id_prefix,
-                tree_cache=tree_cache, lang=lang,
-            )
+        findings = lint_sheet(
+            sheet, repo_root, known_ids=all_known_ids, id_prefix=id_prefix,
+            tree_cache=tree_cache, lang=lang,
         )
+        for finding in findings:
+            item = finding.to_dict()
+            if sources is not None:
+                filename, text = sources[id(sheet)]
+                item["sheet_file"] = filename
+                line = _finding_line(text, finding)
+                if line is not None:
+                    item["line"] = line
+            items.append(item)
 
-    errors = sum(1 for item in findings if item.level == "error")
-    warnings = sum(1 for item in findings if item.level == "warn")
+    for task_id, filename, line in invalid_files or ():
+        item = Finding("error", task_id, "invalid-sheet", "Malformed or unreadable task sheet").to_dict()
+        if sources is not None:
+            item["sheet_file"] = filename
+            if line is not None:
+                item["line"] = line
+        items.append(item)
+
+    errors = sum(1 for item in items if item["level"] == "error")
+    warnings = sum(1 for item in items if item["level"] == "warn")
     exit_code = 1 if errors > 0 else 0
     payload: dict[str, Any] = {
         "checked": [sheet.id for sheet in target_sheets],
@@ -540,7 +608,7 @@ def run_lint(
         "warnings": warnings,
         "ok": errors == 0,
         "exit_code": exit_code,
-        "findings": [item.to_dict() for item in findings],
+        "findings": items,
     }
     return payload, exit_code
 

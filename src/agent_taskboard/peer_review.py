@@ -268,9 +268,10 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
     repo_root = context["repo_root"]
     target = context["target"]
     test_cmd = test_command(context["test_cmd"])
+    windows = prompts.shell_name() == "powershell"
     tests = [
-        f"$env:TZ='{tz}'; {test_cmd}" if prompts.shell_name() == "powershell" else f"TZ={tz} {test_cmd}"
-        for tz in ("UTC", "Asia/Shanghai")
+        f"$env:TZ='{tz}'; {test_cmd}" if windows else f"TZ={tz} {test_cmd}"
+        for tz in ("UTC", "Asia/Shanghai") if test_cmd
     ]
     commands = command_block(location(str(repo_root)), *tests)
     has_walkthrough = bool(context.get("has_walkthrough"))
@@ -299,9 +300,10 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
             if has_walkthrough
             else "（如有 `examples/walkthrough.sh` 则再跑 `bash examples/walkthrough.sh`）。"
         )
-        lines.append(
-            f"> 进入仓库，按顺序运行测试{wt_tail}"
-        )
+        if tests:
+            lines.append("> 进入仓库，按顺序运行测试" + ("。" if windows else wt_tail))
+        else:
+            lines.append("> 未配置测试命令，请说明实际做过的检查。")
         lines.extend(["", *commands, ""])
         lines.append("## 待审任务")
         lines.append("")
@@ -353,9 +355,10 @@ def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
             if has_walkthrough
             else " (and `bash examples/walkthrough.sh` if present)."
         )
-        lines.append(
-            f"> Enter the repository and run the tests in order{wt_tail}"
-        )
+        if tests:
+            lines.append("> Enter the repository and run the tests in order" + ("." if windows else wt_tail))
+        else:
+            lines.append("> No test command configured. Describe the checks you performed.")
         lines.extend(["", *commands, ""])
         lines.append("## Tasks to review")
         lines.append("")
@@ -419,7 +422,7 @@ def build_peer_review(
         "repo_name": repo_root.name,
         "repo_root": str(repo_root),
         "target": cfg.target,
-        "test_cmd": (cfg.test or "").strip() or config.DEFAULTS["test"],
+        "test_cmd": cfg.test.strip(),
         "has_walkthrough": (repo_root / "examples" / "walkthrough.sh").exists(),
         "spec": spec,
         "result": result,

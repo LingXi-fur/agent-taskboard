@@ -120,20 +120,23 @@ def render_config_toml(
 def detect_target_branch(repo_root: str | os.PathLike) -> str:
     """Detect the repository's default/current branch, falling back to ``main``."""
     root = Path(repo_root)
-    for ref, prefix in (("HEAD", "refs/heads/"), ("refs/remotes/origin/HEAD", "refs/remotes/origin/")):
-        try:
-            result = gitops._run(["symbolic-ref", "-q", ref], cwd=root, check=False)
-        except OSError:
-            return DEFAULTS["target"]
-        name = result.stdout.strip()
-        if not result.returncode and name.startswith(prefix):
-            return name.removeprefix(prefix)
+    try:
+        result = gitops._run(["symbolic-ref", "-q", "HEAD"], cwd=root, check=False)
+        if not result.returncode and result.stdout.startswith("refs/heads/"):
+            return result.stdout.strip().removeprefix("refs/heads/")
+        remote = remote_default(root)
+    except OSError:
+        return DEFAULTS["target"]
     branches = gitops.local_branch_names(root) or set()
-    for candidate in ("main", "master", "trunk", "develop"):
-        if candidate in branches:
-            return candidate
+    conventional = next((b for b in ("main", "master", "trunk", "develop") if b in branches), None)
+    if remote and remote[1] in branches:
+        return remote[1]
+    if conventional:
+        return conventional
     if len(branches) == 1:
         return next(iter(branches))
+    if remote:
+        return remote[1]
     return DEFAULTS["target"]
 
 
@@ -453,22 +456,155 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
     return Path(proc.stdout.removesuffix("\n")).resolve()
 
 
+def _git_path_record(path: Path) -> str:
+    """Read one bounded path record without following metadata file symlinks."""
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return ""
+    with path.open("rb") as handle:
+        raw = handle.read(4097)
+    if len(raw) > 4096 or b"\0" in raw:
+        return ""
+    line = raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
+    if b"\n" in line or b"\r" in line:
+        return ""
+    return line.decode("utf-8")
+
+
+_GIT_HEAD_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_BAD_REF_CHARS = frozenset("~^:?*[\\")
+
+
+def _valid_git_ref_name(ref: str) -> bool:
+    """Validate symbolic HEAD ref syntax per git-check-ref-format(1)."""
+    if not ref.startswith("refs/") or ref.endswith(("/", ".")) or ".." in ref or "@{" in ref:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in _BAD_REF_CHARS for ch in ref):
+        return False
+    parts = ref.split("/")
+    if len(parts) < 2:
+        return False
+    for part in parts:
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            return False
+    return True
+
+
+def _valid_head_file(path: Path) -> bool:
+    try:
+        head = _git_path_record(path)
+    except (OSError, ValueError):
+        return False
+    if not head:
+        return False
+    if head.startswith("ref: "):
+        return _valid_git_ref_name(head[5:].lstrip(" \t"))
+    return bool(_GIT_HEAD_OID_RE.fullmatch(head))
+
+
+def _checkout_info(directory: Path) -> tuple[str, Path | None]:
+    """Classify checkout metadata and return validated common dir for linked worktrees."""
+    marker = directory / ".git"
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return "unversioned", None
+    except OSError:
+        return "invalid", None
+
+    def git_dir(path: Path) -> bool:
+        return (
+            _valid_head_file(path / "HEAD")
+            and (path / "objects").is_dir() and not (path / "objects").is_symlink()
+            and (path / "refs").is_dir() and not (path / "refs").is_symlink()
+        )
+
+    try:
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return "invalid", None
+        if stat.S_ISDIR(info.st_mode):
+            return ("main", marker.resolve(strict=True)) if git_dir(marker) else ("invalid", None)
+        pointer = _git_path_record(marker)
+        if not pointer.startswith("gitdir: ") or not pointer[8:].strip():
+            return "invalid", None
+        target = directory / pointer[8:]
+        if target.is_symlink():
+            return "invalid", None
+        admin = target.resolve(strict=True)
+        if not admin.is_dir() or not _valid_head_file(admin / "HEAD"):
+            return "invalid", None
+        try:
+            record = _git_path_record(admin / "commondir")
+        except FileNotFoundError:
+            return ("separate", admin) if git_dir(admin) else ("invalid", None)
+        backlink = _git_path_record(admin / "gitdir")
+        if not record.strip() or not backlink.strip():
+            return "invalid", None
+        if (admin / backlink).resolve(strict=True) != marker.resolve(strict=True):
+            return "invalid", None
+        common = (admin / record).resolve(strict=True)
+        return ("linked", common) if git_dir(common) else ("invalid", None)
+    except (OSError, ValueError, RuntimeError):
+        return "invalid", None
+
+
+def checkout_kind(directory: Path) -> str:
+    """Classify checkout metadata without letting Git discover a parent repo."""
+    return _checkout_info(directory)[0]
+
+
+def linked_coordinator_root(directory: Path) -> Path | None:
+    """Return the main checkout root for a validated linked worktree with zero Git calls."""
+    kind, common = _checkout_info(directory)
+    if kind != "linked" or common is None or common.name != ".git":
+        return None
+    candidate = common.parent
+    dot_git = candidate / ".git"
+    try:
+        if dot_git.is_dir() and not dot_git.is_symlink() and dot_git.resolve(strict=True) == common:
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
 @gitops.per_worktree()
 def find_board_root(start: str | os.PathLike | None = None) -> Path:
     """Prefer the coordinator even if a linked checkout inherited its config."""
+    return find_board_and_worktrees(start)[0]
+
+
+@gitops.per_worktree()
+def find_board_and_worktrees(
+    start: str | os.PathLike | None = None,
+) -> tuple[Path, list[dict[str, str]]]:
+    """Share the registry used to locate the board with read-only callers."""
     repo_root = find_repo_root(start)
+    kind = checkout_kind(repo_root)
+    if kind == "invalid":
+        raise ConfigError("invalid Git checkout metadata")
+    entries = []
     try:
-        main_root = gitops.main_worktree_root(repo_root)
+        entries = gitops.worktree_list(cwd=repo_root)
+        main_root = gitops.coordinator_root(entries)
     except gitops.GitError:
         if (repo_root / ".git").is_file():
             raise
         main_root = None
+    if kind == "linked" and not any(
+        not entry.get("prunable") and not entry.get("bare") and Path(entry["path"]).resolve() == repo_root
+        for entry in entries
+    ):
+        raise ConfigError("unregistered Git worktree")
+    if kind == "separate":
+        return repo_root, entries
     if (main_root is not None and main_root != repo_root
             and read_board_config(main_root) is not None):
-        return main_root
+        return main_root, entries
     if read_board_config(repo_root) is not None:
-        return repo_root
-    return main_root or repo_root
+        return repo_root, entries
+    return main_root or repo_root, entries
 
 
 @dataclass

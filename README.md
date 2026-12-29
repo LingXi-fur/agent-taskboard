@@ -82,9 +82,16 @@ before approving a local merge.
 Start in the main worktree of a trusted repo with at least one commit.
 Use your own paths and the ID printed by `atb new`.
 
+Run `atb init --detect` to preview the target, stack and test command without writing files. After setup, use `test = ""` in `.taskboard/config.toml` to disable tests for a docs-only repo. Set `sessions = false` to skip session reads on a human-only board.
+
 ```bash
 atb init --lang en
 atb new "Fix cart totals" --agent codex --allow "src/cart/**" --allow "tests/**"
+```
+
+In `.taskboard/tasks/T001.md`, replace a blank item under `## Acceptance` with `- [ ] Two $15 items show a cart total of $30`. Save the sheet before starting the task.
+
+```bash
 atb start T001
 atb prompt T001 --lang en --copy
 ```
@@ -159,11 +166,11 @@ Preview a scan-only connection in the current repo, apply it to `.mcp.json`, or 
 ```bash
 atb mcp --install claude --scan-only
 atb mcp --install claude --scan-only --apply
-atb mcp --uninstall claude
+atb mcp --uninstall claude --scan-only
 atb mcp install --client generic --config client.json --command "/path with spaces/atb" --scan-only --dry-run
 ```
 
-Only `--apply` writes changes. It backs up an existing config before replacing it atomically. To remove the entry, repeat the last command with `--apply`.
+Only `--apply` writes changes. It backs up an existing config before replacing it atomically. To remove the Claude entry, run `atb mcp --uninstall claude --scan-only --apply`.
 Claude, Cursor and OpenCode default to project settings. Codex and Antigravity default to user settings. Use `--scope` to select a location, `--target FILE` for a custom path or `--json` to inspect the plan.
 
 For manual setup, copy one of these snippets. Try the demo before granting access to a project.

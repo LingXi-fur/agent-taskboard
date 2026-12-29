@@ -265,7 +265,7 @@ class PeerReviewCliTests(unittest.TestCase):
             self.assertIn("不要 push、不要合并、不加 co-author 行", text)
             for tz in ("UTC", "Asia/Shanghai"):
                 self.assertIn(f"$env:TZ='{tz}'" if os.name == "nt" else f"TZ={tz}", text)
-            self.assertIn("bash examples/walkthrough.sh", text)
+            self.assertEqual("bash examples/walkthrough.sh" in text, os.name != "nt")
             self.assertIn(f"先读 `{spec_path}`，严格照做", text)
             self.assertIn(f"结论写到 `{result_path}`", text)
 

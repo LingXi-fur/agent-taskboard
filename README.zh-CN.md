@@ -80,9 +80,16 @@ atb serve --demo --open
 在至少有一次提交的可信仓库中，从主工作树开始。
 按项目实际情况修改路径，并使用 `atb new` 返回的编号。
 
+先用 `atb init --detect` 只读预览目标分支、技术栈和测试命令。初始化后，纯文档仓库可在 `.taskboard/config.toml` 中设置 `test = ""` 禁用测试命令。仅由人协作时可设置 `sessions = false` 关闭会话读取。
+
 ```bash
 atb init --lang zh
 atb new "修正购物车总价" --agent codex --allow "src/cart/**" --allow "tests/**"
+```
+
+在 `.taskboard/tasks/T001.md` 的 `## 验收` 下把空白项改为 `- [ ] 单价 15 元的商品买两件，购物车显示总价 30 元`。保存后再启动任务。
+
+```bash
 atb start T001
 atb prompt T001 --lang zh --copy
 ```
@@ -139,16 +146,16 @@ detached HEAD 可以直接扫描，接管前需要先切换到本地分支。
 
 ## 接入 MCP 客户端
 
-在当前仓库预览只读扫描配置，确认后写入 `.mcp.json`。最后一条命令可预览移除操作。
+在当前仓库预览只读扫描配置，确认后写入 `.mcp.json`。用 `atb mcp --uninstall claude --scan-only` 预览移除操作。
 
 ```bash
 atb mcp --install claude --scan-only
 atb mcp --install claude --scan-only --apply
-atb mcp --uninstall claude
+atb mcp --uninstall claude --scan-only
 atb mcp install --client generic --config client.json --command "/path with spaces/atb" --scan-only --dry-run
 ```
 
-只有加上 `--apply` 才会写入变更。已有配置会先备份，再原子替换。要移除条目，在最后一条命令后加上 `--apply`。
+只有加上 `--apply` 才会写入变更。已有配置会先备份，再原子替换。要移除 Claude 条目，运行 `atb mcp --uninstall claude --scan-only --apply`。
 Claude、Cursor 和 OpenCode 默认使用项目配置，Codex 和 Antigravity 默认使用用户配置。用 `--scope` 选择范围，`--target FILE` 指定路径，`--json` 查看结构化计划。
 
 也可以选一条命令生成配置，手动复制到客户端。先用临时仓库试用，再按需开放项目权限。

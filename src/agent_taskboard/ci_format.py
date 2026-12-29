@@ -24,8 +24,10 @@ _ANSI = re.compile(
 )
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]")
 _DRIVE = re.compile(r"[a-zA-Z]:")
-# Traversal, Windows paths, UNC shares and absolute paths after punctuation.
-_HOST_PATH = re.compile(r"\.\./|\\|[A-Za-z]:/|//|(?<!\w)/")
+# Free-form diagnostics need conservative redaction. For literal Git names
+# check dot components separately so a directory like "a.." remains valid.
+_HOST_PATH = re.compile(r"\\|[A-Za-z]:/|//|(?<!\w)/")
+_EMBEDDED_PATH = re.compile(r"\\|[A-Za-z]:/|//|(?<![\w.])/")
 
 
 def _clean(value: str) -> str:
@@ -50,7 +52,7 @@ def _safe_rel_path(raw: str) -> str | None:
     start = raw.lstrip()
     if start.startswith(("=", "/")) or start.lower().startswith("file:"):
         return None
-    if _HOST_PATH.search(raw):
+    if _EMBEDDED_PATH.search(raw):
         return None
     if any(part.strip() in ("", ".", "..") or _DRIVE.match(part.lstrip()) for part in raw.split("/")):
         return None
@@ -105,7 +107,7 @@ def _line(item: dict[str, Any]) -> int | None:
 
 def _lint_findings(result: dict[str, Any]) -> Iterator[_Finding]:
     for item in result["findings"]:
-        task_id, path = _task(item["id"])
+        task_id, path = _task(item["id"], item.get("sheet_file"))
         rule = _clean(item["rule"])
         if not rule or "/" in rule or "\\" in rule:
             rule = "unknown"
@@ -209,9 +211,10 @@ def _sarif(command: str, findings: Iterable[_Finding]) -> str:
     }, indent=2)
 
 
-def render_error(command: str, fmt: str, message: str) -> str:
+def render_error(command: str, fmt: str, message: str, *, task_id: str = "", line: int | None = None) -> str:
     """Report a command failure before a task result is available."""
-    finding = _Finding("", "error", "error", _error_message(message), None)
+    path = _task(task_id)[1] if task_id else None
+    finding = _Finding(task_id, "error", "error", _error_message(message), path, line=line)
     return (_github if fmt == "github" else _sarif)(command, [finding])
 
 

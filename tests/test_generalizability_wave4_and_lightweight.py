@@ -601,6 +601,7 @@ class BoardTests(unittest.TestCase):
         with patch.object(subprocess, "Popen", side_effect=AssertionError):
             self.assertFalse(workspace._is_linked_worktree(linked))
             (alternate / "HEAD").write_text(self.tip + "\n", encoding="utf-8")
+            (alternate / "gitdir").write_text("../linked/.git\n", encoding="utf-8")
             self.assertTrue(workspace._is_linked_worktree(linked))
             self.assertFalse(workspace._is_linked_worktree(self.repo))
 
@@ -609,6 +610,7 @@ class BoardTests(unittest.TestCase):
         checkout.mkdir()
         admin = self.base / "external admin"
         admin.mkdir()
+        (admin / "gitdir").write_text("../checkout/.git\n", encoding="utf-8")
         (admin / "HEAD").write_text(self.tip + "\n", encoding="utf-8")
         docs = self.repo / "docs"
         docs.mkdir()

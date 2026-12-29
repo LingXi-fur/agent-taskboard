@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 import time
 import tomllib
 from collections import deque
@@ -84,7 +83,25 @@ def _inspect_repo(name: str, raw_path: str, base_dir: Path) -> WorkspaceRepo:
     resolved = (base_dir / expanded).resolve() if not expanded.is_absolute() else expanded.resolve()
     if not resolved.is_dir():
         return WorkspaceRepo(name=name, path=resolved, available=False, error="directory not found")
-    if not (resolved / ".taskboard" / "config.toml").is_file():
+    if ((resolved / "HEAD").is_file() and (resolved / "objects").is_dir()
+            and not (resolved / ".git").exists()):
+        with gitops.per_worktree():
+            bare = gitops._run(["rev-parse", "--is-bare-repository"], cwd=resolved, check=False)
+        if bare.stdout.strip() == "true":
+            return WorkspaceRepo(name, resolved, False, "bare Git storage has no checkout")
+    kind = config.checkout_kind(resolved)
+    if kind == "invalid":
+        return WorkspaceRepo(name, resolved, False, "invalid Git checkout metadata")
+    if kind == "linked":
+        coordinator = config.linked_coordinator_root(resolved)
+        if coordinator is not None and _is_initialized_repo(coordinator):
+            resolved = coordinator
+        else:
+            try:
+                resolved = config.find_board_root(resolved)
+            except (AtbError, OSError, RuntimeError):
+                return WorkspaceRepo(name, resolved, False, "cannot resolve coordinator board")
+    if not _is_initialized_repo(resolved):
         return WorkspaceRepo(
             name=name,
             path=resolved,
@@ -140,13 +157,19 @@ def load_workspace(path: str | os.PathLike) -> list[WorkspaceRepo]:
     if not entries:
         raise ConfigError(f"workspace file {ws_path} defines 0 repositories")
 
-    seen: set[str] = set()
+    seen: dict[str, Path] = {}
+    boards: set[Path] = set()
     repos: list[WorkspaceRepo] = []
     for name, raw_path in entries:
-        if not name or name in seen:
+        repo = _inspect_repo(name, raw_path, ws_path.parent)
+        if not name or (name in seen and (not repo.available or seen[name] != repo.path)):
             raise ConfigError(f"duplicate or empty workspace repo name: {name!r}")
-        seen.add(name)
-        repos.append(_inspect_repo(name, raw_path, ws_path.parent))
+        seen[name] = repo.path
+        if repo.available:
+            if repo.path in boards:
+                continue  # Keep the first configured name for this coordinator.
+            boards.add(repo.path)
+        repos.append(repo)
     return repos
 
 
@@ -212,41 +235,8 @@ def render_workspace_toml(entries: list[tuple[str, Path]]) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
-def _git_path_record(path: Path) -> str:
-    """Read one bounded path record without following metadata file symlinks."""
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-        return ""
-    with path.open("rb") as handle:
-        raw = handle.read(4097)
-    if len(raw) > 4096 or b"\0" in raw:
-        return ""
-    line = raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
-    if b"\n" in line or b"\r" in line:
-        return ""
-    return line.decode("utf-8")
-
-
 def _is_linked_worktree(directory: Path) -> bool:
-    """Return True when ``directory`` is a linked git worktree, not a main repo."""
-    try:
-        record = _git_path_record(directory / ".git")
-        if not record.startswith("gitdir: "):
-            return False
-        gitdir = record.removeprefix("gitdir: ")
-        if not gitdir.strip():
-            return False
-        admin = (directory / gitdir).resolve(strict=True)
-        if not admin.is_dir() or not (admin / "HEAD").is_file():
-            return False
-        record = _git_path_record(admin / "commondir")
-        if not record.strip():
-            return False
-        common = (admin / record).resolve(strict=True)
-        return common.is_dir() and (common / "HEAD").is_file() and (common / "objects").is_dir()
-    except (OSError, ValueError, RuntimeError):
-        return False
+    return config.checkout_kind(directory) == "linked"
 
 
 def _is_initialized_repo(directory: Path) -> bool:
@@ -289,7 +279,7 @@ def discover_repos(
                 continue
             visited_min_depth[current] = depth
 
-            if _is_linked_worktree(current):
+            if config.checkout_kind(current) in ("linked", "invalid"):
                 continue
 
             if _is_initialized_repo(current):
@@ -703,6 +693,7 @@ def collect_workspace_summary(
     items: list[dict[str, Any]] = []
     attention: list[dict[str, Any]] = []
 
+    boards: set[Path] = set()
     for repo in repos:
         if not repo.available:
             items.append(
@@ -710,6 +701,14 @@ def collect_workspace_summary(
             )
             continue
         try:
+            # Callers may supply WorkspaceRepo directly, bypassing load_workspace.
+            repo = _inspect_repo(repo.name, str(repo.path), Path.cwd())
+            if not repo.available:
+                items.append(_empty_repo_summary(repo.name, available=False, error=repo.error))
+                continue
+            if repo.path in boards:
+                continue
+            boards.add(repo.path)
             entry, repo_attention = _inspect_repo_summary(repo, now=now)
         except Exception as exc:  # noqa: BLE001 — isolate broken repos cleanly
             msg = (

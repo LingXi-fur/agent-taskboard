@@ -187,7 +187,7 @@ def session_evidence(
     if not task and session.branch:
         task = branches.get(session.branch)
     if not session.cwd:
-        if allowed_roots is None and task:
+        if allowed_roots is None:
             root = getattr(worktrees, "repo_root", repo_root)
             if root is not None or worktrees:
                 allowed_roots = evidence_roots(
@@ -202,6 +202,9 @@ def session_evidence(
 
 def session_mapping(session, worktrees, branches, repo_root=None) -> tuple[str | None, bool]:
     """Return a direct task match and whether the session has a foreign cwd."""
+    if not session.cwd and (not session.branch or session.branch not in branches):
+        # Direct mapping cannot succeed. Leave lazy events for segmentation.
+        return None, False
     return session_evidence(session, _with_root(worktrees, repo_root), branches, repo_root)[:2]
 
 
@@ -252,10 +255,10 @@ ATB_COMMAND_RE = re.compile(
 _PATH_START = re.compile(r"(?:[A-Za-z]:[\\/]|(?i:file://)|~[\\/]|/|\\\\)")
 # Consume disjoint runs, including incomplete quotes in transcript fragments.
 # A gap between runs is an unescaped word boundary.
-_SHELL_PART = re.compile(
-    r"""'([^'\r\n]*+)'?|"((?:\\[^\r\n]|[^"\\\r\n]++)*+)"?"""
+_SHELL_FAST = re.compile(
+    r"""['"]"""
     r"""|(?i:file://(?:\\[^\r\n]|[^\s"'\\<>|;&)]++)++)"""
-    r"""|(?:[^\s"'\\<>;|&(),\[\]{}]++|\\[^\r\n]?+)++"""
+    r"""|(?:[^\s"'\\<>;|&(),\[\]{}`]++|\\[^\r\n]?+)++"""
 )
 _PATH_KEY = re.compile(r"[\w.-]+(?:=|:(?!//))")
 _WINDOWS_PATH = re.compile(r"(?:^|(?<=[=:]))(?:[A-Za-z]:[\\/]|~\\|\\\\)")
@@ -263,6 +266,10 @@ _SHELL_SEPARATOR = re.compile(r"""[\s<>=:;|&(),'"]""")
 _LEADING_PATH_CMD = re.compile(
     r"""^[^\s'"`$;|&<>]+(?:[;|<>]|&&|&(?!\S)|\s+(?:&&|\|\||[;|&]))"""
 )
+_HEREDOC_OP = re.compile(
+    r"""(?<!<)<<(-?)[ \t]*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|([^\s<>;|&()'"`]+))"""
+)
+_CONTRACTION_SUFFIX = re.compile(r"'(?:s|t|re|ve|ll|d|m)(?![A-Za-z0-9_])", re.IGNORECASE)
 _MAX_SHELL_DEPTH = 64
 # A following word, ",part/..." or " - part/..." may extend a directory
 # name. Match at the token end without copying or scanning the entire suffix.
@@ -273,55 +280,1032 @@ _PATH_EXTENSION = re.compile(
 )
 
 
-def _shell_words(text: str, *, for_match: bool):
+def _is_contraction_apostrophe(text: str, idx: int) -> bool:
+    if idx <= 0 or not (text[idx - 1].isascii() and text[idx - 1].isalpha()):
+        return False
+    m = _CONTRACTION_SUFFIX.match(text, idx)
+    if not m:
+        return False
+    if m.end() < len(text) and text[m.end()] == "'":
+        return False
+    # English contraction stems are short ASCII words, never KEY=value tokens.
+    k = idx - 1
+    limit = max(-1, idx - 25)
+    while k > limit and text[k] not in " \t\r\n;|&()<>'\"`":
+        if text[k] == "=":
+            return False
+        k -= 1
+    return k == -1 or text[k] in " \t\r\n;|&()<>'\"`"
+
+
+def _heredoc_is_shell_exec(clause: str) -> bool:
+    """True when a shell clause runs a POSIX shell reading commands from stdin."""
+    at_cmd = True
+    state = ""
+    is_shell = False
+    shell_has_c = False
+    prev_adapter = False
+    current_cmd = ""
+    for word, quoted, first_quote, _start, _end, _ in _shell_words(
+        clause, for_match=False, skip_comments=True
+    ):
+        was_adapter = prev_adapter
+        prev_adapter = False
+        if state == "adapter_shell":
+            if not quoted and len(word) > 1 and word[0] in ("-", "+"):
+                state = "shell"
+                is_shell = True
+            elif word.startswith(("cmd=", "command=")) and first_quote != 0:
+                state = ""
+                is_shell = False
+                at_cmd = True
+            else:
+                state = ""
+                is_shell = False
+                continue
+        if state == "env_val":
+            state = "env"
+            continue
+        if state == "env":
+            if word == "--":
+                state = ""
+                at_cmd = True
+                continue
+            if word in ("-C", "--chdir", "--unset", "-S", "--split-string"):
+                state = "env_val"
+                continue
+            if word.startswith("-") or _ENV_ASSIGN_RE.match(word):
+                continue
+            state = ""
+            at_cmd = True
+        elif state == "wrapper":
+            if word == "--":
+                state = ""
+                at_cmd = True
+                continue
+            if word.startswith("-"):
+                continue
+            state = ""
+            at_cmd = True
+        elif state == "shell_opt_val":
+            state = "shell"
+            continue
+        elif state == "shell":
+            if word in ("--", "-"):
+                state = ""
+                continue
+            if word in _SHELL_VAL_OPTS:
+                state = "shell_opt_val"
+                continue
+            if word.startswith("--"):
+                continue
+            if len(word) > 1 and word[0] in ("-", "+"):
+                if word[0] == "-" and "c" in word[1:]:
+                    shell_has_c = True
+                if word[-1] in ("o", "O"):
+                    state = "shell_opt_val"
+                continue
+            state = ""
+            continue
+
+        if (
+            was_adapter
+            and word.startswith(("cmd=", "command="))
+            and first_quote != 0
+            and current_cmd not in ("echo", "printf", "grep", "rg")
+        ):
+            rest = word.split("=", 1)[1]
+            is_shell = False
+            shell_has_c = False
+            state = ""
+            if not rest or (_ENV_ASSIGN_RE.match(rest) and not _PATH_START.match(rest)):
+                at_cmd = True
+                current_cmd = ""
+                continue
+            word = rest
+            at_cmd = True
+        elif not at_cmd:
+            if not quoted and word.lower() in _ADAPTER_CMD_PREFIXES:
+                prev_adapter = True
+            continue
+
+        if _ENV_ASSIGN_RE.match(word) and not _PATH_START.match(word):
+            continue
+        if not quoted and word.lower() in _ADAPTER_CMD_PREFIXES:
+            prev_adapter = True
+            if word.lower() == "bash":
+                state = "adapter_shell"
+                at_cmd = False
+                current_cmd = ""
+            continue
+        tool = _normalize_cmd_name(word)
+        if tool in _SHELL_PREFIX_WORDS:
+            continue
+        if tool == "env":
+            state = "env"
+            at_cmd = False
+            current_cmd = "env"
+        elif tool in ("command", "builtin"):
+            state = "wrapper"
+            at_cmd = False
+            current_cmd = ""
+        elif tool in _POSIX_SHELLS:
+            is_shell = True
+            state = "shell"
+            at_cmd = False
+            current_cmd = tool
+        else:
+            is_shell = False
+            at_cmd = False
+            current_cmd = tool
+    return (is_shell or state == "adapter_shell") and not shell_has_c
+
+
+_PASSTHROUGH_PIPE_CMDS = frozenset({"cat", "tee", "head", "tail"})
+
+
+def _clause_first_cmd(clause: str) -> str:
+    """Return normalized primary command name for a shell clause (for pipe checks)."""
+    at_cmd = True
+    state = ""
+    prev_adapter = False
+    for word, quoted, first_quote, _start, _end, _ in _shell_words(
+        clause, for_match=False, skip_comments=True
+    ):
+        was_adapter = prev_adapter
+        prev_adapter = False
+        if state == "env_val":
+            state = "env"
+            continue
+        if state == "env":
+            if word == "--":
+                state = ""
+                at_cmd = True
+                continue
+            if word in ("-C", "--chdir", "--unset", "-S", "--split-string"):
+                state = "env_val"
+                continue
+            if word.startswith("-") or _ENV_ASSIGN_RE.match(word):
+                continue
+            state = ""
+            at_cmd = True
+        elif state == "wrapper":
+            if word == "--":
+                state = ""
+                at_cmd = True
+                continue
+            if word.startswith("-"):
+                continue
+            state = ""
+            at_cmd = True
+        if was_adapter and word.startswith(("cmd=", "command=")) and first_quote != 0:
+            rest = word.split("=", 1)[1]
+            if not rest or (_ENV_ASSIGN_RE.match(rest) and not _PATH_START.match(rest)):
+                at_cmd = True
+                continue
+            word = rest
+            at_cmd = True
+        elif not at_cmd:
+            if not quoted and word.lower() in _ADAPTER_CMD_PREFIXES:
+                prev_adapter = True
+            continue
+        if _ENV_ASSIGN_RE.match(word) and not _PATH_START.match(word):
+            continue
+        if not quoted and word.lower() in _ADAPTER_CMD_PREFIXES:
+            prev_adapter = True
+            continue
+        tool = _normalize_cmd_name(word)
+        if tool in _SHELL_PREFIX_WORDS:
+            continue
+        if tool == "env":
+            state = "env"
+            at_cmd = False
+            continue
+        if tool in ("command", "builtin"):
+            state = "wrapper"
+            at_cmd = False
+            continue
+        return tool
+    return ""
+
+
+def _split_heredocs(command: str) -> tuple[str, list[tuple[str, bool, bool]]]:
+    """Separate POSIX heredoc bodies from executable shell lines in O(n) time."""
+    if "<<" not in command or "\n" not in command:
+        return command, []
+    lines = command.splitlines(keepends=True)
+    cmd_lines: list[str] = []
+    bodies: list[tuple[str, bool, bool]] = []
+    i = 0
+    total = len(lines)
+    quote = ""
+    arith_depth = 0
+    while i < total:
+        line = lines[i]
+        cmd_lines.append(line)
+        i += 1
+        # Track quotes and ((...)) arithmetic across lines so << inside them is ignored.
+        j = 0
+        llen = len(line)
+        clause_start = 0
+        clause_parts: list[str] = []
+        # Each pending entry: (delim, strip_tabs, quoted_delim, is_stdin)
+        clause_pending: list[list] = []
+        clause_cursor = 0
+        line_clauses: list[tuple[str, list[list], str]] = []
+
+        def _finish_clause(end_idx: int, sep_after: str) -> None:
+            nonlocal clause_start, clause_cursor
+            clause_parts.append(line[clause_cursor:end_idx])
+            clause_text = " ".join(clause_parts)
+            line_clauses.append((clause_text, list(clause_pending), sep_after))
+            clause_pending.clear()
+            clause_parts.clear()
+            clause_start = end_idx
+            clause_cursor = end_idx
+
+        while j < llen:
+            ch = line[j]
+            if quote == "'":
+                if ch == "'":
+                    quote = ""
+                j += 1
+                continue
+            if ch == "\\":
+                j += 2
+                continue
+            if quote == '"':
+                if ch == '"':
+                    quote = ""
+                j += 1
+                continue
+            if ch == "'":
+                if not _is_contraction_apostrophe(line, j):
+                    quote = "'"
+                j += 1
+                continue
+            if ch == '"':
+                quote = '"'
+                j += 1
+                continue
+            if ch == "#" and arith_depth == 0 and (j == 0 or line[j - 1] in " \t;|&("):
+                _finish_clause(j, "")
+                break
+            if ch == "(" and j + 1 < llen and line[j + 1] == "(":
+                arith_depth += 1
+                j += 2
+                continue
+            if arith_depth > 0 and ch == ")" and j + 1 < llen and line[j + 1] == ")":
+                arith_depth -= 1
+                j += 2
+                continue
+            if arith_depth == 0 and ch in ";|&(":
+                # Keep FD duplication like 2>&1 / <&0 inside the same shell clause.
+                if ch == "&" and j > 0 and line[j - 1] in "><":
+                    j += 1
+                    continue
+                if ch == "|" and j + 1 < llen and line[j + 1] == "|":
+                    _finish_clause(j, "||")
+                    j += 2
+                    clause_start = j
+                    clause_cursor = j
+                    continue
+                if ch == "|" and j + 1 < llen and line[j + 1] == "&":
+                    _finish_clause(j, "|")
+                    j += 2
+                    clause_start = j
+                    clause_cursor = j
+                    continue
+                _finish_clause(j, ch)
+                j += 1
+                clause_start = j
+                clause_cursor = j
+                continue
+            if arith_depth == 0 and ch == "<":
+                if j + 1 < llen and line[j + 1] == "<":
+                    m = _HEREDOC_OP.match(line, j)
+                    if m:
+                        fd_start = j
+                        while fd_start > clause_cursor and line[fd_start - 1].isdigit():
+                            fd_start -= 1
+                        if fd_start < j and (
+                            fd_start == clause_cursor or line[fd_start - 1] in " \t;|&("
+                        ):
+                            fd = line[fd_start:j]
+                            cut = fd_start
+                        else:
+                            fd = ""
+                            cut = j
+                        clause_parts.append(line[clause_cursor:cut])
+                        clause_cursor = m.end()
+                        is_stdin = fd in ("", "0")
+                        if is_stdin:
+                            for entry in clause_pending:
+                                entry[3] = False
+                        strip_tabs = bool(m[1])
+                        if m[2] is not None:
+                            clause_pending.append([m[2], strip_tabs, True, is_stdin])
+                        elif m[3] is not None:
+                            clause_pending.append([m[3], strip_tabs, True, is_stdin])
+                        else:
+                            raw_delim = m[4]
+                            quoted_delim = "\\" in raw_delim
+                            delim = re.sub(r"\\(.)", r"\1", raw_delim) if quoted_delim else raw_delim
+                            clause_pending.append([delim, strip_tabs, quoted_delim, is_stdin])
+                        j = m.end()
+                        continue
+                # A later stdin redirection (<file or 0<file or <<<word) overrides earlier stdin heredocs.
+                fd_start = j
+                while fd_start > clause_cursor and line[fd_start - 1].isdigit():
+                    fd_start -= 1
+                if fd_start < j and (
+                    fd_start == clause_cursor or line[fd_start - 1] in " \t;|&("
+                ):
+                    fd = line[fd_start:j]
+                else:
+                    fd = ""
+                if fd in ("", "0"):
+                    for entry in clause_pending:
+                        entry[3] = False
+                if j + 2 < llen and line[j + 1] == "<" and line[j + 2] == "<":
+                    j += 3
+                    continue
+            j += 1
+        else:
+            _finish_clause(llen, "")
+        specs: list[tuple[str, bool, bool, bool]] = []
+        for idx, (clause_text, pending_list, sep_after) in enumerate(line_clauses):
+            if not pending_list:
+                continue
+            exec_stdin = _heredoc_is_shell_exec(clause_text)
+            if (
+                not exec_stdin
+                and sep_after == "|"
+                and idx + 1 < len(line_clauses)
+                and _clause_first_cmd(clause_text) in _PASSTHROUGH_PIPE_CMDS
+                and _heredoc_is_shell_exec(line_clauses[idx + 1][0])
+            ):
+                exec_stdin = True
+            for delim, strip_tabs, quoted_delim, is_stdin in pending_list:
+                specs.append((delim, strip_tabs, quoted_delim, exec_stdin and is_stdin))
+        for delim, strip_tabs, quoted_delim, exec_body in specs:
+            body_lines: list[str] = []
+            while i < total:
+                bline = lines[i]
+                i += 1
+                stripped = bline.rstrip("\r\n")
+                if strip_tabs:
+                    stripped = stripped.lstrip("\t")
+                if stripped == delim:
+                    break
+                body_lines.append(bline)
+            if body_lines:
+                bodies.append(("".join(body_lines), quoted_delim, exec_body))
+    return "".join(cmd_lines), bodies
+
+
+def _extract_cmd_subst(raw: str):
+    """Yield executable $(...) and `...` command substitutions from double quotes."""
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and raw[i + 1] == "(":
+            if i + 2 < n and raw[i + 2] == "(":
+                i += 3
+                continue
+            start = i + 2
+            i = start
+            depth = 1
+            quote = ""
+            while i < n and depth > 0:
+                c = raw[i]
+                if quote == "'":
+                    if c == "'":
+                        quote = ""
+                elif c == "\\":
+                    i += 2
+                    continue
+                elif quote == '"':
+                    if c == '"':
+                        quote = ""
+                elif c in ("'", '"'):
+                    quote = c
+                elif c == "#" and (i == start or raw[i - 1] in " \t;|&()\n\r`{"):
+                    while i < n and raw[i] not in "\r\n":
+                        i += 1
+                    continue
+                elif c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                i += 1
+            inner = raw[start:i]
+            if inner:
+                yield inner
+            if i < n and raw[i] == ")":
+                i += 1
+            continue
+        if ch == "`":
+            start = i + 1
+            i = start
+            parts: list[str] = []
+            while i < n and raw[i] != "`":
+                if raw[i] == "\\" and i + 1 < n and raw[i + 1] in ("\\", "`", "$", '"'):
+                    parts.append(raw[i + 1])
+                    i += 2
+                else:
+                    parts.append(raw[i])
+                    i += 1
+            inner = "".join(parts)
+            if inner:
+                yield inner
+            if i < n and raw[i] == "`":
+                i += 1
+            continue
+        i += 1
+
+
+def _scan_double_quote(
+    text: str, start: int, last_dq: int, last_rparen: int, budget: list[int]
+) -> tuple[str, int, bool]:
+    """Scan a double-quoted token, keeping nested $(..."..."...) intact."""
+    n = len(text)
+    if start < last_dq and budget[0] > 0:
+        i = start + 1
+        # Stack entries: '"' (inside double quote), 's' (inside $(...) parens),
+        # "'" (single quote inside $(...)), '(' (nested parens inside $(...)).
+        stack = ['"']
+        steps = 0
+        while i < n and stack:
+            ch = text[i]
+            top = stack[-1]
+            if top == "'":
+                if ch == "'":
+                    stack.pop()
+                i += 1
+            elif ch == "\\":
+                i += 2 if i + 1 < n else 1
+            elif top == '"':
+                if ch == '"':
+                    stack.pop()
+                    i += 1
+                elif (
+                    ch == "$"
+                    and i + 1 < n
+                    and text[i + 1] == "("
+                    and not (i + 2 < n and text[i + 2] == "(")
+                    and i < last_rparen
+                ):
+                    stack.append("s")
+                    i += 2
+                else:
+                    i += 1
+            else:
+                if ch in ("'", '"'):
+                    stack.append(ch)
+                    i += 1
+                elif ch == "#" and (i == 0 or text[i - 1] in " \t;|&()\n\r`{"):
+                    while i < n and text[i] not in "\r\n":
+                        i += 1
+                elif ch == "(":
+                    stack.append("(")
+                    i += 1
+                elif ch == ")":
+                    stack.pop()
+                    i += 1
+                else:
+                    i += 1
+            steps += 1
+            if not stack:
+                return text[start + 1:i - 1], i, False
+        budget[0] -= steps
+    # Dangling double quote: stop at newline (ignoring multiline nesting).
+    i = start + 1
+    while i < n and text[i] not in "\r\n":
+        if text[i] == "\\":
+            if i + 1 < n and text[i + 1] not in "\r\n":
+                i += 2
+            else:
+                i += 1
+        elif text[i] == '"':
+            return text[start + 1:i], i + 1, False
+        else:
+            i += 1
+    return text[start + 1:i], i, True
+
+
+def _shell_words(text: str, *, for_match: bool, skip_comments: bool = False):
     """Join adjacent shell fragments, preserving native Windows separators."""
     parts = []
+    subst_parts = []
     cur_len = 0
     end = 0
+    start = 0
     quoted = False
     first_quote = -1
-    for match in _SHELL_PART.finditer(text):
-        part = match[1] if match[1] is not None else match[2]
-        # A dangling quote in prose still separates the preceding word.
-        dangling = part is not None and match.end() - match.start() != len(part) + 2
-        if parts and (match.start() != end or dangling):
-            yield "".join(parts), quoted, first_quote, end
+    pos = 0
+    n = len(text)
+    last_dq = text.rfind('"')
+    last_rparen = text.rfind(")")
+    dq_budget = [2 * n]
+    next_nl = 0 if "\n" in text else -1
+    next_cr = 0 if "\r" in text else -1
+    prev_unquoted_lower = ""
+
+    def _next_eol(after: int) -> int:
+        nonlocal next_nl, next_cr
+        if next_nl != -1 and next_nl <= after:
+            next_nl = text.find("\n", after + 1)
+        if next_cr != -1 and next_cr <= after:
+            next_cr = text.find("\r", after + 1)
+        if next_nl == -1:
+            return next_cr
+        if next_cr == -1:
+            return next_nl
+        return next_cr if next_cr < next_nl else next_nl
+
+    while pos < n:
+        match = _SHELL_FAST.search(text, pos)
+        if not match:
+            break
+        mstart = match.start()
+        mend = match.end()
+        ch = text[mstart]
+        prev_token = (
+            "".join(parts).lower()
+            if parts and mstart != end and not quoted
+            else ("" if parts else prev_unquoted_lower)
+        )
+        is_adapter_leading_comment = (
+            skip_comments
+            and prev_token in _ADAPTER_CMD_PREFIXES
+            and ch in ("c", "C")
+            and match[0].startswith(("cmd=#", "command=#"))
+        )
+        if (
+            skip_comments
+            and (
+                (ch == "#" and (mstart == 0 or text[mstart - 1] in " \t;|&()\n\r`{"))
+                or is_adapter_leading_comment
+            )
+        ):
+            if parts:
+                yield "".join(parts), quoted, first_quote, start, end, tuple(subst_parts)
+                parts.clear()
+                subst_parts.clear()
+                cur_len = 0
+                quoted = False
+                first_quote = -1
+            prev_unquoted_lower = ""
+            eol = _next_eol(mstart)
+            if eol == -1:
+                break
+            pos = eol
+            continue
+        part = None
+        is_double = False
+        dangling = False
+        if ch == "'":
+            if _is_contraction_apostrophe(text, mstart):
+                # Keep prose contractions (I'll, don't, it's) from swallowing later quotes.
+                part = None
+                mend = mstart + 1
+            else:
+                close = text.find("'", mstart + 1)
+                if close != -1:
+                    part = text[mstart + 1:close]
+                    mend = close + 1
+                else:
+                    eol = _next_eol(mstart)
+                    end_q = n if eol == -1 else eol
+                    part = text[mstart + 1:end_q]
+                    mend = end_q
+                    dangling = True
+        elif ch == '"':
+            part, mend, dangling = _scan_double_quote(text, mstart, last_dq, last_rparen, dq_budget)
+            is_double = True
+        pos = mend
+        if parts and (mstart != end or dangling):
+            word_out = "".join(parts)
+            yield word_out, quoted, first_quote, start, end, tuple(subst_parts)
+            prev_unquoted_lower = "" if quoted else word_out.lower()
             parts.clear()
+            subst_parts.clear()
             cur_len = 0
             quoted = False
             first_quote = -1
+        if not parts:
+            start = mstart
         if part is not None:
             if first_quote < 0:
                 first_quote = cur_len
             quoted = True
-            if match[2] is not None and "\\" in part:
-                # A native UNC path already has two leading backslashes.
-                unc = part.startswith("\\\\") and not part.startswith("\\\\\\\\")
-                part = re.sub(r'\\(["\\])', r'\1', part)
-                if unc:
-                    part = "\\" + part
+            if is_double:
+                if "$" in part or "`" in part:
+                    subst_parts.append(part)
+                if "\\" in part:
+                    # A native UNC path already has two leading backslashes.
+                    unc = part.startswith("\\\\") and not part.startswith("\\\\\\\\")
+                    part = re.sub(r'\\(["\\])', r'\1', part)
+                    if unc:
+                        part = "\\" + part
         else:
-            part = match[0]
+            part = "'" if ch == "'" else match[0]
             if "\\" in part and not _WINDOWS_PATH.search(part):
                 # Worktree transcripts also use mixed separators (/root\src).
                 escape = r"\\([^\w])" if for_match and part.startswith("/") else r"\\(.)"
                 part = re.sub(escape, r"\1", part)
         parts.append(part)
         cur_len += len(part)
-        end = match.end()
+        end = mend
     if parts:
-        yield "".join(parts), quoted, first_quote, end
+        yield "".join(parts), quoted, first_quote, start, end, tuple(subst_parts)
 
 
 def _evidence_paths(text: str, *, for_match: bool = False):
+    for path, _ in _path_evidence(text, for_match=for_match):
+        yield path
+
+
+_CD_OPTS = re.compile(r"^-[PLqse@]+$")
+_PUSHD_OPTS = re.compile(r"^-[nqPLs]+$")
+_GIT_VAL_OPTS = frozenset({
+    "-c", "--namespace", "--config-env", "--super-prefix", "--list-cmds",
+})
+_GIT_DIR_OPTS = frozenset({"-C", "--git-dir", "--work-tree"})
+_SHELL_PREFIX_WORDS = frozenset({
+    "if", "then", "elif", "else", "do", "!", "time", "nohup", "exec", "sudo",
+})
+_ADAPTER_CMD_PREFIXES = frozenset({
+    "run_command", "exec_command", "bash", "shell", "terminal",
+})
+_POSIX_SHELLS = frozenset({
+    "sh", "bash", "zsh", "dash", "ksh", "ash", "fish", "csh", "tcsh",
+})
+_SHELL_EXEC_CMDS = frozenset({
+    "eval", "ssh", "su", "sudo", "xargs", "find", "parallel",
+    "timeout", "nice", "watch", "cmd", "pwsh", "powershell",
+    "run_command", "exec_command", "shell", "terminal",
+})
+_SHELL_VAL_OPTS = frozenset({
+    "-o", "+o", "-O", "+O", "--rcfile", "--init-file",
+})
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_CMD_SEP = re.compile(r"[;|&()\n`{]")
+_SHELL_LINE_CONT = re.compile(
+    r"('[^']*')|((?:^|[ \t;|&()\r\n`{]|(?:cmd|command)=)#[^\r\n]*)|\\\r?\n"
+)
+
+
+def _normalize_cmd_name(word: str) -> str:
+    raw = word.replace("\\", "/")
+    name = raw.rsplit("/", 1)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _path_evidence(text: str, *, for_match: bool = False):
     """Inspect quoted commands one layer at a time, keeping whole path arguments."""
-    pending = [(text, 0)]
-    seen = {text}
+    pending = [(text, 0, True)]
+    seen = {(text, True)}
     # Sibling words are disjoint and unescaping never grows them. Bound the
     # total rescanned characters as well as the number of nested shells.
     remaining = _MAX_SHELL_DEPTH * len(text)
-    for command, depth in pending:
-        for word, quoted, first_quote, end in _shell_words(command, for_match=for_match):
+
+    def _enqueue(inner: str, next_depth: int, next_exec: bool) -> bool:
+        nonlocal remaining
+        if not inner or next_depth > _MAX_SHELL_DEPTH:
+            return False
+        if (inner, next_exec) in seen or (not next_exec and (inner, True) in seen):
+            return True
+        if len(inner) > remaining:
+            return False
+        seen.add((inner, next_exec))
+        remaining -= len(inner)
+        pending.append((inner, next_depth, next_exec))
+        return True
+
+    def _strip_line_cont(raw_cmd: str) -> str:
+        if "\\\n" in raw_cmd or "\\\r\n" in raw_cmd:
+            return _SHELL_LINE_CONT.sub(lambda m: m[1] or m[2] or "", raw_cmd)
+        return raw_cmd
+
+    for raw_command, depth, exec_shell in pending:
+        command = _strip_line_cont(raw_command)
+        if exec_shell:
+            command, heredocs = _split_heredocs(command)
+            for body_text, quoted_delim, exec_body in heredocs:
+                if exec_body:
+                    _enqueue(body_text, depth + 1, True)
+                else:
+                    _enqueue(body_text, depth + 1, False)
+                    if not quoted_delim and ("$" in body_text or "`" in body_text):
+                        for subst_cmd in _extract_cmd_subst(body_text):
+                            _enqueue(subst_cmd, depth + 1, True)
+        frames = [[command, _shell_words(command, for_match=for_match, skip_comments=exec_shell), 0]]
+        switch = ""
+        shell_c = False
+        at_cmd_pos = exec_shell
+        current_cmd = ""
+        prev_adapter_prefix = False
+        adapter_at_start = False
+        seen_root_word = False
+
+        def _push_env_split(payload: str) -> None:
+            nonlocal remaining
+            if payload and len(frames) < _MAX_SHELL_DEPTH and len(payload) <= remaining:
+                remaining -= len(payload)
+                clean = _strip_line_cont(payload)
+                frames.append([clean, _shell_words(clean, for_match=for_match, skip_comments=exec_shell), 0])
+
+        def _apply_cmd_word(tool_raw: str) -> None:
+            nonlocal switch, shell_c, at_cmd_pos, current_cmd
+            tool = _normalize_cmd_name(tool_raw)
+            if tool in _SHELL_PREFIX_WORDS:
+                at_cmd_pos = True
+            elif tool in ("cd", "pushd", "git"):
+                switch = tool
+                current_cmd = tool
+                at_cmd_pos = False
+            elif tool in _POSIX_SHELLS:
+                switch = "shell"
+                shell_c = False
+                current_cmd = ""
+                at_cmd_pos = False
+            elif tool == "env":
+                switch = "env"
+                current_cmd = tool
+                at_cmd_pos = False
+            elif tool in ("command", "builtin"):
+                switch = "wrapper"
+                current_cmd = ""
+                at_cmd_pos = False
+            else:
+                current_cmd = tool
+                at_cmd_pos = False
+
+        while frames:
+            frame = frames[-1]
+            frame_cmd = frame[0]
+            try:
+                word, quoted, first_quote, start, end, subst_parts = next(frame[1])
+            except StopIteration:
+                tail_gap = frame_cmd[frame[2]:]
+                frames.pop()
+                if tail_gap.strip(" \t"):
+                    switch = ""
+                    shell_c = False
+                    if _SHELL_CMD_SEP.search(tail_gap):
+                        at_cmd_pos = exec_shell
+                        current_cmd = ""
+                        prev_adapter_prefix = False
+                continue
+            # A directory operand has stronger provenance than a file argument.
+            # Keep the distinction through nested quoted shell commands, while
+            # recognizing directory-switching tools only at executable positions.
+            gap = frame_cmd[frame[2]:start]
+            if gap.strip(" \t"):
+                switch = ""
+                shell_c = False
+                if _SHELL_CMD_SEP.search(gap):
+                    at_cmd_pos = exec_shell
+                    current_cmd = ""
+                    prev_adapter_prefix = False
+            frame[2] = end
+            is_first_root_word = len(frames) == 1 and not seen_root_word
+            if len(frames) == 1:
+                seen_root_word = True
+            directory = False
+            shell_cmd_arg = False
+            was_adapter_prefix = prev_adapter_prefix
+            prev_adapter_prefix = False
+            if switch == "adapter_shell":
+                if not quoted and len(word) > 1 and word[0] in ("-", "+"):
+                    switch = "shell"
+                    shell_c = False
+                elif adapter_at_start or (word.startswith(("cmd=", "command=")) and first_quote != 0):
+                    switch = ""
+                    at_cmd_pos = exec_shell
+                    current_cmd = ""
+                else:
+                    switch = ""
+                adapter_at_start = False
+
+            adapter_kv_whole_quoted = (
+                exec_shell
+                and not switch
+                and was_adapter_prefix
+                and depth == 0
+                and len(frames) == 1
+                and word.startswith(("cmd=", "command="))
+                and quoted
+                and 0 < first_quote <= word.find("=") + 1
+                and current_cmd not in ("echo", "printf", "grep", "rg")
+            )
+            if exec_shell and subst_parts and not adapter_kv_whole_quoted and depth < _MAX_SHELL_DEPTH:
+                for dq_raw in subst_parts:
+                    for subst_cmd in _extract_cmd_subst(dq_raw):
+                        _enqueue(subst_cmd, depth + 1, True)
+
+            if switch in ("cd", "pushd"):
+                if word == "--":
+                    switch = "dir_arg"
+                    continue
+                if (switch == "cd" and _CD_OPTS.match(word)) or (switch == "pushd" and _PUSHD_OPTS.match(word)):
+                    continue
+                directory = True
+                switch = ""
+            elif switch == "dir_arg":
+                directory = True
+                switch = ""
+            elif switch == "git_dir_arg":
+                directory = True
+                switch = "git"
+            elif switch == "git_opt_val":
+                switch = "git"
+                continue
+            elif switch == "git":
+                if word in _GIT_DIR_OPTS:
+                    switch = "git_dir_arg"
+                    continue
+                if word.startswith("-C") and len(word) > 2:
+                    directory = True
+                    word = word[2:]
+                elif word.startswith(("--git-dir=", "--work-tree=")):
+                    directory = True
+                elif word in _GIT_VAL_OPTS:
+                    switch = "git_opt_val"
+                    continue
+                elif word.startswith("-"):
+                    continue
+                else:
+                    switch = ""
+            elif switch == "shell_opt_val":
+                switch = "shell"
+                continue
+            elif switch == "shell_end_opts":
+                if shell_c:
+                    shell_cmd_arg = True
+                switch = ""
+                shell_c = False
+            elif switch == "shell":
+                if word in ("--", "-"):
+                    switch = "shell_end_opts"
+                    continue
+                if word in _SHELL_VAL_OPTS:
+                    switch = "shell_opt_val"
+                    continue
+                if word.startswith("--"):
+                    continue
+                if len(word) > 1 and word[0] in ("-", "+"):
+                    if word[0] == "-" and "c" in word[1:]:
+                        shell_c = True
+                    if word[-1] in ("o", "O"):
+                        switch = "shell_opt_val"
+                    continue
+                if shell_c:
+                    shell_cmd_arg = True
+                switch = ""
+                shell_c = False
+            elif switch == "env_dir_arg":
+                directory = True
+                switch = "env"
+            elif switch == "env_val":
+                switch = "env"
+                continue
+            elif switch == "env_split_arg":
+                switch = "env"
+                _push_env_split(word)
+                continue
+            elif switch == "env":
+                if word == "--":
+                    switch = ""
+                    at_cmd_pos = exec_shell
+                    current_cmd = ""
+                    continue
+                if word == "-":
+                    continue
+                if word in ("-C", "--chdir"):
+                    switch = "env_dir_arg"
+                    continue
+                if word.startswith("--chdir="):
+                    directory = True
+                elif word in ("--unset",):
+                    switch = "env_val"
+                    continue
+                elif word == "--split-string":
+                    switch = "env_split_arg"
+                    continue
+                elif word.startswith("--split-string="):
+                    _push_env_split(word[len("--split-string="):])
+                    continue
+                elif word.startswith("--"):
+                    continue
+                elif word.startswith("-"):
+                    handled = False
+                    for idx, ch in enumerate(word[1:], 1):
+                        if ch == "C":
+                            if idx + 1 < len(word):
+                                directory = True
+                                word = word[idx + 1:]
+                            else:
+                                switch = "env_dir_arg"
+                                handled = True
+                            break
+                        if ch == "S":
+                            if idx + 1 < len(word):
+                                _push_env_split(word[idx + 1:])
+                            else:
+                                switch = "env_split_arg"
+                            handled = True
+                            break
+                        if ch in ("u", "P"):
+                            if idx + 1 == len(word):
+                                switch = "env_val"
+                            handled = True
+                            break
+                    if handled or not directory:
+                        continue
+                elif _ENV_ASSIGN_RE.match(word):
+                    pass
+                else:
+                    switch = ""
+                    at_cmd_pos = exec_shell
+                    current_cmd = ""
+            elif switch == "wrapper":
+                if word == "--":
+                    switch = ""
+                    at_cmd_pos = exec_shell
+                    current_cmd = ""
+                    continue
+                if word.startswith("-"):
+                    continue
+                switch = ""
+                at_cmd_pos = exec_shell
+                current_cmd = ""
+
+            word_at_cmd_pos = at_cmd_pos
+            unwrapped_adapter_cmd = ""
+            is_adapter_cmd_kv = (
+                exec_shell
+                and not directory
+                and not switch
+                and was_adapter_prefix
+                and depth == 0
+                and len(frames) == 1
+                and word.startswith(("cmd=", "command="))
+                and first_quote != 0
+                and current_cmd not in ("echo", "printf", "grep", "rg")
+            )
+            if is_adapter_cmd_kv:
+                eq = word.find("=")
+                rest = word[eq + 1:]
+                if adapter_kv_whole_quoted:
+                    word_at_cmd_pos = True
+                    unwrapped_adapter_cmd = rest
+                    at_cmd_pos = False
+                    current_cmd = ""
+                elif not rest or (_ENV_ASSIGN_RE.match(rest) and not _PATH_START.match(rest)):
+                    word_at_cmd_pos = False
+                    at_cmd_pos = True
+                    current_cmd = ""
+                else:
+                    word_at_cmd_pos = True
+                    _apply_cmd_word(rest)
+            elif not directory and not switch and at_cmd_pos:
+                if _ENV_ASSIGN_RE.match(word) and not _PATH_START.match(word):
+                    word_at_cmd_pos = False
+                    at_cmd_pos = True
+                elif (
+                    depth == 0
+                    and len(frames) == 1
+                    and not quoted
+                    and word.lower() in _ADAPTER_CMD_PREFIXES
+                ):
+                    prev_adapter_prefix = True
+                    if word.lower() == "bash":
+                        switch = "adapter_shell"
+                        adapter_at_start = is_first_root_word
+                        at_cmd_pos = False
+                        current_cmd = ""
+                    else:
+                        at_cmd_pos = True
+                else:
+                    _apply_cmd_word(word)
+            elif (
+                exec_shell
+                and depth == 0
+                and len(frames) == 1
+                and not quoted
+                and word.lower() in _ADAPTER_CMD_PREFIXES
+            ):
+                prev_adapter_prefix = True
+
             raw_word = word
             pos = 0
             prefix = _PATH_START.match(word)
@@ -330,14 +1314,17 @@ def _evidence_paths(text: str, *, for_match: bool = False):
                 prefix = _PATH_START.match(word, pos)
             if pos:
                 word = word[pos:]
-            if quoted and depth < _MAX_SHELL_DEPTH:
+            if (quoted or shell_cmd_arg) and depth < _MAX_SHELL_DEPTH:
                 # Don't treat the first fragment of "/path with spaces" or
                 # cmd=p="/path & more" as a second path. Only rescan from 0
                 # when a stripped assignment prefix itself was inside quotes
                 # (first_quote < pos), no path prefix matched, or the word
                 # starts with an unspaced path immediately followed by a shell
                 # command operator (e.g. '/etc/hosts; echo hi').
-                if (
+                if unwrapped_adapter_cmd:
+                    inner = unwrapped_adapter_cmd
+                    has_sep = bool(_SHELL_SEPARATOR.search(inner))
+                elif (
                     (pos and 0 <= first_quote < pos)
                     or not prefix
                     or _LEADING_PATH_CMD.match(word)
@@ -351,26 +1338,27 @@ def _evidence_paths(text: str, *, for_match: bool = False):
                     offset = prefix.end() - pos
                     inner = word[offset:]
                     has_sep = bool(_SHELL_SEPARATOR.search(word, offset))
-                if has_sep and len(inner) <= remaining and inner not in seen:
-                    seen.add(inner)
-                    remaining -= len(inner)
-                    pending.append((inner, depth + 1))
+                if has_sep:
+                    next_exec = exec_shell and (
+                        shell_cmd_arg or word_at_cmd_pos or current_cmd in _SHELL_EXEC_CMDS
+                    )
+                    _enqueue(inner, depth + 1, next_exec)
             if not prefix:
                 continue
             raw = word
             if not quoted:
                 if for_match:
-                    if _PATH_EXTENSION.match(command, end):
+                    if _PATH_EXTENSION.match(frame_cmd, end):
                         continue
                     raw = re.sub(r":\d+(?::\d+)?$", "", raw)
                     if raw.startswith("/") and "\\" in raw:
                         # Also consider the POSIX shell interpretation.
-                        yield _expand_evidence_path(re.sub(r"\\(\w)", r"\1", raw))
+                        yield _expand_evidence_path(re.sub(r"\\(\w)", r"\1", raw)), directory
                 else:
-                    raw = raw.rstrip(".,;:")
+                    raw = re.sub(r"(?<=[^./\\])\.$", "", raw.rstrip(",;:"))
             expanded = _expand_evidence_path(raw)
-            if expanded and expanded.strip("/\\"):
-                yield expanded
+            if expanded and (directory or expanded.strip("/\\")):
+                yield expanded, directory
 
 
 def _expand_evidence_path(raw: str) -> str:
@@ -531,7 +1519,12 @@ def has_off_repo_evidence(
     for event in session.resolved_events():
         if not event.evidence:
             continue
-        for raw in _evidence_paths(event.evidence):
+        for raw, directory in _path_evidence(event.evidence):
+            # An incidental read may already have cached this path as ignored.
+            if directory and is_host_abs(raw) and os.path.isdir(raw):
+                if not _within(os.path.realpath(raw), roots):
+                    return True
+                continue
             if raw in cache:
                 membership = cache[raw]
             else:
@@ -672,9 +1665,9 @@ def _segment_session(
     windows: dict[str, tuple[float, float | None]],
     known_ids: set[str],
     *,
-    blocked_time_window: bool,
-    foreign: bool = False,
+    blocked: bool,
     verify=None,
+    event_tasks: list[str | None] | None = None,
 ) -> list["SessionSegment"]:
     """Apply the evidence rules to one already-mapped session."""
     events = session.resolved_events()
@@ -706,16 +1699,18 @@ def _segment_session(
                 task_id = None
             if task_id is not None:
                 basis = BASIS_WORKTREE
-            elif not foreign:
+            elif not blocked:
                 match = ATB_COMMAND_RE.search(event.evidence)
                 if match is not None:
                     candidate = match.group("id")
                     if candidate in known_ids:
                         task_id = candidate
                         basis = BASIS_COMMAND
-        if foreign and task_id is None and event.evidence:
+        if blocked and task_id is None and event.evidence:
             close(stamp)
             current = None
+            if event_tasks is not None:
+                event_tasks.append(None)
             continue
         if task_id is None and stamp is not None:
             moment = stamp.timestamp()
@@ -726,7 +1721,7 @@ def _segment_session(
             if current is None:
                 # nothing assigned yet: a unique window may claim this event,
                 # unless the session's evidence points at another project.
-                if len(candidates) == 1 and not blocked_time_window:
+                if len(candidates) == 1 and not blocked:
                     task_id = candidates[0]
                     basis = BASIS_TIME_WINDOW
             else:
@@ -741,7 +1736,7 @@ def _segment_session(
                 if not inside:
                     # the current task's window ended: only switch when a
                     # single window matches and time windows are allowed
-                    if len(candidates) == 1 and not blocked_time_window:
+                    if len(candidates) == 1 and not blocked:
                         task_id = candidates[0]
                         basis = BASIS_TIME_WINDOW
                     else:
@@ -759,6 +1754,8 @@ def _segment_session(
                 "totals": {},
                 "present": set(),
             }
+        if event_tasks is not None:
+            event_tasks.append(current["task"] if current is not None else None)
         if current is not None and event.usage:
             for key in USAGE_KEYS:
                 value = event.usage.get(key)
@@ -788,13 +1785,13 @@ def segment_session(
 
     Priority: tool-call/message paths inside a task worktree, then
     ``atb <cmd> T0xx`` mentions, then the task's start→review/done time
-    window when exactly one task matches. Time windows never attribute a
+    window when exactly one task matches. Commands and time windows never attribute a
     session without ``cwd`` when its evidence references a real path outside
     ``allowed_roots`` (the repository and its task worktrees). Evidence-free
     stretches before any attribution stay unattributed — nothing is guessed.
     """
     worktrees = _with_root(worktrees, repo_root)
-    mapped, foreign, blocked = session_evidence(
+    mapped, foreign, off_repo = session_evidence(
         session, worktrees, branches, repo_root, allowed_roots=allowed_roots,
         path_cache=path_cache, ignored_roots=ignored_roots,
     )
@@ -815,7 +1812,7 @@ def segment_session(
     )
     return _segment_session(
         session, matchers, windows, known_ids,
-        blocked_time_window=blocked or foreign, foreign=foreign,
+        blocked=off_repo or foreign,
         verify=worktrees.registered if isinstance(worktrees, _Worktrees) else None,
     )
 
@@ -831,8 +1828,7 @@ def off_repo_time_window_exclusions(
 ) -> dict:
     """Summarize time-window segments the off-repo guard removed.
 
-    Count time-only guesses for off-repo evidence and, for known foreign
-    directories, rejected task-ID commands in the same legacy summary.
+    Count rejected time-window guesses and ambiguous task-ID commands.
     """
     matchers = _prepare_worktrees(worktrees)
     cache = path_cache if path_cache is not None else {}
@@ -848,25 +1844,39 @@ def off_repo_time_window_exclusions(
             session, allowed_roots, cache, ignored_roots=ignored
         )):
             continue
-        potential = _segment_session(
-            session, matchers, windows, known_ids,
-            blocked_time_window=False,
-        )
-        time_segments = [s for s in potential if s.basis == BASIS_TIME_WINDOW
-                         or (foreign and s.basis == BASIS_COMMAND)]
-        if not time_segments:
+        events = session.resolved_events()
+        if not events:
             continue
-        excluded_sessions += 1
-        excluded_segments += len(time_segments)
-        for segment in time_segments:
-            if not segment.usage:
-                continue
-            for key in USAGE_KEYS:
-                value = segment.usage.get(key)
-                if value is None:
-                    continue
-                totals[key] = totals.get(key, 0) + int(value)
-                present.add(key)
+        verify = worktrees.registered if isinstance(worktrees, _Worktrees) else None
+        pot_tasks: list[str | None] = []
+        kept_tasks: list[str | None] = []
+        _segment_session(
+            session, matchers, windows, known_ids,
+            blocked=False, verify=verify, event_tasks=pot_tasks,
+        )
+        _segment_session(
+            session, matchers, windows, known_ids,
+            blocked=True, verify=verify, event_tasks=kept_tasks,
+        )
+        session_excluded = 0
+        prev_excluded_task: str | None = None
+        for event, pot_task, kept_task in zip(events, pot_tasks, kept_tasks):
+            if pot_task is not None and kept_task is None:
+                if pot_task != prev_excluded_task:
+                    session_excluded += 1
+                    prev_excluded_task = pot_task
+                if event.usage:
+                    for key in USAGE_KEYS:
+                        value = event.usage.get(key)
+                        if value is None:
+                            continue
+                        totals[key] = totals.get(key, 0) + int(value)
+                        present.add(key)
+            else:
+                prev_excluded_task = None
+        if session_excluded:
+            excluded_sessions += 1
+            excluded_segments += session_excluded
     usage = {key: totals[key] for key in USAGE_KEYS if key in present}
     if usage and "total" not in usage:
         usage["total"] = sum(usage.values())

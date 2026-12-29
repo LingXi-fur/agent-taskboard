@@ -7,17 +7,14 @@ in ``config.py``, ``sheet.py``, ``scope.py``, ``gitops.py`` and ``prompts.py``.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 import unicodedata
 from collections.abc import Callable
@@ -201,8 +198,21 @@ def _load_task(repo_root: Path, task_id: str) -> Sheet:
     return _load_task_with_revision(repo_root, task_id)[0]
 
 
-def _load_task_with_revision(repo_root: Path, task_id: str) -> tuple[Sheet, str]:
+class _InvalidTaskSheet(SheetError):
+    """Location from the exact source that failed explicit-ID parsing."""
+
+    def __init__(self, task_id: str, message: str, line: int | None):
+        super().__init__(f"{task_id}.md: {message}")
+        self.task_id = task_id
+        self.line = line
+
+
+def _load_task_with_revision(
+    repo_root: Path, task_id: str, *, sources: dict[int, tuple[str, str]] | None = None,
+) -> tuple[Sheet, str]:
     """Parse and fingerprint the same snapshot, including any BOM and CRLF."""
+    import hashlib
+
     if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
         raise AtbError("invalid task id")
     board_dir = repo_root / ".taskboard"
@@ -224,13 +234,18 @@ def _load_task_with_revision(repo_root: Path, task_id: str) -> tuple[Sheet, str]
         raise AtbError(f"task {task_id!r} not found")
     try:
         raw = path.read_bytes()
-        sheet = parse(raw.decode("utf-8"))
+        text = raw.decode("utf-8")
+        sheet = parse(text)
     except SheetError as exc:
-        raise SheetError(f"{path.name}: {exc}") from exc
+        line = lint.invalid_line(text, exc) if sources is not None else None
+        raise _InvalidTaskSheet(task_id, str(exc), line) from exc
     except (UnicodeDecodeError, OSError) as exc:
         raise SheetError(f"{path.name}: cannot read task sheet") from exc
     if sheet.id != task_id:
-        raise SheetError(f"{path.name}: task id mismatch: expected {task_id!r}, found {sheet.id!r}")
+        line = lint.header_line(text, "id") if sources is not None else None
+        raise _InvalidTaskSheet(task_id, f"task id mismatch: expected {task_id!r}, found {sheet.id!r}", line)
+    if sources is not None:
+        sources[id(sheet)] = (path.name, text)
     return sheet, hashlib.sha256(raw).hexdigest()
 
 
@@ -243,8 +258,9 @@ def _check_task_revision(repo_root: Path, task_id: str, expected_revision: str) 
 def _load_tasks(
     repo_root: Path, status: str | None = None, *, match_id: bool = False,
     invalid: list[str] | None = None,
-    invalid_files: list[tuple[str, str]] | None = None,
+    invalid_files: list[tuple[str, str, int | None]] | None = None,
     sheet_files: dict[int, str] | None = None,
+    sources: dict[int, tuple[str, str]] | None = None,
 ) -> list[Sheet]:
     board_dir = repo_root / ".taskboard"
     tasks_dir = _tasks_dir(repo_root)
@@ -263,23 +279,28 @@ def _load_tasks(
             raise AtbError("Cannot enumerate task sheets. Check the board tasks directory") from exc
         return sheets
     for path in paths:
+        text = ""
         try:
             if (path.is_symlink() or not path.is_file()
                     or not path.resolve().is_relative_to(resolved_root)):
                 raise SheetError("expected a regular task sheet")
-            sheet = parse(path.read_text(encoding="utf-8"))
+            text = path.read_text(encoding="utf-8")
+            sheet = parse(text)
             if sheet.id != path.stem:
                 raise SheetError("task id does not match its filename")
-        except (AtbError, ValueError, RuntimeError, OSError):
+        except (AtbError, ValueError, RuntimeError, OSError) as exc:
             if invalid is not None:
                 invalid.append(path.stem)
             if invalid_files is not None:
-                invalid_files.append((path.stem, path.name))
+                line = lint.invalid_line(text, exc) if sources is not None and text else None
+                invalid_files.append((path.stem, path.name, line))
             continue
         if match_id and not _TASK_ID_RE.fullmatch(sheet.id):
             continue
         if status is not None and sheet.status != status:
             continue
+        if sources is not None:
+            sources[id(sheet)] = (path.name, text)
         if sheet_files is not None:
             sheet_files[id(sheet)] = path.name
         sheets.append(sheet)
@@ -382,6 +403,51 @@ def _set_init_lang(path: Path, raw: bytes, lang: str) -> None:
         raise AtbError(f"cannot update {path}: {exc}") from exc
 
 
+def _initial_settings(args: argparse.Namespace, repo_root: Path, detected_test: str) -> tuple[str, str]:
+    lang = getattr(args, "lang", None)
+    target_branch = getattr(args, "target", None) or config.detect_target_branch(repo_root)
+    if not gitops.branch_exists(target_branch, repo_root) and gitops.has_commits(repo_root):
+        remote = config.remote_default(repo_root)
+        create = ""
+        if remote and remote[1] == target_branch:
+            source = f"{remote[0].removesuffix('/HEAD')}/{target_branch}"
+            create = shlex.join(["git", "switch", "-c", target_branch, source])
+        warning = (
+            f"warning: target {target_branch!r} does not exist locally. "
+            + (f"Run {create} or " if create else "")
+            + "pass --target <branch> to select an existing local branch."
+        )
+        if config.resolve_lang(lang, default="") != "en":
+            warning += (
+                f"\n警告：本地不存在目标分支 {target_branch!r}。"
+                + (f"可运行 {create} 创建，或" if create else "")
+                + "用 --target <branch> 指定已有本地分支。"
+            )
+        print(warning, file=sys.stderr)
+    elif not getattr(args, "target", None):
+        remote = config.remote_default(repo_root)
+        if remote and remote[1] != target_branch:
+            ref, default = remote
+            create_en = create_zh = ""
+            if not gitops.branch_exists(default, repo_root):
+                source = f"{ref.removesuffix('/HEAD')}/{default}"
+                create_en = f"Create local {default!r} from {source!r} first. "
+                create_zh = f"请先从 {source!r} 创建本地分支 {default!r}。"
+            warning = (
+                f"warning: detected target {target_branch!r}, {ref} points to {default!r}. "
+                f"{create_en}Use --target {shlex.quote(default)} on first init or edit .taskboard/config.toml."
+            )
+            if config.resolve_lang(lang, default="") != "en":
+                warning += (
+                    f"\n警告：检测到目标分支 {target_branch!r}，{ref} 指向 {default!r}。"
+                    f"{create_zh}首次初始化可用 --target {shlex.quote(default)}，或修改 .taskboard/config.toml。"
+                )
+            print(warning, file=sys.stderr)
+    override_test = getattr(args, "test", None)
+    test_cmd = override_test if override_test is not None else detected_test
+    return target_branch, test_cmd
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     repo_root = config.find_repo_root()
     tb_dir = repo_root / ".taskboard"
@@ -390,6 +456,18 @@ def cmd_init(args: argparse.Namespace) -> int:
 
     raw = config.read_board_config(repo_root)
     already_exists = raw is not None
+    if getattr(args, "detect", False):
+        if args.json or args.hooks or args.agent_rules is not None:
+            raise AtbError("init --detect is a text preview. Omit --json, --hooks and --agent-rules")
+        detected_test, stack = config.detect_test_command(repo_root)
+        target, command = _initial_settings(args, repo_root, detected_test)
+        if config.resolve_lang(args.lang) == "zh":
+            print(f"目标分支={target} 技术栈={stack} 测试命令={command!r}")
+            print(".taskboard/config.toml " + ("已存在" if already_exists else "不存在"))
+        else:
+            print(f"target={target} stack={stack} test={command!r}")
+            print(".taskboard/config.toml " + ("exists" if already_exists else "does not exist"))
+        return 0
     existing_cfg = config.parse_config(repo_root, raw) if raw is not None else None
     gitignore_path = _ensure_gitignore(repo_root)
     try:
@@ -409,28 +487,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         else:
             message = f".taskboard already exists; nothing overwritten ({config_path})"
     else:
-        target_branch = getattr(args, "target", None) or config.detect_target_branch(repo_root)
-        if not getattr(args, "target", None):
-            remote = config.remote_default(repo_root)
-            if remote and remote[1] != target_branch:
-                ref, default = remote
-                create_en = create_zh = ""
-                if not gitops.branch_exists(default, repo_root):
-                    source = f"{ref.removesuffix('/HEAD')}/{default}"
-                    create_en = f"Create local {default!r} from {source!r} first. "
-                    create_zh = f"请先从 {source!r} 创建本地分支 {default!r}。"
-                warning = (
-                    f"warning: detected target {target_branch!r}, {ref} points to {default!r}. "
-                    f"{create_en}Use --target {shlex.quote(default)} on first init or edit .taskboard/config.toml."
-                )
-                if config.resolve_lang(lang, default="") != "en":
-                    warning += (
-                        f"\n警告：检测到目标分支 {target_branch!r}，{ref} 指向 {default!r}。"
-                        f"{create_zh}首次初始化可用 --target {shlex.quote(default)}，或修改 .taskboard/config.toml。"
-                    )
-                print(warning, file=sys.stderr)
-        override_test = getattr(args, "test", None)
-        test_cmd = override_test if override_test is not None else detected_test
+        target_branch, test_cmd = _initial_settings(args, repo_root, detected_test)
         try:
             with config_path.open("x", encoding="utf-8") as handle:
                 handle.write(config.render_config_toml(target=target_branch, test=test_cmd, lang=lang))
@@ -530,6 +587,8 @@ def _copy_sheet(path: Path, copy_dir: Path | None, task_id: str) -> Path | None:
     """Copy a freshly written sheet to ``DIR/ATB_TASK_<ID>.md``."""
     if copy_dir is None:
         return None
+    import shutil
+
     destination = copy_dir / f"ATB_TASK_{task_id}.md"
     try:
         shutil.copyfile(path, destination)
@@ -1402,6 +1461,9 @@ def _split_windows_command(command: str) -> list[str]:
     return tokens
 
 
+_WINDOWS_WRAPPERS = {"mvnw.cmd", "gradlew.bat"}
+
+
 def _split_test_command(
     command: str, *, is_windows: bool | None = None
 ) -> list[str]:
@@ -1414,13 +1476,24 @@ def _split_test_command(
 
 @gitops.per_worktree()
 def _run_test(
-    command: str, worktree: Path, timeout: int, env: dict | None = None, *, lang: str | None = None
+    command: str, worktree: Path, timeout: int, env: dict | None = None, *, lang: str | None = None,
+    repo_root: Path | None = None, expected_branch: str | None = None, expected_head: str | None = None,
 ) -> dict:
     # Capture the checkout before spawning. A test may itself commit or clean
     # files; it must never certify the resulting HEAD retroactively.
     head = None
     dirty = False
-    if (worktree / ".git").exists():
+    if expected_head is not None:
+        if repo_root is None or not checks.RegisteredWorktrees(repo_root).contains(worktree.resolve()):
+            raise CheckError("Worktree registration changed before test execution")
+        head = gitops.rev_parse("HEAD", cwd=worktree)
+        entries, branch, oid = gitops.uncommitted_entries_and_branch(worktree, strict_paths=True)
+        if branch != expected_branch:
+            raise CheckError("Worktree branch changed before test execution")
+        if head != expected_head or oid != expected_head:
+            raise CheckError("Worktree HEAD changed before test execution")
+        dirty = bool(entries)
+    elif (worktree / ".git").exists():
         head = gitops.rev_parse("HEAD", cwd=worktree)
         dirty = bool(gitops.uncommitted_files(worktree))
     result = _execute_test(command, worktree, timeout, gitops.worktree_env(env), lang=lang)
@@ -1609,7 +1682,7 @@ def _execute_test(
         return {"exit_code": 2, "duration": 0.0, "output": "(empty test command)"}
     # CreateProcess does not use cwd for executable lookup. Only qualify
     # explicit local paths and known wrappers, never shadow PATH tools.
-    if os.name == "nt" and (argv[0].lower() in {"mvnw.cmd", "gradlew.bat"}
+    if os.name == "nt" and (argv[0].lower() in _WINDOWS_WRAPPERS
                             or argv[0].startswith(("./", ".\\"))):
         local = worktree / argv[0]
         if local.is_symlink() or not local.is_file():
@@ -1663,9 +1736,13 @@ def _iter_home_files(root: Path) -> set[str]:
 
 
 def _run_test_isolated(
-    command: str, worktree: Path, timeout: int, *, lang: str | None = None
+    command: str, worktree: Path, timeout: int, *, lang: str | None = None,
+    repo_root: Path | None = None, expected_branch: str | None = None, expected_head: str | None = None,
 ) -> tuple[dict, list[str]]:
     """Run tests with a throwaway HOME and return files they created under it."""
+    import shutil
+    import tempfile
+
     home = Path(tempfile.mkdtemp(prefix="atb-home-"))
     env = os.environ.copy()
     env["HOME"] = str(home)
@@ -1683,7 +1760,8 @@ def _run_test_isolated(
     env.setdefault("GIT_COMMITTER_EMAIL", "atb@example.invalid")
     before = _iter_home_files(home)
     try:
-        result = _run_test(command, worktree, timeout, env=env, lang=lang)
+        result = _run_test(command, worktree, timeout, env=env, lang=lang, repo_root=repo_root,
+                           expected_branch=expected_branch, expected_head=expected_head)
         result["isolated"] = True
     finally:
         after = _iter_home_files(home)
@@ -1750,7 +1828,10 @@ def cmd_report(args: argparse.Namespace) -> int:
 def _check_task(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *, run_tests: bool, strict: bool = False,
     ci_report: bool = False, lang: str | None = None,
+    snapshot: checks.CheckSnapshot | None = None, source: str | None = None,
 ) -> dict:
+    if run_tests:
+        snapshot = None
     missing = [key for key in ("base", "branch") if not getattr(sheet, key).strip()]
     if missing:
         raise AtbError(f"task {sheet.id} not started (missing {', '.join(missing)}); run 'atb start {sheet.id}' first")
@@ -1759,10 +1840,16 @@ def _check_task(
     worktree = checks.resolve_worktree(cfg, sheet)
     present = worktree.is_dir()
     issues = []
-    if strict and not gitops.resolve_target_commit(sheet.base, cwd=repo_root):
-        issues.append("Recorded base does not resolve to a commit")
+    recorded = None
+    if strict:
+        recorded = (snapshot.verify_base(sheet.base) if snapshot else
+                    gitops.resolve_target_commit(sheet.base, cwd=repo_root))
+        if not recorded:
+            issues.append("Recorded base does not resolve to a commit")
     if not present:
-        if not gitops.branch_exists(sheet.branch, cwd=repo_root):
+        exists = (gitops.branch_in_snapshot(sheet.branch, snapshot.branches, repo_root)[0]
+                  if snapshot else gitops.branch_exists(sheet.branch, cwd=repo_root))
+        if not exists:
             issues.append("Task branch does not exist")
         if issues:
             issues.append("missing_worktree: restore the task worktree")
@@ -1770,40 +1857,86 @@ def _check_task(
             raise AtbError("missing_worktree: restore the task worktree before running tests")
     if issues:
         failure = {"id": sheet.id, "ok": False, "error": ". ".join(issues)}
+        if ci_report and source:
+            line = lint.header_line(source, "base" if strict and not recorded else "branch")
+            if line:
+                failure["line"] = line
         if not present:
             failure["missing_worktree"] = True
         return failure
-    if present and (strict or run_tests):
-        checks.require_task_worktree(repo_root, worktree, sheet.branch)
+    verified_entries = None
+    if present and snapshot and strict:
+        verified_entries = snapshot.checkout_entries(worktree, sheet.branch)
+        uncommitted = _dedup([path for _, paths in verified_entries for path in paths])
+    else:
+        if present and (strict or run_tests):
+            checks.require_task_worktree(repo_root, worktree, sheet.branch)
+        uncommitted = gitops.uncommitted_files(worktree) if present else []
 
-    committed = checks.task_committed(sheet, cfg, repo_root)
-    uncommitted = gitops.uncommitted_files(worktree) if present else []
+    entry = snapshot.branches.get(sheet.branch) if snapshot else None
+    if snapshot and entry:
+        base = snapshot.target or sheet.base
+        tip = entry["tip"]
+    else:
+        # Keep Git's exact ref semantics for a case-only alias or missing branch.
+        base = checks.base_ref(cfg, repo_root) or sheet.base
+        tip = f"refs/heads/{sheet.branch}"
+        if strict or run_tests:
+            tip = gitops.rev_parse(tip, cwd=repo_root)
+    if recorded:
+        ancestor = (snapshot.is_ancestor(recorded, tip) if snapshot else
+                    gitops.is_ancestor(recorded, tip, repo_root))
+        if not ancestor:
+            failure = {"id": sheet.id, "ok": False, "error": (
+                f"Recorded base {recorded} is not an ancestor of task branch {sheet.branch} ({tip})"
+            )}
+            if ci_report and source:
+                failure["line"] = lint.header_line(source, "base")
+            return failure
+    renamed: set[str] = set()
+    committed = gitops.changed_files(base, tip, cwd=repo_root, renamed=renamed if ci_report else None)
+    if snapshot and entry:
+        ahead, behind = checks.snapshot_counts(
+            entry, snapshot.target, sheet.base, repo_root, gitops.rev_list_count,
+        )
+    else:
+        ahead, behind = gitops.rev_list_count(base, tip, cwd=repo_root)
     all_paths = _dedup(committed + uncommitted)
 
     classification = scope.classify(all_paths, sheet.allow, sheet.deny)
     denied = [p for p in all_paths if classification[p] == "denied"]
     outside = [p for p in all_paths if classification[p] == "outside"]
 
-    ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
-
     exit_code = 1 if (denied or outside) else 0
+    lines = {}
+    # A rename rendered as a delete and add has no reliable first changed line.
+    violations = [p for p in denied + outside if p not in renamed] if ci_report else []
+    if violations:
+        lines = checks.scope_lines(
+            repo_root, base, tip, sheet, worktree, violations, uncommitted,
+            snapshot=snapshot, verified_entries=verified_entries,
+        )
 
     test_result: dict | None = None
     test_error = None
     command = checks.effective_test_command(sheet, cfg)
     if run_tests and command:
         lang = lang or config.resolve_lang(cfg=cfg)
+        identity = dict(repo_root=repo_root, expected_branch=sheet.branch, expected_head=tip)
         try:
             if cfg.isolate_home:
                 test_result, home_files = _run_test_isolated(
-                    command, worktree, cfg.test_timeout, lang=lang
+                    command, worktree, cfg.test_timeout, lang=lang, **identity
                 )
                 test_result["home_writes"] = bool(home_files)
                 test_result["home_files"] = home_files[:20]
                 test_result["home_files_more"] = max(0, len(home_files) - 20)
             else:
-                test_result = _run_test(command, worktree, cfg.test_timeout, lang=lang)
+                test_result = _run_test(command, worktree, cfg.test_timeout, lang=lang, **identity)
             _append_run(repo_root, sheet.id, command, test_result)
+        except CheckError as exc:
+            test_error = str(exc)
+            exit_code = 1
         except (AtbError, OSError) as exc:
             if not ci_report:
                 raise
@@ -1828,6 +1961,9 @@ def _check_task(
         "uncommitted": uncommitted,
         "ok": exit_code == 0,
     }
+    if lines:
+        for key in ("denied", "outside"):
+            payload[key] = [{"path": p, "line": lines[p]} if p in lines else p for p in payload[key]]
     if not present:
         payload["missing_worktree"] = True
         payload["error" if strict else "warning"] = (
@@ -1873,6 +2009,9 @@ def _run_report_command(
         return run(args, fmt)
     try:
         return run(args, fmt)
+    except _InvalidTaskSheet as exc:
+        print(ci_format.render_error(command, fmt, str(exc), task_id=exc.task_id, line=exc.line))
+        return exc.exit_code
     except (AtbError, OSError, ValueError, UnicodeError) as exc:
         print(ci_format.render_error(command, fmt, str(exc)))
         return exc.exit_code if isinstance(exc, AtbError) else 2
@@ -1885,7 +2024,11 @@ def cmd_check(args: argparse.Namespace) -> int:
 @gitops.per_worktree()
 def _check(args: argparse.Namespace, fmt: str) -> int:
     ci_report = fmt in ("github", "sarif")
-    repo_root = config.find_board_root()
+    batch = getattr(args, "all", False) and not args.test
+    if batch:
+        repo_root, entries = config.find_board_and_worktrees()
+    else:
+        repo_root = config.find_board_root()
     _require_initialized(repo_root)
     _require_commits(repo_root)
     cfg = config.load_config(repo_root)
@@ -1896,7 +2039,7 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
     if getattr(args, "all", False):
         if args.id:
             raise AtbError("atb check: cannot pass both a task ID and --all")
-        invalid_files: list[tuple[str, str]] = []
+        invalid_files: list[tuple[str, str, int | None]] = []
         results: list[dict] = []
         skipped: list[dict] = []
         sheet_files: dict[int, str] = {}
@@ -1906,20 +2049,38 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
                 entry["sheet_file"] = sheet_file
             return entry
 
-        def incomplete(task_id: str, reason: str, *, sheet_file: str | None = None) -> None:
-            if args.strict:
-                results.append(_attach_sheet_file({"id": task_id, "ok": False, "error": reason}, task_id, sheet_file))
-            else:
-                skipped.append(_attach_sheet_file({"id": task_id, "warning": reason}, task_id, sheet_file))
+        def incomplete(task_id: str, reason: str, *, sheet_file: str | None = None,
+                       line: int | None = None) -> None:
+            item = ({"id": task_id, "ok": False, "error": reason} if args.strict else
+                    {"id": task_id, "warning": reason})
+            if line is not None:
+                item["line"] = line
+            (results if args.strict else skipped).append(_attach_sheet_file(item, task_id, sheet_file))
 
+        sources = {} if ci_report else None
         try:
-            sheets = _load_tasks(repo_root, invalid_files=invalid_files, sheet_files=sheet_files)
+            sheets = _load_tasks(repo_root, invalid_files=invalid_files, sheet_files=sheet_files, sources=sources)
         except CheckError as exc:
             incomplete("tasks", str(exc))
             sheets = []
         # A broken header cannot reliably establish even the task status.
-        for task_id, filename in invalid_files:
-            incomplete(task_id, "Malformed or unreadable task sheet. Check its header and filename", sheet_file=filename)
+        for task_id, filename, line in invalid_files:
+            incomplete(task_id, "Malformed or unreadable task sheet. Check its header and filename",
+                       sheet_file=filename, line=line)
+        snapshot = None
+        if batch and any(s.status in checks.ACTIVE_STATUSES for s in sheets):
+            try:
+                branches = _branch_snapshot(cfg, repo_root, ahead_behind=True)
+                snapshot = checks.CheckSnapshot(repo_root, cfg, entries, branches)
+                if args.strict:
+                    snapshot.prefetch_bases(
+                        s.base.strip()
+                        for s in sheets
+                        if s.status in checks.ACTIVE_STATUSES and s.base.strip()
+                    )
+            except (gitops.GitError, OSError, RuntimeError, ValueError):
+                # If enumeration fails, preserve independent per-task results.
+                pass
         for sheet in sheets:
             if sheet.status not in checks.ACTIVE_STATUSES:
                 continue
@@ -1930,12 +2091,14 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
                     sheet.id,
                     f"Missing {', '.join(missing)}. Repair the sheet or run atb start {sheet.id}",
                     sheet_file=sfile,
+                    line=lint.header_line(sources[id(sheet)][1], missing[0]) if sources else None,
                 )
                 continue
             try:
                 payload = _check_task(
                     repo_root, cfg, sheet, run_tests=args.test, strict=args.strict, ci_report=ci_report,
-                    lang=lang,
+                    lang=lang, snapshot=snapshot,
+                    source=sources[id(sheet)][1] if sources else None,
                 )
                 results.append(_attach_sheet_file(payload, sheet.id, sfile))
             except (AtbError, OSError, ValueError, RuntimeError) as exc:
@@ -1981,16 +2144,22 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
     if not args.id:
         raise AtbError("atb check requires a task id (or pass --all)")
 
-    sheet = _load_task(repo_root, args.id)
+    sources = {} if ci_report else None
+    sheet = _load_task_with_revision(repo_root, args.id, sources=sources)[0]
+    source = sources[id(sheet)][1] if sources else None
     try:
         payload = _check_task(
             repo_root, cfg, sheet, run_tests=args.test, strict=args.strict, ci_report=ci_report,
-            lang=lang,
+            lang=lang, source=source,
         )
     except (AtbError, OSError) as exc:
         if not ci_report:
             raise
-        _print_report("check", fmt, {"id": args.id, "ok": False, "error": str(exc)})
+        error = {"id": args.id, "ok": False, "error": str(exc)}
+        missing = next((key for key in ("base", "branch") if not getattr(sheet, key).strip()), None)
+        if missing and source:
+            error["line"] = lint.header_line(source, missing)
+        _print_report("check", fmt, error)
         return exc.exit_code if isinstance(exc, AtbError) else 2
     uncommitted = payload.get("uncommitted", [])
     if fmt != "text":
@@ -2004,6 +2173,8 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
         print(f"ahead: {payload['ahead']}")
         print(f"behind: {payload['behind']}")
         print(f"changed files: {payload['changed_files']}")
+        if payload.get("error") and not payload.get("missing_worktree"):
+            print(f"✗ {sheet.id}: {payload['error']}")
         print("denied:")
         if denied:
             for path in denied:
@@ -2514,6 +2685,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             ensure_ascii=False, indent=2,
         ))
     else:
+        import shutil
+
         width = shutil.get_terminal_size(fallback=(100, 24)).columns
         upstream_text = _format_upstream(upstream, lang=lang or "en")
         print(_truncate_width(upstream_text, width) if width < 85 else upstream_text)
@@ -3993,15 +4166,19 @@ def _lint(args: argparse.Namespace, fmt: str) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
     cfg = config.load_config(repo_root)
+    sources = {} if fmt in ("github", "sarif") else None
+    invalid_files = []
     if args.ids:
-        sheets = [_load_task(repo_root, task_id) for task_id in args.ids]
+        sheets = [_load_task_with_revision(repo_root, task_id, sources=sources)[0] for task_id in args.ids]
+        all_sheets = _load_tasks(repo_root)
     else:
-        sheets = _load_tasks(repo_root, status="todo")
-    all_known_ids = {s.id for s in _load_tasks(repo_root)}
+        all_sheets = _load_tasks(repo_root, invalid_files=invalid_files, sources=sources)
+        sheets = [s for s in all_sheets if s.status == "todo"]
+    all_known_ids = {s.id for s in all_sheets}
     result, exit_code = lint.run_lint(
         repo_root,
         sheets,
-        all_known_ids=all_known_ids,
+        all_known_ids=all_known_ids, sources=sources, invalid_files=invalid_files,
         id_prefix=cfg.id_prefix, lang=config.resolve_lang(args.lang, cfg),
     )
     if fmt != "text":
@@ -5043,13 +5220,20 @@ def _add_lang(parser: argparse.ArgumentParser, help_text: str = "output language
     )
 
 
+class _LazyVersionAction(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        print(f"atb {get_version()}")
+        parser.exit()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="atb",
         description="agent-taskboard: hand off and review parallel AI coding tasks.",
     )
     parser.add_argument(
-        "--version", action="version", version=f"atb {get_version()}"
+        "--version", "-V", action=_LazyVersionAction, nargs=0, default=argparse.SUPPRESS,
+        help="show program's version number and exit",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -5075,6 +5259,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="create .taskboard/ and auto-detected config")
     _add_lang(p_init, "save the board language")
+    p_init.add_argument("--detect", action="store_true", help="preview first-run settings without writing files")
     p_init.add_argument("--target", type=_nonempty_arg, help="merge target branch (default: auto-detected)")
     p_init.add_argument("--test", type=str.strip, help="default test command (auto-detected, use an empty string to disable)")
     p_init.add_argument(

@@ -186,6 +186,51 @@ def resolve_target_commit(target: str, cwd: str | Path | None = None) -> str | N
     return None
 
 
+def resolve_commits_batch(
+    specs: Iterable[str], cwd: str | Path | None = None
+) -> dict[str, str | None]:
+    """Resolve multiple commit specs in one ``git cat-file --batch-check`` call."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    result: dict[str, str | None] = {}
+    for spec in specs:
+        if spec in seen:
+            continue
+        seen.add(spec)
+        if (
+            not isinstance(spec, str)
+            or not spec
+            or spec.startswith("-")
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in spec)
+        ):
+            result[spec] = None
+            continue
+        ordered.append(spec)
+    if not ordered:
+        return result
+    payload = "".join(f"{spec}^{{commit}}\n" for spec in ordered)
+    try:
+        proc = _run(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+            cwd=cwd,
+            check=False,
+            stdin=payload,
+        )
+    except (GitError, OSError):
+        return result
+    raw_out = proc.stdout[:-1] if proc.stdout.endswith("\n") else proc.stdout
+    lines = raw_out.split("\n") if raw_out else []
+    if proc.returncode != 0 or len(lines) != len(ordered):
+        return result
+    for spec, line in zip(ordered, lines):
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "commit" and _HEX_OID_RE.fullmatch(parts[0]):
+            result[spec] = parts[0]
+        else:
+            result[spec] = None
+    return result
+
+
 def has_commits(cwd: str | Path | None = None) -> bool:
     """Return whether the repository has at least one commit (a valid HEAD)."""
     proc = _run(["rev-parse", "--verify", "-q", "HEAD"], cwd=cwd, check=False)
@@ -356,6 +401,16 @@ def merge_base(a: str, b: str, cwd: str | Path | None = None) -> str:
     return proc.stdout.strip()
 
 
+def is_ancestor(base: str, tip: str, cwd: Path) -> bool:
+    """Compare two resolved commit IDs, distinguishing failure from divergence."""
+    if base == tip:
+        return True
+    proc = _run(["merge-base", "--is-ancestor", base, tip], cwd=cwd, check=False)
+    if proc.returncode not in (0, 1):
+        raise GitError("Cannot verify recorded base ancestry")
+    return proc.returncode == 0
+
+
 def unique_merge_base(a: str, b: str, cwd: Path) -> str | None:
     """Line numbers require one unambiguous common ancestor."""
     if a == b:
@@ -399,6 +454,63 @@ def line_diff(cwd: Path, base: str, tip: str | None, names: list[str]) -> bytes:
         "--no-relative", "--unified=0", "--inter-hunk-context=0", "--no-indent-heuristic",
         "--diff-algorithm=histogram", base, *([tip] if tip else []), "--", *names,
     ])
+
+
+def _unquote_git_path(raw: str) -> str:
+    """Decode Git's quote.c escapes as bytes before interpreting UTF-8."""
+    if not raw.startswith('"'):
+        return raw
+    if len(raw) < 2 or not raw.endswith('"'):
+        raise ValueError("incomplete quoted Git path")
+    escapes = {ord(key): bytes([value]) for key, value in zip(
+        '"\\tnrbfva', b'"\\\t\n\r\b\f\v\a'
+    )}
+
+    def decode(match: re.Match[bytes]) -> bytes:
+        token = match[1]
+        if len(token) == 3:
+            return bytes([int(token, 8)])
+        if not token or token[0] not in escapes:
+            raise ValueError("invalid Git path escape")
+        return escapes[token[0]]
+
+    return re.sub(rb"\\([0-3][0-7]{2}|.?)", decode, raw[1:-1].encode("utf-8")).decode("utf-8")
+
+
+def first_changed_lines(cwd: Path, base: str, tip: str | None, names: list[str]) -> dict[str, int]:
+    """One literal diff. Match complete headers, never Git's output order."""
+    expected = {"b/" + n: n for n in names}
+    data = line_diff(cwd, base, tip, names)
+    lines = {}
+    seen = set()
+    name = None
+    header = False
+    for row in data.split(b"\n"):
+        if row.startswith(b"diff --"):
+            name = None
+            header = row.startswith(b"diff --git ")
+        elif header and row.startswith((b"index ", b"new file mode ", b"new mode ")):
+            if row.endswith((b" 160000", b" 120000")):
+                header = False  # Gitlinks and symlinks have no source lines.
+        elif header and row.startswith(b"+++ "):
+            header = False  # Hunk contents can also start with "+++ ".
+            try:
+                name = expected.get(_unquote_git_path(row[4:].removesuffix(b"\t").decode("utf-8")))
+            except ValueError:
+                continue
+            if name in seen:
+                lines.pop(name, None)
+                name = None
+            if name:
+                seen.add(name)
+        elif name and row.startswith(b"@@"):
+            match = re.match(rb"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", row)
+            if not match:
+                name = None
+            elif int(match[1]) > 0 and match[2] != b"0":
+                lines[name] = int(match[1])
+                name = None
+    return lines
 
 
 def merge_tree_conflicts(
@@ -508,7 +620,10 @@ def require_sync_branch(worktree: Path, expected: str) -> None:
 
 def main_worktree_root(cwd: str | Path | None = None) -> Path | None:
     """The first porcelain record is the coordinator, or bare Git storage."""
-    entries = worktree_list(cwd=cwd)
+    return coordinator_root(worktree_list(cwd=cwd))
+
+
+def coordinator_root(entries: list[dict[str, str]]) -> Path | None:
     if not entries or not entries[0].get("path"):
         raise GitError("cannot locate the main worktree")
     if entries[0].get("bare"):
@@ -949,7 +1064,7 @@ def _dedup(paths: Iterable[str]) -> list[str]:
 
 
 def changed_files(
-    base: str, head: str, cwd: str | Path | None = None
+    base: str, head: str, cwd: str | Path | None = None, *, renamed: set[str] | None = None,
 ) -> list[str]:
     """Return paths changed between ``base...head`` (committed changes).
 
@@ -966,6 +1081,8 @@ def changed_files(
         status = tokens[i]
         i += 1
         if status[:1] in ("R", "C"):  # rename/copy: two paths follow
+            if renamed is not None:
+                renamed.update(tokens[i:i + 2])
             paths.append(tokens[i])
             paths.append(tokens[i + 1])
             i += 2
@@ -976,7 +1093,7 @@ def changed_files(
 
 
 def uncommitted_entries_and_branch(
-    worktree: str | Path,
+    worktree: str | Path, *, strict_paths: bool = False,
 ) -> tuple[list[tuple[str, list[str]]], str | GitError, str | None]:
     """Read the live branch, HEAD and path entries in one porcelain v2 call."""
     if not (Path(worktree) / ".git").exists():
@@ -992,7 +1109,11 @@ def uncommitted_entries_and_branch(
     entries = []
     # Keep dirty entries even for non-UTF-8 POSIX names. Other per-worktree
     # commands still require strict decoding for exact path comparisons.
-    tokens = iter(proc.stdout.decode("utf-8", errors="replace").split("\0"))
+    try:
+        decoded = proc.stdout.decode("utf-8", errors="strict" if strict_paths else "replace")
+    except UnicodeDecodeError:
+        raise GitError("cannot compare non-UTF-8 Git paths safely") from None
+    tokens = iter(decoded.split("\0"))
     for row in tokens:
         if row.startswith("# branch.head "):
             branch = row.removeprefix("# branch.head ")

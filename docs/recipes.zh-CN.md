@@ -28,6 +28,7 @@
 `atb init` 会自动探测仓库默认分支与常见测试命令（`pytest`、`unittest`、`cargo test`、`go test ./...`、`npm`/`pnpm`/`yarn`/`bun test`、`make test`）。传入 `--agent-rules` 会幂等写入 `AGENTS.md` 协作规则片段（也可传 `--agent-rules CLAUDE.md`）；传入 `--hooks` 会安装 worktree 感知的 `pre-commit` 范围守卫与 `pre-push` 防误推钩子，在主 worktree 上零开销直通：
 
 ```bash
+atb init --detect --lang zh
 atb init --agent-rules --hooks
 ```
 
@@ -42,6 +43,8 @@ atb new --from-issue 42 --agent claude --allow "src/**" --allow "tests/**" --den
 *（同时支持 `#42`、`owner/repo#42` 或完整 GitHub Issue URL，并可自由搭配 `--issue-repo OWNER/REPO`、`--template`、`--like` 与 `--dry-run`。）*
 
 ### 3. 开独立 worktree 并复制交接提示词
+
+先在 `.taskboard/tasks/T001.md` 检查导入的验收项。若内容为空，补上一条可复现的预期结果再启动。
 
 ```bash
 atb start T001

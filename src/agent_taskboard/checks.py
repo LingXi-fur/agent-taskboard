@@ -22,13 +22,20 @@ ACTIVE_STATUSES = ("doing", "review", "rework")
 
 
 class RegisteredWorktrees:
-    """One lazy Git registry snapshot per session collection."""
+    """One Git registry snapshot per read-only operation."""
 
     def __init__(self, root: Path):
         self.root = root
         self.paths: set[Path] | None = None
         self.common: dict[Path, Path] = {}
         self.unversioned = False
+
+    def set_entries(self, entries: list[dict[str, str]]) -> None:
+        self.paths = {
+            Path(entry["path"]).resolve()
+            for entry in entries
+            if not entry.get("bare") and not entry.get("prunable")
+        }
 
     def _common(self, path: Path) -> Path:
         if path not in self.common:
@@ -53,11 +60,7 @@ class RegisteredWorktrees:
                     except FileNotFoundError:
                         self.unversioned = True
                 else:
-                    self.paths = {
-                        Path(entry["path"]).resolve()
-                        for entry in entries
-                        if not entry.get("bare") and not entry.get("prunable")
-                    }
+                    self.set_entries(entries)
             if self.unversioned:
                 return path.is_relative_to(self.root)
             return (path in self.paths and (path / ".git").exists()
@@ -79,12 +82,13 @@ def require_task_worktree(repo_root: Path, worktree: Path, branch: str) -> None:
         raise gitops.GitError("Task worktree has an unborn HEAD")
 
 
-def resolve_worktree(cfg: config.Config, sheet: Sheet) -> Path:
+def resolve_worktree(cfg: config.Config, sheet: Sheet, *, repo_root: Path | None = None) -> Path:
+    root = repo_root if repo_root is not None else cfg.repo_root
     raw = sheet.extra.get("worktree")
     if isinstance(raw, str) and raw:
         path = Path(raw)
-        return path if path.is_absolute() else (cfg.repo_root / path).resolve()
-    return config.resolve_worktree_root(cfg) / sheet.id
+        return path if path.is_absolute() else (root / path).resolve()
+    return config.resolve_worktree_root(cfg, repo_root=root) / sheet.id
 
 
 def base_ref(
@@ -120,6 +124,69 @@ def snapshot_counts(entry: dict, target_tip: str, base: str, root: Path, count) 
     if target_tip and entry.get("target_tip") == target_tip and "ahead" in entry:
         return entry["ahead"], entry["behind"]
     return count(target_tip or base, entry["tip"], cwd=root)
+
+
+class CheckSnapshot:
+    """Pinned evidence for a single check --all without test execution."""
+
+    def __init__(self, root: Path, cfg: config.Config, entries: list[dict[str, str]], branches: dict):
+        self.root = root
+        self.branches = branches
+        self.target = snapshot_target_tip(cfg.target, branches, root)
+        self.registry = RegisteredWorktrees(root)
+        self.registry.set_entries(entries)
+        self.bases: dict[str, str | None] = {}
+        self.ancestry: dict[tuple[str, str], bool] = {}
+
+    def is_ancestor(self, base: str, tip: str) -> bool:
+        pair = (base, tip)
+        if pair not in self.ancestry:
+            self.ancestry[pair] = gitops.is_ancestor(base, tip, self.root)
+        return self.ancestry[pair]
+
+    def prefetch_bases(self, bases) -> None:
+        pending = [
+            base
+            for base in bases
+            if isinstance(base, str)
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base)
+            and base not in self.branches
+            and base not in self.bases
+        ]
+        if not pending:
+            return
+        resolved = gitops.resolve_commits_batch(pending, cwd=self.root)
+        self.bases.update(resolved)
+
+    def verify_base(self, base: str) -> str | None:
+        if not isinstance(base, str) or not base:
+            return None
+        if not base.startswith("refs/") and base not in ("HEAD", "@"):
+            entry = self.branches.get(base)
+            if entry is not None:
+                return entry.get("tip")
+        if base not in self.bases:
+            if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
+                batch = gitops.resolve_commits_batch([base], cwd=self.root)
+                if base in batch:
+                    self.bases[base] = batch[base]
+                else:
+                    self.bases[base] = gitops.resolve_target_commit(base, cwd=self.root)
+            else:
+                self.bases[base] = gitops.resolve_target_commit(base, cwd=self.root)
+        return self.bases[base]
+
+    def checkout_entries(self, worktree: Path, branch: str) -> list[tuple[str, list[str]]]:
+        if not self.registry.contains(worktree.resolve()):
+            raise gitops.GitError("Restore the registered Git worktree for this repository")
+        entries, actual, oid = gitops.uncommitted_entries_and_branch(worktree, strict_paths=True)
+        if isinstance(actual, gitops.GitError):
+            raise actual
+        if actual != branch:
+            raise gitops.GitError(f"Worktree expected branch {branch!r}, found {actual!r}")
+        if oid != self.branches.get(branch, {}).get("tip"):
+            raise gitops.GitError("Task HEAD changed during check. Retry the check")
+        return entries
 
 
 def task_base_rev(
@@ -169,6 +236,37 @@ def task_changed_paths(
 ) -> list[str]:
     committed = task_committed(sheet, cfg, repo_root, base=base)
     return list(dict.fromkeys(committed + task_uncommitted(sheet, cfg)))
+
+
+def scope_lines(
+    root: Path, base: str, tip: str, sheet: Sheet, worktree: Path,
+    paths: list[str], uncommitted: list[str], *, snapshot: CheckSnapshot | None,
+    verified_entries: list[tuple[str, list[str]]] | None,
+) -> dict[str, int]:
+    """Use the same merge base as the scope diff, including local edits when verified."""
+    try:
+        if base.startswith("-"):
+            return {}
+        ancestor = gitops.unique_merge_base(gitops.local_branch_ref(base, root), tip, root)
+        if not ancestor:
+            return {}
+        if set(paths).intersection(uncommitted):
+            # Never annotate a different checkout's file, even in non-strict mode.
+            if verified_entries is None:
+                registry = snapshot.registry if snapshot else RegisteredWorktrees(root)
+                if not registry.contains(worktree.resolve()):
+                    return {}
+                verified_entries, branch, oid = gitops.uncommitted_entries_and_branch(worktree, strict_paths=True)
+                if branch != sheet.branch or oid != gitops.rev_parse(tip, cwd=root):
+                    return {}
+            ambiguous = {p for xy, names in verified_entries
+                         if "U" in xy or "R" in xy or xy in ("AA", "DD", "??") for p in names}
+            names = [p for p in paths if p not in ambiguous]
+            return gitops.first_changed_lines(worktree, ancestor, None, names) if names else {}
+        return gitops.first_changed_lines(root, ancestor, tip, paths)
+    except (gitops.GitError, OSError, ValueError, RuntimeError):
+        # Locations are optional. Keep every violation if inspection fails.
+        return {}
 
 
 def classify_violations(
