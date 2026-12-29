@@ -63,7 +63,7 @@ class StatusStaleTests(unittest.TestCase):
             (repo / "README.md").write_text("base\n", encoding="utf-8")
             self._git(repo, "add", "-A")
             self._git(repo, "commit", "-qm", "base")
-            self.assertEqual(self._atb(repo, "init").returncode, 0)
+            self.assertEqual(self._atb(repo, "init", "--test", "pytest").returncode, 0)
 
             old_id, old_wt = self._task(repo, "Old task")
             fresh_id, _fresh_wt = self._task(repo, "Fresh task")
@@ -135,7 +135,7 @@ class StatusStaleTests(unittest.TestCase):
             (repo / "README.md").write_text("base\n", encoding="utf-8")
             self._git(repo, "add", "-A")
             self._git(repo, "commit", "-qm", "base")
-            self.assertEqual(self._atb(repo, "init").returncode, 0)
+            self.assertEqual(self._atb(repo, "init", "--test", "pytest").returncode, 0)
 
             done_id, done_wt = self._task(repo, "Done cleaned task")
             doing_id, doing_wt = self._task(repo, "Deleted wt task")
