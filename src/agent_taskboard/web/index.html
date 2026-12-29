@@ -7,6 +7,15 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+  <svg class="liquid-optics-svg" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="atb-liquid-refract" x="-4%" y="-12%" width="108%" height="124%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.012 0.036" numOctaves="2" seed="7" result="noise"/>
+        <feGaussianBlur in="noise" stdDeviation="1.4" result="smooth"/>
+        <feDisplacementMap in="SourceGraphic" in2="smooth" scale="5" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+    </defs>
+  </svg>
   <div class="liquid-stage" aria-hidden="true">
     <span class="liquid-orb orb-a"></span>
     <span class="liquid-orb orb-b"></span>
@@ -166,7 +175,7 @@
             <button id="batch-sync-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
             <button id="archive-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
           </div>
-          <div class="segmented" role="group" aria-label="View mode">
+          <div id="view-segmented" class="segmented" role="group" aria-label="View mode">
             <button id="view-list-btn" class="seg-btn" type="button" aria-pressed="true"></button>
             <button id="view-board-btn" class="seg-btn" type="button" aria-pressed="false"></button>
           </div>

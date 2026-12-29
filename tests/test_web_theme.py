@@ -188,6 +188,171 @@ class WebThemeTests(unittest.TestCase):
         self.assertIn("prefers-reduced-motion: reduce", lowered_css)
         self.assertIn('[data-theme="contrast"]', self.css)
 
+    def test_apple_motion_craft_and_reduced_motion_guards(self):
+        # 1. Calibrated Bézier & spring easing tokens
+        root_vars = _parse_vars(_extract_block(self.css, r"(?:^|\n):root"))
+        for token in (
+            "--ease-out-expo",
+            "--ease-in-out-quint",
+            "--ease-micro",
+            "--ease-spring-snappy",
+            "--ease-spring-bounce",
+            "--dur-micro",
+            "--dur-fast",
+            "--dur-base",
+            "--dur-number",
+        ):
+            self.assertIn(token, root_vars, f"missing motion token {token}")
+
+        # 2. Inline optical Liquid Glass SVG filter without external namespace URLs
+        self.assertIn('id="atb-liquid-refract"', self.html)
+        self.assertIn("feDisplacementMap", self.html)
+        self.assertIn("url(#atb-liquid-refract)", self.css)
+
+        # 3. Shared-element segmented thumb, NumberFlow odometer, dnd-kit slot,
+        #    spring switch, copy checkmark morph, spinner, bar reveal & split-text
+        for selector in (
+            ".seg-thumb",
+            ".nf-wrap",
+            ".nf-slot",
+            ".kanban-drop-slot",
+            ".kanban-card.is-drag-shift-down",
+            ".kanban-card.is-drop-settled",
+            ".btn-check-pop",
+            ".btn-spinner",
+            ".rb-seg",
+            ".toast.is-leaving",
+        ):
+            self.assertIn(selector, self.css, f"missing motion CSS rule {selector}")
+
+        for helper in (
+            "function prefersReducedMotion()",
+            "function setAnimatedNumber(",
+            "function syncSegmentedThumb(",
+            "function captureFlipRects(",
+            "function playFlipAnimation(",
+            "function flashCopySuccess(",
+            "function animateSplitText(",
+            "function updateKanbanDropPreview(",
+        ):
+            self.assertIn(helper, self.js, f"missing motion JS helper {helper}")
+
+        # 4. Low-resource, high-contrast and reduced-motion bypasses stay intact
+        self.assertIn("body.low-resource .topbar::before", self.css)
+        self.assertIn("body.low-resource .seg-thumb", self.css)
+        self.assertIn('[data-theme="contrast"] .seg-thumb', self.css)
+        self.assertIn("clip-path: inset(0 round 26px)", self.css)
+        self.assertIn('id="view-segmented"', self.html)
+        self.assertIn("#doctor-tabs.has-seg-thumb", self.css)
+        self.assertIn("function clearBatchDone()", self.js)
+        self.assertIn("function cancelFlipOnElement(", self.js)
+        self.assertIn("function parseNumericParts(", self.js)
+
+    def test_motion_helpers_behavior_in_node(self):
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const src = fs.readFileSync(process.argv[1], "utf8");
+
+// Extract pure motion helpers for deterministic behavioral verification.
+function sliceFn(name) {
+  const idx = src.indexOf(`function ${name}(`);
+  assert(idx >= 0, `missing ${name}`);
+  let depth = 0, started = false;
+  for (let i = idx; i < src.length; i++) {
+    if (src[i] === "{") { depth++; started = true; }
+    else if (src[i] === "}") {
+      depth--;
+      if (started && depth === 0) return src.slice(idx, i + 1);
+    }
+  }
+  throw new Error(`unclosed ${name}`);
+}
+
+class FakeEl {
+  constructor(tag = "div") {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.dataset = {};
+    this.attrs = {};
+    this.style = {
+      setProperty(k, v) { this[k] = v; },
+      removeProperty(k) { delete this[k]; },
+    };
+    this.isConnected = true;
+    this._text = "";
+    this._classes = new Set();
+    this.classList = {
+      add: (...c) => c.forEach((x) => this._classes.add(x)),
+      remove: (...c) => c.forEach((x) => this._classes.delete(x)),
+      toggle: (c, f) => (f === undefined ? (this._classes.has(c) ? this._classes.delete(c) : this._classes.add(c)) : (f ? this._classes.add(c) : this._classes.delete(c))),
+      contains: (c) => this._classes.has(c),
+    };
+  }
+  set className(v) { this._classes = new Set(String(v).split(/\s+/).filter(Boolean)); }
+  get className() { return [...this._classes].join(" "); }
+  set textContent(v) { this.children = []; this._text = String(v); }
+  get textContent() { return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text; }
+  append(...nodes) { this.children.push(...nodes); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+}
+
+const timers = new Map();
+let nextId = 1;
+const ctx = {
+  state: { lowResource: false },
+  document: {
+    documentElement: { dataset: { theme: "dark" } },
+    createElement: (tag) => new FakeEl(tag),
+  },
+  window: { matchMedia: () => ({ matches: false }) },
+  _motionTimers: new WeakMap(),
+  setTimeout: (fn, ms) => { const id = nextId++; timers.set(id, fn); return id; },
+  clearTimeout: (id) => { timers.delete(id); },
+};
+vm.createContext(ctx);
+for (const name of ["prefersReducedMotion", "parseNumericParts", "setAnimatedNumber", "animateSplitText"]) {
+  vm.runInContext(sliceFn(name), ctx);
+}
+
+// 1. NumberFlow keeps exact DOM textContent even mid-animation across digit/sign/percent/dash transitions.
+const numEl = new FakeEl("span");
+for (const [val, expected] of [
+  ["9", "9"], ["10", "10"], ["9", "9"], ["-1", "-1"], ["0", "0"],
+  ["9%", "9%"], ["10%", "10%"], ["—", "—"], ["0", "0"],
+]) {
+  ctx.setAnimatedNumber(numEl, val);
+  assert.strictEqual(numEl.textContent, expected, `mid-animation textContent for ${val}`);
+}
+for (const fn of [...timers.values()]) fn();
+timers.clear();
+assert.strictEqual(numEl.textContent, "0");
+
+// 2. animateSplitText cancels stale timer when switching to low-resource mode.
+const titleEl = new FakeEl("h3");
+ctx.animateSplitText(titleEl, "old");
+assert.strictEqual(titleEl.textContent, "old");
+assert.strictEqual(timers.size, 1);
+ctx.state.lowResource = true;
+ctx.animateSplitText(titleEl, "new");
+assert.strictEqual(timers.size, 0, "stale split-text timer must be cancelled");
+assert.strictEqual(titleEl.textContent, "new");
+"""
+        res = subprocess.run(
+            [node, "-e", script, str(APP_JS)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

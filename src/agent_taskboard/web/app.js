@@ -74,8 +74,10 @@ const state = {
   detailRefresh: null,
   actionBusy: false,
   batchBusy: false,
+  batchDone: null,
   dragTask: null,
   dragJustEnded: false,
+  justDroppedTaskId: null,
   dndModal: null,
   dndModalToken: null,
   dndReturnFocus: null,
@@ -204,6 +206,295 @@ function escapeHTML(text) {
   })[ch]);
 }
 
+function prefersReducedMotion() {
+  if (state.lowResource) return true;
+  if (document.documentElement.dataset.theme === "contrast") return true;
+  return typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+const _motionTimers = new WeakMap();
+const _flipCleanups = new WeakMap();
+
+/* NumberFlow-style per-digit rolling odometer keeping DOM textContent exact even mid-flight. */
+function parseNumericParts(str) {
+  const match = /^([+\-\u2212]?)(\d+)([^0-9]*)$/.exec(str);
+  if (!match) return null;
+  const sign = match[1] === "\u2212" ? "-" : match[1];
+  return {
+    sign: match[1],
+    digits: match[2],
+    suffix: match[3],
+    value: Number(`${sign}${match[2]}`),
+  };
+}
+
+function setAnimatedNumber(el, nextValue) {
+  if (!el) return;
+  const nextStr = String(nextValue == null ? "" : nextValue);
+  const prevStr = el.dataset.nfValue;
+  el.dataset.nfValue = nextStr;
+
+  const prevTimer = _motionTimers.get(el);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    _motionTimers.delete(el);
+  }
+
+  if (prevStr == null || prevStr === nextStr || prefersReducedMotion()) {
+    if (el.textContent !== nextStr) el.textContent = nextStr;
+    return;
+  }
+
+  const prevParts = parseNumericParts(prevStr);
+  const nextParts = parseNumericParts(nextStr);
+  if (!prevParts || !nextParts || prevParts.suffix !== nextParts.suffix) {
+    if (el.textContent !== nextStr) el.textContent = nextStr;
+    return;
+  }
+
+  const goingUp = nextParts.value >= prevParts.value;
+  const maxLen = Math.max(prevParts.digits.length, nextParts.digits.length);
+  const paddedPrev = prevParts.digits.padStart(maxLen, " ");
+  const paddedNext = nextParts.digits.padStart(maxLen, " ");
+  const wrap = document.createElement("span");
+  wrap.className = "nf-wrap";
+
+  if (nextParts.sign) {
+    const signSpan = document.createElement("span");
+    signSpan.className = "nf-static";
+    signSpan.textContent = nextParts.sign;
+    wrap.append(signSpan);
+  }
+
+  let animatedAny = false;
+  for (let i = 0; i < maxLen; i += 1) {
+    const chNext = paddedNext[i];
+    const chPrev = paddedPrev[i];
+    if (chNext === " ") continue;
+    if (chPrev === chNext) {
+      const span = document.createElement("span");
+      span.className = "nf-static";
+      span.textContent = chNext;
+      wrap.append(span);
+      continue;
+    }
+    animatedAny = true;
+    const slot = document.createElement("span");
+    slot.className = "nf-slot";
+    const digit = document.createElement("span");
+    digit.className = "nf-digit " + (goingUp ? "is-roll-up" : "is-roll-down");
+    digit.dataset.prev = chPrev >= "0" && chPrev <= "9" ? chPrev : (goingUp ? "0" : " ");
+    digit.textContent = chNext;
+    slot.append(digit);
+    wrap.append(slot);
+  }
+
+  if (nextParts.suffix) {
+    const suffixSpan = document.createElement("span");
+    suffixSpan.className = "nf-static";
+    suffixSpan.textContent = nextParts.suffix;
+    wrap.append(suffixSpan);
+  }
+
+  if (!animatedAny) {
+    if (el.textContent !== nextStr) el.textContent = nextStr;
+    return;
+  }
+
+  el.textContent = "";
+  el.append(wrap);
+  const timer = setTimeout(() => {
+    _motionTimers.delete(el);
+    if (el.isConnected && el.dataset.nfValue === nextStr) {
+      el.textContent = nextStr;
+    }
+  }, 450);
+  _motionTimers.set(el, timer);
+}
+
+/* Motion-style shared-element sliding indicator for .segmented controls. */
+function syncSegmentedThumb(container, instant) {
+  if (!container || !container.isConnected) return;
+  const active = container.querySelector('.seg-btn[aria-pressed="true"], .seg-btn[aria-selected="true"]');
+  if (!active || active.offsetWidth <= 0) {
+    container.classList.remove("has-seg-thumb");
+    return;
+  }
+  let thumb = container.querySelector(":scope > .seg-thumb");
+  if (!thumb) {
+    thumb = document.createElement("span");
+    thumb.className = "seg-thumb";
+    thumb.setAttribute("aria-hidden", "true");
+    container.prepend(thumb);
+  }
+  const x = active.offsetLeft;
+  const w = active.offsetWidth;
+  if (instant || prefersReducedMotion() || !container.classList.contains("has-seg-thumb")) {
+    thumb.style.transition = "none";
+    container.style.setProperty("--seg-x", `${x}px`);
+    container.style.setProperty("--seg-w", `${w}px`);
+    container.classList.add("has-seg-thumb");
+    void thumb.offsetWidth;
+    thumb.style.transition = "";
+  } else {
+    container.style.setProperty("--seg-x", `${x}px`);
+    container.style.setProperty("--seg-w", `${w}px`);
+    container.classList.add("has-seg-thumb");
+  }
+}
+
+function syncAllSegmentedThumbs(instant) {
+  document.querySelectorAll(".segmented").forEach((el) => {
+    if (!el.closest("[hidden]")) syncSegmentedThumb(el, instant);
+  });
+}
+
+/* Motion-style FLIP layout helper with re-entry cancellation and single layout flush. */
+function cancelFlipOnElement(el) {
+  const prev = _flipCleanups.get(el);
+  if (!prev) return;
+  if (prev.raf) cancelAnimationFrame(prev.raf);
+  if (prev.timer) clearTimeout(prev.timer);
+  if (prev.listener) el.removeEventListener("transitionend", prev.listener);
+  _flipCleanups.delete(el);
+}
+
+function captureFlipRects(elements) {
+  if (prefersReducedMotion()) return null;
+  const rects = new Map();
+  let count = 0;
+  for (const el of elements) {
+    if (!el || !el.isConnected || el.hidden || count >= 48) continue;
+    const key = el.dataset.id || el.id || el.dataset.flipKey;
+    if (!key) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    rects.set(key, r);
+    count += 1;
+  }
+  return rects.size ? rects : null;
+}
+
+function playFlipAnimation(prevRects, elements, durationMs) {
+  if (!prevRects || prefersReducedMotion()) return;
+  const moved = [];
+  let count = 0;
+  for (const el of elements) {
+    if (!el || !el.isConnected || el.hidden || count >= 48) continue;
+    const key = el.dataset.id || el.id || el.dataset.flipKey;
+    if (!key || !prevRects.has(key)) continue;
+    cancelFlipOnElement(el);
+    const prev = prevRects.get(key);
+    const next = el.getBoundingClientRect();
+    const dx = Math.round(prev.left - next.left);
+    const dy = Math.round(prev.top - next.top);
+    if ((Math.abs(dx) < 1 && Math.abs(dy) < 1) || Math.abs(dx) > 900 || Math.abs(dy) > 700) continue;
+    moved.push({ el, dx, dy });
+    count += 1;
+  }
+  if (!moved.length) return;
+  const ms = durationMs || 320;
+  for (const { el, dx, dy } of moved) {
+    el.style.transition = "none";
+    el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+  }
+  void document.body.offsetHeight;
+  const raf = requestAnimationFrame(() => {
+    for (const { el } of moved) {
+      const entry = _flipCleanups.get(el);
+      if (!entry || entry.raf !== raf) continue;
+      entry.raf = 0;
+      el.style.transition = `transform ${ms}ms var(--ease-out-expo)`;
+      el.style.transform = "";
+      const clear = () => {
+        if (_flipCleanups.get(el) !== entry) return;
+        cancelFlipOnElement(el);
+        el.style.transition = "";
+        el.style.transform = "";
+      };
+      entry.listener = clear;
+      el.addEventListener("transitionend", clear, { once: true });
+      entry.timer = setTimeout(clear, ms + 60);
+    }
+  });
+  for (const { el } of moved) {
+    _flipCleanups.set(el, { raf, timer: 0, listener: null });
+  }
+}
+
+/* Magic UI-style copy button checkmark morph with fixed layout width. */
+const _copyBtnTimers = new WeakMap();
+function flashCopySuccess(btn) {
+  if (!btn || !btn.isConnected) return;
+  const existing = _copyBtnTimers.get(btn);
+  if (existing) {
+    clearTimeout(existing.timer);
+    const prevPop = btn.querySelector(":scope > .btn-check-pop");
+    if (prevPop && existing.origSvg) {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = existing.origSvg;
+      if (tpl.content.firstElementChild) prevPop.replaceWith(tpl.content.firstElementChild);
+    }
+    _copyBtnTimers.delete(btn);
+  }
+  let origSvg = null;
+  const firstSvg = btn.querySelector(":scope > svg");
+  if (firstSvg) {
+    origSvg = firstSvg.outerHTML;
+    const size = Number(firstSvg.getAttribute("width")) || 14;
+    const wrap = document.createElement("span");
+    wrap.className = "btn-check-pop";
+    wrap.setAttribute("aria-hidden", "true");
+    wrap.innerHTML = svgIcon("check", size);
+    firstSvg.replaceWith(wrap);
+  }
+  btn.classList.add("is-copied");
+  const timer = setTimeout(() => {
+    _copyBtnTimers.delete(btn);
+    if (!btn.isConnected) return;
+    btn.classList.remove("is-copied");
+    const pop = btn.querySelector(":scope > .btn-check-pop");
+    if (pop && origSvg) {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = origSvg;
+      if (tpl.content.firstElementChild) pop.replaceWith(tpl.content.firstElementChild);
+    }
+  }, 1500);
+  _copyBtnTimers.set(btn, { timer, origSvg });
+}
+
+/* React Bits-style restrained staggered text entrance, collapsing back to plain text. */
+function animateSplitText(el, text) {
+  if (!el) return;
+  const prevTimer = _motionTimers.get(el);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    _motionTimers.delete(el);
+  }
+  const str = String(text == null ? "" : text);
+  if (prefersReducedMotion() || !str || str.length > 48) {
+    el.textContent = str;
+    return;
+  }
+  const chars = Array.from(str);
+  const step = Math.min(22, Math.max(10, Math.round(160 / Math.max(1, chars.length))));
+  el.textContent = "";
+  chars.forEach((ch, idx) => {
+    const span = document.createElement("span");
+    span.className = "rb-seg";
+    span.style.setProperty("--rb-delay", `${idx * step}ms`);
+    span.textContent = ch;
+    el.append(span);
+  });
+  const totalMs = chars.length * step + 400;
+  const timer = setTimeout(() => {
+    _motionTimers.delete(el);
+    if (el.isConnected) el.textContent = str;
+  }, totalMs);
+  _motionTimers.set(el, timer);
+}
+
 function showToast(message, kind) {
   const stack = $("toast-stack");
   if (!stack || !message) return;
@@ -213,8 +504,16 @@ function showToast(message, kind) {
   item.textContent = String(message);
   stack.append(item);
   setTimeout(() => {
-    if (item.parentNode) item.parentNode.removeChild(item);
-  }, 3400);
+    if (!item.parentNode) return;
+    if (prefersReducedMotion()) {
+      item.parentNode.removeChild(item);
+      return;
+    }
+    item.classList.add("is-leaving");
+    setTimeout(() => {
+      if (item.parentNode) item.parentNode.removeChild(item);
+    }, 240);
+  }, 3200);
 }
 
 function svgIcon(name, size) {
@@ -494,6 +793,7 @@ function setViewMode(mode) {
   localStorage.setItem("atb-view", state.viewMode);
   $("view-list-btn").setAttribute("aria-pressed", String(state.viewMode === "list"));
   $("view-board-btn").setAttribute("aria-pressed", String(state.viewMode === "board"));
+  syncSegmentedThumb($("view-list-btn").parentElement, false);
   renderTaskList();
 }
 
@@ -517,6 +817,7 @@ async function loadTexts() {
   $("view-board-btn").textContent = t("view.board");
   $("view-list-btn").setAttribute("aria-pressed", String(state.viewMode === "list"));
   $("view-board-btn").setAttribute("aria-pressed", String(state.viewMode === "board"));
+  requestAnimationFrame(() => syncAllSegmentedThumbs(true));
   $("task-search").placeholder = t("toolbar.searchPlaceholder");
   $("detail-heading").textContent = t("detail");
   $("detail-close").title = `${t("close")} (Esc)`;
@@ -1127,6 +1428,8 @@ function switchRepo(repoName, options) {
   state.quickFilter = null;
   state.searchQuery = "";
   state.focusedTaskId = null;
+  state.justDroppedTaskId = null;
+  clearBatchDone();
   state.conflicts = { conflicts: [], mergeable: [], drift: [] };
   state.diffCache = {};
   state.diffOpenFiles = new Set();
@@ -1425,7 +1728,6 @@ function renderSummary() {
   const overview = state.overview;
   if (!overview) return;
   const box = $("summary");
-  box.textContent = "";
 
   const counts = { todo: 0, doing: 0, review: 0, rework: 0, done: 0 };
   if (overview.summary) {
@@ -1476,26 +1778,47 @@ function renderSummary() {
     },
   ];
 
+  // Reuse existing KPI card nodes in-place so NumberFlow digits roll smoothly without losing hover/focus.
+  const existing = new Map();
+  box.querySelectorAll(":scope > .stat-card[data-status]").forEach((node) => {
+    existing.set(node.dataset.status, node);
+  });
+  const canReuse = existing.size === cards.length && cards.every((item) => existing.has(item.key));
+  if (!canReuse) box.textContent = "";
+
   for (const item of cards) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "stat-card" + (item.count === 0 ? " is-zero" : "");
-    btn.dataset.status = item.key;
+    let btn = canReuse ? existing.get(item.key) : null;
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.dataset.status = item.key;
+      btn.innerHTML =
+        `<span class="stat-top">` +
+          `<span class="stat-icon" aria-hidden="true">${svgIcon(item.key, 14)}</span>` +
+          `<span class="stat-label"></span>` +
+        `</span>` +
+        `<span class="stat-num num"></span>` +
+        `<span class="stat-sub"></span>`;
+      btn.addEventListener("click", () => {
+        state.statusFilter = state.statusFilter === item.key ? null : item.key;
+        renderSummary();
+        renderTaskList();
+      });
+      box.append(btn);
+    }
+    btn.classList.add("stat-card");
+    btn.classList.toggle("is-zero", item.count === 0);
     btn.setAttribute("aria-label", [t(`summary.${item.key}`), item.count, item.sub].join(" · "));
     btn.setAttribute("aria-pressed", String(state.statusFilter === item.key));
-    btn.innerHTML =
-      `<span class="stat-top">` +
-        `<span class="stat-icon" aria-hidden="true">${svgIcon(item.key, 14)}</span>` +
-        `<span class="stat-label">${escapeHTML(t(`summary.${item.key}`))}</span>` +
-      `</span>` +
-      `<span class="stat-num num">${escapeHTML(String(item.count))}</span>` +
-      `<span class="stat-sub ${item.subClass}">${escapeHTML(item.sub)}</span>`;
-    btn.addEventListener("click", () => {
-      state.statusFilter = state.statusFilter === item.key ? null : item.key;
-      renderSummary();
-      renderTaskList();
-    });
-    box.append(btn);
+    const labelEl = btn.querySelector(".stat-label");
+    if (labelEl) labelEl.textContent = t(`summary.${item.key}`);
+    const numEl = btn.querySelector(".stat-num");
+    setAnimatedNumber(numEl, String(item.count));
+    const subEl = btn.querySelector(".stat-sub");
+    if (subEl) {
+      subEl.className = "stat-sub" + (item.subClass ? ` ${item.subClass}` : "");
+      subEl.textContent = item.sub;
+    }
   }
 
   const info = overview.upstream || {};
@@ -1875,9 +2198,59 @@ function syncKanbanDraggable() {
   });
 }
 
+function clearKanbanColPreview(col) {
+  if (!col) return;
+  col.querySelectorAll(".kanban-drop-slot").forEach((slot) => slot.remove());
+  col.querySelectorAll(".kanban-card.is-drag-shift-down, .kanban-card.is-drag-shift-up").forEach((card) => {
+    card.classList.remove("is-drag-shift-down", "is-drag-shift-up");
+  });
+}
+
+function updateKanbanDropPreview(col, draggedId) {
+  if (!col || prefersReducedMotion()) return;
+  const cards = Array.from(col.querySelectorAll(":scope > .kanban-card:not(.is-dragging)"));
+  const status = col.dataset.status || "";
+  const idStr = String(draggedId || "");
+  let insertBefore = null;
+  let splitIdx = cards.length;
+  // Match the column's actual sort order (done: descending ID, others: ascending ID).
+  for (let idx = 0; idx < cards.length; idx += 1) {
+    const cardId = String(cards[idx].dataset.id || "");
+    const beforeHere = status === "done"
+      ? idStr.localeCompare(cardId) > 0
+      : idStr.localeCompare(cardId) < 0;
+    if (beforeHere) {
+      insertBefore = cards[idx];
+      splitIdx = idx;
+      break;
+    }
+  }
+  cards.forEach((card, idx) => {
+    card.classList.toggle("is-drag-shift-down", idx >= splitIdx);
+    card.classList.toggle("is-drag-shift-up", idx < splitIdx && idx === splitIdx - 1);
+  });
+  let slot = col.querySelector(":scope > .kanban-drop-slot");
+  if (!slot) {
+    slot = document.createElement("div");
+    slot.className = "kanban-drop-slot";
+    slot.setAttribute("aria-hidden", "true");
+  }
+  if (insertBefore) {
+    if (slot.nextElementSibling !== insertBefore) col.insertBefore(slot, insertBefore);
+  } else {
+    const moreBtn = col.querySelector(":scope > .group-toggle-btn");
+    if (moreBtn) {
+      if (slot.nextElementSibling !== moreBtn) col.insertBefore(slot, moreBtn);
+    } else if (col.lastElementChild !== slot) {
+      col.append(slot);
+    }
+  }
+}
+
 function clearKanbanDropStates() {
   document.querySelectorAll("#task-rows .kanban-col").forEach((el) => {
     el.classList.remove("is-drop-valid", "is-drop-invalid");
+    clearKanbanColPreview(el);
   });
   document.querySelectorAll("#task-rows .kanban-card.is-dragging").forEach((el) => {
     el.classList.remove("is-dragging");
@@ -1906,6 +2279,7 @@ async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
   try {
     const result = await requestFn(repo);
     if (repo !== activeRepoKey()) return;
+    state.justDroppedTaskId = taskId;
     await fetchAll();
     if (repo !== activeRepoKey()) return;
     if (state.detail && !$("detail-sec").hidden && state.detail.id === taskId) {
@@ -1983,15 +2357,24 @@ function renderKanbanBoard(box, rows) {
         event.preventDefault();
       }
       document.querySelectorAll("#task-rows .kanban-col").forEach((other) => {
-        if (other !== col) other.classList.remove("is-drop-valid", "is-drop-invalid");
+        if (other !== col) {
+          other.classList.remove("is-drop-valid", "is-drop-invalid");
+          clearKanbanColPreview(other);
+        }
       });
       col.classList.toggle("is-drop-valid", Boolean(transition));
       col.classList.toggle("is-drop-invalid", !transition);
+      if (transition) {
+        updateKanbanDropPreview(col, dragged.id);
+      } else {
+        clearKanbanColPreview(col);
+      }
     });
 
     col.addEventListener("dragleave", (event) => {
       if (event.relatedTarget && col.contains(event.relatedTarget)) return;
       col.classList.remove("is-drop-valid", "is-drop-invalid");
+      clearKanbanColPreview(col);
     });
 
     col.addEventListener("drop", (event) => {
@@ -2038,6 +2421,13 @@ function renderKanbanBoard(box, rows) {
         card.className = "kanban-card" + (row.stale ? " is-stale" : "") + (draggable ? " is-draggable" : "");
         card.dataset.id = row.id;
         card.dataset.status = row.status;
+        if (state.justDroppedTaskId === row.id) {
+          card.classList.add("is-drop-settled");
+          state.justDroppedTaskId = null;
+          const clearSettle = () => card.classList.remove("is-drop-settled");
+          card.addEventListener("animationend", clearSettle, { once: true });
+          setTimeout(clearSettle, 560);
+        }
         if (state.selected === row.id) card.classList.add("selected");
         if (state.focusedTaskId === row.id) card.classList.add("is-kbd-focused");
         card.draggable = draggable;
@@ -2121,6 +2511,7 @@ function renderKanbanBoard(box, rows) {
     }
     grid.append(col);
   }
+  state.justDroppedTaskId = null;
   box.append(grid);
 }
 
@@ -2147,7 +2538,7 @@ function buildEmptyBoardCard() {
 
   const heading = document.createElement("h3");
   heading.className = "empty-hero-title";
-  heading.textContent = t("emptyState.welcomeHeading");
+  animateSplitText(heading, t("emptyState.welcomeHeading"));
 
   const sub = document.createElement("p");
   sub.className = "empty-hero-sub";
@@ -2302,9 +2693,38 @@ function applyKbdFocusHighlight(scroll) {
 
 function renderTaskList() {
   const box = $("task-rows");
+  const headRight = document.querySelector("#task-list-sec .task-head-right");
+  const headSiblings = headRight
+    ? Array.from(headRight.children).filter((el) => el.id !== "task-filter-bar")
+    : [];
+  const prevItems = Array.from(box.querySelectorAll(".task-item[data-id], .kanban-card[data-id]"));
+  const hadItems = prevItems.length > 0;
+  const prevIds = new Set(prevItems.map((el) => el.dataset.id));
+  const prevRects = captureFlipRects([...headSiblings, ...prevItems]);
   box.textContent = "";
   renderTaskListContent(box);
   applyKbdFocusHighlight(false);
+  const nextItems = Array.from(box.querySelectorAll(".task-item[data-id], .kanban-card[data-id]"));
+  playFlipAnimation(prevRects, [...headSiblings, ...nextItems], 310);
+  if (!prefersReducedMotion() && hadItems) {
+    let enterIdx = 0;
+    for (const el of nextItems) {
+      const id = el.dataset.id;
+      if (id && !prevIds.has(id) && enterIdx < 10) {
+        el.classList.add("atb-enter");
+        el.style.setProperty("--stagger", `${enterIdx * 18}ms`);
+        const clearEnter = () => {
+          el.classList.remove("atb-enter");
+          el.style.removeProperty("--stagger");
+        };
+        el.addEventListener("animationend", clearEnter, { once: true });
+        setTimeout(clearEnter, 360 + enterIdx * 18 + 60);
+        enterIdx += 1;
+      }
+    }
+  }
+  const seg = $("view-list-btn") && $("view-list-btn").parentElement;
+  if (seg && !seg.classList.contains("has-seg-thumb")) syncSegmentedThumb(seg, true);
 }
 
 function renderTaskListContent(box) {
@@ -4156,6 +4576,7 @@ async function copyHandoff() {
     );
     if (repo !== activeRepoKey()) return;
     await copyTextToClipboard(payload.text || "");
+    flashCopySuccess($("copy-handoff"));
     setActionStatus(t("copied"), false);
     showToast(t("copied"), "ok");
   } catch (error) {
@@ -4179,6 +4600,7 @@ function syncPrLangButtons() {
   const isZh = state.prLang === "zh";
   if (enBtn) enBtn.setAttribute("aria-pressed", String(!isZh));
   if (zhBtn) zhBtn.setAttribute("aria-pressed", String(isZh));
+  syncSegmentedThumb($("pr-lang-group"), false);
 }
 
 function renderPrModalPayload(payload) {
@@ -4418,6 +4840,7 @@ function openPrModal(taskId, triggerEl) {
   syncPrLangButtons();
   modal.hidden = false;
   syncBodyScrollLock();
+  requestAnimationFrame(() => syncSegmentedThumb($("pr-lang-group"), true));
   $("pr-close").focus();
   fetchPrPreview(id, state.prLang);
 }
@@ -4454,6 +4877,7 @@ async function copyPrTitle() {
   if (!prTitle) return;
   try {
     await copyTextToClipboard(prTitle);
+    flashCopySuccess($("pr-copy-title"));
     const msg = t("pr.copiedTitle");
     setPrStatus(msg, false);
     showToast(msg, "ok");
@@ -4469,6 +4893,7 @@ async function copyPrMarkdown() {
   if (!md) return;
   try {
     await copyTextToClipboard(md);
+    flashCopySuccess($("pr-copy-md"));
     const msg = t("copiedPr");
     setPrStatus(msg, false);
     showToast(msg, "ok");
@@ -4484,6 +4909,7 @@ async function copyPrGhCommand() {
   if (!ghCmd) return;
   try {
     await copyTextToClipboard(ghCmd);
+    flashCopySuccess($("pr-copy-gh"));
     const msg = t("pr.copiedGh");
     setPrStatus(msg, false);
     showToast(msg, "ok");
@@ -5374,12 +5800,16 @@ function radarChoices(label, options, selected, onChange, segmented = false) {
     const button = radarButton(text, () => {
       if (selected === value) return;
       selected = value;
-      for (const child of group.children) child.setAttribute("aria-pressed", String(child === button));
+      for (const child of group.querySelectorAll(":scope > button")) {
+        child.setAttribute("aria-pressed", String(child === button));
+      }
+      if (segmented) syncSegmentedThumb(group, false);
       onChange(value);
     }, segmented ? "seg-btn pr-lang-btn" : "radar-pill radar-choice");
     button.setAttribute("aria-pressed", String(selected === value));
     group.append(button);
   }
+  if (segmented) requestAnimationFrame(() => syncSegmentedThumb(group, true));
   return group;
 }
 
@@ -5651,6 +6081,7 @@ function openDoctorModal(trigger) {
   modal.hidden = false;
   syncBodyScrollLock();
   selectDoctorTab("health");
+  requestAnimationFrame(() => syncSegmentedThumb($("doctor-tabs"), true));
 }
 
 function closeDoctorModal() {
@@ -5674,6 +6105,7 @@ function selectDoctorTab(tab) {
     $(`doctor-panel-${name}`).hidden = !selected;
   }
   $(`doctor-tab-${tab}`).focus();
+  syncSegmentedThumb($("doctor-tabs"), false);
   $(`doctor-panel-${tab}`).scrollTop = 0;
   refreshDoctorPanel();
 }
@@ -5851,7 +6283,9 @@ async function copyMcpConfig() {
   status.classList.remove("form-error");
   try {
     await copyTextToClipboard(snippet);
-    if (token === state.mcpConfigFetchToken) status.textContent = t("doctor.configCopied");
+    if (token !== state.mcpConfigFetchToken) return;
+    flashCopySuccess($("mcp-copy-btn"));
+    status.textContent = t("doctor.configCopied");
   } catch (err) {
     if (token !== state.mcpConfigFetchToken) return;
     status.classList.add("form-error");
@@ -5892,23 +6326,36 @@ function renderStandupKpis(summary) {
   if (!box) return;
   const hasData = Boolean(summary && typeof summary === "object");
   const items = [
-    { label: t("standup.kpiShipped"), raw: hasData ? Number(summary.shipped || 0) : null, tone: "is-ok" },
-    { label: t("standup.kpiReady"), raw: hasData ? Number(summary.ready || 0) : null, tone: "is-ok" },
-    { label: t("standup.kpiBlocked"), raw: hasData ? Number(summary.blocked || 0) : null, tone: "is-error" },
-    { label: t("standup.kpiInProgress"), raw: hasData ? Number(summary.in_progress || 0) : null, tone: "is-accent" },
-    { label: t("standup.kpiStale"), raw: hasData ? Number(summary.stale || 0) : null, tone: "is-warn" },
-    { label: t("standup.kpiConflicts"), raw: hasData ? Number(summary.conflicts || 0) : null, tone: "is-error" },
+    { key: "shipped", label: t("standup.kpiShipped"), raw: hasData ? Number(summary.shipped || 0) : null, tone: "is-ok" },
+    { key: "ready", label: t("standup.kpiReady"), raw: hasData ? Number(summary.ready || 0) : null, tone: "is-ok" },
+    { key: "blocked", label: t("standup.kpiBlocked"), raw: hasData ? Number(summary.blocked || 0) : null, tone: "is-error" },
+    { key: "in_progress", label: t("standup.kpiInProgress"), raw: hasData ? Number(summary.in_progress || 0) : null, tone: "is-accent" },
+    { key: "stale", label: t("standup.kpiStale"), raw: hasData ? Number(summary.stale || 0) : null, tone: "is-warn" },
+    { key: "conflicts", label: t("standup.kpiConflicts"), raw: hasData ? Number(summary.conflicts || 0) : null, tone: "is-error" },
   ];
-  box.innerHTML = items.map((item) => {
+  const existing = new Map();
+  box.querySelectorAll(":scope > .standup-kpi[data-kpi]").forEach((node) => {
+    existing.set(node.dataset.kpi, node);
+  });
+  const canReuse = existing.size === items.length && items.every((item) => existing.has(item.key));
+  if (!canReuse) box.textContent = "";
+  for (const item of items) {
     const cls = item.raw == null || item.raw === 0 ? "is-zero" : item.tone;
     const text = item.raw == null ? "—" : String(item.raw);
-    return (
-      `<div class="standup-kpi ${cls}">` +
-        `<span class="standup-kpi-value num">${escapeHTML(text)}</span>` +
-        `<span class="standup-kpi-label">${escapeHTML(item.label)}</span>` +
-      `</div>`
-    );
-  }).join("");
+    let card = canReuse ? existing.get(item.key) : null;
+    if (!card) {
+      card = document.createElement("div");
+      card.dataset.kpi = item.key;
+      card.innerHTML =
+        `<span class="standup-kpi-value num"></span>` +
+        `<span class="standup-kpi-label"></span>`;
+      box.append(card);
+    }
+    card.className = `standup-kpi ${cls}`;
+    setAnimatedNumber(card.querySelector(".standup-kpi-value"), text);
+    const lbl = card.querySelector(".standup-kpi-label");
+    if (lbl) lbl.textContent = item.label;
+  }
 }
 
 function renderStandupPayload(payload) {
@@ -6043,6 +6490,7 @@ async function copyStandupMarkdown() {
   const statusEl = $("standup-status");
   try {
     await copyTextToClipboard(md);
+    flashCopySuccess($("standup-copy-btn"));
     const msg = t("standup.copied");
     if (statusEl) {
       statusEl.textContent = msg;
@@ -6064,16 +6512,28 @@ async function copyStandupMarkdown() {
 function renderBatchButtons() {
   const checkBtn = $("batch-check-btn");
   if (checkBtn) {
-    const label = state.batchBusy === "check" ? t("actions.working") : t("batch.checkAll");
-    checkBtn.innerHTML = `${svgIcon("checkAll", 13)}<span>${escapeHTML(label)}</span>`;
+    const busy = state.batchBusy === "check";
+    const done = state.batchDone === "check";
+    const label = busy ? t("actions.working") : t("batch.checkAll");
+    const icon = busy
+      ? `<span class="btn-spinner" aria-hidden="true"></span>`
+      : (done ? `<span class="btn-check-pop" aria-hidden="true">${svgIcon("check", 13)}</span>` : svgIcon("checkAll", 13));
+    checkBtn.innerHTML = `${icon}<span>${escapeHTML(label)}</span>`;
+    checkBtn.classList.toggle("is-copied", done);
     checkBtn.title = t("batch.checkAllTooltip");
     checkBtn.setAttribute("aria-label", t("batch.checkAllTooltip"));
     checkBtn.disabled = state.observe || state.readOnly || !state.actionToken || Boolean(state.batchBusy);
   }
   const syncBtn = $("batch-sync-btn");
   if (syncBtn) {
-    const label = state.batchBusy === "sync" ? t("actions.working") : t("batch.syncPreview");
-    syncBtn.innerHTML = `${svgIcon("sync", 13)}<span>${escapeHTML(label)}</span>`;
+    const busy = state.batchBusy === "sync";
+    const done = state.batchDone === "sync";
+    const label = busy ? t("actions.working") : t("batch.syncPreview");
+    const icon = busy
+      ? `<span class="btn-spinner" aria-hidden="true"></span>`
+      : (done ? `<span class="btn-check-pop" aria-hidden="true">${svgIcon("check", 13)}</span>` : svgIcon("sync", 13));
+    syncBtn.innerHTML = `${icon}<span>${escapeHTML(label)}</span>`;
+    syncBtn.classList.toggle("is-copied", done);
     syncBtn.title = t("batch.syncPreviewTooltip");
     syncBtn.setAttribute("aria-label", t("batch.syncPreviewTooltip"));
     syncBtn.disabled = Boolean(state.observe) || Boolean(state.batchBusy);
@@ -6087,9 +6547,31 @@ function renderBatchButtons() {
   }
 }
 
+let _batchDoneTimer = null;
+function clearBatchDone() {
+  if (_batchDoneTimer) {
+    clearTimeout(_batchDoneTimer);
+    _batchDoneTimer = null;
+  }
+  state.batchDone = null;
+}
+
+function markBatchDone(kind) {
+  clearBatchDone();
+  state.batchDone = kind;
+  _batchDoneTimer = setTimeout(() => {
+    _batchDoneTimer = null;
+    if (state.batchDone === kind) {
+      state.batchDone = null;
+      renderBatchButtons();
+    }
+  }, 1500);
+}
+
 async function runBatchCheck() {
   if (state.observe || state.readOnly || !state.actionToken || state.batchBusy) return;
   const repo = activeRepoKey();
+  clearBatchDone();
   state.batchBusy = "check";
   renderBatchButtons();
   try {
@@ -6102,6 +6584,7 @@ async function runBatchCheck() {
     const failed = Number((res && res.failed) || 0);
     const msg = fmt(t("batch.checkSummary"), { total, ok, failed });
     showToast(msg, failed > 0 ? "warn" : "ok");
+    if (failed === 0 && ok === total) markBatchDone("check");
   } catch (error) {
     if (repo !== activeRepoKey()) return;
     showToast(fmt(t("actions.actionFailed"), { error: error.message || error }), "error");
@@ -6115,17 +6598,20 @@ async function runBatchCheck() {
 async function runBatchSyncPreview() {
   if (state.observe || state.batchBusy) return;
   const repo = activeRepoKey();
+  clearBatchDone();
   state.batchBusy = "sync";
   renderBatchButtons();
   try {
     const res = await fetchJSON(apiUrl("/api/v1/batch/sync-preview", null, repo));
     if (repo !== activeRepoKey()) return;
     const target = (res && res.target) || (state.overview && state.overview.target) || "main";
+    const total = Number((res && res.total) || 0);
     const clean = Number((res && res.clean) || 0);
     const upToDate = Number((res && res.up_to_date) || 0);
     const conflicts = Number((res && res.conflicts) || 0);
     const msg = fmt(t("batch.syncPreviewSummary"), { target, clean, upToDate, conflicts });
     showToast(msg, conflicts > 0 ? "warn" : "ok");
+    if (conflicts === 0 && clean + upToDate === total) markBatchDone("sync");
   } catch (error) {
     if (repo !== activeRepoKey()) return;
     showToast(fmt(t("actions.actionFailed"), { error: error.message || error }), "error");
@@ -6560,6 +7046,7 @@ function openDndReworkModal(task) {
       await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/rework`, null, repo), { note });
       if (repo !== activeRepoKey()) return;
       closeDndModal(true);
+      state.justDroppedTaskId = task.id;
       await fetchAll();
       if (repo !== activeRepoKey()) return;
       if (state.detail && !$("detail-sec").hidden && state.detail.id === task.id) {
@@ -6709,6 +7196,7 @@ async function openDndDoneModal(task) {
       });
       if (repo !== activeRepoKey()) return;
       closeDndModal(true);
+      state.justDroppedTaskId = task.id;
       await fetchAll();
       if (repo !== activeRepoKey()) return;
       if (state.detail && !$("detail-sec").hidden && state.detail.id === task.id) {
@@ -7486,6 +7974,8 @@ function initLiquidGlint() {
     }
     if (activeCard) {
       activeCard.classList.remove("is-glint");
+      activeCard.style.removeProperty("--tilt-x");
+      activeCard.style.removeProperty("--tilt-y");
       activeCard = null;
     }
   };
@@ -7497,8 +7987,16 @@ function initLiquidGlint() {
       return;
     }
     const rect = activeCard.getBoundingClientRect();
-    activeCard.style.setProperty("--gx", `${Math.round(pointerX - rect.left)}px`);
-    activeCard.style.setProperty("--gy", `${Math.round(pointerY - rect.top)}px`);
+    const relX = pointerX - rect.left;
+    const relY = pointerY - rect.top;
+    activeCard.style.setProperty("--gx", `${Math.round(relX)}px`);
+    activeCard.style.setProperty("--gy", `${Math.round(relY)}px`);
+    if (rect.width > 0 && rect.height > 0) {
+      const nx = (relX / rect.width - 0.5) * 2;
+      const ny = (relY / rect.height - 0.5) * 2;
+      activeCard.style.setProperty("--tilt-x", `${(-ny * 1.35).toFixed(2)}deg`);
+      activeCard.style.setProperty("--tilt-y", `${(nx * 1.35).toFixed(2)}deg`);
+    }
     activeCard.classList.add("is-glint");
   };
 
@@ -7508,7 +8006,11 @@ function initLiquidGlint() {
     const target = event.target;
     const card = target && target.closest ? target.closest(".stat-card, .kanban-card, .standup-kpi, .workspace-repo-btn, .empty-hero-card") : null;
     if (card !== activeCard) {
-      if (activeCard) activeCard.classList.remove("is-glint");
+      if (activeCard) {
+        activeCard.classList.remove("is-glint");
+        activeCard.style.removeProperty("--tilt-x");
+        activeCard.style.removeProperty("--tilt-y");
+      }
       activeCard = card;
     }
     if (!activeCard) return;
@@ -7544,7 +8046,9 @@ async function main() {
   applyUrlOverrides();
   applyTheme();
   initLiquidGlint();
+  window.addEventListener("resize", () => syncAllSegmentedThumbs(true), { passive: true });
   await loadTexts();
+  animateSplitText(document.querySelector(".brand-title"), "atb");
   try {
     const saved = sessionStorage.getItem("atb-low-resource");
     if (saved === "true" || saved === "false") state.lowResource = saved === "true";
@@ -7558,6 +8062,7 @@ async function main() {
   $("demo-copy").addEventListener("click", async () => {
     try {
       await copyTextToClipboard(scanCommand());
+      flashCopySuccess($("demo-copy"));
       showToast(t("tour.copied"), "ok");
     } catch (error) {
       showToast(fmt(t("copyFailed"), { error: error.message }), "warn");

@@ -89,11 +89,21 @@
   --ctrl-md: 40px;
   --ctrl-lg: 48px;
 
-  /* Apple HIG spring curves (spec.md §5.2) */
+  /* Apple HIG spring & Bézier easing curves (calibrated motion craft) */
   --spring-press-duration: 647ms;
   --spring-press-ease: linear(0, 0.1078, 0.34, 0.5937, 0.8093, 0.9624, 1.052, 1.09, 1.093, 1.076, 1.052, 1.029, 1.011, 0.9993, 0.9931, 0.9911, 0.9917, 0.9937, 0.996, 0.998, 1);
   --spring-seg-duration: 379ms;
   --spring-seg-ease: linear(0, 0.0865, 0.2661, 0.4611, 0.6333, 0.7687, 0.8663, 0.9317, 0.9722, 0.9951, 1.006, 1.011, 1.011, 1.009, 1.007, 1.005, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-micro: cubic-bezier(0.2, 0, 0, 1);
+  --ease-spring-snappy: linear(0, 0.014, 0.056 2.5%, 0.219, 0.431 8%, 0.875 15.8%, 1.008 20.5%, 1.052 24.4%, 1.056 27.6%, 1.044 31.7%, 1.009 42.3%, 0.996 51.4%, 0.995 59.1%, 1.001 76%, 1);
+  --ease-spring-bounce: linear(0, 0.009, 0.035 2.1%, 0.141, 0.281 6.7%, 0.723 12.9%, 0.938 16.7%, 1.017, 1.077, 1.121, 1.149 24.3%, 1.159, 1.163, 1.161, 1.154 29.9%, 1.129 32.8%, 1.051 39.6%, 1.017 43.1%, 0.991, 0.977 51%, 0.974 53.8%, 0.975 57.1%, 0.997 69.8%, 1.003 76.9%, 1.004 83.8%, 1);
+  --dur-micro: 150ms;
+  --dur-fast: 220ms;
+  --dur-base: 320ms;
+  --dur-spring: 460ms;
+  --dur-number: 420ms;
 }
 
 :root[data-theme="dark"] {
@@ -6594,23 +6604,44 @@ button.radar-pill:hover { background: var(--glass-pill-hover); }
 }
 #resource-toggle[hidden] { display: none; }
 .resource-track {
-  display: flex;
-  width: 30px;
-  height: 18px;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 20px;
   background: var(--text-tertiary);
   padding: 3px;
-  border-radius: 12px;
+  border-radius: var(--radius-pill);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.24);
+  transition:
+    background-color var(--dur-fast) var(--ease-micro),
+    box-shadow var(--dur-fast) var(--ease-micro);
 }
 .resource-track::before {
   content: "";
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   background: var(--text-on-accent);
-  border-radius: 50%;
+  border-radius: var(--radius-pill);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.30);
+  transform: translate3d(0, 0, 0);
+  transition:
+    transform 420ms var(--ease-spring-bounce),
+    width var(--dur-micro) var(--ease-micro);
+}
+#resource-toggle:active .resource-track::before {
+  width: 17px;
 }
 #resource-toggle[aria-checked="true"] .resource-track {
   background: var(--accent);
-  justify-content: flex-end;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.16), 0 0 12px rgba(10, 132, 255, 0.28);
+}
+#resource-toggle[aria-checked="true"] .resource-track::before {
+  transform: translate3d(14px, 0, 0);
+}
+#resource-toggle[aria-checked="true"]:active .resource-track::before {
+  transform: translate3d(11px, 0, 0);
+  width: 17px;
 }
 .agent-pills { display: contents; }
 .agent-picker {
@@ -6659,4 +6690,443 @@ body.low-resource :is(.detail-panel, .modal-card, .cmdk-card, .toast) {
   color: var(--text-secondary);
   font-size: 12px;
   line-height: 1.5;
+}
+
+/* =====================================================================
+   Apple Motion & Liquid Glass Craft (Zero-Dep, GPU-Budget Compliant)
+   Inspired by Liquid Glass, Motion, NumberFlow, dnd-kit, Animate UI,
+   React Bits, Magic UI & Bézier Easing.
+   ===================================================================== */
+
+.liquid-optics-svg {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* 1. Liquid Glass optical bevel refraction + gentle theme settle */
+.liquid-orb {
+  transition: background-color 480ms var(--ease-out-expo), opacity 480ms var(--ease-out-expo);
+}
+
+.topbar {
+  transition:
+    box-shadow var(--dur-base) var(--ease-out-expo),
+    border-color var(--dur-fast) var(--ease-micro),
+    background-color var(--dur-fast) var(--ease-micro);
+}
+
+.topbar::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 1px solid var(--glass-outline-hover);
+  box-shadow: var(--glass-bar-rim);
+  filter: url(#atb-liquid-refract);
+  clip-path: inset(0 round 26px);
+  opacity: 0.56;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.topbar > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Restrained 3D optical glass tilt on pointer hover */
+.stat-card.is-glint:hover,
+.kanban-card.is-glint:hover {
+  transform:
+    perspective(720px)
+    translateY(-2px)
+    rotateX(var(--tilt-x, 0deg))
+    rotateY(var(--tilt-y, 0deg));
+}
+
+.stat-card.is-glint:active,
+.kanban-card.is-glint:active {
+  transform: scale(0.975);
+}
+
+/* 2. Motion — Shared-element sliding glass thumb on segmented controls */
+.segmented {
+  position: relative;
+  isolation: isolate;
+}
+
+.seg-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: var(--radius-pill);
+  background: var(--glass-pill-hover);
+  border: 1px solid var(--glass-outline-hover);
+  box-shadow: var(--glass-rim-hover), 0 3px 10px rgba(0, 0, 0, 0.16);
+  transform: translate3d(var(--seg-x, 0px), 0, 0);
+  width: var(--seg-w, 0px);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition:
+    transform 380ms var(--ease-spring-snappy),
+    width 380ms var(--ease-spring-snappy),
+    opacity var(--dur-micro) var(--ease-micro);
+}
+
+.segmented.has-seg-thumb .seg-thumb {
+  opacity: 1;
+}
+
+.segmented.has-seg-thumb .seg-btn,
+#doctor-tabs.has-seg-thumb [aria-selected="true"] {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+/* Smooth staggered item reveal & drawer/modal Bézier deceleration */
+.detail-panel {
+  animation: drawer-in 380ms var(--ease-out-expo) backwards;
+}
+
+.modal-card,
+.cmdk-card,
+.standup-card,
+.archive-card,
+.pr-card,
+.dnd-modal-card,
+.help-card {
+  animation: glassSheetIn 280ms var(--ease-out-expo) backwards;
+}
+
+.atb-enter {
+  animation: atbItemIn var(--dur-base) var(--ease-out-expo) var(--stagger, 0ms) backwards;
+}
+
+@keyframes atbItemIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 7px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* 3. NumberFlow — Per-digit rolling odometer with clean DOM textContent */
+.nf-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.nf-slot {
+  display: inline-block;
+  position: relative;
+  height: 1.08em;
+  line-height: 1.08em;
+  overflow: hidden;
+  vertical-align: bottom;
+}
+
+.nf-digit {
+  display: inline-block;
+  position: relative;
+  height: 1.08em;
+  line-height: 1.08em;
+}
+
+.nf-digit.is-roll-up {
+  animation: nfDigitUp var(--dur-number) var(--ease-out-expo) backwards;
+}
+
+.nf-digit.is-roll-up::before {
+  content: attr(data-prev);
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -1.08em;
+  text-align: center;
+  pointer-events: none;
+}
+
+.nf-digit.is-roll-down {
+  animation: nfDigitDown var(--dur-number) var(--ease-out-expo) backwards;
+}
+
+.nf-digit.is-roll-down::after {
+  content: attr(data-prev);
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 1.08em;
+  text-align: center;
+  pointer-events: none;
+}
+
+.nf-static {
+  display: inline-block;
+  line-height: 1.08em;
+}
+
+@keyframes nfDigitUp {
+  from { transform: translate3d(0, 1.08em, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+
+@keyframes nfDigitDown {
+  from { transform: translate3d(0, -1.08em, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+
+/* 4. dnd-kit — Tactile Kanban drag slot, sibling displacement & spring settle */
+.kanban-card {
+  transition:
+    transform 300ms var(--ease-spring-snappy),
+    border-color var(--dur-micro) var(--ease-micro),
+    box-shadow var(--dur-fast) var(--ease-micro),
+    background-color var(--dur-micro) var(--ease-micro),
+    opacity var(--dur-micro) var(--ease-micro);
+}
+
+.kanban-card.is-dragging {
+  opacity: 0.34;
+  transform: scale(0.97);
+  border: 1.5px dashed var(--accent);
+  box-shadow: none;
+}
+
+.kanban-col.is-drop-valid {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--accent-tint);
+  box-shadow: 0 0 0 1.5px var(--accent), 0 12px 32px rgba(10, 132, 255, 0.22);
+}
+
+.kanban-col.is-drop-invalid {
+  opacity: 0.48;
+}
+
+.kanban-col.is-drop-valid .kanban-empty {
+  opacity: 0.28;
+}
+
+.kanban-card.is-drag-shift-down {
+  transform: translate3d(0, 12px, 0);
+}
+
+.kanban-card.is-drag-shift-up {
+  transform: translate3d(0, -4px, 0);
+}
+
+.kanban-drop-slot {
+  height: 4px;
+  margin: 2px 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: 0 0 12px rgba(10, 132, 255, 0.65);
+  pointer-events: none;
+  animation: dropSlotIn 220ms var(--ease-spring-snappy) both;
+}
+
+@keyframes dropSlotIn {
+  from {
+    opacity: 0;
+    transform: scaleX(0.45);
+  }
+  to {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+.kanban-card.is-drop-settled {
+  animation: kanbanSettle 500ms var(--ease-spring-bounce) backwards;
+}
+
+@keyframes kanbanSettle {
+  0% {
+    transform: translate3d(0, -6px, 0) scale(1.03);
+    box-shadow: 0 0 0 2px var(--accent), 0 14px 30px rgba(10, 132, 255, 0.28);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    box-shadow: var(--glass-rim), 0 4px 14px rgba(0, 0, 0, 0.14);
+  }
+}
+
+/* 5. Animate UI + Magic UI — Copy morph, busy spinner, animated bars & spring toasts */
+.ctrl-btn,
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ctrl-btn.is-copied,
+.icon-btn.is-copied {
+  border-color: var(--status-success);
+  color: var(--status-success);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.28),
+    0 0 16px rgba(48, 209, 88, 0.28);
+}
+
+.ctrl-btn-accent.is-copied {
+  background: var(--status-success);
+  color: #08210E;
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.ctrl-btn-accent.is-copied svg {
+  color: #08210E;
+}
+
+:root[data-theme="light"] .ctrl-btn-accent.is-copied,
+:root[data-theme="light"] .ctrl-btn-accent.is-copied svg {
+  color: var(--text-on-accent);
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme="auto"] .ctrl-btn-accent.is-copied,
+  :root[data-theme="auto"] .ctrl-btn-accent.is-copied svg {
+    color: var(--text-on-accent);
+  }
+}
+
+.btn-check-pop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  animation: checkPopIn 360ms var(--ease-spring-bounce) backwards;
+}
+
+@keyframes checkPopIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.45) rotate(-14deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+.btn-spinner {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 1.8px solid currentColor;
+  border-top-color: transparent;
+  flex-shrink: 0;
+  animation: atbSpin 680ms linear infinite;
+}
+
+@keyframes atbSpin {
+  to { transform: rotate(360deg); }
+}
+
+.budget-fill,
+.stats-bar-fill {
+  transform-box: fill-box;
+  transform-origin: left center;
+  animation: barReveal 540ms var(--ease-out-expo) backwards;
+}
+
+@keyframes barReveal {
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
+}
+
+.toast {
+  animation: toastIn 340ms var(--ease-spring-snappy) backwards;
+  transition:
+    opacity var(--dur-fast) var(--ease-micro),
+    transform var(--dur-fast) var(--ease-micro);
+}
+
+.toast.is-leaving {
+  animation: none;
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.96);
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+/* 6. React Bits — Subtle staggered blur-rise title reveal */
+.rb-seg {
+  display: inline-block;
+  white-space: pre;
+  opacity: 0;
+  transform: translate3d(0, 5px, 0);
+  filter: blur(3px);
+  animation: rbTextIn 360ms var(--ease-out-expo) var(--rb-delay, 0ms) forwards;
+}
+
+@keyframes rbTextIn {
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+    filter: blur(0);
+  }
+}
+
+/* Low-resource, high-contrast & WCAG reduced-motion clean bypasses */
+body.low-resource .topbar::before,
+[data-theme="contrast"] .topbar::before {
+  display: none;
+}
+
+body.low-resource .stat-card.is-glint:hover,
+body.low-resource .kanban-card.is-glint:hover,
+[data-theme="contrast"] .stat-card.is-glint:hover,
+[data-theme="contrast"] .kanban-card.is-glint:hover {
+  transform: none;
+}
+
+body.low-resource :is(.atb-enter, .budget-fill, .stats-bar-fill, .kanban-card.is-drop-settled, .kanban-drop-slot, .rb-seg, .toast, .btn-check-pop, .btn-spinner),
+[data-theme="contrast"] :is(.atb-enter, .budget-fill, .stats-bar-fill, .kanban-card.is-drop-settled, .kanban-drop-slot, .rb-seg, .toast, .btn-check-pop, .btn-spinner) {
+  animation: none;
+  opacity: 1;
+  filter: none;
+}
+
+body.low-resource .seg-thumb,
+body.low-resource .resource-track::before,
+[data-theme="contrast"] .seg-thumb,
+[data-theme="contrast"] .resource-track::before {
+  transition-duration: 0.01ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .topbar::before {
+    display: none;
+  }
+  .btn-spinner {
+    animation: none !important;
+  }
+  .rb-seg {
+    opacity: 1 !important;
+    filter: none !important;
+    transform: none !important;
+  }
 }
