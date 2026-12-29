@@ -44,12 +44,14 @@ class WebLocaleTests(unittest.TestCase):
         texts = self._texts()
         en, zh = texts["en.json"], texts["zh.json"]
         for lang in (en, zh):
-            for key in ("view.list", "view.board", "view.table", "ui.prev", "ui.next"):
+            for key in ("view.list", "view.board", "view.table", "ui.prev", "ui.next",
+                        "motion.auto", "motion.full", "motion.off", "motion.help", "motion.reduced"):
                 self.assertTrue(_has_key(lang, key), key)
-        self.assertEqual(set(en["ui"]), set(zh["ui"]))
-        for key, label in en["ui"].items():
-            self.assertEqual(set(re.findall(r"{\w+}", label)),
-                             set(re.findall(r"{\w+}", zh["ui"][key])), key)
+        for group in ("ui", "motion"):
+            self.assertEqual(set(en[group]), set(zh[group]))
+            for key, label in en[group].items():
+                self.assertEqual(set(re.findall(r"{\w+}", label)),
+                                 set(re.findall(r"{\w+}", zh[group][key])), key)
 
     def test_swimlanes7_has_a_date_range(self):
         for name, data in self._texts().items():

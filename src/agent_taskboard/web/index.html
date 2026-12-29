@@ -90,6 +90,15 @@
         <button type="button" id="latest-update" hidden></button>
         <span class="resource-options">
           <span id="activity-state" hidden></span>
+          <label class="motion-picker">
+            <span id="motion-label"></span>
+            <select id="motion-mode" aria-describedby="motion-help">
+              <option value="auto"></option>
+              <option value="full"></option>
+              <option value="off"></option>
+            </select>
+          </label>
+          <span id="motion-help" class="sr-only"></span>
           <button id="resource-toggle" type="button" role="switch" aria-checked="false"
                   aria-describedby="resource-help" hidden>
             <span id="resource-label"></span>

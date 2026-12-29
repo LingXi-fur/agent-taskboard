@@ -11,6 +11,17 @@
     "done": "完成",
     "dropped": "放弃"
   },
+  "motion": {
+    "label": "动效",
+    "emptyCopy": "没有可复制的内容",
+    "auto": "自动",
+    "full": "完整",
+    "off": "关闭",
+    "help": "自动跟随低占用模式，保留简短反馈。完整动效不会开启会话与统计读取。",
+    "reduced": "系统已开启减少动态效果，暂停动画。",
+    "progress": "完成率 {percent}%",
+    "hiddenDrop": "{id} → {status} · 收起后隐藏"
+  },
   "overview": {
     "heading": "状态概览",
     "todoSub": "待认领",

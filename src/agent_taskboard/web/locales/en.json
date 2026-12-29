@@ -11,6 +11,17 @@
     "done": "Done",
     "dropped": "Dropped"
   },
+  "motion": {
+    "label": "Motion",
+    "emptyCopy": "No text available",
+    "auto": "Auto",
+    "full": "Full",
+    "off": "Off",
+    "help": "Auto keeps feedback brief in saver mode. Full adds movement without enabling activity reads.",
+    "reduced": "Your system has reduced motion turned on. Movement is paused.",
+    "progress": "{percent}% complete",
+    "hiddenDrop": "{id} → {status} · Hidden by limit"
+  },
   "overview": {
     "heading": "Status overview",
     "todoSub": "queued",

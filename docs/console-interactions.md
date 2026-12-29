@@ -43,8 +43,32 @@ See the [Kanban board](assets/console-dark-board.png) and
   or `?view=table` selects that view on load. When browser storage is blocked,
   changing language, view or theme updates those options in the URL instead.
   Save unfinished drafts before reloading the page.
-- Resource saver and the system reduced-motion setting skip rolling digits.
-  Switching views does not start another stream, timer or background index.
+- Changing views or motion preferences does not start another stream,
+  poller or background index.
+
+## Motion and feedback
+
+**Motion** sits next to the task count. **Auto** follows Resource saver.
+With the saver on, a short highlight follows your view selection and the
+switch and copy icon still respond. **Full** adds animated changes to the
+layout and numbers. Try it with the saver on to keep analytics paused.
+**Off** skips animation. The system's reduced-motion setting always wins.
+
+The console remembers a choice in this browser. To preview Full once, append
+`?motion=full` to the console address, or `&motion=full` after other options.
+This URL alone leaves your stored motion setting intact.
+
+- On a wide screen, **Done** shows completed tasks as a share of all task
+  rows, before filters. With 75 done, adding one new task changes the ring
+  from 100% to 99% while the completed count stays at 75. An empty board
+  has no percentage. Compact screens keep the counts and bars.
+- Dragging **T003** from **Review** over **Rework** in the demo shows a
+  temporary slot in task ID order. Release to see the confirmation. Cancel
+  to keep the original status. Completed tasks use descending ID order.
+  If a drop would land outside the recent six, the preview says so.
+- A clock means a copy is pending. A check appears after the clipboard
+  accepts the text. On failure, read the error and retry using the same
+  button. Closing a drawer cancels a handoff still waiting for text.
 
 ## 中文操作说明
 
@@ -71,7 +95,17 @@ See the [Kanban board](assets/console-dark-board.png) and
 
 **日期与视图**　只有日期的记录保留原日，带时间的记录按浏览器时区换算。无日期的任务排在最后，指定日期范围时不显示。切换到列表或看板会暂时停用日期筛选。网址末尾可指定 `?view=table`、`?view=board` 或 `?view=list`。浏览器禁用本地存储时，更改语言、主题、视图会同步更新网址中的选项。刷新网页前请先保存草稿。
 
-**搜索与节能**　命令面板可跨当前筛选找任务。“全部”显示最多 6 项任务，“任务列表”最多 32 项，继续输入可缩小范围。切换视图不增加事件流或轮询。低占用模式和系统“减少动态效果”都会关闭数字滚动。
+**搜索与节能**　命令面板可跨当前筛选找任务。“全部”显示最多 6 项任务，“任务列表”最多 32 项，继续输入可缩小范围。切换视图或动效不增加事件流或轮询。
+
+## 动效与反馈
+
+任务总数旁的「动效」默认选「自动」。开启低占用模式时，视图选中项、开关和复制图标保留简短反馈。「完整」增加布局过渡和数字滚动，不开启会话与统计读取。「关闭」直接显示结果。系统开启“减少动态效果”时始终优先。
+
+浏览器会记住你在菜单里的选择。只想预览一次，可在地址末尾加 `?motion=full`。如果已有其他参数，用 `&motion=full`。仅打开预览链接不会更改已保存的动效设置。
+
+- 宽屏的「完成」圆环按全部任务计算，不受筛选影响。比如 75 项全部完成时新增 1 项待办，完成数仍为 75，圆环从 100% 变为 99%。空看板不显示百分比，窄屏保留计数和进度条。
+- 在演示看板把 T003 从「审查中」拖到「返工」，虚线框会按任务编号预告位置。松开后可取消，任务仍在原列。「完成」按编号倒序排列，默认只展示最近 6 项。如果任务会落入折叠区，预览会提示。
+- 时钟表示正在复制，剪贴板写入成功后才出现对勾。失败时可用原按钮重试。关闭抽屉后，尚未返回的交接文本不会写入剪贴板。
 
 ## Design references
 
@@ -84,9 +118,15 @@ step is required.
 | [Sonner](https://sonner.emilkowal.ski/toast) | Dismissible messages and a one-click action on filter reset |
 | [cmdk](https://github.com/pacocoursey/cmdk) | Keyboard navigation, command aliases and grouped results |
 | [input-otp](https://github.com/guilhermerodz/input-otp) | One ordinary input for typing and pasting, with separate visual tokens for dependency IDs |
-| [NumberFlow](https://number-flow.barvian.me/) | Change only the digits that differ, with a static fallback |
+| [NumberFlow](https://number-flow.barvian.me/) | Roll only changed digits over 260 ms. Keep the percentage sign fixed and expose the final label immediately. |
+| [Liquid Glass React](https://github.com/rdev/liquid-glass-react) | Use a translucent highlight under the selected view. Keep its text sharp and the background still. |
+| [Motion](https://motion.dev/docs/react-layout-animations) | Move a shared selection indicator from its current position. Translate visible neighbors for 175 ms when the drop target changes. |
+| [Animate UI](https://animate-ui.com/docs/primitives/radix-ui/switch) | Move the switch thumb within its track. Keep the focus target in place for asynchronous actions. |
+| [React Bits](https://github.com/DavidHDev/react-bits) | Stagger a few headers by 16 ms after a deliberate view switch. Keep each heading readable as one string. |
+| [Magic UI](https://magicui.design/docs/components/animated-circular-progress-bar) | Show a small progress ring and confirm a successful copy at its source. |
+| [Bézier Easing](https://github.com/gre/bezier-easing) | Use native easing curves for a soft stop (`.2,.75,.25,1`) or a small overshoot (`.22,.9,.31,1.13`). |
 | [Embla Carousel](https://www.embla-carousel.com/docs/api/options) | Touch scrolling and snap points for task columns |
-| [dnd kit](https://github.com/clauderic/dnd-kit) | Multiple input methods for the same workflow transitions |
+| [dnd kit](https://github.com/clauderic/dnd-kit) | Preview the destination without changing stored tasks. Keep the same write checks for keyboard, touch and drag. |
 | [DayPicker](https://daypicker.dev/docs/selection-modes) | Inclusive date range with native date inputs |
 | [react-dropzone](https://react-dropzone.js.org/) | File picker, drop target, validation and local review |
 | [TanStack Table](https://github.com/TanStack/table) | Sorted and paged rows derived from a shared data set |

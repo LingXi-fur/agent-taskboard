@@ -473,10 +473,13 @@ function cycleTheme() {
 }
 
 function setViewMode(mode) {
+  const previous = state.viewMode;
   state.viewMode = BoardUI.views.includes(mode) ? mode : "list";
   savePreference("view", state.viewMode);
-  BoardUI.syncViews();
+  if (previous === state.viewMode) return;
+  BoardUI.syncViews(true);
   renderTaskList();
+  BoardUI.revealView();
   const list = $("task-list-sec");
   if (!list.hidden && window.matchMedia("(max-width: 720px)").matches) {
     list.scrollIntoView({ block: "start", behavior: BoardUI.canAnimate() ? "smooth" : "instant" });
@@ -485,6 +488,7 @@ function setViewMode(mode) {
 
 async function loadTexts(lang = detectLanguage()) {
   state.texts = await fetchJSON(`/locales/${lang}.json`);
+  BoardUI.clearCopies();
   state.lang = lang;
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   document.title = `${t("appTitle")} — ${t("taskList")}`;
@@ -549,7 +553,7 @@ async function loadTexts(lang = detectLanguage()) {
   $("demo-close").textContent = t("close");
   $("demo-conflict").textContent = t("tour.inspect");
   $("demo-pr").textContent = t("tour.pr");
-  $("demo-copy").textContent = t("tour.copy");
+  $("demo-copy").innerHTML = `${svgIcon("copy", 15)}<span>${escapeHTML(t("tour.copy"))}</span>`;
   $("demo-copy").title = scanCommand();
   $("readonly-badge").textContent = t("modes.readOnly");
   $("rework-note-input").placeholder = t("actions.reworkPlaceholder");
@@ -809,6 +813,7 @@ function renderResourceToggle() {
 function toggleResourceMode() {
   if (state.observe) return;
   state.lowResource = !state.lowResource;
+  BoardUI.syncMotion();
   try { sessionStorage.setItem("atb-low-resource", String(state.lowResource)); } catch { /* per page */ }
   resetReads();
   state.events = [];
@@ -1371,10 +1376,6 @@ function renderSummary() {
   const overview = state.overview;
   if (!overview) return;
   const box = $("summary");
-  const previous = new Map([...box.children].map(el => [el.dataset.status, Number(el.dataset.count)]));
-  const active = box.contains(document.activeElement) ? document.activeElement.dataset.status : null;
-  box.textContent = "";
-
   const counts = { todo: 0, doing: 0, review: 0, rework: 0, done: 0 };
   if (overview.summary) {
     for (const key of Object.keys(counts)) {
@@ -1424,34 +1425,43 @@ function renderSummary() {
     },
   ];
 
-  for (const item of cards) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "stat-card" + (item.count === 0 ? " is-zero" : "");
-    btn.dataset.status = item.key;
-    btn.dataset.count = String(item.count);
-    btn.setAttribute("aria-label", [t(`summary.${item.key}`), item.count, item.sub].join(" · "));
+  // Keep focus, live announcements and in-flight digits stable across
+  // unrelated updates. Both the final number and its label change together.
+  for (const [index, item] of cards.entries()) {
+    let btn = box.children[index];
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "stat-card";
+      btn.dataset.status = item.key;
+      btn.innerHTML =
+        `<span class="stat-top">` +
+          `<span class="stat-icon" aria-hidden="true">${svgIcon(item.key, 14)}</span>` +
+          '<span class="stat-label"></span></span>' +
+        '<span class="stat-num num"></span><span class="stat-sub"></span>' +
+        '<span class="stat-track" aria-hidden="true"></span>';
+      btn.addEventListener("click", () => {
+        state.statusFilter = state.statusFilter === item.key ? null : item.key;
+        renderSummary();
+        renderTaskList();
+      });
+      box.append(btn);
+    }
     btn.setAttribute("aria-pressed", String(state.statusFilter === item.key));
-    btn.innerHTML =
-      `<span class="stat-top">` +
-        `<span class="stat-icon" aria-hidden="true">${svgIcon(item.key, 14)}</span>` +
-        `<span class="stat-label">${escapeHTML(t(`summary.${item.key}`))}</span>` +
-      `</span>` +
-      `<span class="stat-num num">${escapeHTML(String(item.count))}</span>` +
-      `<span class="stat-sub ${item.subClass}">${escapeHTML(item.sub)}</span>`;
-    btn.addEventListener("click", () => {
-      state.statusFilter = state.statusFilter === item.key ? null : item.key;
-      renderSummary();
-      renderTaskList();
-    });
-    const track = document.createElement("span");
-    track.className = "stat-track";
-    track.setAttribute("aria-hidden", "true");
-    track.style.setProperty("--share", `${100 * item.count / Math.max(1, state.tasks.length)}%`);
-    btn.append(track);
-    box.append(btn);
-    BoardUI.countChange(btn, previous.get(item.key), item.count);
-    if (active === item.key) btn.focus({ preventScroll: true });
+    const label = t(`summary.${item.key}`);
+    const key = JSON.stringify([label, item.count, item.sub, item.subClass, state.tasks.length]);
+    if (btn.dataset.summary === key && btn.querySelector(".stat-num").textContent === String(item.count)) continue;
+    btn.dataset.summary = key;
+    btn.classList.toggle("is-zero", !item.count);
+    btn.querySelector(".stat-label").textContent = label;
+    const sub = btn.querySelector(".stat-sub");
+    sub.textContent = item.sub;
+    sub.className = `stat-sub ${item.subClass}`;
+    const previous = btn.dataset.count == null ? null : Number(btn.dataset.count);
+    btn.dataset.count = String(item.count);
+    BoardUI.countChange(btn, previous, item.count);
+    const ratio = BoardUI.progress(btn, item.count, state.tasks.length);
+    btn.setAttribute("aria-label", [label, item.count, item.sub, ratio].filter(Boolean).join(" · "));
   }
 
   const info = overview.upstream || {};
@@ -1869,6 +1879,7 @@ function syncKanbanDraggable() {
 }
 
 function clearKanbanDropStates() {
+  BoardUI.clearSlot();
   document.querySelectorAll("#task-rows .kanban-col").forEach((el) => {
     el.classList.remove("is-drop-valid", "is-drop-invalid");
   });
@@ -1893,10 +1904,13 @@ function invalidTransitionMessage(dragged, targetStatus) {
 
 // The write may already have succeeded when the follow-up read fails.
 // Never invite a second submission just because the refresh went offline.
-async function refreshAfterWrite(version) {
+async function refreshAfterWrite(version, movedId) {
   try {
+    const start = BoardUI.moveOrigin(movedId);
     await fetchAll();
-    return version === state.repoVersion;
+    if (version !== state.repoVersion) return false;
+    BoardUI.land(movedId, start);
+    return true;
   } catch (error) {
     if (version === state.repoVersion) {
       showToast(t("ui.refreshFailed"), "warn");
@@ -1909,19 +1923,24 @@ async function refreshAfterWrite(version) {
 async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
   if (!canDragKanban()) return;
   const version = state.repoVersion;
+  const trigger = document.activeElement;
+  const card = trigger?.dataset.move === taskId && trigger.parentElement.querySelector(".kanban-card");
+  // A disabled move control cannot keep keyboard focus while the write runs.
+  if (card) card.focus({ preventScroll: true });
   state.actionBusy = true;
   syncKanbanDraggable();
   try {
     const result = await requestFn();
     if (version !== state.repoVersion) return;
     showToast(labelFn(result), "ok");
-    await refreshAfterWrite(version);
+    await refreshAfterWrite(version, taskId);
   } catch (error) {
     if (version === state.repoVersion) showToast(t("actions.actionFailed", { error: error.message || error }), "error");
   } finally {
     if (version === state.repoVersion) {
       state.actionBusy = false;
       syncKanbanDraggable();
+      if (card && document.activeElement === card && trigger.isConnected) trigger.focus({ preventScroll: true });
       if (state.detail) renderDetailActions(state.detail);
       if (state.detail?.id === taskId) refreshOpenDetail();
     }
@@ -1992,31 +2011,35 @@ function renderKanbanBoard(box, rows) {
       last?.classList.remove("is-drop-valid", "is-drop-invalid");
       col.classList.toggle("is-drop-valid", Boolean(transition));
       col.classList.toggle("is-drop-invalid", !transition);
+      if (!transition) return BoardUI.clearSlot();
+      // Preview the real sort position. Completed tasks are newest first
+      // and a drop can end up outside the collapsed recent items.
+      const before = visible.find(row => compare(dragged, row) < 0);
+      const hidden = status === "done" && !state.showCompleted &&
+        !before && visible.length === RECENT_DONE_LIMIT;
+      BoardUI.previewDrop(col, dragged.id, before?.id, hidden);
     });
 
     col.addEventListener("dragleave", (event) => {
       if (event.relatedTarget && col.contains(event.relatedTarget)) return;
+      BoardUI.clearSlot(col);
       col.classList.remove("is-drop-valid", "is-drop-invalid");
     });
 
     col.addEventListener("drop", (event) => {
       event.preventDefault();
       clearKanbanDropStates();
-      if (!canDragKanban()) return;
       const dragged = state.dragTask;
       state.dragTask = null;
+      if (!canDragKanban()) return;
       if (!dragged || version !== state.repoVersion || !grid.isConnected) return;
       const current = state.tasks.find(item => item.id === dragged.id);
       if (current?.status !== dragged.status) return;
       handleKanbanDrop(dragged, status);
     });
 
-    const items = rows.filter((r) => r.status === status);
-    if (status === "done") {
-      items.sort((a, b) => String(b.id).localeCompare(String(a.id)));
-    } else {
-      items.sort((a, b) => String(a.id).localeCompare(String(b.id)));
-    }
+    const compare = (a, b) => String(a.id).localeCompare(String(b.id)) * (status === "done" ? -1 : 1);
+    const items = rows.filter(row => row.status === status).sort(compare);
 
     const head = document.createElement("div");
     head.className = "kanban-col-head";
@@ -2186,14 +2209,8 @@ function buildEmptyBoardCard() {
   copyBtn.title = t("runner.copyCommand");
   copyBtn.setAttribute("aria-label", t("runner.copyCommand"));
   copyBtn.innerHTML = svgIcon("copy", 13);
-  copyBtn.addEventListener("click", async () => {
-    try {
-      await copyTextToClipboard(EMPTY_BOARD_CLI_TIP);
-      showToast(t("emptyState.cliTipCopied"), "ok");
-    } catch (error) {
-      showToast(fmt(t("copyFailed"), { error: error.message || error }), "error");
-    }
-  });
+  copyBtn.addEventListener("click", () =>
+    BoardUI.copy(copyBtn, EMPTY_BOARD_CLI_TIP, t("emptyState.cliTipCopied")));
 
   tip.append(tipLabel, cmd, copyBtn);
   card.append(tip);
@@ -2462,6 +2479,7 @@ function renderDetailHeader(row) {
 }
 
 function pendingDetail(id) {
+  BoardUI.clearCopies($("detail-sec"));
   // Show the selected sheet immediately. Wait for the review before exposing
   // any action or verdict. A late response cannot reopen a dismissed drawer.
   const row = state.tasks.find(item => item.id === id) || { id };
@@ -2882,7 +2900,7 @@ function renderAgentRunSection(detail) {
         `<div class="run-preview-head">` +
           `<span class="run-preview-title">${escapeHTML(t("runner.previewTitle"))}</span>` +
           `<span class="run-preview-actions">` +
-            `<button id="runner-preview-copy" class="text-action run-preview-btn" type="button">${escapeHTML(t(preview.prompt ? "runner.copyPrompt" : "runner.copyCommand"))}</button>` +
+            `<button id="runner-preview-copy" class="text-action run-preview-btn" type="button">${svgIcon("copy", 12)}${escapeHTML(t(preview.prompt ? "runner.copyPrompt" : "runner.copyCommand"))}</button>` +
             `<button id="runner-preview-close" class="icon-btn run-preview-close" type="button" aria-label="${escapeHTML(t("close"))}">${svgIcon("close", 12)}</button>` +
           `</span>` +
         `</div>` +
@@ -2922,14 +2940,8 @@ function renderAgentRunSection(detail) {
   }
   const copyCmdBtn = $("runner-preview-copy");
   if (copyCmdBtn && preview) {
-    copyCmdBtn.addEventListener("click", async () => {
-      try {
-        await copyTextToClipboard(preview.prompt || preview.command);
-        showToast(t(preview.prompt ? "copied" : "runner.copiedCommand"), "ok");
-      } catch (error) {
-        showToast(fmt(t("copyFailed"), { error: error.message || error }), "error");
-      }
-    });
+    copyCmdBtn.addEventListener("click", () =>
+      BoardUI.copy(copyCmdBtn, preview.prompt || preview.command, t(preview.prompt ? "copied" : "runner.copiedCommand")));
   }
   const closePreviewBtn = $("runner-preview-close");
   if (closePreviewBtn) {
@@ -3179,12 +3191,14 @@ async function copyTextToClipboard(text) {
   ta.style.position = "fixed";
   ta.style.opacity = "0";
   ta.style.pointerEvents = "none";
+  const focus = document.activeElement;
   document.body.append(ta);
-  ta.select();
-  const ok = document.execCommand("copy");
-  ta.remove();
-  if (!ok) {
-    throw new Error("clipboard unavailable");
+  try {
+    ta.select();
+    if (!document.execCommand("copy")) throw new Error("clipboard unavailable");
+  } finally {
+    ta.remove();
+    if (focus?.isConnected) focus.focus({ preventScroll: true });
   }
 }
 
@@ -3861,19 +3875,9 @@ async function renderDetail(id, options) {
   // Wire click-to-copy branch tile
   const copyBranchBtn = $("detail-copy-branch");
   if (copyBranchBtn) {
-    copyBranchBtn.addEventListener("click", async () => {
-      const branch = copyBranchBtn.dataset.copyBranch || "";
-      if (!branch) return;
-      try {
-        await copyTextToClipboard(branch);
-        const msg = fmt(t("copiedBranch"), { branch });
-        setActionStatus(msg, false);
-        showToast(msg, "ok");
-      } catch (error) {
-        const msg = fmt(t("copyFailed"), { error: error.message || error });
-        setActionStatus(msg, true);
-        showToast(msg, "error");
-      }
+    copyBranchBtn.addEventListener("click", () => {
+      const branch = copyBranchBtn.dataset.copyBranch;
+      if (branch) BoardUI.copy(copyBranchBtn, branch, t("copiedBranch", { branch }), setActionStatus);
     });
   }
 
@@ -4008,21 +4012,15 @@ async function renderDetail(id, options) {
   }
 }
 
-async function copyHandoff() {
-  const id = state.detail && state.detail.id;
+function copyHandoff() {
+  const id = state.detail?.id;
   if (!id) return;
-  try {
+  return BoardUI.copy($("copy-handoff"), async () => {
     const payload = await fetchJSON(
       apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/prompt`, { lang: state.lang || "en" })
     );
-    await copyTextToClipboard(payload.text || "");
-    setActionStatus(t("copied"), false);
-    showToast(t("copied"), "ok");
-  } catch (error) {
-    const msg = fmt(t("copyFailed"), { error: error.message || error });
-    setActionStatus(msg, true);
-    showToast(msg, "error");
-  }
+    return payload.text;
+  }, t("copied"), setActionStatus);
 }
 
 function setPrStatus(message, isError) {
@@ -4165,6 +4163,7 @@ function renderPrModalPayload(payload) {
 }
 
 async function fetchPrPreview(taskId, lang) {
+  BoardUI.clearCopies($("pr-modal"));
   if (state.observe || !taskId) {
     closePrModal({ skipFocus: true });
     return;
@@ -4281,6 +4280,7 @@ function openPrModal(taskId, triggerEl) {
 }
 
 function closePrModal(options) {
+  BoardUI.clearCopies($("pr-modal"));
   const skipFocus = Boolean(options && options.skipFocus);
   const modal = $("pr-modal");
   if (!modal || modal.hidden) return;
@@ -4307,49 +4307,19 @@ function closePrModal(options) {
   }
 }
 
-async function copyPrTitle() {
-  const prTitle = state.prData && typeof state.prData.pr_title === "string" ? state.prData.pr_title.trim() : "";
-  if (!prTitle) return;
-  try {
-    await copyTextToClipboard(prTitle);
-    const msg = t("pr.copiedTitle");
-    setPrStatus(msg, false);
-    showToast(msg, "ok");
-  } catch (error) {
-    const msg = fmt(t("copyFailed"), { error: error.message || error });
-    setPrStatus(msg, true);
-    showToast(msg, "error");
-  }
+function copyPrTitle() {
+  const value = state.prData?.pr_title?.trim();
+  if (value) return BoardUI.copy($("pr-copy-title"), value, t("pr.copiedTitle"), setPrStatus);
 }
 
-async function copyPrMarkdown() {
-  const md = state.prData && typeof state.prData.markdown === "string" ? state.prData.markdown : "";
-  if (!md) return;
-  try {
-    await copyTextToClipboard(md);
-    const msg = t("copiedPr");
-    setPrStatus(msg, false);
-    showToast(msg, "ok");
-  } catch (error) {
-    const msg = fmt(t("copyFailed"), { error: error.message || error });
-    setPrStatus(msg, true);
-    showToast(msg, "error");
-  }
+function copyPrMarkdown() {
+  const value = state.prData?.markdown;
+  if (value) return BoardUI.copy($("pr-copy-md"), value, t("copiedPr"), setPrStatus);
 }
 
-async function copyPrGhCommand() {
-  const ghCmd = state.prData && typeof state.prData.gh_command === "string" ? state.prData.gh_command.trim() : "";
-  if (!ghCmd) return;
-  try {
-    await copyTextToClipboard(ghCmd);
-    const msg = t("pr.copiedGh");
-    setPrStatus(msg, false);
-    showToast(msg, "ok");
-  } catch (error) {
-    const msg = fmt(t("copyFailed"), { error: error.message || error });
-    setPrStatus(msg, true);
-    showToast(msg, "error");
-  }
+function copyPrGhCommand() {
+  const value = state.prData?.gh_command?.trim();
+  if (value) return BoardUI.copy($("pr-copy-gh"), value, t("pr.copiedGh"), setPrStatus);
 }
 
 function syncBodyScrollLock() {
@@ -4362,6 +4332,7 @@ function syncBodyScrollLock() {
 }
 
 function closeDetail() {
+  BoardUI.clearCopies($("detail-sec"));
   cancelNoteRead();
   cancelDetailRefresh();
   state.detailRequest++;
@@ -5023,6 +4994,7 @@ function renderStandupPayload(payload) {
 }
 
 async function fetchStandup(since) {
+  BoardUI.clearCopies($("standup-modal"));
   if (state.observe) {
     closeStandupModal();
     return;
@@ -5101,6 +5073,7 @@ function openStandupModal(triggerEl) {
 }
 
 function closeStandupModal() {
+  BoardUI.clearCopies($("standup-modal"));
   const modal = $("standup-modal");
   if (!modal || modal.hidden) return;
   modal.hidden = true;
@@ -5117,29 +5090,15 @@ function closeStandupModal() {
   }
 }
 
-async function copyStandupMarkdown() {
+function copyStandupMarkdown() {
   const payload = state.standupData;
-  const md = payload && typeof payload.markdown === "string"
-    ? payload.markdown
-    : ((payload && typeof payload.text === "string") ? payload.text : "");
+  const md = payload?.markdown ?? payload?.text;
   if (!md) return;
-  const statusEl = $("standup-status");
-  try {
-    await copyTextToClipboard(md);
-    const msg = t("standup.copied");
-    if (statusEl) {
-      statusEl.textContent = msg;
-      statusEl.classList.remove("error");
-    }
-    showToast(msg, "ok");
-  } catch (error) {
-    const msg = fmt(t("copyFailed"), { error: error.message || error });
-    if (statusEl) {
-      statusEl.textContent = msg;
-      statusEl.classList.add("error");
-    }
-    showToast(msg, "error");
-  }
+  return BoardUI.copy($("standup-copy-btn"), md, t("standup.copied"), (message, error) => {
+    const status = $("standup-status");
+    status.textContent = message;
+    status.classList.toggle("error", error);
+  });
 }
 
 /* ------------------------------------------- batch actions & archive modal */
@@ -5545,7 +5504,7 @@ function closeDndModal(force) {
   syncBodyScrollLock();
 
   let target = state.dndReturnFocus;
-  if (!target || !document.contains(target) || target === document.body) {
+  if (!target || target.disabled || !document.contains(target) || target === document.body) {
     if (state.dndReturnTaskId) {
       target = document.querySelector(`#task-rows [data-id="${CSS.escape(state.dndReturnTaskId)}"]`);
     }
@@ -5624,7 +5583,7 @@ function openDndReworkModal(task) {
       if (version !== state.repoVersion) return;
       closeDndModal(true);
       showToast(t("actions.reworkOk", { id: task.id }), "ok");
-      await refreshAfterWrite(version);
+      await refreshAfterWrite(version, task.id);
     } catch (error) {
       if (version !== state.repoVersion) return;
       const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
@@ -5767,7 +5726,7 @@ async function openDndDoneModal(task) {
       if (version !== state.repoVersion) return;
       closeDndModal(true);
       showToast(t("actions.doneOk", { id: task.id }), "ok");
-      await refreshAfterWrite(version);
+      await refreshAfterWrite(version, task.id);
     } catch (error) {
       if (version !== state.repoVersion) return;
       const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
@@ -6460,58 +6419,6 @@ function showError(error) {
     `<span class="error">${escapeHTML(String(error && error.message || error))}</span>`;
 }
 
-function initLiquidGlint() {
-  if (typeof window.matchMedia === "function") {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    if (window.matchMedia("(pointer: coarse)").matches) return;
-  }
-  let activeCard = null;
-  let rafId = 0;
-  let pointerX = 0;
-  let pointerY = 0;
-
-  const clearGlint = () => {
-    if (rafId) {
-      cancelAnimationFrame(rafId);
-      rafId = 0;
-    }
-    if (activeCard) {
-      activeCard.classList.remove("is-glint");
-      activeCard = null;
-    }
-  };
-
-  const paintGlint = () => {
-    rafId = 0;
-    if (!activeCard || !activeCard.isConnected) {
-      activeCard = null;
-      return;
-    }
-    const rect = activeCard.getBoundingClientRect();
-    activeCard.style.setProperty("--gx", `${Math.round(pointerX - rect.left)}px`);
-    activeCard.style.setProperty("--gy", `${Math.round(pointerY - rect.top)}px`);
-    activeCard.classList.add("is-glint");
-  };
-
-  document.addEventListener("pointermove", (event) => {
-    if (state.lowResource || state.suspended) { clearGlint(); return; }
-    if (event.pointerType === "touch") return;
-    const target = event.target;
-    const card = target && target.closest ? target.closest(".stat-card, .kanban-card, .standup-kpi, .workspace-repo-btn, .empty-hero-card") : null;
-    if (card !== activeCard) {
-      if (activeCard) activeCard.classList.remove("is-glint");
-      activeCard = card;
-    }
-    if (!activeCard) return;
-    pointerX = event.clientX;
-    pointerY = event.clientY;
-    if (!rafId) rafId = requestAnimationFrame(paintGlint);
-  }, { passive: true });
-
-  document.addEventListener("pointerleave", clearGlint);
-  window.addEventListener("blur", clearGlint);
-}
-
 /* ------------------------------------------------------------------- main */
 
 function scanCommand() {
@@ -6534,7 +6441,7 @@ async function main() {
   readActionToken();
   applyUrlOverrides();
   applyTheme();
-  initLiquidGlint();
+  BoardUI.initMotion();
   await loadTexts();
   BoardUI.bind();
   try {
@@ -6547,14 +6454,8 @@ async function main() {
   $("demo-close").addEventListener("click", () => toggleDemoGuide(false));
   $("demo-conflict").addEventListener("click", () => openDetail("T003", $("demo-conflict")));
   $("demo-pr").addEventListener("click", () => openPrModal("T002", $("demo-pr")));
-  $("demo-copy").addEventListener("click", async () => {
-    try {
-      await copyTextToClipboard(scanCommand());
-      showToast(t("tour.copied"), "ok");
-    } catch (error) {
-      showToast(fmt(t("copyFailed"), { error: error.message }), "warn");
-    }
-  });
+  $("demo-copy").addEventListener("click", () =>
+    BoardUI.copy($("demo-copy"), scanCommand(), t("tour.copied")));
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("lang-toggle").addEventListener("click", () => {
     $("lang-toggle").disabled = true;

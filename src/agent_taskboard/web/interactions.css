@@ -68,6 +68,13 @@ body.low-resource #topbar { background: var(--ui-panel); }
   box-shadow: 0 1px 2px rgb(0 0 0 / 14%);
 }
 #new-task-btn:hover { filter: brightness(1.09); }
+#runner-preview-copy { display: inline-flex; align-items: center; gap: 4px; }
+[data-copy-state="busy"] { cursor: progress; }
+[data-copy-state] svg { transform-origin: center; }
+[data-copy-state="ok"]:not(.ctrl-btn-accent) svg { color: var(--status-success); }
+[data-copy-state="error"]:not(.ctrl-btn-accent) svg { color: var(--status-error); }
+[data-copy-state="ok"] svg { stroke-width: 2; }
+[data-copy-state="error"] { outline: 1px solid var(--status-error); outline-offset: 2px; }
 #cmdk-btn {
   gap: 7px;
   color: var(--ui-quiet);
@@ -118,10 +125,8 @@ body.low-resource #topbar { background: var(--ui-panel); }
 .summary-grid .stat-card[data-status="doing"]:not(.is-zero) .stat-num { color: var(--text-primary); }
 .stat-track {
   position: absolute;
-  bottom: 0;
-  left: 0;
-  width: 100%;
   height: 3px;
+  border-radius: 3px;
   background: var(--ui-subtle);
   overflow: hidden;
   pointer-events: none;
@@ -129,13 +134,85 @@ body.low-resource #topbar { background: var(--ui-panel); }
 .stat-track::before {
   position: absolute;
   content: "";
-  inset: 0 auto 0 0;
-  width: var(--share);
+  inset: 0;
+  transform-origin: left;
+  transform: scaleX(var(--share));
   background: var(--tone);
   border-radius: 3px;
 }
-.count-digit { display: inline-block; }
+.stat-num, .completion { font-variant-numeric: tabular-nums; }
+.count-digit {
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: bottom;
+}
+.count-digit > span { position: relative; display: block; }
+.count-digit > span::before {
+  content: attr(data-from);
+  position: absolute;
+  left: 0;
+  top: -100%;
+}
+.count-digit > .digit-down::before { top: 100%; }
+.completion {
+  display: flex;
+  position: absolute;
+  right: 17px;
+  top: calc(50% - 30px);
+  width: 52px;
+  height: 52px;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  color: var(--text-primary);
+  pointer-events: none;
+  line-height: 1.15;
+}
+.completion svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+  stroke: color-mix(in srgb, var(--tone) 17%, transparent);
+}
+.completion .arc { stroke: var(--tone); stroke-linecap: round; }
+.completion .percent { width: 21px; font-size: 14px; font-weight: 650; text-align: center; }
+.completion .percent.three-digits { font-size: 11px; letter-spacing: -.03em; }
+.completion .unit { font-size: 10px; font-weight: 600; color: var(--ui-quiet); }
+@media (max-width: 940px) {
+  .completion { display: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  body:is([data-motion="full"], [data-motion="auto"]:not(.low-resource)) .stat-track::before {
+    transition: transform 260ms var(--spring-press-ease);
+  }
+  body:is([data-motion="full"], [data-motion="auto"]:not(.low-resource)) .arc {
+    transition: stroke-dashoffset 260ms var(--spring-press-ease);
+  }
+}
+.motion-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ui-quiet);
+  white-space: nowrap;
+}
+#motion-mode {
+  appearance: auto;
+  font: inherit;
+  font-weight: 550;
+  color: var(--text-primary);
+  background: var(--ui-panel);
+  min-height: 29px;
+  border: 1px solid var(--ui-line);
+  padding: 2px 5px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+#motion-mode:hover { border-color: var(--ui-quiet); }
 #view-modes {
+  isolation: isolate;
   border: 1px solid var(--ui-line);
   background: var(--ui-subtle);
   border-radius: 11px;
@@ -143,6 +220,9 @@ body.low-resource #topbar { background: var(--ui-panel); }
   gap: 2px;
 }
 #view-modes .seg-btn {
+  position: relative;
+  font-weight: 550;
+  transition: color 115ms ease;
   height: 30px;
   display: inline-flex;
   align-items: center;
@@ -157,11 +237,19 @@ body.low-resource #topbar { background: var(--ui-panel); }
   white-space: nowrap;
 }
 #view-modes .seg-btn:hover { color: var(--text-primary); }
-#view-modes .seg-btn[aria-pressed="true"] {
-  background: var(--ui-layer);
-  color: var(--text-primary);
-  box-shadow: 0 1px 4px rgb(0 0 0 / 12%), inset 0 0 0 1px var(--ui-line);
+#view-modes .seg-btn[aria-pressed="true"] { color: var(--text-primary); }
+#view-modes .view-lens {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: -1;
+  border-radius: inherit;
+  transform-origin: left center;
+  background: color-mix(in srgb, var(--accent) 11%, var(--ui-layer));
+  box-shadow: 0 1px 4px rgb(0 0 0 / 11%), inset 0 1px 0 var(--glass-glint),
+    inset 0 0 0 1px color-mix(in srgb, var(--accent) 34%, var(--ui-line));
 }
+[data-theme="contrast"] #view-modes .view-lens { outline: 2px solid var(--ui-blue); }
 #view-modes .seg-btn[aria-pressed="true"] svg { color: var(--ui-blue); }
 #task-list-sec .task-quick-actions { gap: 6px; }
 .task-toolbar .pill-filter { border-radius: 8px; box-shadow: none; }
@@ -233,7 +321,8 @@ body.low-resource #topbar { background: var(--ui-panel); }
 @media (max-width: 720px) {
   .summary-grid .stat-card { border-radius: 11px; padding-bottom: 13px; }
   #view-modes .seg-btn { height: 32px; }
-  .stat-track { width: calc(100% - 18px); left: 9px; bottom: 6px; border-radius: 3px; }
+  .stat-track { width: calc(100% - 18px); left: 9px; bottom: 6px; }
+  #motion-mode { min-height: 34px; }
   #task-list-sec .card-head > div:first-child { min-width: 0; flex: 1 1 0; }
   #task-list-sub { font-size: 12px; }
   #topbar { position: relative; top: 0; }
@@ -249,8 +338,9 @@ body.low-resource #topbar { background: var(--ui-panel); }
   .board-source { gap: 2px 8px; align-items: center; }
   #task-source[open], #latest-update { max-width: 100%; }
   .board-source .resource-options { display: contents; }
-  #resource-toggle { order: 1; margin-inline-start: auto; }
-  #activity-state { order: 2; }
+  .motion-picker { order: 1; margin-inline-start: auto; }
+  #resource-toggle { order: 1; }
+  #activity-state { flex: 1 1 auto; order: 2; }
   #latest-update { order: 3; }
   #task-quick-actions .ctrl-btn { flex: 1; padding: 0 5px; font-size: 12px; }
   :lang(en) #task-quick-actions .ctrl-btn svg { display: none; }
@@ -301,6 +391,22 @@ body.low-resource #topbar { background: var(--ui-panel); }
   transform: none;
 }
 .kanban-col .kanban-card.is-dragging { opacity: .45; }
+.drop-slot {
+  display: grid;
+  place-items: center;
+  min-height: 44px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1.5px dashed var(--ui-blue);
+  color: var(--ui-blue);
+  background: var(--ui-panel);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  pointer-events: none;
+  overflow-wrap: anywhere;
+}
+.drop-slot + .kanban-empty { display: none; }
 .kanban-col .kanban-card-top { width: 100%; min-height: 18px; }
 .kanban-col .task-id, .kanban-col .kanban-card-meta { color: var(--ui-quiet); }
 .kanban-col :is(.kanban-card-title, .kanban-card-meta, .task-id, .latest-note) {
@@ -309,8 +415,6 @@ body.low-resource #topbar { background: var(--ui-panel); }
 }
 .kanban-col .latest-note { margin-top: 0; }
 .kanban-col .kanban-empty { color: var(--text-secondary); }
-/* The card contents sit above the pointer highlight. Keep that stacking
-   context inside the card so it cannot intercept the sibling move button. */
 .card-shell { position: relative; min-width: 0; isolation: isolate; }
 .card-shell .kanban-card { isolation: isolate; }
 .card-shell .kanban-card-top { padding-right: 25px; }
@@ -800,27 +904,22 @@ body.low-resource #topbar { background: var(--ui-panel); }
   to { opacity: 1; transform: none; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  body:not(.low-resource) :is(.toast, #move-menu, #board-tip) {
-    animation: ui-arrive 155ms ease-out;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .count-digit, #cmdk-modal .cmdk-card, #move-menu, .toast-stack .toast {
-    animation: none;
-    transition: none;
+  body:is(:not(.low-resource), [data-motion="full"]) :is(.toast, #move-menu, #board-tip) {
+    animation: ui-arrive 155ms var(--spring-press-ease);
   }
 }
 body.low-resource :is(.modal-card, .cmdk-card, .detail-panel, .detail-backdrop,
   .pill-filter, .seg-btn, .ctrl-btn, .kanban-card, .stat-card, .toast, .task-item) {
-  animation: none;
-  transition: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
-body.low-resource :is(.detail-panel, .modal-card) { background: var(--bg-surface); }
-body.low-resource :is(.stat-card, .kanban-card, .standup-kpi, .workspace-repo-btn, .empty-hero-card)::after {
-  display: none;
+body.low-resource:not([data-motion="full"]) :is(.modal-card, .cmdk-card, .detail-panel, .detail-backdrop,
+  .pill-filter, .seg-btn, .ctrl-btn, .kanban-card, .stat-card, .toast, .task-item,
+  .standup-card, .pr-card, .archive-card, .help-card, .dnd-modal-card) {
+  animation: none;
+  transition: none;
 }
+body.low-resource :is(.detail-panel, .modal-card) { background: var(--bg-surface); }
 [data-theme="contrast"] :is(.scope-btn, .lane-step, .stat-card, .move-trigger,
   .seg-btn, .plain-btn, .table-frame, .cmdk-item.is-active) {
   border: 1px solid currentColor;
