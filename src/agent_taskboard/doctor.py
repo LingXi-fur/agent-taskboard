@@ -19,7 +19,7 @@ from .sheet import Sheet, parse
 
 MIN_GIT_VERSION = (2, 38)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-_ENV_FLAGS_WITH_ARG = frozenset({"-u", "--unset", "-C", "--chdir", "-P"})
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MACOS_CODEX_FALLBACKS: tuple[Path, ...] = runner._MACOS_CODEX_FALLBACKS
 _RUNNERS_FIX_HINT = (
     "fix [runners.<agent>] entries in .taskboard/config.toml "
@@ -519,56 +519,336 @@ def _check_templates(cfg: config.Config | None) -> dict[str, Any]:
     )
 
 
-def _strip_outer_quotes(token: str, *, use_posix: bool) -> str:
-    if (
-        not use_posix
-        and len(token) >= 2
-        and token[0] == token[-1]
-        and token[0] in ('"', "'")
-    ):
-        return token[1:-1]
-    return token
-
-
-def _extract_runner_binary(command: str, *, posix: bool | None = None) -> str:
-    """Return the first executable token from a runner command template.
-
-    Skips leading ``KEY=VAL`` env-var prefixes as well as ``env`` wrapper
-    invocations (e.g. ``env KEY=VAL claude ...`` or ``/usr/bin/env -u VAR cmd``)
-    and strips surrounding quotes on non-POSIX (Windows) splits. Raises
-    ``ValueError`` when shell quoting is unbalanced or no executable token is
-    present.
-    """
-    use_posix = (os.name != "nt") if posix is None else posix
-    tokens = shlex.split(command, posix=use_posix)
-    idx = 0
-    total = len(tokens)
-    while idx < total:
-        raw = tokens[idx]
-        if _ENV_ASSIGN_RE.match(raw):
-            idx += 1
+def _iter_posix_tokens(command: str):
+    """Lazily yield ``(unquoted, raw)`` POSIX shell tokens (applying POSIX line continuation)."""
+    i = 0
+    n = len(command)
+    while i < n:
+        while i < n:
+            if command[i] in " \t":
+                i += 1
+            elif command[i : i + 2] == "\\\n":
+                i += 2
+            else:
+                break
+        if i >= n:
+            break
+        if command[i] in "\n;&|<>()":
+            ch = command[i]
+            i += 1
+            yield ch, ch
             continue
-        token = _strip_outer_quotes(raw, use_posix=use_posix)
+        unquoted: list[str] = []
+        raw: list[str] = []
+        while i < n and command[i] not in " \t\n;&|<>()":
+            if command[i : i + 2] == "\\\n":
+                i += 2
+                continue
+            ch = command[i]
+            if ch == "'":
+                raw.append(ch)
+                i += 1
+                while i < n and command[i] != "'":
+                    raw.append(command[i])
+                    unquoted.append(command[i])
+                    i += 1
+                if i >= n:
+                    raise ValueError("No closing quotation")
+                raw.append("'")
+                i += 1
+            elif ch == '"':
+                raw.append(ch)
+                i += 1
+                while i < n and command[i] != '"':
+                    if command[i : i + 2] == "\\\n":
+                        i += 2
+                        continue
+                    c = command[i]
+                    if c == "\\":
+                        if i + 1 >= n:
+                            raise ValueError("No closing quotation")
+                        nxt = command[i + 1]
+                        raw.append("\\" + nxt)
+                        if nxt in ('"', "\\", "$", "`"):
+                            unquoted.append(nxt)
+                        else:
+                            unquoted.append("\\" + nxt)
+                        i += 2
+                    else:
+                        raw.append(c)
+                        unquoted.append(c)
+                        i += 1
+                if i >= n:
+                    raise ValueError("No closing quotation")
+                raw.append('"')
+                i += 1
+            elif ch == "\\":
+                if i + 1 >= n:
+                    raise ValueError("No escaped character")
+                nxt = command[i + 1]
+                raw.append("\\" + nxt)
+                unquoted.append(nxt)
+                i += 2
+            else:
+                raw.append(ch)
+                unquoted.append(ch)
+                i += 1
+        yield "".join(unquoted), "".join(raw)
+
+
+_SHELL_RESERVED_VARS = frozenset({
+    "ATB_RUN_ID",
+    "BASH", "BASHOPTS", "BASH_SUBSHELL", "BASH_VERSINFO", "BASH_VERSION",
+    "COMP_WORDBREAKS", "DIRSTACK", "EPOCHREALTIME", "EPOCHSECONDS", "EUID",
+    "FUNCNAME", "GROUPS", "HISTCMD", "HOSTNAME", "HOSTTYPE", "IFS", "LINENO",
+    "MACHTYPE", "MAILCHECK", "OLDPWD", "OPTERR", "OPTIND", "OSTYPE",
+    "PIPESTATUS", "POSIXLY_CORRECT", "PPID", "PS1", "PS2", "PS4", "PWD",
+    "RANDOM", "SECONDS", "SHELL", "SHELLOPTS", "SHLVL", "SRANDOM", "UID", "_",
+})
+
+
+def _expand_posix_word(
+    raw_word: str,
+    *,
+    split_sensitive: bool = True,
+    env: dict[str, str] | None = None,
+    allow_unknown: bool = False,
+) -> str:
+    """Expand unquoted ``~`` and ASCII ``$VAR``/``${VAR}`` conservatively like POSIX sh."""
+    lookup_env = os.environ if env is None else env
+    out: list[str] = []
+    i = 0
+    n = len(raw_word)
+    if raw_word.startswith("~"):
+        slash = raw_word.find("/")
+        prefix = raw_word if slash < 0 else raw_word[:slash]
+        if not any(ch in prefix for ch in ("'", '"', "\\", "$")):
+            if prefix == "~" and "HOME" in lookup_env:
+                out.append(lookup_env["HOME"])
+            else:
+                out.append(os.path.expanduser(prefix))
+            i = len(prefix)
+
+    def _lookup_var(name: str) -> str:
+        if name == "IFS":
+            if allow_unknown:
+                # POSIX /bin/sh initializes IFS to space/tab/newline regardless of inherited env.
+                return " \t\n"
+            raise ValueError("shell-managed variable $IFS cannot be validated in runner command prefix")
+        if name in _SHELL_RESERVED_VARS or name.startswith("BASH_"):
+            if allow_unknown:
+                return ""
+            raise ValueError(f"shell-managed or runtime variable ${name} cannot be validated in runner command prefix")
+        if name not in lookup_env:
+            if allow_unknown:
+                return ""
+            raise ValueError(f"unset variable ${name} cannot be validated in runner command prefix")
+        return lookup_env[name]
+
+    def _read_var(pos: int) -> tuple[str, int] | None:
+        if pos + 1 < n and raw_word[pos + 1] == "{":
+            close = raw_word.find("}", pos + 2)
+            if close > pos + 2:
+                name = raw_word[pos + 2 : close]
+                if _ENV_NAME_RE.fullmatch(name):
+                    return _lookup_var(name), close + 1
+            raise ValueError("unsupported shell parameter expansion in runner command prefix")
+        if pos + 1 < n and raw_word[pos + 1].isascii() and (
+            raw_word[pos + 1].isalpha() or raw_word[pos + 1] == "_"
+        ):
+            end = pos + 2
+            while end < n and raw_word[end].isascii() and (
+                raw_word[end].isalnum() or raw_word[end] == "_"
+            ):
+                end += 1
+            return _lookup_var(raw_word[pos + 1 : end]), end
+        if pos + 1 < n and raw_word[pos + 1] in "(@*?$-!#0123456789":
+            raise ValueError("unsupported shell expansion in runner command prefix")
+        return None
+
+    while i < n:
+        ch = raw_word[i]
+        if ch == "'":
+            i += 1
+            while i < n and raw_word[i] != "'":
+                out.append(raw_word[i])
+                i += 1
+            i += 1
+        elif ch == '"':
+            i += 1
+            while i < n and raw_word[i] != '"':
+                c = raw_word[i]
+                if c == "\\" and i + 1 < n:
+                    nxt = raw_word[i + 1]
+                    if nxt in ('"', "\\", "$", "`"):
+                        out.append(nxt)
+                    else:
+                        out.append("\\" + nxt)
+                    i += 2
+                elif c == "`":
+                    raise ValueError("command substitution is not supported in runner command prefix")
+                elif c == "$":
+                    expanded = _read_var(i)
+                    if expanded is not None:
+                        val, i = expanded
+                        out.append(val)
+                    else:
+                        out.append("$")
+                        i += 1
+                else:
+                    out.append(c)
+                    i += 1
+            i += 1
+        elif ch == "\\" and i + 1 < n:
+            out.append(raw_word[i + 1])
+            i += 2
+        elif ch == "`":
+            raise ValueError("command substitution is not supported in runner command prefix")
+        elif ch == "$":
+            expanded = _read_var(i)
+            if expanded is not None:
+                if split_sensitive:
+                    raise ValueError(
+                        "unquoted variable expansion in runner command prefix is subject to field splitting; quote it"
+                    )
+                val, i = expanded
+                out.append(val)
+            else:
+                out.append("$")
+                i += 1
+        else:
+            if split_sensitive and ch in "*?[":
+                raise ValueError("unquoted glob pattern in runner command prefix")
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _is_shell_assignment(raw_word: str) -> bool:
+    """Return True only when ``NAME=`` is unquoted and unescaped in POSIX sh."""
+    eq = raw_word.find("=")
+    return eq > 0 and bool(_ENV_NAME_RE.fullmatch(raw_word[:eq]))
+
+
+def _extract_runner_invocation(
+    command: str, *, posix: bool | None = None, syntax_checked: bool = False,
+    expand_env: bool = False, env: dict[str, str] | None = None,
+) -> list[tuple[str, str | None, bool]]:
+    """Return ``[(executable, path_override, allow_builtin), ...]`` for simple wrappers."""
+    use_posix = (os.name != "nt") if posix is None else posix
+    if use_posix:
+        # sh -n already checked the rendered command. Stop at the executable:
+        # later $(cat ...) substitutions do not affect prefix resolution.
+        token_stream = _iter_posix_tokens(command)
+        tokens = iter(token_stream if syntax_checked else list(token_stream))
+    else:
+        from .cli import _split_windows_command
+        tokens = iter((tok, tok) for tok in _split_windows_command(command))
+    steps: list[tuple[str, str | None, bool]] = []
+    path_override: str | None = None
+    external_only = False
+    # Context-sensitive wrapper FSM:
+    # - "shell": initial shell prefix (unquoted VAR=val, bare exec, bare command, env, call)
+    # - "exec_opts" / "exec_target": after `exec` (only `--`, then env or external target)
+    # - "command_opts" / "command_target": after `command` (only `--`, then env or target)
+    # - "env_opts": after `env` (portable `-`/`-i`/`-u NAME`/`--`, then VAR=val/env/target)
+    # - "env_assign": after `env` options ended (only VAR=val, env, or external target)
+    state = "shell"
+    for token, raw in tokens:
+        if state == "shell" and (_is_shell_assignment(raw) if use_posix else bool(_ENV_ASSIGN_RE.match(token))):
+            name, _, raw_val = raw.partition("=")
+            if expand_env and use_posix:
+                val = _expand_posix_word(
+                    raw_val, split_sensitive=False, env=env, allow_unknown=(name != "PATH"),
+                )
+            else:
+                val = token.partition("=")[2]
+            if name == "PATH":
+                path_override = val
+            continue
+        if expand_env and use_posix:
+            # Allow non-PATH assignment RHS values (e.g. `env FOO="x$IFS/test"`) to
+            # reference shell/unset vars without altering executable or PATH lookup.
+            non_path_env_assign = (
+                state in ("env_opts", "env_assign")
+                and _is_shell_assignment(raw)
+                and raw.partition("=")[0] != "PATH"
+            )
+            if non_path_env_assign:
+                name, _, raw_val = raw.partition("=")
+                val = _expand_posix_word(raw_val, split_sensitive=True, env=env, allow_unknown=True)
+                token = f"{name}={val}"
+            else:
+                token = _expand_posix_word(raw, split_sensitive=True, env=env, allow_unknown=False)
+        if state == "env_opts" and token.startswith("-"):
+            if token == "--":
+                state = "env_assign"
+            elif token in ("-", "-i"):
+                path_override = ""
+            elif token == "-u":
+                nxt = next(tokens, None)
+                unset_name = (
+                    _expand_posix_word(nxt[1], split_sensitive=True, env=env, allow_unknown=False)
+                    if (nxt is not None and expand_env and use_posix)
+                    else (nxt[0] if nxt is not None else None)
+                )
+                if not unset_name or not _ENV_NAME_RE.fullmatch(unset_name):
+                    raise ValueError(f"invalid env -u variable name {unset_name!r}")
+                if unset_name == "PATH":
+                    path_override = ""
+            else:
+                raise ValueError(f"unsupported env option {token!r}")
+            continue
+        if state == "exec_opts" and token.startswith("-"):
+            if token == "--":
+                state = "exec_target"
+                continue
+            raise ValueError(f"unsupported exec option {token!r}")
+        if state == "command_opts" and token.startswith("-"):
+            if token == "--":
+                state = "command_target"
+                continue
+            raise ValueError(f"unsupported command option {token!r}")
         if not token:
             raise ValueError("empty executable token")
-        base = os.path.basename(token.replace("\\", "/"))
-        if base == "env":
-            idx += 1
-            while idx < total:
-                flag = _strip_outer_quotes(tokens[idx], use_posix=use_posix)
-                if flag == "--":
-                    idx += 1
-                    break
-                if flag in _ENV_FLAGS_WITH_ARG:
-                    idx += 2
-                    continue
-                if flag.startswith("-") and len(flag) > 1:
-                    idx += 1
-                    continue
-                break
+        if state in ("env_opts", "env_assign") and _ENV_ASSIGN_RE.match(token):
+            name, _, value = token.partition("=")
+            if name == "PATH":
+                path_override = value
+            if state == "env_opts":
+                state = "env_assign"
             continue
-        return token
+        base = os.path.basename(token.replace("\\", "/")).lower()
+        if base == "env":
+            # Validate every env wrapper (bare, explicit path, or case variant) under
+            # the PATH active when it is invoked, alongside the wrapped command.
+            steps.append((token, path_override, False))
+            external_only = True
+            state = "env_opts"
+            continue
+        if use_posix and base in ("exec", "command"):
+            if state == "shell" and token == "exec":
+                external_only = True
+                state = "exec_opts"
+                continue
+            if state == "shell" and token == "command":
+                state = "command_opts"
+                continue
+            raise ValueError(f"unsupported wrapper {token!r}")
+        if state == "shell" and not use_posix and token.lower() == "call":
+            continue
+        steps.append((token, path_override, not external_only and not steps))
+        return steps
     raise ValueError("no executable token found")
+
+
+def _extract_runner_binary(command: str, *, posix: bool | None = None,
+                           syntax_checked: bool = False) -> str:
+    """Unwrap simple command prefixes without evaluating shell expressions."""
+    steps = _extract_runner_invocation(
+        command, posix=posix, syntax_checked=syntax_checked,
+    )
+    return steps[-1][0]
 
 
 def _find_runner_binary(

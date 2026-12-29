@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
-from agent_taskboard import config, diffview, doctor, runner, sheet as sheet_mod, top_tui
+from agent_taskboard import config, diffview, doctor, gitops, runner, sheet as sheet_mod, top_tui
 from agent_taskboard.errors import AtbError, ConfigError
 from agent_taskboard.adapters import base as adapter_base
 from agent_taskboard.adapters.codex import CodexAdapter
@@ -39,7 +39,7 @@ def _py_cmd() -> str:
 
 
 def _git_env(base: Path) -> dict[str, str]:
-    env = os.environ.copy()
+    env = gitops.worktree_env()
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     env["GIT_CONFIG_SYSTEM"] = os.devnull
     env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -1028,7 +1028,7 @@ class RunnerPlanAndExecuteTests(unittest.TestCase):
             proc = mock.Mock(pid=42424, stdout=None, returncode=0)
             proc.poll.return_value = 0
             with (
-                mock.patch.object(subprocess, "Popen", return_value=proc),
+                mock.patch.object(runner, "subprocess", wraps=subprocess, Popen=mock.Mock(return_value=proc)),
                 mock.patch.object(runner, "_process_identity", return_value={}),
                 mock.patch.object(runner, "_write_json_atomic", side_effect=OSError("disk full")),
                 mock.patch.object(runner, "_terminate_process_group", return_value=False) as kill,
@@ -1062,7 +1062,7 @@ class RunnerPlanAndExecuteTests(unittest.TestCase):
             proc = mock.Mock(pid=os.getpid() + 100, stdout=None, returncode=None)
             proc.poll.return_value = None
             with (
-                mock.patch.object(subprocess, "Popen", return_value=proc),
+                mock.patch.object(runner, "subprocess", wraps=subprocess, Popen=mock.Mock(return_value=proc)),
                 mock.patch.object(runner, "_process_identity", return_value={}),
                 mock.patch.object(runner, "_terminate_process_group", return_value=False) as kill,
                 mock.patch.object(runner, "_pid_alive", return_value=True),

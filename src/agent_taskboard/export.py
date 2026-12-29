@@ -20,7 +20,7 @@ from typing import Any
 
 from . import checks, config, gitops, history, sessions, stale
 from .adapters.base import USAGE_KEYS
-from .sheet import Sheet
+from .sheet import TASK_ID_RE, Sheet
 
 #: Bump only for a breaking change (see the module docstring).
 SCHEMA_VERSION = 1
@@ -91,7 +91,7 @@ def _merge_map(repo_root: Path, cfg: config.Config) -> dict[str, str]:
     if proc.returncode != 0:
         return {}
     pattern = re.compile(
-        rf"^Merge \S+ \((?P<id>{re.escape(cfg.id_prefix)}\d{{3,}}): "
+        rf"^Merge \S+ \((?P<id>{TASK_ID_RE.pattern}): "
     )
     merges: dict[str, str] = {}
     for line in proc.stdout.splitlines():

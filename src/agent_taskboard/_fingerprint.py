@@ -206,7 +206,7 @@ def read_regular_file(
 
 
 def is_markdown_filename(name: str) -> bool:
-    return (name.lower() if os.name == "nt" else name).endswith(".md")
+    return name.lower().endswith(".md")
 
 
 def _is_directory(path: Path, parent: _Directory | None = None, *, directory_ctx=_directory) -> bool:

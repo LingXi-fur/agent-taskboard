@@ -38,8 +38,8 @@ jobs:
         run: atb doctor
       - name: Validate task sheets
         run: atb lint --format github
-      # atb check --all skips active tasks missing either base or branch.
-      # Without --test, a missing worktree passes if committed changes are in scope.
+      # atb check --all warns about unreadable sheets or missing base, branch or worktree.
+      # Use --strict to fail on incomplete coverage. A missing worktree also fails --test.
       # Keep atb doctor and the atb status --json readiness gate for full PR coverage.
       - name: Check active task scopes
         run: atb check --all --format github

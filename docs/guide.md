@@ -112,7 +112,7 @@ atb init --target main --test "pytest -q" --agent-rules --hooks
 atb init --agent-rules CLAUDE.md
 ```
 
-`atb init` auto-detects the repository's default/current branch and common test commands (`cargo test`, `go test ./...`, `bun`/`pnpm`/`yarn`/`npm test`, `pytest`, `make test`, or `python3 -m unittest discover -s tests`). Use `--target` and `--test` to override the detected values on first initialization (an existing `.taskboard/config.toml` is never overwritten). Pass `--agent-rules [FILE]` (defaults to `AGENTS.md`) to write or idempotently update an `atb` workflow rules snippet that AI coding agents read automatically, and pass `--hooks` to install the opt-in worktree-aware `pre-commit` scope guard and `pre-push` no-push protection hooks in the same command (`atb init --agent-rules --hooks`).
+`atb init` auto-detects the repository's default/current branch and common test commands (`cargo test`, `go test ./...`, `bun`/`pnpm`/`yarn`/`npm test`, `pytest`, `make test`, or `python3 -m unittest discover -s tests`). When no stack is detected, init writes `test = ""`. This disables the test requirement unless a sheet provides a command. Scope and worktree checks still apply. Use `--target` and `--test` to override the detected values on first initialization (an existing `.taskboard/config.toml` is never overwritten). Pass `--agent-rules [FILE]` (defaults to `AGENTS.md`) to write or idempotently update an `atb` workflow rules snippet that AI coding agents read automatically, and pass `--hooks` to install the opt-in worktree-aware `pre-commit` scope guard and `pre-push` no-push protection hooks in the same command (`atb init --agent-rules --hooks`).
 
 On first setup, `atb init --json` reports `detected_stack` and `test`. Reads of `package.json`, `pyproject.toml`, `setup.cfg` and `Makefile` skip symlinks, pipes and files over 64 KiB.
 
@@ -1148,6 +1148,7 @@ Default paths are bold. Project paths start at the checkout root. Use `--repo PA
 | `codex` | `.codex/config.toml` | **`~/.codex/config.toml`** |
 | `antigravity` | — | **`~/.gemini/antigravity/mcp_config.json`** |
 
+- `atb mcp --install generic --config FILE --dry-run` previews an `mcpServers` JSON edit. Generic installs and removals require `--config` or `--target`. User paths honor absolute `XDG_CONFIG_HOME` on Linux and `APPDATA` on Windows.
 - `--target FILE` overrides either operation’s location, including for Antigravity. Outside a checkout, project scope needs `--repo` or `--target`. Installation uses the same server arguments as `--print-config`. Demo mode records only `mcp --demo`.
 - Both `--install` and `--uninstall` preview by default. Add `--json` for `action`, `applied`, `backup_path` and `preview`. An identical entry (`unchanged`) or missing removal target (`absent`) causes no writes.
 - `--apply` saves a sibling `.bak`, `.bak.1`, etc. before atomically replacing an existing file. Backups may contain secrets. Keep them out of version control. Configs must be regular UTF-8 files up to 1 MiB. JSON is reformatted while retaining other settings and servers. Codex updates keep comments and explicit subtables. Removal includes that server’s subtables. Convert inline or dotted `mcp_servers` definitions to separate tables first.
@@ -1178,7 +1179,7 @@ atb run T001 --cmd 'codex exec - < {prompt_file}' --lang en --timeout 1800 --jso
 
 - `--list-presets` prints example `[runners.<agent>]` entries for Claude Code, Codex, OpenCode, Gemini CLI, Antigravity, and Aider (opt-in only).
 - `--preset NAME` selects a built-in preset for one run and is mutually exclusive with `--cmd`. The run records the chosen preset and the task keeps its assigned agent.
-- `antigravity` passes the handoff to local `agy` over standard input, using `gemini-4-neon-medium` in plan mode. Check availability with `agy models`. For another model, copy the configuration from `--list-presets`, retain `protocol = "agy"`, edit the model and use the configured runner. Inspect the local prompt preview first. Running sends task content, paths and test commands to the model provider and may use tools and account quota. The log stores the final answer or a brief error. Use trusted repositories only. The separate `gemini` preset invokes Gemini CLI.
+- `antigravity` passes the handoff to local `agy` over standard input, using the configured default model in plan mode. Check availability with `agy models`. For another model, copy the configuration from `--list-presets`, retain `protocol = "agy"`, add `--model NAME` and use the configured runner. Inspect the local prompt preview first. Running sends task content, paths and test commands to the model provider and may use tools and account quota. The log stores the final answer or a brief error. Use trusted repositories only. The separate `gemini` preset invokes Gemini CLI.
 - `--cmd TEMPLATE` overrides `[runners.<agent>].command` for one run. The runner escapes these bare placeholders for the shell — `{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`.
 - `--start` automatically creates/resumes the task's worktree first if status is `todo` or `rework`.
 - `--check` automatically runs scope verification + configured tests (`atb check --test`) after the agent exits.
@@ -1250,9 +1251,9 @@ repository errors and invalid task IDs. With no findings, GitHub output is silen
 and SARIF 2.1.0 contains an empty `results` array. Preflight errors such as an
 invalid board configuration produce a report and exit 2.
 
-`atb check --all` skips active tasks missing either `base` or `branch`.
-Without `--test`, a task with a missing worktree passes if its committed changes
-are within scope. For complete PR enforcement, pair the scope check with
+`atb check --all` warns about unreadable or malformed sheets and active tasks missing
+`base`, `branch` or a worktree. Use `--strict` to fail on incomplete coverage.
+A missing worktree also fails `--test`. For complete PR enforcement, pair the scope check with
 `atb doctor` and a readiness gate that blocks unready reviews using `atb status --json`.
 
 Format selection preserves exit codes. Lint warnings alone pass. Uncommitted

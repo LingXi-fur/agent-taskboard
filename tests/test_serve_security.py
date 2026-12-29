@@ -1059,7 +1059,12 @@ class ServeSecurityTests(unittest.TestCase):
         obs_port = obs_server.server_address[1]
         obs_thread = threading.Thread(target=obs_server.serve_forever, daemon=True)
         obs_thread.start()
-        with socket.create_connection(("127.0.0.1", obs_port), timeout=2.0) as sock:
+        # Start mid-bucket so a legitimate TTL rollover cannot interrupt
+        # the 250 ms observation. Keep the real elapsed time between polls.
+        start = time.monotonic()
+        with (mock.patch.object(serve, "time", wraps=time) as clock,
+              socket.create_connection(("127.0.0.1", obs_port), timeout=2.0) as sock):
+            clock.monotonic.side_effect = lambda: 90.0 + (time.monotonic() - start)
             try:
                 sock.sendall(
                     f"GET /api/v1/stream HTTP/1.1\r\nHost: 127.0.0.1:{obs_port}\r\n\r\n".encode("ascii")

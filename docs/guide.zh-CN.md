@@ -111,7 +111,7 @@ atb init --target main --test "pytest -q" --agent-rules --hooks
 atb init --agent-rules CLAUDE.md
 ```
 
-`atb init` 会自动探测仓库当前/默认分支以及常见项目栈的测试命令（`cargo test`、`go test ./...`、`bun`/`pnpm`/`yarn`/`npm test`、`pytest`、`make test`，默认回退到 `python3 -m unittest discover -s tests`）。首次初始化时可用 `--target` 与 `--test` 手动覆盖（已有 `.taskboard/config.toml` 时绝不覆盖）。传入 `--agent-rules [FILE]`（默认 `AGENTS.md`）可幂等写入或更新给 AI Agent 阅读的 `atb` 协作规则片段；传入 `--hooks` 可在初始化同时一键安装 worktree 感知的 `pre-commit` 范围守卫与 `pre-push` 防误推钩子（例如 `atb init --agent-rules --hooks`）。
+`atb init` 会自动探测仓库当前/默认分支以及常见项目栈的测试命令（`cargo test`、`go test ./...`、`bun`/`pnpm`/`yarn`/`npm test`、`pytest`、`make test`、`python3 -m unittest discover -s tests`）。未识别到技术栈时写入 `test = ""`，只有任务单另设命令时才要求测试通过，范围和工作树检查仍生效。首次初始化时可用 `--target` 与 `--test` 手动覆盖（已有 `.taskboard/config.toml` 时绝不覆盖）。传入 `--agent-rules [FILE]`（默认 `AGENTS.md`）可幂等写入或更新给 AI Agent 阅读的 `atb` 协作规则片段；传入 `--hooks` 可在初始化同时一键安装 worktree 感知的 `pre-commit` 范围守卫与 `pre-push` 防误推钩子（例如 `atb init --agent-rules --hooks`）。
 
 首次初始化时，`atb init --json` 会返回 `detected_stack` 和 `test`。读取 `package.json`、`pyproject.toml`、`setup.cfg` 和 `Makefile` 时，只接受不超过 64 KiB 的普通文件，跳过符号链接和命名管道。
 
@@ -1094,6 +1094,7 @@ atb mcp --uninstall cursor --apply
 | `codex` | `.codex/config.toml` | **`~/.codex/config.toml`** |
 | `antigravity` | — | **`~/.gemini/antigravity/mcp_config.json`** |
 
+- `atb mcp --install generic --config FILE --dry-run` 可预览 `mcpServers` JSON 变更。通用安装和移除必须指定 `--config` 或 `--target`。用户路径支持 Linux 的 `XDG_CONFIG_HOME` 和 Windows 的 `APPDATA` 绝对路径。
 - `--target FILE` 可覆盖安装和移除路径，也适用于 Antigravity。项目范围在仓库外须指定 `--repo` 或 `--target`。安装参数与 `--print-config` 一致，演示模式仅写入 `mcp --demo` 启动参数。
 - `--install` 和 `--uninstall` 默认只预览。加上 `--json` 可查看 `action`、`applied`、`backup_path` 和 `preview`。配置相同（`unchanged`）或待移除的条目不存在（`absent`）时不会写入。
 - `--apply` 会在原子替换已有文件前，在同一目录创建 `.bak`、`.bak.1` 等备份。备份可能含密钥，请勿提交。仅接受不超过 1 MiB 的 UTF-8 普通文件。JSON 会重新排版，保留其他服务和设置。Codex 更新时保留注释和显式子表，移除时一并删除该服务的子表。请先将内联或点分键形式的 `mcp_servers` 改为独立表。
@@ -1124,7 +1125,7 @@ atb run T001 --cmd 'codex exec - < {prompt_file}' --lang zh --timeout 1800 --jso
 
 - `--list-presets` 打印 Claude Code、Codex、OpenCode、Gemini CLI、Antigravity 与 Aider 的 `[runners.<agent>]` 示例配置（纯可选，默认不自动执行任何外部命令）。
 - `--preset NAME` 仅为这次运行选择内置预设，和 `--cmd` 互斥。任务负责人保持不变，运行记录显示选中的预设。
-- `antigravity` 使用本机 `agy` 的标准输入，默认模型为 `gemini-4-neon-medium`，采用规划模式。用 `agy models` 确认可用性。要切换模型，可复制 `--list-presets` 中的配置，保留 `protocol = "agy"` 并修改模型，之后使用配置运行任务。运行前检查本地交接预览，任务内容、路径和测试命令会发送给模型提供方，可能使用工具和账号额度。日志保留最终回答或简短错误。仅用于可信的仓库。`gemini` 预设单独调用 Gemini CLI。
+- `antigravity` 使用本机 `agy` 的标准输入，使用本机默认模型，采用规划模式。用 `agy models` 确认可用性。要切换模型，可复制 `--list-presets` 中的配置，保留 `protocol = "agy"` 并添加 `--model NAME`，之后使用配置运行任务。运行前检查本地交接预览，任务内容、路径和测试命令会发送给模型提供方，可能使用工具和账号额度。日志保留最终回答或简短错误。仅用于可信的仓库。`gemini` 预设单独调用 Gemini CLI。
 - `--cmd TEMPLATE` 临时覆盖本次运行的命令模板；运行器会自动转义以下占位符 `{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}`。
 - `--start` 当任务处于 `todo` 或 `rework` 时先自动建好 / 恢复独立 worktree。
 - `--check` 在 Agent 进程结束后自动运行范围校验与配置好的测试命令（`atb check --test`）。
@@ -1191,7 +1192,7 @@ GitHub Actions 在任务单上标注 lint 问题、测试失败、任务检查�
 SARIF 改为定位到任务单 `.taskboard/tasks/<id>.md`，仓库级错误或任务 ID 无效时定位到 `.taskboard/config.toml`。
 没有发现问题时，GitHub 格式不输出内容，SARIF 2.1.0 报告的 `results` 为空数组。配置无效等预检错误会先输出报告，再以退出码 2 结束。
 
-`atb check --all` 会跳过缺少 `base` 或 `branch` 的活跃任务。未加 `--test` 时，即使工作树（worktree）缺失，只要已提交的改动未越界，任务仍会通过。
+`atb check --all` 会警告无法读取或格式错误的任务单，以及缺少 `base`、`branch` 或工作树（worktree）的活跃任务。使用 `--strict` 时这些情况均导致失败，使用 `--test` 时缺失工作树也会导致失败。
 要完整把关 PR，请同时运行 `atb doctor`，并用 `atb status --json` 拦截尚未满足合并条件的待审任务。
 
 切换格式不影响退出码。只有警告时 lint 仍通过。未提交改动会触发警告，仅在加上 `--strict` 时导致检查失败。

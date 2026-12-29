@@ -39,6 +39,7 @@ class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.home = self.root / "home"
+        self.enterContext(patch.dict(os.environ, APPDATA="", XDG_CONFIG_HOME=""))
         self.enterContext(patch.object(Path, "home", return_value=self.home))
         self.enterContext(patch.object(config, "find_repo_root", return_value=self.root))
 
@@ -62,7 +63,7 @@ class InstallerTests(unittest.TestCase):
         return data
 
     def test_all_clients_lifecycle_and_print_parity(self):
-        self.assertEqual(mcp_install.INSTALLABLE_CLIENTS, CLIENTS)
+        self.assertEqual(mcp_install.INSTALLABLE_CLIENTS, (*CLIENTS, "generic"))
         (self.root / "repo space").mkdir()
         for client in CLIENTS:
             with self.subTest(client=client):
@@ -133,6 +134,17 @@ class InstallerTests(unittest.TestCase):
                       "Dry-run only — pass --apply to write atomically (automatic backup created)."):
             self.assertIn(token, summary)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_platform_config_overrides_use_disposable_paths(self):
+        self.assertEqual(os.environ["APPDATA"], "")
+        self.assertEqual(os.environ["XDG_CONFIG_HOME"], "")
+        for platform, key in (("win32", "APPDATA"), ("linux", "XDG_CONFIG_HOME")):
+            dest = self.root / platform
+            with patch.dict(os.environ, {key: str(dest)}), patch("sys.platform", platform), \
+                    patch.object(mcp_install, "os", wraps=os) as env:
+                env.name = "nt" if platform == "win32" else "posix"
+                env.environ = os.environ
+                self.assertEqual(mcp_install._target("codex", "user", None, None), dest / "codex/config.toml")
 
     def test_validation(self):
         for flags in (["--json"], ["--target", "config"], ["--apply"], ["--scope", "user"]):
@@ -638,7 +650,7 @@ class StackTests(unittest.TestCase):
                          '[tool.poetry.dependencies]\npytest = false'):
                 with self.subTest(text=text):
                     manifest.write_text(text, encoding="utf-8")
-                    self.assertEqual(config.detect_test_command(root)[1], "python-unittest")
+                    self.assertEqual(config.detect_test_command(root), ("", "none"))
             for text in ("[tool.pytest]", "[tool.pytest.ini_options]",
                          '[project]\ndependencies = ["PyTest>=8"]',
                          '[project.optional-dependencies]\ntest = ["pytest[testing]"]',
@@ -661,7 +673,7 @@ class StackTests(unittest.TestCase):
             ({"pyproject.toml", "uv.lock"}, ("uv run pytest", "python-uv-pytest")),
             ({"pyproject.toml"}, ("pytest", "python-pytest")),
             ({"setup.cfg"}, ("pytest", "python-pytest")),
-            ({"gradlew", "build.gradle"}, ("./gradlew test", "gradle")),
+            ({"gradlew", "gradlew.bat", "build.gradle"}, ("gradlew.bat test" if os.name == "nt" else "./gradlew test", "gradle")),
             ({"build.gradle"}, ("gradle test", "gradle")),
             ({"build.gradle.kts"}, ("gradle test", "gradle")),
             ({"pom.xml"}, ("mvn test", "maven")),
@@ -671,7 +683,7 @@ class StackTests(unittest.TestCase):
             ({"mix.exs"}, ("mix test", "elixir")),
             ({"composer.json", "phpunit.xml"}, ("./vendor/bin/phpunit", "php-phpunit")),
             ({"composer.json", "phpunit.xml.dist"}, ("./vendor/bin/phpunit", "php-phpunit")),
-            ({"Gemfile", "composer.json", "uv.lock"}, (config.DEFAULTS["test"], "python-unittest")),
+            ({"Gemfile", "composer.json", "uv.lock"}, ("", "none")),
         ):
             with self.subTest(files=files), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -682,6 +694,8 @@ class StackTests(unittest.TestCase):
                         text = {"pyproject.toml": '[project]\ndependencies = ["pytest>=8"]',
                                 "setup.cfg": "[tool:pytest]"}.get(name, "")
                         (root / name).write_text(text, encoding="utf-8")
+                        if name == "gradlew":
+                            (root / name).chmod(0o755)
                 self.assertEqual(config.detect_test_command(root), expected)
 
     def test_node_fallbacks(self):
@@ -706,10 +720,10 @@ class StackTests(unittest.TestCase):
             package.write_text('{"scripts":{"test":"custom"},"devDependencies":{"vitest":"*"}}', encoding="utf-8")
             self.assertEqual(config.detect_test_command(root), ("pnpm test", "pnpm"))
             (root / "bun.lockb").touch()
-            self.assertEqual(config.detect_test_command(root), ("bun test", "bun"))
+            self.assertEqual(config.detect_test_command(root), ("bun run test", "bun"))
 
     def test_unsafe_manifests_are_skipped(self):
-        default = (config.DEFAULTS["test"], "python-unittest")
+        default = ("", "none")
         for name, signal in (("package.json", '{"scripts":{"test":"custom"}}'),
                              ("pyproject.toml", "[tool.pytest.ini_options]"),
                              ("setup.cfg", "[tool:pytest]"), ("Makefile", "test:")):

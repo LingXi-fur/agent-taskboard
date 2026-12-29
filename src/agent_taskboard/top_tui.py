@@ -482,12 +482,12 @@ def collect_snapshot(
             row["test_cmd"] = (
                 str(raw_cmd).strip()
                 if isinstance(raw_cmd, str) and raw_cmd.strip()
-                else ((sheet.test if sheet and sheet.test else None) or (cfg.test or None))
+                else (checks.effective_test_command(sheet, cfg) or None if sheet else ((cfg.test or "").strip() or None))
             )
             row["test_duration"] = test_rec.get("duration")
             row["test_exit_code"] = test_rec.get("exit_code")
         else:
-            row["test_cmd"] = (sheet.test if sheet and sheet.test else None) or (cfg.test or None)
+            row["test_cmd"] = checks.effective_test_command(sheet, cfg) or None if sheet else ((cfg.test or "").strip() or None)
             row["test_duration"] = None
             row["test_exit_code"] = None
 

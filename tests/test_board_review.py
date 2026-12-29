@@ -10,7 +10,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
-from agent_taskboard import sheet as sheet_mod
+from agent_taskboard import config, sheet as sheet_mod
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -82,7 +82,7 @@ class BoardReviewTests(unittest.TestCase):
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "exit_code": exit_code,
             "duration": 0.1,
-            "command": "python3 -c 'pass'",
+            "command": config.load_config(tmp).test,
             "output": "",
         }
         with (runs_dir / f"{tid}.jsonl").open("a", encoding="utf-8") as handle:

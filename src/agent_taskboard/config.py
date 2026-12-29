@@ -22,8 +22,8 @@ from .errors import ConfigError
 
 # Shared by the lightweight argument parser and the lazily imported stdio server.
 MCP_CLIENTS = ("claude", "cursor", "codex", "antigravity", "opencode")
-INSTALLABLE_CLIENTS = (*MCP_CLIENTS, "opencode-v1")
-MCP_CONFIG_CHOICES = (*INSTALLABLE_CLIENTS, "all")
+MCP_CONFIG_CHOICES = (*MCP_CLIENTS, "opencode-v1", "all")
+INSTALLABLE_CLIENTS = (*MCP_CLIENTS, "opencode-v1", "generic")
 
 #: Default values for the known configuration keys (DESIGN.md section 3).
 DEFAULTS: dict[str, Any] = {
@@ -105,30 +105,24 @@ def render_config_toml(
     )
 
 
+@gitops.per_worktree()
 def detect_target_branch(repo_root: str | os.PathLike) -> str:
     """Detect the repository's default/current branch, falling back to ``main``."""
     root = Path(repo_root)
-    try:
-        proc = subprocess.run(
-            ["git", "symbolic-ref", "--short", "HEAD"],
-            cwd=str(root),
-            env=gitops.git_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if proc.returncode == 0:
-            name = proc.stdout.strip()
-            if name:
-                return name
-    except OSError:
-        pass
-    for candidate in ("main", "master"):
-        if gitops.branch_exists(candidate, cwd=root):
+    for ref, prefix in (("HEAD", "refs/heads/"), ("refs/remotes/origin/HEAD", "refs/remotes/origin/")):
+        try:
+            result = gitops._run(["symbolic-ref", "-q", ref], cwd=root, check=False)
+        except OSError:
+            return DEFAULTS["target"]
+        name = result.stdout.strip()
+        if not result.returncode and name.startswith(prefix):
+            return name.removeprefix(prefix)
+    branches = gitops.local_branch_names(root) or set()
+    for candidate in ("main", "master", "trunk", "develop"):
+        if candidate in branches:
             return candidate
+    if len(branches) == 1:
+        return next(iter(branches))
     return DEFAULTS["target"]
 
 
@@ -163,12 +157,55 @@ def _uses_pytest(text: str) -> bool:
     return False
 
 
-def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
-    """Infer a sensible test command and stack label from repository files.
+def _go_work_patterns(root: Path, text: str) -> list[str]:
+    """Collect literal, repository-local use paths from a bounded go.work."""
+    patterns: dict[str, None] = {}
+    block = False
+    for line in text.splitlines():
+        line = line.partition("//")[0].strip()
+        if not line:
+            continue
+        if block:
+            if line == ")":
+                block = False
+                continue
+        else:
+            directive = line.split(None, 1)
+            if len(directive) != 2 or directive[0] != "use":
+                continue
+            line = directive[1]
+            if line == "(":
+                block = True
+                continue
+        if line.startswith(('"', "`")) and line.endswith(line[0]):
+            line = line[1:-1]
+        elif " " in line:
+            continue
+        name = line.removeprefix("./").rstrip("/")
+        if len(name) > 4096 or not re.fullmatch(r"[\w .@+-]+(?:/[\w .@+-]+)*", name):
+            continue
+        member = root
+        for part in name.split("/"):
+            member /= part
+            if part in (".", "..") or part != part.strip():
+                break
+            try:
+                info = member.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                break
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                break
+        else:
+            pattern = f"./{name}/..."
+            patterns[f'"{pattern}"' if " " in name else pattern] = None
+    return list(patterns)
 
-    Falls back to ``python3 -m unittest discover -s tests`` so bare/empty repos
-    keep the historical default.
-    """
+
+def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
+    """Return an empty command when no supported test setup is evident."""
     root = Path(repo_root)
 
     from ._fingerprint import read_regular_file
@@ -185,72 +222,131 @@ def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
         except (OSError, ValueError):
             return ""
 
-    def has_file(*, suffix: tuple[str, ...]) -> bool:
+    def directory(name: str) -> bool:
+        path = root / name
+        return not path.is_symlink() and path.is_dir()
+
+    def json_manifest(name: str) -> dict:
         try:
-            with os.scandir(root) as files:
-                return any(
-                    f.name.endswith(suffix) and f.is_file(follow_symlinks=False) for f in files
-                )
-        except OSError:
-            return False
+            data = json.loads(manifest(name))
+        except (ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def table(data: dict, key: str) -> dict:
+        value = data.get(key)
+        return value if isinstance(value, dict) else {}
 
     if marker("Cargo.toml"):
         return ("cargo test", "rust")
     if marker("go.mod"):
         return ("go test ./...", "go")
+    if marker("go.work"):
+        patterns = _go_work_patterns(root, manifest("go.work"))
+        return ("go test " + " ".join(patterns or ["./..."]), "go")
+    if marker("deno.json") or marker("deno.jsonc"):
+        return ("deno test", "deno")
 
     if marker("package.json"):
-        if marker("bun.lock") or marker("bun.lockb"):
-            return ("bun test", "bun")
-        try:
-            data = json.loads(manifest("package.json"))
-        except (ValueError, RecursionError):
-            data = {}
-        scripts = data.get("scripts") if isinstance(data, dict) else None
-        test = scripts.get("test") if isinstance(scripts, dict) else None
-        pnpm, yarn = marker("pnpm-lock.yaml"), marker("yarn.lock")
+        data = json_manifest("package.json")
+        manager = str(data.get("packageManager", "")).partition("@")[0]
+        if manager not in ("npm", "pnpm", "yarn", "bun"):
+            manager = next((name for lock, name in (
+                ("bun.lock", "bun"), ("bun.lockb", "bun"),
+                ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+            ) if marker(lock)), "npm")
+        test = table(data, "scripts").get("test")
         if isinstance(test, str) and test.strip() and "no test specified" not in test.lower():
-            if pnpm:
-                return ("pnpm test", "pnpm")
-            if yarn:
-                return ("yarn test", "yarn")
-            return ("npm test", "node")
+            if manager == "bun":
+                return ("bun run test", "bun")
+            return (f"{manager} test", "node" if manager == "npm" else manager)
+        if manager == "bun":
+            return ("bun test", "bun")
 
-        deps = data.get("devDependencies") if isinstance(data, dict) else None
-        if not isinstance(deps, dict):
-            deps = {}
+        deps = table(data, "devDependencies") | table(data, "dependencies")
+        runner = {"pnpm": "pnpm exec", "yarn": "yarn"}.get(manager, "npx")
         extensions = ("ts", "js", "mts", "mjs", "cts", "cjs")
         if "vitest" in deps or any(marker(f"vitest.config.{ext}") for ext in extensions):
-            runner = "pnpm exec" if pnpm else "yarn" if yarn else "npx"
             return (f"{runner} vitest run", "vitest")
         if "jest" in deps or any(marker(f"jest.config.{ext}") for ext in (*extensions, "json")):
-            return ("npx jest", "jest")
+            return (f"{runner} jest", "jest")
 
-    if (marker("pytest.ini") or marker("conftest.py") or _uses_pytest(manifest("pyproject.toml"))
-            or "[tool:pytest]" in manifest("setup.cfg")):
+    try:
+        with os.scandir(root) as files:
+            names = [f.name for f in files if f.name.endswith((".sln", ".csproj", ".txt"))
+                     and f.is_file(follow_symlinks=False)]
+    except OSError:
+        names = []
+    requirements = [name for name in names if name.startswith("requirements") and name.endswith(".txt")]
+    project = manifest("pyproject.toml")
+    if (marker("pytest.ini") or marker("conftest.py") or _uses_pytest(project)
+            or "[tool:pytest]" in manifest("setup.cfg")
+            or any(re.search(r"(?im)^\s*pytest(?:\s|$|[\[<>=!~;])", manifest(name))
+                   for name in requirements)):
         if marker("uv.lock"):
             return ("uv run pytest", "python-uv-pytest")
+        if marker("poetry.lock"):
+            return ("poetry run pytest", "python-poetry-pytest")
         return ("pytest", "python-pytest")
+    if marker("tox.ini"):
+        return ("tox", "python-tox")
 
-    if marker("gradlew"):
-        return ("./gradlew test", "gradle")
-    if marker("build.gradle") or marker("build.gradle.kts"):
+    windows = os.name == "nt"
+
+    def wrapper(name: str) -> bool:
+        return marker(name) and (windows or os.access(root / name, os.X_OK))
+
+    if wrapper("gradlew.bat" if windows else "gradlew"):
+        return ("gradlew.bat test" if windows else "./gradlew test", "gradle")
+    if marker("build.gradle") or marker("build.gradle.kts") or (not windows and marker("gradlew")):
         return ("gradle test", "gradle")
-    if marker("pom.xml"):
+    if wrapper("mvnw.cmd" if windows else "mvnw"):
+        return ("mvnw.cmd test" if windows else "./mvnw test", "maven")
+    if marker("pom.xml") or (not windows and marker("mvnw")):
         return ("mvn test", "maven")
-    if has_file(suffix=(".sln", ".csproj")):
+    if any(name.endswith((".sln", ".csproj")) for name in names):
         return ("dotnet test", "dotnet")
-    if marker("Gemfile") and not (root / "spec").is_symlink() and (root / "spec").is_dir():
-        return ("bundle exec rspec", "ruby-rspec")
+    if marker("Package.swift"):
+        return ("swift test", "swift")
+    if marker("build.zig"):
+        return ("zig build test", "zig")
+    if marker("CMakeLists.txt"):
+        return ("ctest --output-on-failure", "cmake")
+    if marker("Gemfile"):
+        if directory("spec"):
+            return ("bundle exec rspec", "ruby-rspec")
+        if directory("test"):
+            return ("bundle exec rake test", "ruby-rake")
     if marker("mix.exs"):
         return ("mix test", "elixir")
-    if marker("composer.json") and (marker("phpunit.xml") or marker("phpunit.xml.dist")):
+    composer = json_manifest("composer.json")
+    script = table(composer, "scripts").get("test")
+    if (isinstance(script, str) and script.strip()) or (isinstance(script, list) and script):
+        return ("composer test", "php-composer")
+    if ("pestphp/pest" in table(composer, "require-dev") or "pestphp/pest" in table(composer, "require")
+            or (directory("tests") and marker("tests/Pest.php"))
+            or (directory("vendor") and directory("vendor/bin") and marker("vendor/bin/pest"))):
+        return ("./vendor/bin/pest", "php-pest")
+    if marker("phpunit.xml") or marker("phpunit.xml.dist"):
         return ("./vendor/bin/phpunit", "php-phpunit")
-    if not marker("pyproject.toml") and not marker("setup.py"):
-        if re.search(r"(?m)^test\s*:", manifest("Makefile")):
-            return ("make test", "make")
-
-    return (DEFAULTS["test"], "python-unittest")
+    make_test = re.search(r"(?m)^test[ \t]*:", manifest("Makefile"))
+    if directory("tests"):
+        if marker("uv.lock"):
+            return ("uv run python -m unittest discover -s tests", "python-uv-unittest")
+        if marker("poetry.lock"):
+            return ("poetry run python -m unittest discover -s tests", "python-poetry-unittest")
+        if (not make_test and (requirements or marker("pyproject.toml") or marker("setup.py"))) or any(
+            not path.is_symlink() and path.is_file() for path in (root / "tests").rglob("*.py")
+        ):
+            return (DEFAULTS["test"], "python-unittest")
+    if make_test:
+        return ("make test", "make")
+    # Source-only Python layouts can use discovery from the project root.
+    if directory("src") and any(
+        not path.is_symlink() and path.is_file() for path in (root / "src").glob("*.py")
+    ):
+        return ("python3 -m unittest discover", "python-unittest")
+    return ("", "none")
 
 
 def write_agent_rules(repo_root: Path, filename: str = "AGENTS.md") -> tuple[Path, str]:
@@ -607,6 +703,10 @@ def parse_config(repo_root: Path, raw: bytes) -> Config:
     except (ValueError, RecursionError) as exc:
         raise ConfigError(f"invalid config file {config_path}: {exc}") from exc
 
+    if "test_command" in data:
+        if "test" in data and data["test"] != data["test_command"]:
+            raise ConfigError("conflicting values for 'test' and 'test_command'")
+        data["test"] = data.pop("test_command")
     merged: dict[str, Any] = dict(DEFAULTS)
     extra: dict[str, Any] = {}
     for key, value in data.items():

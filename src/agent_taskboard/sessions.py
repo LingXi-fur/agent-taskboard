@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from . import adapters, config
 from .adapters.base import USAGE_KEYS
 from .paths import is_host_abs
-from .sheet import Sheet
+from .sheet import TASK_ID_RE, Sheet
 
 if TYPE_CHECKING:
     from .cache import ParseCache
@@ -220,7 +220,8 @@ BASIS_TIME_WINDOW = "time_window"
 
 #: `atb start T001` / `atb check T002` ... in tool calls or messages.
 ATB_COMMAND_RE = re.compile(
-    r"\batb\s+(?:start|check|review|sync|done|prompt|note)\s+(?P<id>[A-Za-z]+\d+)\b"
+    r"\batb\s+(?:start|check|review|sync|done|prompt|note|run|show|diff|pr)\s+"
+    rf"(?P<id>{TASK_ID_RE.pattern})(?![\w-])"
 )
 
 #: Absolute paths in tool evidence (POSIX or Windows drive letters).

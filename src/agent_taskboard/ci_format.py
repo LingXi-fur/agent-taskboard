@@ -57,9 +57,18 @@ def _safe_rel_path(raw: str) -> str | None:
     return raw
 
 
-def _task(task_id: str) -> tuple[str, str | None]:
+def _task(task_id: str, sheet_file: str | None = None) -> tuple[str, str | None]:
     if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id) or ".." in task_id:
         return "unknown", None
+    if (
+        isinstance(sheet_file, str)
+        and "/" not in sheet_file
+        and "\\" not in sheet_file
+        and ".." not in sheet_file
+        and sheet_file.lower().endswith(".md")
+        and sheet_file[:-3] == task_id
+    ):
+        return task_id, f".taskboard/tasks/{sheet_file}"
     return task_id, f".taskboard/tasks/{task_id}.md"
 
 
@@ -103,8 +112,8 @@ def _lint_findings(result: dict[str, Any]) -> Iterator[_Finding]:
 
 
 def _check_findings(payload: dict[str, Any]) -> Iterator[_Finding]:
-    for item in payload.get("tasks", [payload]):
-        task_id, sheet = _task(item["id"])
+    for item in (*payload.get("tasks", [payload]), *payload.get("skipped", [])):
+        task_id, sheet = _task(item["id"], item.get("sheet_file"))
         for key, reason in (("denied", "denied by scope"), ("outside", "outside allowed scope")):
             for name in item.get(key, []):
                 path = _safe_rel_path(name)
@@ -124,6 +133,9 @@ def _check_findings(payload: dict[str, Any]) -> Iterator[_Finding]:
         if item.get("error") is not None:
             message = _error_message(item["error"])
             yield _Finding(task_id, "task-error", "error", f"{task_id}: {message}", sheet)
+        if item.get("warning"):
+            message = _error_message(item["warning"])
+            yield _Finding(task_id, "incomplete-coverage", "warning", f"{task_id}: {message}", sheet)
         if item.get("uncommitted"):
             message = f"{task_id}: uncommitted changes in {len(item['uncommitted'])} file(s)"
             yield _Finding(task_id, "uncommitted", "warning", message, sheet)

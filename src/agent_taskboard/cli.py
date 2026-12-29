@@ -219,7 +219,7 @@ def _load_task_with_revision(repo_root: Path, task_id: str) -> tuple[Sheet, str]
         resolved_repo = repo_root.resolve()
         resolved_root = tasks_dir.resolve()
         resolved_path = path.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise SheetError(f"{path.name}: cannot read task sheet") from exc
     if not resolved_root.is_relative_to(resolved_repo) or not resolved_path.is_relative_to(resolved_root):
         raise AtbError(f"task {task_id!r} not found")
@@ -245,40 +245,52 @@ def _check_task_revision(repo_root: Path, task_id: str, expected_revision: str) 
 
 def _load_tasks(
     repo_root: Path, status: str | None = None, *, match_id: bool = False,
+    invalid: list[str] | None = None,
+    invalid_files: list[tuple[str, str]] | None = None,
+    sheet_files: dict[int, str] | None = None,
 ) -> list[Sheet]:
     board_dir = repo_root / ".taskboard"
     tasks_dir = _tasks_dir(repo_root)
     sheets: list[Sheet] = []
-    if board_dir.is_symlink() or not tasks_dir.is_dir() or tasks_dir.is_symlink():
-        return sheets
     try:
-        resolved_repo = repo_root.resolve()
         resolved_root = tasks_dir.resolve()
-    except OSError:
+        if (board_dir.is_symlink() or tasks_dir.is_symlink()
+                or not resolved_root.is_relative_to(repo_root.resolve())):
+            raise OSError("unsafe tasks directory")
+        paths = sorted((p for p in tasks_dir.iterdir() if _fingerprint.is_markdown_filename(p.name)),
+                       key=lambda p: (completion._task_id_sort_key(p.stem), p.name))
+    except (OSError, RuntimeError) as exc:
+        if invalid is not None or invalid_files is not None:
+            if isinstance(exc, RuntimeError):
+                raise CheckError("Cannot resolve the board tasks directory") from exc
+            raise AtbError("Cannot enumerate task sheets. Check the board tasks directory") from exc
         return sheets
-    if not resolved_root.is_relative_to(resolved_repo):
-        return sheets
-    for path in sorted(tasks_dir.glob("*.md")):
-        if path.is_symlink() or not path.is_file():
-            continue
+    for path in paths:
         try:
-            if not path.resolve().is_relative_to(resolved_root):
-                continue
+            if (path.is_symlink() or not path.is_file()
+                    or not path.resolve().is_relative_to(resolved_root)):
+                raise SheetError("expected a regular task sheet")
             sheet = parse(path.read_text(encoding="utf-8"))
             if sheet.id != path.stem:
-                continue
-        except (AtbError, UnicodeDecodeError, OSError):
-            continue  # skip sheets that cannot be read or do not parse
+                raise SheetError("task id does not match its filename")
+        except (AtbError, ValueError, RuntimeError, OSError):
+            if invalid is not None:
+                invalid.append(path.stem)
+            if invalid_files is not None:
+                invalid_files.append((path.stem, path.name))
+            continue
         if match_id and not _TASK_ID_RE.fullmatch(sheet.id):
             continue
         if status is not None and sheet.status != status:
             continue
+        if sheet_files is not None:
+            sheet_files[id(sheet)] = path.name
         sheets.append(sheet)
     return sheets
 
 
 def _render_branch(pattern: str, agent: str, slug: str) -> str:
-    return pattern.replace("{agent}", agent).replace("{slug}", slug)
+    return pattern.replace("{agent}", slugify(agent, "agent")).replace("{slug}", slug)
 
 
 def _dedup(paths: list[str]) -> list[str]:
@@ -987,7 +999,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
         raise AtbError(f"task {args.id} has no branch; run 'atb start {args.id}' first")
 
     worktree = checks.resolve_worktree(cfg, sheet)
-    test_cmd = sheet.test or cfg.test
+    test_cmd = checks.effective_test_command(sheet, cfg)
     sync_hint = ""
     try:
         _ahead, behind = gitops.rev_list_count(
@@ -1390,6 +1402,18 @@ def _execute_test(command: str, worktree: Path, timeout: int, env: dict | None) 
     start = time.monotonic()
     if not argv:
         return {"exit_code": 2, "duration": 0.0, "output": "(empty test command)"}
+    # CreateProcess does not use cwd for executable lookup. Only qualify
+    # explicit local paths and known wrappers, never shadow PATH tools.
+    if os.name == "nt" and (argv[0].lower() in {"mvnw.cmd", "gradlew.bat"}
+                            or argv[0].startswith(("./", ".\\"))):
+        local = worktree / argv[0]
+        if local.is_symlink() or not local.is_file():
+            return {
+                "exit_code": 127,
+                "duration": 0.0,
+                "output": f"test executable not found in worktree: {argv[0]}",
+            }
+        argv[0] = str(local.absolute())
     try:
         proc = subprocess.Popen(
             argv,
@@ -1529,15 +1553,33 @@ def _check_task(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *, run_tests: bool, strict: bool = False,
     ci_report: bool = False,
 ) -> dict:
-    if not sheet.base:
-        raise AtbError(f"task {sheet.id} not started (base is empty); run 'atb start {sheet.id}' first")
-    if not sheet.branch:
-        raise AtbError(f"task {sheet.id} has no branch")
-
+    missing = [key for key in ("base", "branch") if not getattr(sheet, key).strip()]
+    if missing:
+        raise AtbError(f"task {sheet.id} not started (missing {', '.join(missing)}); run 'atb start {sheet.id}' first")
+    if "worktree" in sheet.extra and not isinstance(sheet.extra["worktree"], str):
+        raise AtbError("Invalid worktree path. Repair the task sheet")
     worktree = checks.resolve_worktree(cfg, sheet)
+    present = worktree.is_dir()
+    issues = []
+    if strict and not gitops.resolve_target_commit(sheet.base, cwd=repo_root):
+        issues.append("Recorded base does not resolve to a commit")
+    if not present:
+        if not gitops.branch_exists(sheet.branch, cwd=repo_root):
+            issues.append("Task branch does not exist")
+        if issues:
+            issues.append("missing_worktree: restore the task worktree")
+        elif run_tests:
+            raise AtbError("missing_worktree: restore the task worktree before running tests")
+    if issues:
+        failure = {"id": sheet.id, "ok": False, "error": ". ".join(issues)}
+        if not present:
+            failure["missing_worktree"] = True
+        return failure
+    if present and (strict or run_tests):
+        checks.require_task_worktree(repo_root, worktree, sheet.branch)
 
     committed = checks.task_committed(sheet, cfg, repo_root)
-    uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
+    uncommitted = gitops.uncommitted_files(worktree) if present else []
     all_paths = _dedup(committed + uncommitted)
 
     classification = scope.classify(all_paths, sheet.allow, sheet.deny)
@@ -1550,10 +1592,8 @@ def _check_task(
 
     test_result: dict | None = None
     test_error = None
-    if run_tests:
-        if not worktree.exists():
-            raise AtbError(f"worktree {worktree} does not exist")
-        command = sheet.test or cfg.test
+    command = checks.effective_test_command(sheet, cfg)
+    if run_tests and command:
         try:
             if cfg.isolate_home:
                 test_result, home_files = _run_test_isolated(
@@ -1589,6 +1629,15 @@ def _check_task(
         "uncommitted": uncommitted,
         "ok": exit_code == 0,
     }
+    if not present:
+        payload["missing_worktree"] = True
+        payload["error" if strict else "warning"] = (
+            "missing_worktree: restore the task worktree to check uncommitted files"
+        )
+        if strict:
+            payload["ok"] = False
+    if run_tests and not command:
+        payload["test_skipped"] = "no test command configured"
     if test_error:
         payload["error"] = test_error
     if test_result is not None:
@@ -1648,36 +1697,70 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
     if getattr(args, "all", False):
         if args.id:
             raise AtbError("atb check: cannot pass both a task ID and --all")
-        active = [
-            s for s in _load_tasks(repo_root)
-            if s.status in checks.ACTIVE_STATUSES and s.base and s.branch
-        ]
+        invalid_files: list[tuple[str, str]] = []
         results: list[dict] = []
-        any_failed = False
-        for sheet in active:
+        skipped: list[dict] = []
+        sheet_files: dict[int, str] = {}
+
+        def _attach_sheet_file(entry: dict, task_id: str, sheet_file: str | None) -> dict:
+            if sheet_file and sheet_file != f"{task_id}.md":
+                entry["sheet_file"] = sheet_file
+            return entry
+
+        def incomplete(task_id: str, reason: str, *, sheet_file: str | None = None) -> None:
+            if args.strict:
+                results.append(_attach_sheet_file({"id": task_id, "ok": False, "error": reason}, task_id, sheet_file))
+            else:
+                skipped.append(_attach_sheet_file({"id": task_id, "warning": reason}, task_id, sheet_file))
+
+        try:
+            sheets = _load_tasks(repo_root, invalid_files=invalid_files, sheet_files=sheet_files)
+        except CheckError as exc:
+            incomplete("tasks", str(exc))
+            sheets = []
+        # A broken header cannot reliably establish even the task status.
+        for task_id, filename in invalid_files:
+            incomplete(task_id, "Malformed or unreadable task sheet. Check its header and filename", sheet_file=filename)
+        for sheet in sheets:
+            if sheet.status not in checks.ACTIVE_STATUSES:
+                continue
+            sfile = sheet_files.get(id(sheet))
+            missing = [key for key in ("base", "branch") if not getattr(sheet, key).strip()]
+            if missing:
+                incomplete(
+                    sheet.id,
+                    f"Missing {', '.join(missing)}. Repair the sheet or run atb start {sheet.id}",
+                    sheet_file=sfile,
+                )
+                continue
             try:
                 payload = _check_task(
                     repo_root, cfg, sheet, run_tests=args.test, strict=args.strict, ci_report=ci_report,
                 )
-                if not payload.get("ok"):
-                    any_failed = True
-                results.append(payload)
-            except (AtbError, OSError) as exc:
-                if not ci_report and isinstance(exc, OSError):
-                    raise
-                any_failed = True
-                results.append({"id": sheet.id, "ok": False, "error": str(exc)})
+                results.append(_attach_sheet_file(payload, sheet.id, sfile))
+            except (AtbError, OSError, ValueError, RuntimeError) as exc:
+                results.append(_attach_sheet_file({"id": sheet.id, "ok": False, "error": str(exc)}, sheet.id, sfile))
+        any_failed = any(not item["ok"] for item in results)
         if fmt != "text":
-            _print_report("check", fmt, {"tasks": results, "ok": not any_failed})
-        elif not results:
+            report = {"tasks": results, "ok": not any_failed}
+            if skipped:
+                report["skipped"] = skipped
+            _print_report("check", fmt, report)
+        elif not results and not skipped:
             print("No active tasks to check" if lang == "en" else "没有活跃任务可检查")
         else:
+            for item in skipped:
+                print(f"warning: skipped {item['id']}: {item['warning']}")
             for item in results:
                 mark = "✓" if item.get("ok") else "✗"
                 if item.get("error"):
                     print(f"{mark} {item['id']}: {item['error']}")
                     continue
                 extra = []
+                if item.get("warning"):
+                    extra.append(f"warning: {item['warning']}")
+                if item.get("test_skipped"):
+                    extra.append(f"test skipped: {item['test_skipped']}")
                 if item.get("denied"):
                     extra.append(f"denied={len(item['denied'])}")
                 if item.get("outside"):
@@ -1708,9 +1791,11 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
             raise
         _print_report("check", fmt, {"id": args.id, "ok": False, "error": str(exc)})
         return exc.exit_code if isinstance(exc, AtbError) else 2
-    uncommitted = payload["uncommitted"]
+    uncommitted = payload.get("uncommitted", [])
     if fmt != "text":
         _print_report("check", fmt, payload)
+    elif payload.get("error") and "changed_files" not in payload:
+        print(f"✗ {sheet.id}: {payload['error']}")
     else:
         denied = payload["denied"]
         outside = payload["outside"]
@@ -1731,11 +1816,15 @@ def _check(args: argparse.Namespace, fmt: str) -> int:
         else:
             print("  (none)")
         print("uncommitted:")
-        if uncommitted:
+        if payload.get("missing_worktree"):
+            print("  " + (payload.get("error") or payload["warning"]))
+        elif uncommitted:
             for path in uncommitted:
                 print(f"  - {path}")
         else:
             print("  (none)")
+        if payload.get("test_skipped"):
+            print(f"test skipped: {payload['test_skipped']}")
         if test_result is not None:
             print(f"test: exit {test_result['exit_code']} in {test_result['duration']}s")
             if test_result.get("home_writes"):
@@ -2019,6 +2108,7 @@ def _task_board_row(
                 outside=outside,
                 uncommitted=uncommitted_paths,
                 test_result=row["test"],
+                test_command=checks.effective_test_command(sheet, cfg),
                 test_evidence=evidence,
                 target=cfg.target,
                 target_conflicts=target_conflicts,
@@ -2341,6 +2431,7 @@ def _review_record(
         "branch": sheet.branch,
         "base": sheet.base,
         "test": checks.test_status(evidence) if evidence is not None else checks.last_test_result(repo_root, sheet.id),
+        "test_command": checks.effective_test_command(sheet, cfg),
         "rework_count": hist["rework_count"],
         "events": hist["events"],
         "last_test_detail": last_test_detail,
@@ -2693,7 +2784,7 @@ def _test_config_hint(
     """Explain ``test_not_passed`` when the repo may have no test command."""
     if not any(item["code"] == "test_not_passed" for item in blockers):
         return None
-    if sheet.test:
+    if (sheet.test or "").strip():
         return None
     if checks.last_test_record(repo_root, sheet.id) is not None:
         return None
@@ -4165,8 +4256,12 @@ def cmd_mcp(args: argparse.Namespace) -> int:
         client = "opencode-v1" if args.format == "v1" else "opencode"
     else:
         install_client = args.install or args.uninstall
-        if not install_client and (args.apply or args.scope or args.target is not None or args.json):
-            raise AtbError("--apply, --scope, --target and --json require --install or --uninstall")
+        if isinstance(args.target, list):
+            if len({Path(value).absolute() for value in args.target}) > 1:
+                raise AtbError("--config and --target must name the same file")
+            args.target = args.target[0]
+        if not install_client and (args.apply or args.dry_run or args.scope or args.target is not None or args.json):
+            raise AtbError("--apply, --dry-run, --scope, --target/--config and --json require --install or --uninstall")
     start = None
     if getattr(args, "repo", None) is not None:
         try:
@@ -4246,6 +4341,7 @@ def _run_control(repo_root: Path, task_id: str, args: argparse.Namespace) -> int
     return 1 if payload.get("error") else 0
 
 
+@gitops.per_worktree()
 def cmd_run(args: argparse.Namespace) -> int:
     if getattr(args, "list_presets", False):
         if args.json:
@@ -4280,7 +4376,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         if args.start and sheet.status in ("todo", "rework"):
             _require_commits(repo_root)
-            _start_task(repo_root, cfg, sheet, expected_revision=expected_revision)
+            base = runner.validate_start(repo_root, cfg, sheet, **options)
+            _start_task(repo_root, cfg, sheet, base_ref=base, expected_revision=expected_revision)
             started_now = True
         result = runner.execute_run(repo_root, cfg, sheet, **options)
     result["started"] = started_now
@@ -4308,6 +4405,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(result["output_tail"].rstrip("\n"))
         if check_payload is not None:
             check_word = "OK" if check_payload.get("ok") else "FAIL"
+            if check_payload.get("error"):
+                print(f"check: {check_word} ({check_payload['error']})")
+                return 1
             print(
                 f"check: {check_word} (changed={check_payload['changed_files']}, "
                 f"denied={len(check_payload['denied'])}, "
@@ -4696,7 +4796,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_init = sub.add_parser("init", help="create .taskboard/ and auto-detected config")
     p_init.add_argument("--target", type=_nonempty_arg, help="merge target branch (default: auto-detected)")
-    p_init.add_argument("--test", type=_nonempty_arg, help="default test command (default: auto-detected from repo files)")
+    p_init.add_argument("--test", type=str.strip, help="default test command (auto-detected, use an empty string to disable)")
     p_init.add_argument(
         "--agent-rules",
         nargs="?",
@@ -4854,7 +4954,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("id", nargs="?", help="task id, e.g. T001 (omit with --all)")
     p_check.add_argument("--all", action="store_true", help="check all active tasks (doing/review/rework)")
     p_check.add_argument("--test", action="store_true", help="run the test command in the worktree")
-    p_check.add_argument("--strict", action="store_true", help="fail on uncommitted changes too")
+    p_check.add_argument("--strict", action="store_true", help="fail on uncommitted changes or incomplete task coverage")
     p_check.add_argument(
         "--isolate-home",
         action="store_true",
@@ -5197,9 +5297,11 @@ def build_parser() -> argparse.ArgumentParser:
                             help="preview adding or updating the agent-taskboard server")
     mcp_action.add_argument("--uninstall", choices=config.INSTALLABLE_CLIENTS,
                             help="preview removing the agent-taskboard server")
-    p_mcp.add_argument("--apply", action="store_true", help="write changes atomically with a backup")
+    write_mode = p_mcp.add_mutually_exclusive_group()
+    write_mode.add_argument("--dry-run", action="store_true", help="preview changes without writing (default)")
+    write_mode.add_argument("--apply", action="store_true", help="write changes atomically with a backup")
     p_mcp.add_argument("--scope", choices=("project", "user"), help="choose the client config location")
-    p_mcp.add_argument("--target", metavar="FILE", help="override the client config file path")
+    p_mcp.add_argument("--target", "--config", action="append", metavar="FILE", help="override the client config file path")
     p_mcp.add_argument("--json", action="store_true", help="report the install or uninstall plan as JSON")
     p_mcp.set_defaults(func=cmd_mcp)
 

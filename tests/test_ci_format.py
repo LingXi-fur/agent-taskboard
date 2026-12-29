@@ -356,9 +356,13 @@ class CliTests(SarifAssertions, BoardFixture):
             self.path.with_name(task_id + ".md").write_text(sheet.dump(task), encoding="utf-8")
         raw, _ = self.invoke(0, "check", "--all", "--json")
         self.assertEqual([t["id"] for t in json.loads(raw)["tasks"]], ["T001"])
-        self.assertEqual(self.ci_outputs(0, "check", "--all"), ("", []))
+        self.assertEqual([t["id"] for t in json.loads(raw)["skipped"]], ["T002", "T003"])
+        lines, results = self.ci_outputs(0, "check", "--all")
+        self.assertEqual(lines.count("::warning "), 3)
+        self.assertEqual([r["level"] for r in results], ["warning"] * 3)
         _, results = self.ci_outputs(1, "check", "--all", "--test")
-        self.assertEqual([r["properties"]["taskId"] for r in results], ["T001"])
+        self.assertEqual([r["properties"]["taskId"] for r in results], ["T001", "T002", "T003"])
+        self.assertEqual([r["level"] for r in results], ["error", "warning", "warning"])
 
     def test_clean_and_violations(self):
         for args in (("lint", "T001"), ("check", "T001"), ("check", "--all")):

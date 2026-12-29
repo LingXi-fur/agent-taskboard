@@ -298,7 +298,7 @@ def build_pr(
         },
         "test": {
             **render.test_evidence_fields(evidence),
-            "ok": evidence["passed"],
+            "ok": test_result == "ok",
             "result": test_result,
             "last_run": last_run,
         },
@@ -466,7 +466,10 @@ def render_pr_markdown(data: dict[str, Any], *, lang: str = "en") -> str:
     test_info = data.get("test") or {}
     last_run = test_info.get("last_run")
     test_ok = bool(test_info.get("ok"))
-    if last_run is None:
+    if test_info.get("state") == "disabled":
+        test_status = "未启用" if zh else "Disabled"
+        test_detail = "未配置测试命令" if zh else "No test command configured"
+    elif last_run is None:
         test_status = "⚠️ 未记录" if zh else "⚠️ Not recorded"
         test_detail = (
             "未找到 `atb check --test` 运行记录"

@@ -330,11 +330,8 @@ def _read_header_fields(path: str) -> tuple[str, str, str] | None:
 
 
 def _task_id_sort_key(task_id: str) -> tuple[int, str, int, str]:
-    idx = 0
-    length = len(task_id)
-    while idx < length and task_id[idx].isalpha():
-        idx += 1
-    if idx < length <= 128 and task_id.isascii() and task_id[idx:].isdigit():
+    idx = len(task_id.rstrip("0123456789"))
+    if idx < len(task_id) <= 128 and task_id.isascii():
         return (0, task_id[:idx], int(task_id[idx:]), task_id)
     return (1, task_id, 0, task_id)
 
@@ -373,7 +370,7 @@ def complete_task_ids(
     try:
         with os.scandir(tasks_dir) as entries:
             for entry in entries:
-                if not entry.name.endswith(".md"):
+                if not entry.name.lower().endswith(".md"):
                     continue
                 try:
                     if not _plain(entry.path, stat.S_ISREG):

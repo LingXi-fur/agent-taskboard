@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -13,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_taskboard import config, runner, serve, sheet
+from agent_taskboard import config, gitops, runner, serve, sheet
 from agent_taskboard.errors import AtbError
 
 
@@ -24,7 +25,15 @@ class AntigravityRunnerTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve() / "test space"
         self.cfg = config.Config(repo_root=self.root, worktree_root="wts")
         self.wt = config.resolve_worktree_root(self.cfg) / "T001"
-        self.wt.mkdir(parents=True)
+        self.root.mkdir()
+        for args in (
+            ["init", "-q", "-b", "main"],
+            ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "commit", "--allow-empty", "-qm", "initial"],
+            ["worktree", "add", "-qb", "worker/test", str(self.wt)],
+        ):
+            subprocess.run(["git", *args], cwd=self.root, check=True,
+                           env={**gitops.worktree_env(), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
         self.sheet = sheet.Sheet(
             id="T001", title="Review 中文", agent="antigravity", status="doing",
             branch="worker/test", base="base",
@@ -128,7 +137,7 @@ class AntigravityRunnerTests(unittest.TestCase):
         ):
             reply = self.invoke(lang="zh")
         self.assertEqual(reply["exit_code"], 0)
-        launch = spawn.call_args_list[0]
+        launch, = [call for call in spawn.call_args_list if "shell" in call.kwargs]
         self.assertIs(launch.kwargs["shell"], False)
         self.assertEqual(Path(launch.kwargs["cwd"]), self.wt)
         self.assertNotIn("Keep this private", repr(launch.args))

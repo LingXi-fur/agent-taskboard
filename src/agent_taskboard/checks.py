@@ -66,6 +66,19 @@ class RegisteredWorktrees:
             return False
 
 
+@gitops.per_worktree()
+def require_task_worktree(repo_root: Path, worktree: Path, branch: str) -> None:
+    """Reject nested directories, foreign repositories and changed checkouts."""
+    registry = RegisteredWorktrees(repo_root)
+    if not registry.contains(worktree.resolve()) or registry.unversioned:
+        raise gitops.GitError("Restore the registered Git worktree for this repository")
+    actual = gitops.current_branch(cwd=worktree)
+    if actual != branch:
+        raise gitops.GitError(f"Worktree expected branch {branch!r}, found {actual!r}")
+    if not gitops.has_commits(worktree):
+        raise gitops.GitError("Task worktree has an unborn HEAD")
+
+
 def resolve_worktree(cfg: config.Config, sheet: Sheet) -> Path:
     raw = sheet.extra.get("worktree")
     if isinstance(raw, str) and raw:
@@ -194,6 +207,11 @@ def last_test_result(repo_root: Path, task_id: str) -> str | None:
     return "fail" if _failure_reason(record) else "ok"
 
 
+def effective_test_command(sheet: Sheet, cfg: config.Config) -> str:
+    """Return the normalized effective test command for ``sheet`` under ``cfg``."""
+    return (sheet.test or "").strip() or (cfg.test or "").strip()
+
+
 @gitops.per_worktree()
 def evaluate_test_evidence(
     repo_root: Path, cfg: config.Config, sheet: Sheet, *,
@@ -216,8 +234,15 @@ def evaluate_test_evidence(
     commits_since = 0
     state = "passed"
     reason = None
-    if record is None:
+    required = effective_test_command(sheet, cfg)
+    recorded = record.get("command", "") if record else ""
+    if not required:
+        state, reason = "disabled", "no test command configured"
+    elif record is None:
         state, reason = "missing", "no test run recorded"
+    # Older records may omit the command or store an empty string.
+    elif not isinstance(recorded, str) or recorded.strip() not in ("", required):
+        state, reason = "stale", "test command changed since the last run"
     elif cfg.isolate_home and record.get("isolated") is not True:
         state, reason = "stale", "tests ran without HOME isolation"
     elif failure := _failure_reason(record):
@@ -252,9 +277,12 @@ def evaluate_test_evidence(
                 reason = f"current HEAD {current_head[:7]} is newer than the last test run"
         except (KeyError, TypeError, ValueError, OverflowError, OSError, gitops.GitError):
             state, reason = "stale", "cannot verify the legacy test timestamp"
+    # Merge guards consume the policy decision. Keep the actual test result
+    # distinct so a disabled check never displays as a successful test run.
+    satisfied = state in ("passed", "disabled")
     return {
-        "state": state, "passed": state == "passed", "stale": state == "stale",
-        "reason": reason, "next_step": None if state == "passed" else f"atb check {sheet.id} --test",
+        "state": state, "passed": satisfied, "stale": state == "stale",
+        "reason": reason, "next_step": None if satisfied else f"atb check {sheet.id} --test",
         "tested_head": tested_head if isinstance(tested_head, str) else None,
         "current_head": current_head, "commits_since": commits_since,
         "home_writes": bool(record and record.get("home_writes")), "record": record,
@@ -263,7 +291,9 @@ def evaluate_test_evidence(
 
 def test_status(evidence: dict[str, Any]) -> str | None:
     """Compact result for the board and existing review/PR payloads."""
-    return {"passed": "ok", "failed": "fail", "stale": "stale", "missing": None}[evidence["state"]]
+    return {
+        "passed": "ok", "failed": "fail", "stale": "stale", "missing": None, "disabled": "disabled",
+    }[evidence["state"]]
 
 
 def record_overlap(

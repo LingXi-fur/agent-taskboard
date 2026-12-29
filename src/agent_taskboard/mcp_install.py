@@ -9,6 +9,7 @@ import math
 import os
 import secrets
 import stat
+import sys
 import tomllib
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -42,8 +43,17 @@ def _target(client: str, scope: str, override: str | None, repo: Path | None) ->
         if not override:
             raise AtbError("--target requires a file path")
         return Path(override).expanduser().absolute()
+    if client == "generic":
+        raise AtbError("generic requires --target FILE or --config FILE")
     project, user = _PATHS[client]
     if scope == "user":
+        base = None
+        if os.name == "nt" or sys.platform == "win32":
+            base = os.environ.get("APPDATA")
+        elif sys.platform.startswith("linux"):
+            base = os.environ.get("XDG_CONFIG_HOME")
+        if base and Path(base).is_absolute():
+            return Path(base) / user.removeprefix(".config/").lstrip(".")
         return Path.home() / user
     if project is None:
         raise AtbError("antigravity only supports --scope user or explicit --target")

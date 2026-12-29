@@ -37,40 +37,46 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, prompts, storage
+from . import checks, config, gitops, prompts, storage
 from .errors import AtbError, ConfigError
 from .paths import local_record
 from .records import last_json_object, log_tail
 from .sheet import Sheet, slugify, validate_task_id
 
-#: Ready-to-paste runner presets shown by ``atb run --list-presets`` (opt-in only).
-PRESETS: dict[str, dict[str, str]] = {
-    "claude": {
-        "command": 'claude -p "$(cat {prompt_file})"',
-        "note": "Claude Code headless prompt (add --allowedTools / permission flags as desired)",
-    },
-    "codex": {
-        "command": "codex exec - < {prompt_file}",
-        "note": "Codex CLI non-interactive execution from stdin",
-    },
-    "opencode": {
-        "command": 'opencode run "$(cat {prompt_file})"',
-        "note": "OpenCode headless run inside the task worktree",
-    },
-    "gemini": {
-        "command": 'gemini -p "$(cat {prompt_file})"',
-        "note": "Gemini CLI prompt mode",
-    },
-    "antigravity": {
-        "command": "agy --no-server --mode plan --model gemini-4-neon-medium < {prompt_file}",
-        "protocol": "agy",
-        "note": "Antigravity CLI, Gemini planning mode. Pick an available model with agy models.",
-    },
-    "aider": {
-        "command": "aider --message-file {prompt_file} --yes",
-        "note": "Aider non-interactive run using the generated prompt file",
-    },
-}
+
+def _presets() -> dict[str, dict[str, str]]:
+    """Ready-to-paste opt-in presets for the native command shell."""
+    windows = os.name == "nt"
+    return {
+        "claude": {
+            "command": 'claude -p < {prompt_file}' if windows else 'claude -p "$(cat {prompt_file})"',
+            "note": "Claude Code headless prompt (add --allowedTools / permission flags as desired)",
+        },
+        "codex": {
+            "command": "codex exec - < {prompt_file}",
+            "note": "Codex CLI non-interactive execution from stdin",
+        },
+        "opencode": {
+            "command": 'opencode run < {prompt_file}' if windows else 'opencode run "$(cat {prompt_file})"',
+            "note": "OpenCode headless run inside the task worktree",
+        },
+        "gemini": {
+            "command": 'gemini -p "Follow the instructions on stdin." < {prompt_file}' if windows else 'gemini -p "$(cat {prompt_file})"',
+            "note": "Gemini CLI prompt mode",
+        },
+        "antigravity": {
+            "command": "agy --no-server --mode plan < {prompt_file}",
+            "protocol": "agy",
+            "note": "Antigravity CLI, planning mode. Pick an available model with agy models.",
+        },
+        "aider": {
+            "command": "aider --message-file {prompt_file} --yes",
+            "note": "Aider non-interactive run using the generated prompt file",
+        },
+    }
+
+
+PRESETS = _presets()
 
 ALLOWED_PLACEHOLDERS = frozenset({"prompt_file", "worktree", "branch", "id", "title"})
 _PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
@@ -88,27 +94,35 @@ _MACOS_CODEX_FALLBACKS: tuple[Path, ...] = (
 )
 
 
+def _first_macos_codex_fallback(
+    codex_fallbacks: tuple[Path, ...] | None = None,
+) -> str | None:
+    fallbacks = _MACOS_CODEX_FALLBACKS if codex_fallbacks is None else codex_fallbacks
+    for candidate in fallbacks:
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except OSError:
+            continue
+    return None
+
+
 def find_runner_binary(
     binary: str,
     *,
     platform: str | None = None,
     codex_fallbacks: tuple[Path, ...] | None = None,
     path: str | None = None,
+    expand_tilde: bool = True,
 ) -> str | None:
     """Resolve a runner executable via PATH, with macOS ChatGPT.app codex fallback."""
-    probe = os.path.expanduser(binary) if binary.startswith("~") else binary
+    probe = os.path.expanduser(binary) if expand_tilde and binary.startswith("~") else binary
     found = shutil.which(probe, path=path) if path is not None else shutil.which(probe)
     if found:
         return found
     plat = sys.platform if platform is None else platform
     if plat == "darwin" and binary == "codex":
-        fallbacks = _MACOS_CODEX_FALLBACKS if codex_fallbacks is None else codex_fallbacks
-        for candidate in fallbacks:
-            try:
-                if candidate.is_file() and os.access(candidate, os.X_OK):
-                    return str(candidate)
-            except OSError:
-                continue
+        return _first_macos_codex_fallback(codex_fallbacks)
     return None
 
 
@@ -125,9 +139,7 @@ def _mac_bundled_codex_dir(
     in_path = shutil.which("codex", path=path) if path is not None else shutil.which("codex")
     if in_path:
         return None
-    resolved = find_runner_binary(
-        "codex", platform=plat, codex_fallbacks=codex_fallbacks, path=path
-    )
+    resolved = _first_macos_codex_fallback(codex_fallbacks)
     if not resolved:
         return None
     return str(Path(resolved).parent)
@@ -135,10 +147,12 @@ def _mac_bundled_codex_dir(
 
 def _runner_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
     """Build subprocess environment aligned with :func:`find_runner_binary`."""
-    env = dict(os.environ if base_env is None else base_env)
+    env = gitops.worktree_env(base_env)
     extra_dir = _mac_bundled_codex_dir(path=env.get("PATH"))
     if extra_dir:
-        current_path = env.get("PATH", "")
+        current_path = env.get("PATH")
+        if current_path is None:
+            current_path = os.defpath
         parts = [entry for entry in current_path.split(os.pathsep) if entry]
         if extra_dir not in parts:
             env["PATH"] = f"{extra_dir}{os.pathsep}{current_path}" if current_path else extra_dir
@@ -403,10 +417,14 @@ def _agy_argv(command: str) -> list[str]:
     # transport encodes that input as a user event, never as a shell redirect.
     command = command.strip().removesuffix(" < {prompt_file}")
     try:
-        args = shlex.split(command)
+        if os.name == "nt":
+            from .cli import _split_windows_command
+            args = _split_windows_command(command)
+        else:
+            args = shlex.split(command)
     except ValueError as exc:
         raise ConfigError("invalid Antigravity argument quoting") from exc
-    if not args or Path(args[0]).name.lower() not in ("agy", "agy.exe"):
+    if not args or os.path.basename(args[0].replace("\\", "/")).lower() not in ("agy", "agy.exe"):
         raise ConfigError("the agy protocol requires an agy executable")
     if _PLACEHOLDER_RE.search(command) or any(
         arg.split("=", 1)[0] in ("-p", "--prompt", "--print", "--input-format", "--output-format")
@@ -418,9 +436,15 @@ def _agy_argv(command: str) -> list[str]:
 
 def preview_command(spec: RunnerSpec, context: dict[str, str]) -> str:
     """Render the same executable and arguments for an unstarted task."""
+    if "\x00" in spec.command:
+        raise ConfigError("runner command contains a NUL character")
     if spec.protocol == "agy":
-        return shlex.join(_agy_argv(spec.command))
-    return render_command(spec.command, context)
+        args = _agy_argv(spec.command)
+        return subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+    rendered = render_command(spec.command, context)
+    if "\x00" in rendered:
+        raise ConfigError("runner command contains a NUL character")
+    return rendered
 
 
 def _agy_result(stdout: str, code: int) -> tuple[int, str]:
@@ -885,7 +909,9 @@ def _resolve_runner_template(
     else:
         runners, _errs = configured_runners(cfg)
         spec = runners.get(sheet.agent)
-        if cmd_override and cmd_override.strip():
+        if cmd_override is not None:
+            if not cmd_override.strip():
+                raise ConfigError("runner command must not be empty")
             spec = RunnerSpec(
                 sheet.agent, cmd_override.strip(), spec.timeout if spec else _DEFAULT_TIMEOUT,
             )
@@ -924,7 +950,7 @@ def write_prompt_file(
     _check_run_files(prompt_path)
     runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     text = prompts.render_prompt(
-        sheet, str(worktree), sheet.branch, sheet.test or cfg.test, lang=lang
+        sheet, str(worktree), sheet.branch, checks.effective_test_command(sheet, cfg), lang=lang
     )
     _write_text_atomic(prompt_path, text)
     return prompt_path
@@ -956,7 +982,7 @@ def plan_run(
         cfg, sheet, cmd_override=cmd_override, preset=preset, timeout=timeout
     )
     branch_preview = sheet.branch or cfg.branch_pattern.replace(
-        "{agent}", sheet.agent
+        "{agent}", slugify(sheet.agent, "agent")
     ).replace("{slug}", slugify(sheet.title, sheet.id))
     runs_dir = agent_runs_dir(repo_root)
     prompt_path = runs_dir / f"{sheet.id}-prompt.md"
@@ -986,9 +1012,174 @@ def plan_run(
     }
     if spec.protocol == "agy":
         plan["prompt_preview"] = prompts.render_prompt(
-            sheet, str(worktree), branch_preview, sheet.test or cfg.test, lang=lang,
+            sheet, str(worktree), branch_preview, checks.effective_test_command(sheet, cfg), lang=lang,
         )
     return plan
+
+
+@gitops.per_worktree()
+def validate_start(repo_root: Path, cfg: config.Config, sheet: Sheet, **options: Any) -> str | None:
+    """Preflight before mutation. Pin the revision when checking a local binary."""
+    from .doctor import _extract_runner_invocation
+
+    plan = plan_run(repo_root, cfg, sheet, **options)
+    root = Path(plan["worktree"])
+    if sheet.status == "rework":
+        checks.require_task_worktree(repo_root, root, sheet.branch)
+    command = plan["command"]
+    posix = os.name != "nt"
+    if posix:
+        try:
+            syntax = subprocess.run(
+                ["/bin/sh", "-n", "-c", command], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gitops.worktree_env(),
+            )
+        except OSError as exc:
+            raise ConfigError("cannot validate runner command with /bin/sh") from exc
+        if syntax.returncode:
+            raise ConfigError("invalid runner shell syntax")
+    launch_env: dict[str, str] | None = None
+    if posix:
+        launch_env = {**_runner_subprocess_env(), "ATB_TASK_ID": sheet.id}
+        launch_env.pop("ATB_RUN_ID", None)
+    try:
+        steps = _extract_runner_invocation(
+            command, posix=posix, syntax_checked=posix, expand_env=posix, env=launch_env,
+        )
+    except ValueError as exc:
+        raise ConfigError(f"invalid runner command: {exc}") from exc
+
+    pinned_base: str | None = None
+    resolved_root = root.resolve()
+
+    def _resolve_pinned_rel(rel: Path) -> tuple[Path | None, bool]:
+        """Walk ``rel`` against ``pinned_base`` without collapsing invalid ``..`` steps.
+
+        Returns ``(resolved_rel, escaped_checkout)``.
+        """
+        nonlocal pinned_base
+        stack: list[str] = []
+        for part in rel.parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not stack:
+                    return None, True
+                if pinned_base is None:
+                    pinned_base = gitops.resolve_commit(sheet.base or cfg.target, repo_root)
+                parent_entry = gitops._run(
+                    ["--literal-pathspecs", "ls-tree", "-d", "-z", pinned_base, "--", "/".join(stack)],
+                    cwd=repo_root,
+                ).stdout
+                if not parent_entry.startswith("040000 tree "):
+                    return None, False
+                stack.pop()
+            else:
+                stack.append(part)
+        if not stack:
+            return None, False
+        return Path(*stack), False
+
+    def _check_checkout_rel(rel: Path) -> bool:
+        nonlocal pinned_base
+        if sheet.status == "todo":
+            resolved, _ = _resolve_pinned_rel(rel)
+            if resolved is None:
+                return False
+            if pinned_base is None:
+                pinned_base = gitops.resolve_commit(sheet.base or cfg.target, repo_root)
+            entry = gitops._run(
+                ["--literal-pathspecs", "ls-tree", "-z", pinned_base, "--", resolved.as_posix()],
+                cwd=repo_root,
+            ).stdout
+            modes = ("100755 blob ",) if posix else ("100755 blob ", "100644 blob ")
+            return entry.startswith(modes)
+        return bool(find_runner_binary(str(root / rel), expand_tilde=False))
+
+    def _resolve_in_path(binary: str, path_str: str) -> bool:
+        if not path_str:
+            return False
+        for entry in path_str.split(os.pathsep):
+            if entry and os.path.isabs(entry):
+                if shutil.which(binary, path=entry):
+                    return True
+            elif _check_checkout_rel(Path(entry or ".") / binary):
+                return True
+        return False
+
+    def _validate_one(raw_binary: str, *, allow_builtin: bool, search_path: str | None) -> None:
+        if allow_builtin and "/" not in raw_binary and "\\" not in raw_binary:
+            if not posix:
+                if raw_binary.lower() in {"echo", "cd", "set", "exit", "if", "for", "type", "dir", "start"}:
+                    return
+            elif raw_binary in {"echo", "cd", "set", "exit", "if", "for", "export", ":", "type", "printf", "."}:
+                return
+        binary = raw_binary if posix else os.path.expanduser(os.path.expandvars(raw_binary))
+        raw_norm = binary.replace("\\", "/")
+        if raw_norm.endswith(("/", "/.", "/..")) or raw_norm in (".", ".."):
+            raise ConfigError("runner executable path must name a file, not a directory")
+        path = Path(binary)
+        rel_checkout_path: Path | None = None
+        if not path.is_absolute() and os.path.dirname(binary):
+            rel_checkout_path = path
+        elif sheet.status == "todo" and path.is_absolute():
+            # {worktree}/path/to/bin expands beneath a prospective worktree that
+            # does not exist yet; keep intermediate `..` intact before tree check.
+            if len(path.parts) >= len(root.parts) and path.parts[: len(root.parts)] == root.parts:
+                rel_checkout_path = Path(*path.parts[len(root.parts) :])
+            elif (
+                len(path.parts) >= len(resolved_root.parts)
+                and path.parts[: len(resolved_root.parts)] == resolved_root.parts
+            ):
+                rel_checkout_path = Path(*path.parts[len(resolved_root.parts) :])
+        if rel_checkout_path is not None:
+            if sheet.status == "todo":
+                resolved, escaped = _resolve_pinned_rel(rel_checkout_path)
+                if escaped:
+                    raise ConfigError("relative runner executable must be inside the task checkout")
+                if resolved is None or not _check_checkout_rel(resolved):
+                    raise ConfigError("runner executable missing or not executable in the task base revision")
+                return
+            binary = str(root / rel_checkout_path)
+        is_bare = not Path(binary).is_absolute() and not os.path.dirname(binary)
+        if is_bare:
+            if search_path is not None:
+                if not _resolve_in_path(binary, search_path):
+                    raise ConfigError("runner executable not found. Check the command and PATH")
+                return
+            effective_path = launch_env.get("PATH") if launch_env is not None else None
+            if posix and effective_path is not None:
+                has_relative = (effective_path == "") or any(
+                    (not e or not os.path.isabs(e)) for e in effective_path.split(os.pathsep)
+                )
+                if has_relative:
+                    if not _resolve_in_path(binary, effective_path):
+                        raise ConfigError("runner executable not found. Check the command and PATH")
+                    return
+        found = (
+            find_runner_binary(binary, expand_tilde=False)
+            if posix and binary.startswith("~")
+            else find_runner_binary(binary)
+        )
+        if (
+            not found
+            and is_bare
+            and posix
+            and launch_env is not None
+            and launch_env.get("PATH")
+            and launch_env.get("PATH") != os.environ.get("PATH")
+        ):
+            found = shutil.which(binary, path=launch_env["PATH"])
+        if not found:
+            raise ConfigError("runner executable not found. Check the command and PATH")
+
+    for raw_binary, search_path, allow_builtin in steps:
+        _validate_one(
+            raw_binary,
+            allow_builtin=allow_builtin,
+            search_path=search_path,
+        )
+    return pinned_base
 
 
 def _append_bounded(buf: bytearray, data: bytes, cap: int) -> None:
@@ -1040,6 +1231,7 @@ def execute_run(
     spec, effective_timeout = _resolve_runner_template(
         cfg, sheet, cmd_override=cmd_override, preset=preset, timeout=timeout
     )
+    checks.require_task_worktree(repo_root, worktree, sheet.branch)
     agy = _agy_argv(spec.command) if spec.protocol == "agy" else None
     cap = max(1, int(max_log_bytes))
     run_id = _new_run_id()

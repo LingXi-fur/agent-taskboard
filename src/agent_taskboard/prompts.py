@@ -95,17 +95,18 @@ def _bullet(items: list[str], empty: str = "（无）") -> str:
     return "\n".join(f"- {item}" for item in items)
 
 
-def _rework_hint(sheet: Sheet, lang: str) -> str:
+def _rework_hint(sheet: Sheet, lang: str, test_cmd: str) -> str:
     """Fixed follow-up hint appended to the rework block while status is rework."""
     if sheet.status != "rework":
         return ""
+    check = f"atb check {sheet.id}" + (" --test" if test_cmd else "")
     if lang == "en":
         return (
             f"After fixing, append commits on the original branch, then run "
-            f"`atb check {sheet.id} --test` and report the results."
+            f"`{check}` and report the results."
         )
     return (
-        f"在原分支追加提交，完成后运行 `atb check {sheet.id} --test` 并回报结果。"
+        f"在原分支追加提交，完成后运行 `{check}` 并回报结果。"
     )
 
 
@@ -136,7 +137,7 @@ def _render_zh(
     if rework.strip():
         parts.append("## ⚠️⚠️ 返工内容（请优先处理）⚠️⚠️\n")
         parts.append(rework.strip())
-        hint = _rework_hint(sheet, "zh")
+        hint = _rework_hint(sheet, "zh", test_cmd)
         if hint:
             parts.append("")
             parts.append(hint)
@@ -166,7 +167,8 @@ def _render_zh(
     parts.append("")
     parts.append("- 不要 push，不要合并。")
     parts.append("- 不要修改 allow 范围之外的文件。")
-    parts.append(f"- 提交前先运行测试：{inline_code(test_command(test_cmd))}。")
+    if test_cmd:
+        parts.append(f"- 提交前先运行测试：{inline_code(test_command(test_cmd))}。")
     parts.append("")
     parts.append("## 进度备注")
     parts.append("")
@@ -177,13 +179,14 @@ def _render_zh(
     parts.append("")
     parts.append(f"- 开工：`atb note {sheet.id} \"开工：…\"`")
     parts.append(f"- 阻塞：`atb note {sheet.id} \"卡在…，需要…\"`")
-    parts.append(f"- 提交评审前：`atb note {sheet.id} \"测试通过，请评审\"`")
+    milestone = "测试通过，请评审" if test_cmd else "改动已完成，请评审"
+    parts.append(f"- 提交评审前：`atb note {sheet.id} \"{milestone}\"`")
     parts.append("")
     parts.append("## 回报格式")
     parts.append("")
     parts.append("请回报以下内容：")
     parts.append("- 改了哪些文件")
-    parts.append("- 测试结果（通过/失败的用例数）")
+    parts.append("- 测试结果（通过/失败的用例数）" if test_cmd else "- 未配置测试命令，请说明实际做过的检查")
     parts.append("- 分支名")
     parts.append("- 遇到的问题")
     parts.append("")
@@ -201,7 +204,7 @@ def _render_en(
     if rework.strip():
         parts.append("## ⚠️⚠️ REWORK (handle first) ⚠️⚠️\n")
         parts.append(rework.strip())
-        hint = _rework_hint(sheet, "en")
+        hint = _rework_hint(sheet, "en", test_cmd)
         if hint:
             parts.append("")
             parts.append(hint)
@@ -231,7 +234,8 @@ def _render_en(
     parts.append("")
     parts.append("- Do NOT push. Do NOT merge.")
     parts.append("- Do NOT modify files outside the allow list.")
-    parts.append(f"- Run the tests before committing: {inline_code(test_command(test_cmd))}.")
+    if test_cmd:
+        parts.append(f"- Run the tests before committing: {inline_code(test_command(test_cmd))}.")
     parts.append("")
     parts.append("## Progress notes")
     parts.append("")
@@ -244,13 +248,14 @@ def _render_en(
     parts.append("")
     parts.append(f"- start: `atb note {sheet.id} \"starting: …\"`")
     parts.append(f"- blocked: `atb note {sheet.id} \"blocked on …; need …\"`")
-    parts.append(f"- before review: `atb note {sheet.id} \"tests pass, ready for review\"`")
+    milestone = "tests pass, ready for review" if test_cmd else "changes ready for review"
+    parts.append(f"- before review: `atb note {sheet.id} \"{milestone}\"`")
     parts.append("")
     parts.append("## Report format")
     parts.append("")
     parts.append("Report the following:")
     parts.append("- which files you changed")
-    parts.append("- test results (passed/failed counts)")
+    parts.append("- test results (passed/failed counts)" if test_cmd else "- any checks performed (no test command configured)")
     parts.append("- the branch name")
     parts.append("- any problems you hit")
     parts.append("")

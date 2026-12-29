@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### Iteration 27 · Portable boards and runners / 第 27 轮 · 跨平台看板与执行器
+
+- Batch checks report incomplete coverage and fail it under `--strict`. Runners validate commands before start and verify the checkout before launch. Windows presets support stdin. / 批量检查报告漏检项，严格模式下漏检即失败。执行器在开工前校验命令，启动前核实工作树与分支，Windows 预设支持标准输入。
+- Init detects more stacks and detached targets. An empty test command disables the test gate. Task IDs sort naturally, agent names produce safe branch slugs, and generic MCP installs accept `--config`. / 初始化支持更多技术栈和分离 HEAD，空测试命令可关闭测试门槛。任务编号按数字排序，分支名安全处理代理名称，通用 MCP 安装支持 `--config`。
+
 ### Iteration 26 · Shared boards and bilingual handoffs / 第 26 轮 · 共享看板与双语交接
 
 - Linked worktrees and shell completion use the coordinator’s board, including notes and test evidence, even with a committed config. / 配置已提交时，关联工作树和命令补全也使用主工作树的看板，共享备注与测试记录。

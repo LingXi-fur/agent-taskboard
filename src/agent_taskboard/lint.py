@@ -16,7 +16,7 @@ from typing import Any, Iterable
 
 from . import gitops, scope
 from .errors import AtbError
-from .sheet import Sheet, acceptance_items, parse, scan_markdown
+from .sheet import TASK_ID_RE, Sheet, acceptance_items, parse, scan_markdown
 
 #: File extensions recognized for root-level paths without a ``/``.
 _KNOWN_EXTENSIONS = frozenset({
@@ -43,9 +43,6 @@ _NEGATION_RE = re.compile(
 
 #: Explicit "modify existing" verbs used to avoid over-broad "new file" suppression.
 _EDIT_ONLY_RE = re.compile(r"(?:修改|改动|更新)")
-
-_ID_PREFIX_RE = re.compile(r"^([A-Za-z]+)\d+$")
-
 
 @dataclass(frozen=True)
 class Finding:
@@ -111,9 +108,9 @@ def _is_glob(pattern: str) -> bool:
 
 
 def _sheet_prefix(sheet_id: str, fallback: str = "T") -> str:
-    match = _ID_PREFIX_RE.match(sheet_id)
-    if match:
-        return match.group(1)
+    prefix = sheet_id.rstrip("0123456789")
+    if prefix and prefix != sheet_id:
+        return prefix
     return fallback or "T"
 
 
@@ -131,17 +128,18 @@ def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
     """Error when start/check/prompt/worktree commands in body name another ID."""
     prefix = re.escape(_sheet_prefix(sheet.id, id_prefix))
     patterns = (
-        re.compile(rf"(?:\batb\s+|\bagent_taskboard\s+)?\b(?:start|check)\s+({prefix}\d+)\b"),
-        re.compile(rf"(?:\batb\s+|\bagent_taskboard\s+)prompt\s+({prefix}\d+)\b"),
-        re.compile(rf"\bworktree\b(?:\s+add)?[:\s]+[^\s`\"']*[\\/]({prefix}\d+)\b(?!\.md\b)"),
-        re.compile(rf"\bcd\s+[^\s`\"';&|]*[\\/]({prefix}\d+)\b(?!\.md\b)"),
+        # Explicit commands can refer to a different family on a mixed board.
+        re.compile(rf"\b(?:atb|agent_taskboard)\s+(?:start|check|prompt)\s+({TASK_ID_RE.pattern})(?![\w-])"),
+        re.compile(rf"\b(?:start|check)\s+({prefix}\d+)(?![\w-])"),
+        re.compile(rf"\bworktree\b(?:\s+add)?[:\s]+[^\s`\"']*[\\/]({prefix}\d+)(?![\w-])(?!\.md\b)"),
+        re.compile(rf"\bcd\s+[^\s`\"';&|]*[\\/]({prefix}\d+)(?![\w-])(?!\.md\b)"),
     )
     scan_text = _strip_background_sections(sheet.body)
     snippets_by_id: dict[str, list[str]] = {}
     for pattern in patterns:
         for match in pattern.finditer(scan_text):
             found = match.group(1)
-            if found == sheet.id:
+            if found == sheet.id or re.fullmatch(rf"{prefix}[0-9]*[Xx]+", found):
                 continue
             snippet = match.group(0).strip()
             bucket = snippets_by_id.setdefault(found, [])

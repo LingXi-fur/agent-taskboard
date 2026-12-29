@@ -17,13 +17,16 @@ from typing import Any
 # Review sheet (Markdown)
 # --------------------------------------------------------------------------- #
 
-_TEST_ZH = {"ok": "✓ 通过", "fail": "✗ 失败", "stale": "⚠ 测试记录已过期"}
-_TEST_EN = {"ok": "✓ passed", "fail": "✗ failed", "stale": "⚠ stale"}
+_TEST_ZH = {"disabled": "— 未配置测试命令", "ok": "✓ 通过", "fail": "✗ 失败", "stale": "⚠ 测试记录已过期"}
+_TEST_EN = {"disabled": "— no test command configured", "ok": "✓ passed", "fail": "✗ failed", "stale": "⚠ stale"}
 
 
 def test_evidence_fields(evidence: dict | None) -> dict:
     """Expose the decision without copying test command output into reports."""
-    return {key: value for key, value in (evidence or {}).items() if key != "record"}
+    fields = {key: value for key, value in (evidence or {}).items() if key != "record"}
+    if fields.get("state") == "disabled":
+        fields["passed"] = False  # The gate is satisfied, but no tests passed.
+    return fields
 
 
 def _test_message(evidence: dict, zh: bool) -> str:
@@ -31,7 +34,9 @@ def _test_message(evidence: dict, zh: bool) -> str:
         reason = evidence["reason"]
         if zh:
             tested, current = evidence.get("tested_head"), evidence.get("current_head")
-            if tested and current and tested != current:
+            if reason == "test command changed since the last run":
+                reason = "测试命令已更改，原测试记录已过期"
+            elif tested and current and tested != current:
                 reason = f"测试记录已过期，测试时为 {tested[:7]}，当前 HEAD 为 {current[:7]}"
             elif (evidence.get("record") or {}).get("dirty"):
                 reason = "测试时有未提交改动，请先提交或清理改动"
@@ -366,6 +371,7 @@ def evaluate_readiness(
     outside: list[str] | tuple[str, ...] = (),
     uncommitted: list[str] | tuple[str, ...] = (),
     test_result: str | None = None,
+    test_command: str | None = None,
     test_evidence: dict | None = None,
     target: str = "main",
     target_conflicts: list[str] | tuple[str, ...] = (),
@@ -416,7 +422,8 @@ def evaluate_readiness(
         })
     test_passed = test_evidence["passed"] if test_evidence is not None else test_result == "ok"
     # No test can certify a missing branch. Restore it before suggesting a rerun.
-    if not test_passed and not missing_reason:
+    required = test_result != "disabled" if test_command is None else bool(test_command)
+    if required and not test_passed and not missing_reason:
         evidence = test_evidence or {"next_step": f"atb check {task_id} --test"}
         blockers.append({
             "code": "test_not_passed",
@@ -481,6 +488,7 @@ def readiness_from_info(
         outside=list(info["outside"]),
         uncommitted=list(info["uncommitted"]),
         test_result=info["test"],
+        test_command=info.get("test_command"),
         test_evidence=info.get("test_evidence"),
         target=info.get("target") or "main",
         target_conflicts=list(info.get("target_conflicts") or []),

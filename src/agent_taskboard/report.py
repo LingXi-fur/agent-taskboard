@@ -158,7 +158,11 @@ def render_report(data: dict[str, Any], lang: str = "zh") -> str:
         missing = "(not recorded)" if en else "（未记录）"
         labels = {"passed": ("Passed", "通过"), "failed": ("Failed", "失败"),
                   "stale": ("Stale", "已过期"), "missing": ("Missing", "缺失")}
-        status = labels[data.get("test_state", "stale")][0 if en else 1]
+        state = data.get("test_state", "stale")
+        if state == "disabled":
+            lines.append("- Tests disabled. Last recorded run:" if en else "- 已停用测试。最近一次历史记录：")
+            state = "failed" if checks._failure_reason(test) else "passed"
+        status = labels[state][0 if en else 1]
         code = test.get("exit_code")
         timestamp = test.get("timestamp")
         if not isinstance(timestamp, str) or not timestamp.strip():

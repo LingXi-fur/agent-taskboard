@@ -132,12 +132,12 @@ def _split(text: str) -> tuple[str, str]:
     """
     if text.startswith("\ufeff"):
         text = text[len("\ufeff"):]
-    if not text.startswith("+++"):
-        raise SheetError("task sheet must begin with a '+++' header line")
     # Split on \n but treat a trailing \r on each line as part of the CRLF
     # pair, so ``+++\\r`` counts as a closing ``+++`` line.  Using split("\n")
     # (rather than splitlines()) keeps the body's trailing newline intact.
     lines = [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+    if lines[0] != "+++":
+        raise SheetError("task sheet must begin with a '+++' header line")
     close: int | None = None
     for index in range(1, len(lines)):
         if lines[index] == "+++":
@@ -211,7 +211,7 @@ def parse(text: str) -> Sheet:
         allow=list_field("allow"),
         deny=list_field("deny"),
         depends=[validate_task_id(dep) for dep in list_field("depends")],
-        test=data.get("test", ""),
+        test=data.get("test", "").strip(),
         created=created,
         reviewed=data.get("reviewed", ""),
         body=body,
@@ -355,7 +355,7 @@ def next_id(tasks_dir: str | Path, prefix: str = "T") -> str:
     for folder in scan_dirs:
         if folder.is_dir():
             for path in folder.iterdir():
-                if path.suffix == ".md":
+                if path.suffix.lower() == ".md":
                     taken.add(path.stem)
     number = 1
     while True:
