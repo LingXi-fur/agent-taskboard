@@ -30,6 +30,7 @@ import secrets
 import select
 import socket
 import socketserver
+import stat
 import subprocess
 import threading
 import time
@@ -308,7 +309,13 @@ def _progress_rows(sheets: list[Sheet], note_dir: Path | None) -> list[dict]:
 
 
 def _payload_overview(
-    repo_root: Path, cfg: config.Config, rows: list[dict], *, paused: bool = False,
+    repo_root: Path,
+    cfg: config.Config,
+    rows: list[dict],
+    *,
+    paused: bool = False,
+    merged_today: int | None = None,
+    budgets_payload: list[dict] | None = None,
 ) -> dict:
     summary = {status: 0 for status in STATUSES}
     for row in rows:
@@ -324,8 +331,12 @@ def _payload_overview(
             summary[status] for status in ("doing", "review", "rework")
         ),
         "awaiting_review": summary["review"],
-        "merged_today": _merged_today(repo_root, cfg),
-        "budgets": [] if paused else budgets.compute(cfg),
+        "merged_today": _merged_today(repo_root, cfg) if merged_today is None else merged_today,
+        "budgets": (
+            []
+            if paused
+            else (budgets.compute(cfg) if budgets_payload is None else budgets_payload)
+        ),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -340,33 +351,38 @@ def _payload_observe_overview() -> dict:
     }
 
 
-def _merged_today(repo_root: Path, cfg: config.Config) -> int:
+def _merged_today(repo_root: Path, cfg: config.Config, *, _strict: bool = False) -> int | None:
     """Count today's task merges on the target (one git log call)."""
     midnight = datetime.now().astimezone().replace(
         hour=0, minute=0, second=0, microsecond=0
     )
     try:
+        target_ref = gitops.local_branch_ref(cfg.target, repo_root)
         proc = subprocess.run(
             [
                 "git",
                 "log",
                 f"--since={int(midnight.timestamp())}",
                 "--format=%s",
-                cfg.target,
+                "--end-of-options",
+                target_ref,
+                "--",
             ],
             cwd=str(repo_root),
             env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=10,
             check=False,
         )
-    except OSError:
-        return 0
+    except (OSError, subprocess.TimeoutExpired, gitops.GitError):
+        return None if _strict else 0
     if proc.returncode != 0:
-        return 0
+        return None if _strict else 0
     pattern = re.compile(
         rf"^Merge \S+ \({re.escape(cfg.id_prefix)}\d{{3,}}: "
     )
@@ -1378,6 +1394,7 @@ def _action_start_task(
     }
 
 
+@gitops.per_worktree()
 def _action_check_task(
     repo_root: Path,
     cfg: config.Config,
@@ -1391,6 +1408,8 @@ def _action_check_task(
     commits_verified: bool = False,
 ) -> tuple[int, dict]:
     cli = _cli()
+    run_tests = _parse_bool(data, "run_tests", False)
+    strict = _parse_bool(data, "strict", False)
     if not commits_verified:
         cli._require_commits(repo_root)
     if sheet is None:
@@ -1399,6 +1418,9 @@ def _action_check_task(
         raise AtbError(f"task {task_id} is not started yet")
 
     worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+    present = worktree.is_dir()
+    if present and (strict or run_tests):
+        checks.require_task_worktree(repo_root, worktree, sheet.branch)
     branch_entry = None
     if branches is not None:
         branch_ref = checks.resolve_snapshot_local_branch(
@@ -1416,33 +1438,43 @@ def _action_check_task(
     else:
         committed = checks.task_committed(sheet, cfg, repo_root)
         ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
-    uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
+    uncommitted = gitops.uncommitted_files(worktree) if present else []
     all_paths = cli._dedup(committed + uncommitted)
     classification = scope.classify(all_paths, sheet.allow, sheet.deny)
     denied = [p for p in all_paths if classification[p] == "denied"]
     outside = [p for p in all_paths if classification[p] == "outside"]
 
     ok = not (denied or outside)
-    run_tests = _parse_bool(data, "run_tests", False)
-    strict = _parse_bool(data, "strict", False)
     test_result: dict | None = None
     test_skipped: str | None = None
     if run_tests:
-        if not worktree.exists():
+        if not present:
             raise AtbError(f"worktree for {task_id} does not exist")
         command = checks.effective_test_command(sheet, cfg)
         if not command:
             test_skipped = "no test command configured"
         else:
+            expected_head = (
+                branch_entry["tip"]
+                if branch_entry is not None
+                else gitops.rev_parse(f"refs/heads/{sheet.branch}", cwd=repo_root)
+            )
+            identity = dict(
+                repo_root=repo_root,
+                expected_branch=sheet.branch,
+                expected_head=expected_head,
+            )
             if cfg.isolate_home:
                 test_result, home_files = cli._run_test_isolated(
-                    command, worktree, cfg.test_timeout
+                    command, worktree, cfg.test_timeout, **identity
                 )
                 test_result["home_writes"] = bool(home_files)
                 test_result["home_files"] = home_files[:20]
                 test_result["home_files_more"] = max(0, len(home_files) - 20)
             else:
-                test_result = cli._run_test(command, worktree, cfg.test_timeout)
+                test_result = cli._run_test(
+                    command, worktree, cfg.test_timeout, **identity
+                )
             if write_lock is not None:
                 with write_lock:
                     cli._append_run(repo_root, sheet.id, command, test_result)
@@ -1451,7 +1483,7 @@ def _action_check_task(
             if test_result["exit_code"] != 0 or test_result.get("home_writes"):
                 ok = False
 
-    if uncommitted and strict:
+    if strict and (uncommitted or not present):
         ok = False
 
     payload: dict[str, Any] = {
@@ -1464,6 +1496,8 @@ def _action_check_task(
         "uncommitted": uncommitted,
         "ok": ok,
     }
+    if not present and strict:
+        payload["missing_worktree"] = True
     if test_result is not None:
         payload["test"] = test_result
     if test_skipped is not None:
@@ -1521,6 +1555,7 @@ def _action_rework_task(
     return 200, {"id": sheet.id, "status": "rework", "note": note}
 
 
+@gitops.per_worktree()
 def _action_done_task(
     repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
 ) -> tuple[int, dict]:
@@ -1552,6 +1587,7 @@ def _action_done_task(
                 "blockers": [{"code": "check_failed", "message": b} for b in blockers],
             }
         sheet.status = "done"
+        sheet.extra["done_at"] = datetime.now(timezone.utc).replace(microsecond=0)
         storage.update_task_sheet(
             sheet_path, sheet, expected_revision=expected_revision
         )
@@ -1568,6 +1604,15 @@ def _action_done_task(
 
     if not gitops.is_main_worktree(repo_root):
         raise AtbError("merge must be run from the main worktree")
+    clean_worktree: Path | None = None
+    if clean:
+        clean_worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+        if not clean_worktree.exists():
+            raise AtbError(
+                f"cannot clean {sheet.id}: worktree does not exist ({clean_worktree})"
+            )
+        if gitops._same_directory(repo_root, clean_worktree):
+            raise AtbError("refusing to remove the invoking checkout")
     target_branch = cfg.target.removeprefix("refs/heads/")
     current = gitops.current_branch(cwd=repo_root)
     if current != target_branch:
@@ -1606,15 +1651,20 @@ def _action_done_task(
         raise CheckError(f"merge of {sheet.branch!r} into {cfg.target!r} conflicted; aborted")
 
     cleaned = False
-    if clean:
-        worktree = checks.resolve_worktree(cfg, sheet)
-        if worktree.exists():
-            gitops.worktree_remove(worktree, cwd=repo_root)
+    if clean and clean_worktree is not None:
+        if not clean_worktree.exists():
+            raise AtbError(
+                f"cannot clean {sheet.id}: worktree does not exist ({clean_worktree})"
+            )
+        if gitops._same_directory(repo_root, clean_worktree):
+            raise AtbError("refusing to remove the invoking checkout")
+        gitops.worktree_remove(clean_worktree, cwd=repo_root)
         if gitops.branch_exists(sheet.branch, cwd=repo_root):
             gitops.branch_delete(sheet.branch, cwd=repo_root)
         cleaned = True
 
     sheet.status = "done"
+    sheet.extra["done_at"] = datetime.now(timezone.utc).replace(microsecond=0)
     storage.update_task_sheet(
         sheet_path, sheet, expected_revision=expected_revision
     )
@@ -2019,6 +2069,8 @@ def _action_batch_check(
                 "uncommitted": payload["uncommitted"],
                 "error": None,
             }
+            if payload.get("missing_worktree"):
+                entry["missing_worktree"] = True
             if "test" in payload:
                 entry["test"] = payload["test"]
             if "test_skipped" in payload:
@@ -2610,6 +2662,86 @@ def _action_preview_issue(
 # change detection for the SSE stream
 # --------------------------------------------------------------------------- #
 
+_FAST_OID_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+_BOARD_STATE_SUBDIRS = ("tasks", "notes", "runs", "archive", "agent-runs")
+
+
+def _is_plain_stat(info: os.stat_result) -> bool:
+    return not (
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_reparse_tag", 0)
+        or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
+
+
+def _fast_loose_ref_oid(repo_root: Path, ref_name: str) -> str | None:
+    """Resolve a loose Git ref or HEAD without forking Git; return None on any ambiguity."""
+    if any(k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_NAMESPACE")):
+        return None
+    git_dir = repo_root / ".git"
+    try:
+        ginfo = git_dir.lstat()
+    except OSError:
+        return None
+    if not _is_plain_stat(ginfo) or not stat.S_ISDIR(ginfo.st_mode):
+        return None
+    for sentinel in ("commondir", "reftable"):
+        try:
+            (git_dir / sentinel).lstat()
+            return None
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+
+    cur = ref_name
+    seen: set[str] = set()
+    for _ in range(8):
+        if cur in seen:
+            return None
+        seen.add(cur)
+        if cur == "HEAD":
+            target = git_dir / "HEAD"
+        else:
+            if not cur.startswith("refs/") or not config._valid_git_ref_name(cur):
+                return None
+            parts = cur.split("/")
+            if any(not part or part in (".", "..") or ":" in part or "\\" in part for part in parts):
+                return None
+            base = git_dir
+            for folder in parts[:-1]:
+                base = base / folder
+                try:
+                    dinfo = base.lstat()
+                except OSError:
+                    return None
+                if not _is_plain_stat(dinfo) or not stat.S_ISDIR(dinfo.st_mode):
+                    return None
+            target = base / parts[-1]
+        try:
+            finfo = target.lstat()
+            if not _is_plain_stat(finfo) or not stat.S_ISREG(finfo.st_mode) or finfo.st_size > 512:
+                return None
+            raw = target.read_bytes()
+        except OSError:
+            return None
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        if text.endswith("\r\n"):
+            text = text[:-2]
+        elif text.endswith("\n"):
+            text = text[:-1]
+        if "\n" in text or "\r" in text or "\x00" in text:
+            return None
+        if text.startswith("ref: "):
+            cur = text[5:].strip()
+            continue
+        return text if _FAST_OID_RE.fullmatch(text) else None
+    return None
+
+
 def _state_checksum(
     repo_root: Path | None,
     *,
@@ -2622,19 +2754,56 @@ def _state_checksum(
         raw = f"observe:{bucket}:{env_sig}"
         return f"observe:{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]}"
     parts: list[str] = []
-    try:
-        parts.append(gitops.rev_parse("HEAD", cwd=repo_root))
-    except gitops.GitError:
-        parts.append("(no commits)")
-    board = repo_root / ".taskboard"
-    for path in sorted(board.rglob("*")):
-        if path.is_symlink() or not path.is_file():
-            continue
+    head_oid = _fast_loose_ref_oid(repo_root, "HEAD")
+    if head_oid is not None:
+        parts.append(head_oid)
+    else:
         try:
-            stat = path.stat()
+            parts.append(gitops.rev_parse("HEAD", cwd=repo_root))
+        except gitops.GitError:
+            parts.append("(no commits)")
+    board = repo_root / ".taskboard"
+    entries: list[tuple[str, int, int]] = []
+    try:
+        binfo = board.lstat()
+        board_ok = _is_plain_stat(binfo) and stat.S_ISDIR(binfo.st_mode)
+    except OSError:
+        board_ok = False
+    if board_ok:
+        try:
+            with os.scandir(board) as scan:
+                for entry in scan:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if _is_plain_stat(info) and stat.S_ISREG(info.st_mode):
+                        entries.append((entry.name, info.st_mtime_ns, info.st_size))
         except OSError:
-            continue
-        parts.append(f"{path.relative_to(board)}:{stat.st_mtime_ns}:{stat.st_size}")
+            pass
+        for subdir in _BOARD_STATE_SUBDIRS:
+            subpath = board / subdir
+            try:
+                sinfo = subpath.lstat()
+                if not _is_plain_stat(sinfo) or not stat.S_ISDIR(sinfo.st_mode):
+                    continue
+                with os.scandir(subpath) as scan:
+                    for entry in scan:
+                        if subdir == "agent-runs" and entry.name.endswith(".log"):
+                            continue
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if _is_plain_stat(info) and stat.S_ISREG(info.st_mode):
+                            entries.append(
+                                (f"{subdir}/{entry.name}", info.st_mtime_ns, info.st_size)
+                            )
+            except OSError:
+                continue
+    entries.sort(key=lambda item: item[0])
+    for rel, mtime_ns, size in entries:
+        parts.append(f"{rel}:{mtime_ns}:{size}")
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
 
 
@@ -2825,6 +2994,10 @@ class _ServeServer(ThreadingHTTPServer):
         )
         self._stats_cache_lock = threading.Lock()
         self._stats_cache: dict[tuple, tuple[float, dict]] = {}
+        self._budgets_cache_lock = threading.Lock()
+        self._budgets_cache: dict[tuple, tuple[float, list[dict]]] = {}
+        self._merged_today_cache_lock = threading.Lock()
+        self._merged_today_cache: dict[tuple, int] = {}
         if isinstance(_parse_ip_address(address[0]), ipaddress.IPv6Address):
             self.address_family = socket.AF_INET6
         super().__init__(address, handler)
@@ -3008,6 +3181,67 @@ class _ServeServer(ThreadingHTTPServer):
             return result
 
         return self.reads.run(("stats", key), _compute_and_store)
+
+    def cached_budgets(self, repo_root: Path, cfg: config.Config) -> list[dict]:
+        configured_budgets, _ = config.configured_budgets(cfg)
+        sessions_on = config.sessions_enabled(cfg)
+        if not configured_budgets or not sessions_on:
+            return budgets.compute(cfg)
+        budgets_fp = tuple(
+            (name, spec.tokens_per_day, spec.tokens_per_week)
+            for name, spec in sorted(configured_budgets.items())
+        )
+        local_day = datetime.now().astimezone().strftime("%Y-%m-%d%z")
+        key = (str(repo_root), budgets_fp, local_day, _adapter_env_fingerprint())
+        if self.sessions_ttl <= 0:
+            return self.reads.run(("budgets", key), lambda: budgets.compute(cfg))
+        now = time.monotonic()
+        with self._budgets_cache_lock:
+            hit = self._budgets_cache.get(key)
+            if hit is not None and (now - hit[0]) < self.sessions_ttl:
+                return hit[1]
+
+        def _compute_and_store() -> list[dict]:
+            computed_at = time.monotonic()
+            result = budgets.compute(cfg)
+            with self._budgets_cache_lock:
+                if len(self._budgets_cache) > 16:
+                    self._budgets_cache.clear()
+                self._budgets_cache[key] = (computed_at, result)
+            return result
+
+        return self.reads.run(("budgets", key), _compute_and_store)
+
+    def cached_merged_today(self, repo_root: Path, cfg: config.Config) -> int:
+        local_day = datetime.now().astimezone().strftime("%Y-%m-%d%z")
+        ref_probe = (
+            "HEAD"
+            if cfg.target in ("HEAD", "@")
+            else f"refs/heads/{cfg.target.removeprefix('refs/heads/')}"
+        )
+        target_tip = _fast_loose_ref_oid(repo_root, ref_probe)
+        if target_tip is None:
+            return self.reads.run(
+                ("merged_today", str(repo_root), cfg.target, cfg.id_prefix, local_day),
+                lambda: int(_merged_today(repo_root, cfg) or 0),
+            )
+        key = (str(repo_root), cfg.target, cfg.id_prefix, target_tip, local_day)
+        with self._merged_today_cache_lock:
+            hit = self._merged_today_cache.get(key)
+            if hit is not None:
+                return hit
+
+        def _compute_and_store() -> int:
+            count = _merged_today(repo_root, cfg, _strict=True)
+            if count is None:
+                return 0
+            with self._merged_today_cache_lock:
+                if len(self._merged_today_cache) > 16:
+                    self._merged_today_cache.clear()
+                self._merged_today_cache[key] = count
+            return count
+
+        return self.reads.run(("merged_today", key), _compute_and_store)
 
     def cached_events(
         self,
@@ -3392,6 +3626,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         return server.reads.run(key, collect)
 
+    def _has_header(self, name: str) -> bool:
+        get_all = getattr(self.headers, "get_all", None)
+        if callable(get_all):
+            return bool(get_all(name))
+        return self.headers.get(name) is not None
+
     def _drain_small_body(self) -> None:
         """Drain a small unread POST body before an early HTTP error reply.
 
@@ -3400,7 +3640,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         ``urllib`` clients to raise ``ConnectionAbortedError (WinError 10053)``
         instead of reading the 400/403/404/501 JSON error response.
         """
-        if self.headers.get("Transfer-Encoding"):
+        if self._has_header("Transfer-Encoding"):
             self.close_connection = True
             return
         get_all = getattr(self.headers, "get_all", None)
@@ -3417,7 +3657,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
             self.close_connection = True
             return
-        length = int(raw_len)
+        trimmed = raw_len.lstrip("0") or "0"
+        if len(trimmed) > len(str(_MAX_POST_BODY_BYTES)):
+            self.close_connection = True
+            return
+        length = int(trimmed)
         if length == 0:
             return
         if length > _MAX_POST_BODY_BYTES:
@@ -3448,16 +3692,30 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     pass
 
     def _read_json_body(self) -> dict[str, Any]:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        if self._has_header("Transfer-Encoding"):
+            self.close_connection = True
+            raise AtbError("Transfer-Encoding is not supported")
+        get_all = getattr(self.headers, "get_all", None)
+        lengths = get_all("Content-Length") if callable(get_all) else None
+        if lengths is None:
+            single = self.headers.get("Content-Length")
+            lengths = [single] if single is not None else []
+        if not lengths:
             return {}
-        try:
-            length = int(raw_len)
-        except ValueError as exc:
-            raise AtbError("invalid Content-Length") from exc
-        if length < 0:
+        if len(lengths) != 1:
+            self.close_connection = True
+            raise AtbError("duplicate Content-Length header")
+        raw_len = lengths[0].strip()
+        if not raw_len or not raw_len.isascii() or not raw_len.isdigit():
+            self.close_connection = True
             raise AtbError("invalid Content-Length")
+        trimmed = raw_len.lstrip("0") or "0"
+        if len(trimmed) > len(str(_MAX_POST_BODY_BYTES)):
+            self.close_connection = True
+            raise _PayloadTooLargeError("request body too large")
+        length = int(trimmed)
         if length > _MAX_POST_BODY_BYTES:
+            self.close_connection = True
             raise _PayloadTooLargeError("request body too large")
         if length == 0:
             return {}
@@ -3466,9 +3724,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self._drain_small_body()
             raise AtbError("Content-Type must be application/json")
         raw = self.rfile.read(length)
+        if len(raw) < length:
+            self.close_connection = True
+            raise AtbError("truncated request body")
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise AtbError("invalid JSON body") from exc
         if not isinstance(parsed, dict):
             raise AtbError("JSON body must be an object")
@@ -3491,13 +3752,19 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 if not active and self.server.workspace:
                     picked = workspace_mod.resolve_repo(self.server.workspace, None)
                     active = picked.name if picked else None
-                ws_payload = _payload_workspace(self.server.workspace, active)
-                ws_payload["read_only"] = bool(self.server.read_only)
-                ws_payload["demo"] = bool(self.server.demo)
-                ws_payload["repo_name"] = (
-                    active
-                    or (self.server.repo_root.name if self.server.repo_root else None)
-                )
+                ws_key = ("workspace", active or "", bool(self.server.read_only), bool(self.server.demo))
+
+                def _build_workspace() -> dict:
+                    payload = _payload_workspace(self.server.workspace, active)
+                    payload["read_only"] = bool(self.server.read_only)
+                    payload["demo"] = bool(self.server.demo)
+                    payload["repo_name"] = (
+                        active
+                        or (self.server.repo_root.name if self.server.repo_root else None)
+                    )
+                    return payload
+
+                ws_payload = self.server.reads.run(ws_key, _build_workspace)
                 self._send_json(ws_payload)
             elif self.server.observe and path not in (
                 "/api/v1/overview",
@@ -3516,11 +3783,18 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._send_json(_payload_observe_overview())
             elif path == "/api/v1/overview":
                 repo_root, cfg, sheets, _ = self._context(query)
+                paused = query.get("activity") == ["paused"]
+                merged_today = self.server.cached_merged_today(repo_root, cfg)
+                budgets_payload = None if paused else self.server.cached_budgets(repo_root, cfg)
                 # Overview only needs status counts. Avoid a second full review,
                 # session scan and pairwise merge simulation on every refresh.
                 overview = _payload_overview(
-                    repo_root, cfg, [{"status": s.status} for s in sheets],
-                    paused=query.get("activity") == ["paused"],
+                    repo_root,
+                    cfg,
+                    [{"status": s.status} for s in sheets],
+                    paused=paused,
+                    merged_today=merged_today,
+                    budgets_payload=budgets_payload,
                 )
                 self._send_json(overview)
             elif path == "/api/v1/tasks":

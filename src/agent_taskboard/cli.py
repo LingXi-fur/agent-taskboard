@@ -872,7 +872,7 @@ def cmd_adopt(args: argparse.Namespace) -> int:
 def cmd_edit(args: argparse.Namespace) -> int:
     repo_root = config.find_board_root()
     _require_initialized(repo_root)
-    sheet = _load_task(repo_root, args.id)
+    sheet, expected_revision = _load_task_with_revision(repo_root, args.id)
 
     if sheet.status in ("done", "dropped"):
         raise AtbError(
@@ -918,7 +918,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if changed:
         sheet.body = normalize_body(sheet.body)
         _dump_checked(sheet)
-        storage.update_task_sheet(path, sheet)
+        storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
     copy_path = _copy_sheet(path, copy_dir, sheet.id)
 
     print(str(path))
@@ -1020,6 +1020,7 @@ def _start_task(
 
     worktree = checks.resolve_worktree(cfg, sheet)
 
+    created_worktree = False
     if sheet.status == "todo":
         if gitops.branch_exists(branch, cwd=repo_root):
             raise AtbError(f"branch {branch!r} already exists")
@@ -1028,6 +1029,7 @@ def _start_task(
         if expected_revision is not None:
             _check_task_revision(repo_root, sheet.id, expected_revision)
         gitops.worktree_add(worktree, branch, base, cwd=repo_root)
+        created_worktree = True
     else:  # rework: reuse the existing worktree and branch
         if not worktree.exists():
             raise AtbError(f"worktree path {worktree} does not exist (cannot rework)")
@@ -1037,7 +1039,19 @@ def _start_task(
     sheet.branch = branch
     sheet.status = "doing"
     sheet_path = tasks_dir / f"{sheet.id}.md"
-    storage.update_task_sheet(sheet_path, sheet, expected_revision=expected_revision)
+    try:
+        storage.update_task_sheet(sheet_path, sheet, expected_revision=expected_revision)
+    except BaseException:
+        if created_worktree:
+            try:
+                gitops.worktree_remove(worktree, cwd=repo_root)
+            except gitops.GitError:
+                pass
+            try:
+                gitops.branch_delete(branch, cwd=repo_root)
+            except gitops.GitError:
+                pass
+        raise
 
     return worktree
 
@@ -3300,9 +3314,16 @@ def cmd_rework(args: argparse.Namespace) -> int:
     note = args.note
     if note.startswith("@"):
         note_path = Path(note[1:])
-        if not note_path.exists():
+        if not note_path.is_file():
             raise AtbError(f"note file {note_path} not found")
-        note = note_path.read_text(encoding="utf-8").rstrip("\n")
+        try:
+            note = note_path.read_text(encoding="utf-8").rstrip("\n")
+        except UnicodeDecodeError as exc:
+            raise AtbError(f"note file {note_path} is not valid UTF-8: {exc}") from exc
+        except OSError as exc:
+            raise AtbError(f"cannot read note file {note_path}: {exc}") from exc
+    if not note.strip():
+        raise AtbError("rework note must not be empty")
 
     timestamp = datetime.now(timezone.utc).isoformat()
     sheet.status = "rework"
@@ -4530,9 +4551,14 @@ def _parse_sessions_since(spec: str | None) -> tuple[object, str]:
     text = spec.strip()
     relative = re.fullmatch(r"(\d+)\s*([hd])", text.lower())
     if relative:
-        amount = int(relative.group(1))
-        delta = timedelta(hours=amount) if relative.group(2) == "h" else timedelta(days=amount)
-        return datetime.now().astimezone() - delta, spec
+        try:
+            amount = int(relative.group(1))
+            delta = timedelta(hours=amount) if relative.group(2) == "h" else timedelta(days=amount)
+            return datetime.now().astimezone() - delta, spec
+        except (OverflowError, ValueError, OSError) as exc:
+            raise AtbError(
+                f"invalid --since {spec!r}: relative window out of range"
+            ) from exc
     raw = text[:-1] + "+00:00" if text.endswith("Z") else text
     for parser in (
         lambda: datetime.strptime(text, "%Y-%m-%d").astimezone(),
@@ -4540,7 +4566,7 @@ def _parse_sessions_since(spec: str | None) -> tuple[object, str]:
     ):
         try:
             return parser(), spec
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             continue
     raise AtbError(
         f"invalid --since {spec!r}: use Nh/Nd, YYYY-MM-DD or an ISO datetime"
@@ -4548,9 +4574,13 @@ def _parse_sessions_since(spec: str | None) -> tuple[object, str]:
 
 
 def _fmt_session_age(moment: object | None) -> str:
-    if moment is None:
+    if moment is None or not isinstance(moment, datetime):
         return "—"
-    seconds = max(0, (datetime.now().astimezone() - moment).total_seconds())
+    try:
+        aware = moment.astimezone() if moment.tzinfo is None else moment
+        seconds = max(0.0, (datetime.now().astimezone() - aware).total_seconds())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "—"
     if seconds < 3600:
         return f"{seconds // 60:.0f}m"
     if seconds < 48 * 3600:
@@ -4558,10 +4588,29 @@ def _fmt_session_age(moment: object | None) -> str:
     return f"{seconds / 86400:.1f}d"
 
 
+def _finite_number(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+        return None
+    return int(value)
+
+
 def _fmt_session_tokens(usage: dict | None) -> str:
-    if not usage:
+    if not usage or not isinstance(usage, dict):
         return "—"
-    total = sum(usage.values())
+    total = _finite_number(usage.get("total"))
+    if total is None:
+        parts = [
+            num
+            for key in ("input", "output", "cache_read", "cache_write")
+            if (num := _finite_number(usage.get(key))) is not None
+        ]
+        if not parts:
+            return "—"
+        total = sum(parts)
+    if total < 0:
+        return "—"
     if total >= 1_000_000:
         return f"{total / 1_000_000:.1f}M"
     if total >= 1_000:
@@ -4665,22 +4714,28 @@ def _render_sessions(
                 _fmt_session_tokens(row["usage"]),
             ]
             if not redact:
-                line.append(row["last_message"] or "—")
+                raw_msg = row["last_message"]
+                cleaned_msg = (
+                    re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(raw_msg)).strip()
+                    if raw_msg
+                    else ""
+                )
+                line.append(cleaned_msg or "—")
             cells.append(line)
         widths = [
-            max(len(header), *(len(line[index]) for line in cells))
+            max(_display_width(header), *(_display_width(line[index]) for line in cells))
             for index, header in enumerate(headers)
         ]
         lines.append(
             "  ".join(
-                header.ljust(widths[index])
+                _pad(header, widths[index])
                 for index, header in enumerate(headers)
             )
         )
         for line in cells:
             lines.append(
                 "  ".join(
-                    cell.ljust(widths[index])
+                    _pad(cell, widths[index])
                     for index, cell in enumerate(line)
                 )
             )
@@ -5542,7 +5597,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="@FILE|-",
         help="replace the body; @FILE reads a UTF-8 file, - reads stdin",
     )
-    p_edit.add_argument("--title", help="replace the title")
+    p_edit.add_argument("--title", type=_nonempty_arg, help="replace the title")
     p_edit.add_argument("--agent", type=_nonempty_arg, help="replace the agent name")
     p_edit.add_argument(
         "--add-allow", action="append", default=[], metavar="GLOB",

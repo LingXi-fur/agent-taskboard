@@ -901,7 +901,7 @@ def parse_config(repo_root: Path, raw: bytes) -> Config:
     for key, value in data.items():
         if key in TYPES:
             expected = TYPES[key]
-            if not isinstance(value, expected):
+            if (expected is int and isinstance(value, bool)) or not isinstance(value, expected):
                 raise ConfigError(
                     f"config key {key!r} must be a {expected.__name__}, "
                     f"got {type(value).__name__}"
@@ -909,6 +909,11 @@ def parse_config(repo_root: Path, raw: bytes) -> Config:
             merged[key] = value
         else:
             extra[key] = value  # unknown keys are preserved, not rejected
+
+    if merged["test_timeout"] <= 0:
+        raise ConfigError("config key 'test_timeout' must be > 0")
+    if merged["stale_hours"] < 0:
+        raise ConfigError("config key 'stale_hours' must be >= 0")
 
     return Config(
         target=merged["target"],

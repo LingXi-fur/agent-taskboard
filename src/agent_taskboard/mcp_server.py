@@ -475,6 +475,15 @@ def _parse_archive_filters(args: dict[str, Any]) -> tuple[Any, int | None, int]:
     return before_dt, older_than_days, keep_recent
 
 
+def _strict_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in args:
+        return default
+    val = args[key]
+    if not isinstance(val, bool):
+        raise AtbError(f"{key} must be a boolean")
+    return val
+
+
 class McpServer:
     """One local checkout. Keep the selected tool boundary fixed until restart."""
 
@@ -517,9 +526,10 @@ class McpServer:
         cfg = config.load_config(self.repo_root)
 
         if name == "atb_status":
+            stale_only = _strict_bool(args, "stale_only", False)
             sheets = cli._load_tasks(self.repo_root)
             payload = serve._payload_tasks(self.repo_root, cfg, sheets)
-            if bool(args.get("stale_only", False)):
+            if stale_only:
                 payload["tasks"] = [row for row in payload["tasks"] if row.get("stale")]
             return payload
 
@@ -551,8 +561,11 @@ class McpServer:
         if name == "atb_lint":
             ids = args.get("ids")
             validated_ids: list[str] | None = None
-            if isinstance(ids, list) and ids:
-                validated_ids = [self._validate_id(raw_id) for raw_id in ids]
+            if ids is not None:
+                if not isinstance(ids, list):
+                    raise AtbError("ids must be a list of task IDs")
+                if ids:
+                    validated_ids = [self._validate_id(raw_id) for raw_id in ids]
             sheet_files: dict[int, str] = {}
             sheets = cli._load_tasks(self.repo_root, sheet_files=sheet_files)
             if validated_ids is not None:
@@ -606,9 +619,9 @@ class McpServer:
 
         if name == "atb_pr":
             tid = self._validate_id(args.get("id"))
+            include_notes = _strict_bool(args, "include_notes", True)
             task = cli._load_task(self.repo_root, tid)
             lang = str(args.get("lang") or "en")
-            include_notes = bool(args.get("include_notes", True))
             return pr.build_pr(
                 self.repo_root, cfg, task, include_notes=include_notes, lang=lang
             )
@@ -1091,7 +1104,12 @@ def _read_framed_message(stream: BinaryIO) -> tuple[Any, str]:
                     "Parse error: malformed header", framing="header", fatal=True
                 )
             k, v = line.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
+            key = k.strip().lower()
+            if key == "content-length" and key in headers:
+                raise _FrameError(
+                    "Parse error: duplicate Content-Length", framing="header", fatal=True
+                )
+            headers[key] = v.strip()
             next_raw = stream.readline(_MAX_MESSAGE_BYTES + 1)
             if not next_raw:
                 return _EOF, "header"
@@ -1171,26 +1189,29 @@ def serve_stdio(
     out_stream = stdout if stdout is not None else sys.stdout.buffer
     while True:
         try:
-            msg, framing = _read_framed_message(in_stream)
-        except _FrameError as exc:
-            _write_framed_message(
-                out_stream,
-                _jsonrpc_error(None, -32700, str(exc) or "Parse error"),
-                exc.framing,
-            )
-            if exc.fatal:
+            try:
+                msg, framing = _read_framed_message(in_stream)
+            except _FrameError as exc:
+                _write_framed_message(
+                    out_stream,
+                    _jsonrpc_error(None, -32700, str(exc) or "Parse error"),
+                    exc.framing,
+                )
+                if exc.fatal:
+                    return 0
+                continue
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError):
+                _write_framed_message(
+                    out_stream, _jsonrpc_error(None, -32700, "Parse error"), "line"
+                )
+                continue
+            if msg is _EOF:
                 return 0
-            continue
-        except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError):
-            _write_framed_message(
-                out_stream, _jsonrpc_error(None, -32700, "Parse error"), "line"
-            )
-            continue
-        if msg is _EOF:
+            response = server.handle_message(msg)
+            if response is not None:
+                _write_framed_message(out_stream, response, framing)
+        except (BrokenPipeError, ConnectionResetError):
             return 0
-        response = server.handle_message(msg)
-        if response is not None:
-            _write_framed_message(out_stream, response, framing)
 
 
 # Keep discovery independent of config. Tests enforce exact CLI parity.

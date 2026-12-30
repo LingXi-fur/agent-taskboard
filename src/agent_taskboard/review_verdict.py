@@ -26,9 +26,6 @@ from .errors import AtbError, CheckError
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _HR_RE = re.compile(r"^(?:---+|\*\*\*+|___+)\s*$")
-_PLAIN_TASK_HEADER_RE = re.compile(
-    r"^(?:\*\*|__|`)?[A-Za-z]+\d+(?:\*\*|__|`)?\s*[：:]"
-)
 _TASK_ID_SPLIT_RE = re.compile(r"^([A-Za-z]+(?:[-_][A-Za-z]+)*[-_]?)(\d+)$")
 
 _VERDICT_LINE_RE = re.compile(
@@ -303,7 +300,7 @@ def extract_task_section(text: str, task_id: str) -> tuple[str, str] | None:
                 end = idx
                 break
         else:
-            if h_match or _HR_RE.match(line) or _PLAIN_TASK_HEADER_RE.match(line):
+            if h_match or _HR_RE.match(line) or any_plain_header_re.match(line):
                 end = idx
                 break
 

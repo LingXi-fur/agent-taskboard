@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 import tomllib
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -267,13 +267,17 @@ def _format_datetime(value: datetime) -> str:
 
 
 def _format_value(value: Any) -> str:
-    """Serialize a single TOML value (string, bool, number, datetime, array)."""
+    """Serialize a single TOML value (string, bool, number, datetime/date/time, array)."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, str):
         return _format_string(value)
     if isinstance(value, datetime):
         return _format_datetime(value)
+    if isinstance(value, time) and value.tzinfo is not None:
+        raise SheetError("TOML local time cannot include a timezone offset")
+    if isinstance(value, (date, time)):
+        return value.isoformat()
     if isinstance(value, int):
         return str(value)
     if isinstance(value, float):
@@ -288,6 +292,19 @@ def _format_value(value: Any) -> str:
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_format_value(item) for item in value) + "]"
     raise SheetError(f"unsupported value type for TOML header: {type(value).__name__}")
+
+
+def _json_value(value: Any) -> Any:
+    """Recursively convert TOML header values into JSON-serializable primitives."""
+    if isinstance(value, datetime):
+        return _format_datetime(value)
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    return value
 
 
 _BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
@@ -329,15 +346,9 @@ def to_dict(sheet: Sheet) -> dict[str, Any]:
             continue
         if key in ("window", "reviewed") and value == "":
             continue  # optional fields: omit when unset
-        if isinstance(value, datetime):
-            value = _format_datetime(value)
-        elif isinstance(value, list):
-            value = list(value)
-        result[key] = value
+        result[key] = _json_value(value)
     for key, value in sheet.extra.items():
-        if isinstance(value, datetime):
-            value = _format_datetime(value)
-        result[key] = value
+        result[key] = _json_value(value)
     result["body"] = sheet.body
     return result
 

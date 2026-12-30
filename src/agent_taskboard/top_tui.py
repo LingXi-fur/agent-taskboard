@@ -1169,22 +1169,57 @@ def render_frame(
 def _read_key_posix(timeout: float) -> str | None:
     import select
 
-    fd = sys.stdin.fileno()
-    ready, _, _ = select.select([fd], [], [], max(0.05, timeout))
+    try:
+        fd = sys.stdin.fileno()
+        ready, _, _ = select.select([fd], [], [], max(0.05, timeout))
+    except (OSError, ValueError):
+        return "EOF"
     if not ready:
         return None
-    ch = os.read(fd, 1).decode("utf-8", errors="ignore")
-    if ch == "\x1b":
-        # Check for ANSI arrow escape sequence (\x1b[A / \x1b[B)
+    try:
+        raw = os.read(fd, 1)
+    except OSError:
+        return "EOF"
+    if not raw:
+        return "EOF"
+    if raw == b"\x1b":
+        # Check for ANSI CSI (\x1b[...) or SS3 (\x1bO...) escape sequences and
+        # drain any multi-byte tail so Home/End/PgUp/mouse codes cannot fire hotkeys.
         r2, _, _ = select.select([fd], [], [], 0.02)
-        if r2:
-            seq = os.read(fd, 2).decode("utf-8", errors="ignore")
-            if seq == "[A":
+        if not r2:
+            return "ESC"
+        nxt = os.read(fd, 1)
+        if not nxt:
+            return "EOF"
+        if nxt == b"[":
+            buf = bytearray()
+            for _ in range(32):
+                r3, _, _ = select.select([fd], [], [], 0.02)
+                if not r3:
+                    break
+                byte = os.read(fd, 1)
+                if not byte:
+                    break
+                buf.extend(byte)
+                if 0x40 <= byte[0] <= 0x7E:
+                    break
+            if buf == b"A":
                 return "UP"
-            if seq == "[B":
+            if buf == b"B":
                 return "DOWN"
-        return "ESC"
-    return ch
+            return None
+        if nxt == b"O":
+            r3, _, _ = select.select([fd], [], [], 0.02)
+            if r3:
+                code = os.read(fd, 1)
+                if code == b"A":
+                    return "UP"
+                if code == b"B":
+                    return "DOWN"
+            return None
+        return None
+    ch = raw.decode("utf-8", errors="ignore")
+    return ch or None
 
 
 def _read_key_windows(timeout: float) -> str | None:
@@ -1281,13 +1316,26 @@ def run_top(
         if target_changed:
             reuse_overlay = False
 
-        snap = collect_snapshot(repo_root, cur_cfg, lang=cur_lang)
+        try:
+            snap = collect_snapshot(repo_root, cur_cfg, lang=cur_lang)
+        except (AtbError, GitError, OSError):
+            if not snap:
+                raise
+            last_refresh = time.monotonic()
+            return False
         if overlay == "radar" and not reuse_overlay:
             radar_payload = _collect_radar_payload(repo_root, cur_cfg)
         if overlay == "standup":
             if not reuse_overlay or standup_payload is None:
-                standup_payload = _collect_standup_payload(repo_root, cur_cfg)
-            standup_text = _render_standup(standup_payload, cur_lang)
+                try:
+                    standup_payload = _collect_standup_payload(repo_root, cur_cfg)
+                except (AtbError, GitError, OSError):
+                    standup_payload = None
+            standup_text = (
+                _render_standup(standup_payload, cur_lang)
+                if standup_payload is not None
+                else None
+            )
         else:
             standup_payload = standup_text = None
         last_fp = fp_before
@@ -1295,16 +1343,31 @@ def run_top(
         return True
 
     old_termios = None
-
-    if os.name != "nt":
-        import termios
-        import tty
-
-        fd = sys.stdin.fileno()
-        old_termios = termios.tcgetattr(fd)
-        tty.setcbreak(fd)
+    saved_signals: list[tuple[int, Any]] = []
 
     try:
+        if os.name != "nt":
+            import signal
+            import termios
+            import tty
+
+            fd = sys.stdin.fileno()
+            old_termios = termios.tcgetattr(fd)
+            tty.setcbreak(fd)
+
+            def _handle_term(_signum, _frame):
+                raise KeyboardInterrupt
+
+            for sig_name in ("SIGTERM", "SIGHUP"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None:
+                    continue
+                try:
+                    prev = signal.signal(sig, _handle_term)
+                    saved_signals.append((sig, prev))
+                except (ValueError, OSError):
+                    pass
+
         sys.stdout.write("\033[?1049h\033[?25l")
         sys.stdout.flush()
         refresh()
@@ -1343,7 +1406,7 @@ def run_top(
                 if os.name == "nt"
                 else _read_key_posix(remaining)
             )
-            if key in ("q", "Q", "\x03"):
+            if key in ("q", "Q", "\x03", "EOF"):
                 return 0
             redraw = key is not None
             if key in ("p", "P"):
@@ -1367,8 +1430,15 @@ def run_top(
                 overlay = None if overlay == "standup" else "standup"
                 if overlay == "standup":
                     if standup_payload is None:
-                        standup_payload = _collect_standup_payload(repo_root, cur_cfg)
-                    standup_text = _render_standup(standup_payload, cur_lang)
+                        try:
+                            standup_payload = _collect_standup_payload(repo_root, cur_cfg)
+                        except (AtbError, GitError, OSError):
+                            standup_payload = None
+                    standup_text = (
+                        _render_standup(standup_payload, cur_lang)
+                        if standup_payload is not None
+                        else None
+                    )
             elif key == "r":
                 overlay = None if overlay == "radar" else "radar"
                 if overlay == "radar":
@@ -1396,9 +1466,22 @@ def run_top(
     except KeyboardInterrupt:
         return 0
     finally:
-        sys.stdout.write("\033[?25h\033[?1049l")
-        sys.stdout.flush()
+        for sig, prev in saved_signals:
+            try:
+                import signal
+
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                pass
+        try:
+            sys.stdout.write("\033[?25h\033[?1049l")
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
         if old_termios is not None:
             import termios
 
-            termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_termios)
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old_termios)
+            except (OSError, ValueError, termios.error):
+                pass
