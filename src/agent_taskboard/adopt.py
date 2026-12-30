@@ -142,7 +142,20 @@ def inspect_worktree(
 
     warnings = []
     if target and gitops.branch_exists(target, cwd=repo_root):
-        base = gitops.merge_base(f"refs/heads/{target}", head, cwd=repo_root)
+        mb = gitops._run(
+            ["merge-base", gitops.local_branch_ref(f"refs/heads/{target}", repo_root), head],
+            cwd=repo_root,
+            check=False,
+        )
+        if mb.returncode == 0 and mb.stdout.strip():
+            base = mb.stdout.strip()
+        elif mb.returncode == 1:
+            base = head
+            warnings.append("Branch has no common ancestor with the target branch. Using HEAD as the base.")
+        else:
+            raise gitops.GitError(
+                f"git merge-base failed: {(mb.stderr or mb.stdout).strip()}"
+            )
     else:
         base = head
         warnings.append(_NO_TARGET)
@@ -150,7 +163,8 @@ def inspect_worktree(
     uncommitted = _dirty_paths(path)
     changed = sorted(set(committed).union(uncommitted))
     # A checkout or commit during inspection would mix two different snapshots.
-    ref = gitops._run(["symbolic-ref", "-q", "HEAD"], cwd=path).stdout.strip()
+    ref_proc = gitops._run(["symbolic-ref", "-q", "HEAD"], cwd=path, check=False)
+    ref = ref_proc.stdout.strip() if ref_proc.returncode == 0 else ""
     if ref != f"refs/heads/{branch}" or gitops.rev_parse("HEAD", path) != head:
         raise AtbError("worktree changed during inspection. Try again.")
     if title is None:
@@ -206,7 +220,8 @@ def adopt_worktree(
     def factory(task_id: str) -> Sheet:
         # Recheck ownership and live checkout identity on every allocation attempt.
         _check_ownership(repo_root, cfg, _read_sheets(repo_root), branch, path)
-        ref = gitops._run(["symbolic-ref", "-q", "HEAD"], cwd=path).stdout.strip()
+        ref_proc = gitops._run(["symbolic-ref", "-q", "HEAD"], cwd=path, check=False)
+        ref = ref_proc.stdout.strip() if ref_proc.returncode == 0 else ""
         if ref != f"refs/heads/{branch}" or gitops.rev_parse("HEAD", path) != head:
             raise AtbError("worktree changed during inspection. Try again.")
         return Sheet(

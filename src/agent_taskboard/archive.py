@@ -73,17 +73,20 @@ def parse_before_date(value: str) -> datetime:
         raw = raw[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(raw)
-    except ValueError as exc:
+        return _normalize_utc(parsed)
+    except (ValueError, OverflowError, OSError) as exc:
         raise AtbError(
             f"invalid --before date/timestamp {value!r}; expected YYYY-MM-DD or ISO-8601"
         ) from exc
-    return _normalize_utc(parsed)
 
 
 def _parse_created_value(value: Any) -> datetime | None:
     """Parse ``sheet.created`` into a UTC-aware ``datetime``, or ``None``."""
     if isinstance(value, datetime):
-        return _normalize_utc(value)
+        try:
+            return _normalize_utc(value)
+        except (ValueError, OverflowError, OSError):
+            return None
     if isinstance(value, date):
         return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
     if isinstance(value, str):
@@ -94,9 +97,9 @@ def _parse_created_value(value: Any) -> datetime | None:
             raw = raw[:-1] + "+00:00"
         try:
             parsed = datetime.fromisoformat(raw)
-        except ValueError:
+            return _normalize_utc(parsed)
+        except (ValueError, OverflowError, OSError):
             return None
-        return _normalize_utc(parsed)
     return None
 
 
@@ -201,11 +204,14 @@ def collect_archive_candidates(
     else:
         raise AtbError(f"now must be a datetime, got {type(now).__name__}")
 
-    older_dt: datetime | None = (
-        now_dt - timedelta(days=older_than_days)
-        if older_than_days is not None
-        else None
-    )
+    older_dt: datetime | None = None
+    if older_than_days is not None:
+        try:
+            older_dt = now_dt - timedelta(days=older_than_days)
+        except (OverflowError, ValueError) as exc:
+            raise AtbError(
+                f"invalid older_than_days {older_than_days!r}: out of range"
+            ) from exc
 
     # Guardrail #3 lookup: any non-archived (non-done/dropped) task's depends.
     active_depended_ids: set[str] = set()

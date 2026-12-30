@@ -741,7 +741,10 @@ def cmd_new(args: argparse.Namespace) -> int:
     copy_dir = None if args.dry_run else _copy_directory(args.copy_to)
 
     for dep in args.depends:
-        if not (tasks_dir / f"{dep}.md").exists():
+        if not _TASK_ID_RE.fullmatch(dep):
+            raise AtbError(f"invalid dependency task id {dep!r}")
+        dep_path = tasks_dir / f"{dep}.md"
+        if dep_path.is_symlink() or not dep_path.is_file():
             raise AtbError(f"dependency {dep!r} does not exist under {tasks_dir}")
 
     # Read stdin/files once, before taking the board lock. Only the copied
@@ -994,8 +997,19 @@ def _start_task(
     # dependency check: all depends must be done (--force skips with a warning)
     unmet: list[str] = []
     for dep in sheet.depends:
+        if not _TASK_ID_RE.fullmatch(dep):
+            unmet.append(dep)
+            continue
         dep_path = tasks_dir / f"{dep}.md"
-        if not dep_path.exists() or parse(dep_path.read_text(encoding="utf-8")).status != "done":
+        if dep_path.is_symlink() or not dep_path.is_file():
+            unmet.append(dep)
+            continue
+        try:
+            dep_sheet = parse(dep_path.read_text(encoding="utf-8"))
+        except (AtbError, UnicodeDecodeError, OSError):
+            unmet.append(dep)
+            continue
+        if dep_sheet.status != "done":
             unmet.append(dep)
     if unmet:
         message = f"task {sheet.id} depends on unfinished task(s): {', '.join(unmet)}"
@@ -1018,7 +1032,7 @@ def _start_task(
         slug = slugify(sheet.title, sheet.id)
         branch = _render_branch(cfg.branch_pattern, sheet.agent, slug)
 
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
 
     created_worktree = False
     if sheet.status == "todo":
@@ -1131,7 +1145,7 @@ def cmd_prompt(args: argparse.Namespace) -> int:
     if not sheet.branch:
         raise AtbError(f"task {args.id} has no branch; run 'atb start {args.id}' first")
 
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     test_cmd = checks.effective_test_command(sheet, cfg)
     sync_hint = ""
     try:
@@ -1205,13 +1219,22 @@ def _sync_task(
 ) -> dict:
     if not sheet.branch:
         raise AtbError(f"task {sheet.id} has no branch; run 'atb start {sheet.id}' first")
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     if not worktree.is_dir():
         raise AtbError(
             f"worktree {worktree} does not exist; run 'atb start {sheet.id}' first"
         )
 
     if not dry_run:
+        registry = checks.RegisteredWorktrees(repo_root)
+        if (
+            not registry.contains(worktree.resolve())
+            or registry.unversioned
+            or _same_directory(repo_root, worktree)
+        ):
+            raise AtbError(
+                f"worktree {worktree} is not a registered Git worktree of this repository"
+            )
         gitops.require_sync_branch(worktree, sheet.branch)
 
     if counts is not None:
@@ -1403,7 +1426,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
               f"预测：{mode} 可以干净完成（落后 {behind} 个提交），未做任何改动")
         return 0
 
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     if not payload["clean"]:
         lines = [payload["error"] if en else f"sync 失败：{mode} {cfg.target} 进 {sheet.branch!r} 时冲突"]
         if payload["restored"]:
@@ -1902,7 +1925,7 @@ def _check_task(
         raise AtbError(f"task {sheet.id} not started (missing {', '.join(missing)}); run 'atb start {sheet.id}' first")
     if "worktree" in sheet.extra and not isinstance(sheet.extra["worktree"], str):
         raise AtbError("Invalid worktree path. Repair the task sheet")
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     present = worktree.is_dir()
     issues = []
     recorded = None
@@ -2470,7 +2493,7 @@ def _task_board_row(
             reason="未设置分支" if lang != "en" else "no branch set",
             lang=lang,
         )
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     if branches is None and sheet.status == "review":
         branches = _branch_snapshot(cfg, repo_root, ahead_behind=False)
     entry = branches.get(sheet.branch) if (branches is not None and sheet.branch) else None
@@ -3025,7 +3048,7 @@ def _review_info(
         branch_ref = sheet.branch, f"refs/heads/{sheet.branch}"
     branch_tip = branch_ref[1] if branch_ref else None
     committed = gitops.changed_files(base, branch_tip, cwd=repo_root) if branch_tip else []
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     present = worktree.exists()
     observed = {}
     entries = []
@@ -3120,7 +3143,7 @@ def _review_info_with_target(
     readiness_only: bool = False,
 ) -> dict:
     """Compute readiness from one pair of commits, retrying a moving snapshot once."""
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     targets = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
     names = [*targets, *gitops.local_branch_candidates(sheet.branch)]
     for attempt in range(2):
@@ -3352,7 +3375,7 @@ def _done_blockers(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[st
         committed = checks.task_committed(sheet, cfg, repo_root)
     except gitops.GitError as exc:
         return [f"cannot read branch changes ({exc})"]
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
     all_paths = list(dict.fromkeys(committed + uncommitted))
     denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
@@ -3515,7 +3538,7 @@ def cmd_done(args: argparse.Namespace) -> int:
     if not gitops.is_main_worktree(checkout_root) or not same_as_board:
         raise AtbError("--merge must be run from the main worktree")
     if args.clean:
-        worktree = checks.resolve_worktree(cfg, sheet)
+        worktree = checks.resolve_worktree(cfg, sheet, repo_root=board_root)
         if not worktree.exists():
             raise AtbError(f"cannot clean {sheet.id}: worktree does not exist ({worktree})")
         if _same_directory(checkout_root, worktree):
@@ -3863,7 +3886,7 @@ def _watch_activity(cfg, sheet, repo_root, tip, commit_ts=None):
     """Retain the exact wall-clock activity time alongside integer idle seconds."""
     if tip is None:
         return None, None, None
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     if not (worktree / ".git").exists():
         return None, None, None
     try:
@@ -4474,11 +4497,11 @@ def _parse_since(value: str) -> float:
     """Turn ``YYYY-MM-DD`` into a unix timestamp at local midnight."""
     try:
         naive = datetime.strptime(value, "%Y-%m-%d")
-    except ValueError as exc:
+        return naive.astimezone().timestamp()
+    except (ValueError, OverflowError, OSError) as exc:
         raise AtbError(
             f"invalid --since {value!r}: expected YYYY-MM-DD"
         ) from exc
-    return naive.astimezone().timestamp()
 
 
 def cmd_stats(args: argparse.Namespace) -> int:

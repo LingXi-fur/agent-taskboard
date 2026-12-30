@@ -31,13 +31,16 @@ def _iso(value: Any) -> str | None:
     """Render a datetime / epoch seconds as a UTC ISO-8601 string."""
     if value is None:
         return None
-    if isinstance(value, (int, float)):
-        value = datetime.fromtimestamp(float(value), tz=timezone.utc)
-    if not isinstance(value, datetime):
-        return str(value)
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        if isinstance(value, (int, float)):
+            value = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        if not isinstance(value, datetime):
+            return str(value)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _created(sheet: Sheet) -> str | None:
@@ -48,7 +51,7 @@ def _created(sheet: Sheet) -> str | None:
         raw = value[:-1] + "+00:00" if value.endswith("Z") else value
         try:
             return _iso(datetime.fromisoformat(raw))
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             return None
     return None
 
@@ -56,17 +59,20 @@ def _created(sheet: Sheet) -> str | None:
 def _created_ts(sheet: Sheet) -> float | None:
     value = sheet.created
     if isinstance(value, datetime):
-        moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return moment.timestamp()
+        try:
+            moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            return moment.timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
     if isinstance(value, str) and value:
         raw = value[:-1] + "+00:00" if value.endswith("Z") else value
         try:
             moment = datetime.fromisoformat(raw)
-        except ValueError:
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            return moment.timestamp()
+        except (ValueError, OverflowError, OSError):
             return None
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-        return moment.timestamp()
     return None
 
 
@@ -185,8 +191,12 @@ def build_export(
     scan_since = _ALL_HISTORY
     if max_days is not None and max_days > 0:
         from datetime import timedelta
+        from .errors import AtbError
 
-        scan_since = datetime.now(timezone.utc) - timedelta(days=max_days)
+        try:
+            scan_since = datetime.now(timezone.utc) - timedelta(days=max_days)
+        except (OverflowError, ValueError) as exc:
+            raise AtbError(f"invalid --max-days {max_days!r}: out of range") from exc
     if not config.sessions_enabled(cfg):
         by_task = {}
         excluded = {"sessions": 0, "segments": 0, "usage": None}

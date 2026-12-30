@@ -1163,32 +1163,65 @@ def _clean_str_list(value: Any, field: str) -> list[str]:
     raise AtbError(f"{field} must be a list of strings")
 
 
+def _clean_str_field(
+    data: dict[str, Any],
+    key: str,
+    *,
+    required: bool = False,
+    allow_control: bool = False,
+    default: str = "",
+) -> str:
+    if key not in data or data[key] is None:
+        if required:
+            raise AtbError(f"{key} is required")
+        return default
+    raw = data[key]
+    if not isinstance(raw, str):
+        raise AtbError(f"{key} must be a string")
+    if "\x00" in raw:
+        raise AtbError(f"{key} must not contain NUL bytes")
+    if not allow_control and any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw):
+        raise AtbError(f"{key} must not contain control characters")
+    cleaned = raw.strip() if not allow_control else raw
+    if required and not cleaned.strip():
+        raise AtbError(f"{key} is required")
+    return cleaned
+
+
+def _dedup_list(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
 def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any]) -> tuple[int, dict]:
     if "test" in data:
         return 400, {"error": _CUSTOM_TEST_DENIED_MSG}
 
     cli = _cli()
-    title = str(data.get("title") or "").strip()
-    if not title:
-        raise AtbError("title is required")
+    title = _clean_str_field(data, "title", required=True)
 
     tpl: config.TaskTemplate | None = None
-    tpl_name = str(data.get("template") or "").strip()
+    tpl_name = _clean_str_field(data, "template")
     if tpl_name:
         templates_map, _tpl_errs = config.configured_templates(cfg)
         tpl = templates_map.get(tpl_name)
         if tpl is None:
             raise AtbError(f"unknown task template {tpl_name!r}")
 
-    agent = str(data.get("agent") or "").strip() or (tpl.agent if tpl else "")
+    agent = _clean_str_field(data, "agent") or (tpl.agent if tpl else "")
     if not agent:
         raise AtbError("agent is required")
 
     allow = _clean_str_list(data.get("allow"), "allow") if "allow" in data and data.get("allow") is not None else (list(tpl.allow) if tpl else [])
     deny = _clean_str_list(data.get("deny"), "deny") if "deny" in data and data.get("deny") is not None else (list(tpl.deny) if tpl else [])
-    depends = _clean_str_list(data.get("depends"), "depends")
-    raw_body = data.get("body")
-    if isinstance(raw_body, str) and raw_body.strip():
+    depends = _dedup_list(_clean_str_list(data.get("depends"), "depends"))
+    raw_body = _clean_str_field(data, "body", allow_control=True) if "body" in data and data.get("body") is not None else None
+    if raw_body is not None and raw_body.strip():
         body = normalize_body(raw_body)
     elif tpl and tpl.body.strip():
         body = normalize_body(tpl.body)
@@ -1231,7 +1264,10 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
     tasks_dir = cli._tasks_dir(repo_root)
     tasks_dir.mkdir(parents=True, exist_ok=True)
     for dep in depends:
-        if not cli._TASK_ID_RE.fullmatch(dep) or not (tasks_dir / f"{dep}.md").is_file():
+        if not cli._TASK_ID_RE.fullmatch(dep):
+            raise AtbError(f"dependency task {dep!r} not found")
+        dep_path = tasks_dir / f"{dep}.md"
+        if dep_path.is_symlink() or not dep_path.is_file():
             raise AtbError(f"dependency task {dep!r} not found")
 
     existing_ids = [s.id for s in cli._load_tasks(repo_root)]
@@ -1345,8 +1381,19 @@ def _action_start_task(
     force = _parse_bool(data, "force", False)
     unmet: list[str] = []
     for dep in sheet.depends:
+        if not cli._TASK_ID_RE.fullmatch(dep):
+            unmet.append(dep)
+            continue
         dep_path = tasks_dir / f"{dep}.md"
-        if not dep_path.is_file() or parse(dep_path.read_text(encoding="utf-8")).status != "done":
+        if dep_path.is_symlink() or not dep_path.is_file():
+            unmet.append(dep)
+            continue
+        try:
+            dep_sheet = parse(dep_path.read_text(encoding="utf-8"))
+        except (AtbError, UnicodeDecodeError, OSError):
+            unmet.append(dep)
+            continue
+        if dep_sheet.status != "done":
             unmet.append(dep)
     if unmet and not force:
         raise CheckError(f"task {task_id} depends on unfinished task(s): {', '.join(unmet)}")
@@ -1355,7 +1402,7 @@ def _action_start_task(
     branch = sheet.branch or cli._render_branch(
         cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
     )
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
 
     created_worktree = False
     if sheet.status == "todo":
@@ -1510,10 +1557,10 @@ def _action_add_note(
 ) -> tuple[int, dict]:
     cli = _cli()
     sheet = cli._load_task(repo_root, task_id)
-    text = str(data.get("text") or "").strip()
+    text = _clean_str_field(data, "text", allow_control=True).strip()
     if not text:
         raise AtbError("note text is required")
-    by = str(data.get("by") or "").strip() or sheet.agent or "coordinator"
+    by = _clean_str_field(data, "by") or sheet.agent or "coordinator"
     entry = notes.append_note(repo_root, sheet.id, text, by=by)
     return 201, {"id": sheet.id, "note": entry}
 
@@ -1543,7 +1590,7 @@ def _action_rework_task(
             f"task {task_id} has status {sheet.status!r}; "
             "only doing/review/rework can be sent to rework"
         )
-    note = str(data.get("note") or "").strip()
+    note = _clean_str_field(data, "note", allow_control=True).strip()
     if not note:
         raise AtbError("rework note is required")
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -1719,12 +1766,12 @@ def _action_edit_task(
     known_ids = {s.id for s in all_sheets}
 
     if "title" in data:
-        title = str(data.get("title") or "").strip()
+        title = _clean_str_field(data, "title")
         if not title:
             raise AtbError("title must not be empty")
         sheet.title = title
     if "agent" in data:
-        agent = str(data.get("agent") or "").strip()
+        agent = _clean_str_field(data, "agent")
         if not agent:
             raise AtbError("agent must not be empty")
         sheet.agent = agent
@@ -1733,7 +1780,7 @@ def _action_edit_task(
     if "deny" in data:
         sheet.deny = _clean_str_list(data.get("deny"), "deny")
     if "depends" in data:
-        depends = _clean_str_list(data.get("depends"), "depends")
+        depends = _dedup_list(_clean_str_list(data.get("depends"), "depends"))
         for dep in depends:
             if dep == task_id:
                 raise AtbError("task cannot depend on itself")
@@ -1745,7 +1792,7 @@ def _action_edit_task(
             raise AtbError("dependency cycle detected")
         sheet.depends = depends
     if "body" in data and data.get("body") is not None:
-        raw_body = str(data.get("body"))
+        raw_body = _clean_str_field(data, "body", allow_control=True)
         sheet.body = normalize_body(raw_body) if raw_body.strip() else TEMPLATE_BODY
 
     cli._dump_checked(sheet)
@@ -1773,7 +1820,7 @@ def _action_sync_task(
     sheet = cli._load_task(repo_root, task_id)
     if not sheet.branch:
         raise AtbError(f"task {task_id} has no branch; run 'atb start {task_id}' first")
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     if not worktree.is_dir():
         raise AtbError(f"worktree for {task_id} does not exist")
 
@@ -1785,7 +1832,17 @@ def _action_sync_task(
     if not dry_run:
         if not (worktree / ".git").exists():
             return 409, {
-                "error": f"no Git worktree at {worktree}",
+                "error": f"no Git worktree for {sheet.id}",
+                "id": sheet.id,
+            }
+        registry = checks.RegisteredWorktrees(repo_root)
+        if (
+            not registry.contains(worktree.resolve())
+            or registry.unversioned
+            or gitops._same_directory(repo_root, worktree)
+        ):
+            return 409, {
+                "error": f"worktree for {sheet.id} is not a registered worktree of this repository",
                 "id": sheet.id,
             }
         _, _, git_dir = config._checkout_info(worktree)
@@ -1799,7 +1856,7 @@ def _action_sync_task(
                 git_dir = None
         if git_dir is None:
             return 409, {
-                "error": f"no Git worktree at {worktree}",
+                "error": f"no Git worktree for {sheet.id}",
                 "id": sheet.id,
             }
         for marker, operation in (
@@ -2190,11 +2247,14 @@ def _action_adopt_worktree(
     )
     depends: list[str] | None = None
     if "depends" in data and data.get("depends") is not None:
-        depends = _clean_str_list(data.get("depends"), "depends")
+        depends = _dedup_list(_clean_str_list(data.get("depends"), "depends"))
         cli = _cli()
         tasks_dir = cli._tasks_dir(repo_root)
         for dep in depends:
-            if not cli._TASK_ID_RE.fullmatch(dep) or not (tasks_dir / f"{dep}.md").is_file():
+            if not cli._TASK_ID_RE.fullmatch(dep):
+                return 400, {"error": "invalid or unknown dependency task"}
+            dep_path = tasks_dir / f"{dep}.md"
+            if dep_path.is_symlink() or not dep_path.is_file():
                 return 400, {"error": "invalid or unknown dependency task"}
 
     entries = [e for e in gitops.worktree_list(cwd=repo_root) if not e.get("bare")]
@@ -2276,7 +2336,6 @@ def _record_runner_error(repo_root: Path, sheet: Sheet, exc: Exception) -> None:
         msg = str(exc)
         if os.sep in msg or (os.altsep and os.altsep in msg):
             msg = f"{type(exc).__name__}: runner execution failed"
-        log_path.write_text(f"[atb run error] {msg}\n", encoding="utf-8")
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             "id": sheet.id,
@@ -2287,9 +2346,49 @@ def _record_runner_error(repo_root: Path, sheet: Sheet, exc: Exception) -> None:
             "timed_out": False,
             "log_file": str(log_path),
         }
-        with meta_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-    except OSError:
+        line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+        with storage._directory_lock(runs_dir):
+            if not all(local_record(p, allow_missing=True) for p in (log_path, meta_path)):
+                return
+            runner._write_text_atomic(log_path, f"[atb run error] {msg}\n")
+            base_flags = (
+                os.O_WRONLY
+                | os.O_APPEND
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            try:
+                before = meta_path.lstat()
+            except FileNotFoundError:
+                before = None
+            if before is None:
+                fd = os.open(meta_path, base_flags | os.O_CREAT | os.O_EXCL, 0o600)
+            else:
+                if (
+                    not _is_plain_stat(before)
+                    or not stat.S_ISREG(before.st_mode)
+                    or before.st_nlink != 1
+                ):
+                    return
+                fd = os.open(meta_path, base_flags, 0o600)
+            try:
+                info = os.fstat(fd)
+                if (
+                    not _is_plain_stat(info)
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or (before is not None and not os.path.samestat(before, info))
+                ):
+                    return
+                view = memoryview(line_bytes)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        return
+                    view = view[written:]
+            finally:
+                os.close(fd)
+    except (OSError, AtbError):
         pass
 
 
@@ -2353,7 +2452,7 @@ def _action_run_task(
             )
         }
 
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
 
     if dry_run:
         try:
@@ -2380,14 +2479,71 @@ def _action_run_task(
             )
         return 200, preview
 
+    if sheet.status in ("done", "dropped"):
+        return 400, {
+            "error": (
+                f"task {task_id} has status {sheet.status!r}; "
+                "finished tasks cannot run"
+            )
+        }
+
     if (
         server.is_run_active(repo_root, task_id)
         or runner.read_run_status(repo_root, task_id)["running"]
     ):
         return 409, {"error": f"runner already active for {task_id}"}
 
+    will_start = start and sheet.status in ("todo", "rework")
+    if not will_start and (not sheet.branch or not sheet.base):
+        return 400, {
+            "error": (
+                f"task {task_id} is not started yet; "
+                "start the task first or pass start=true"
+            )
+        }
+
+    # Validate runner files, placeholders and rework worktree BEFORE mutating git/sheet.
+    runs_dir = runner.agent_runs_dir(repo_root)
+    try:
+        runner._check_run_files(
+            runs_dir / f"{sheet.id}-prompt.md",
+            runs_dir / f"{sheet.id}-agent.log",
+            runs_dir / f"{sheet.id}-agent.jsonl",
+        )
+    except AtbError as exc:
+        return 400, {"error": str(exc)}
+
+    preview_branch = sheet.branch or cli._render_branch(
+        cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
+    )
+    preview_worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+    try:
+        runner.preview_command(
+            spec,
+            {
+                "prompt_file": str(runs_dir / f"{sheet.id}-prompt.md"),
+                "worktree": str(preview_worktree),
+                "branch": preview_branch,
+                "id": sheet.id,
+                "title": sheet.title,
+            },
+        )
+    except ConfigError as exc:
+        return 400, {"error": str(exc)}
+
+    if will_start and sheet.status == "rework":
+        if not sheet.branch or not preview_worktree.is_dir():
+            return 400, {"error": f"worktree for {task_id} does not exist"}
+        try:
+            checks.require_task_worktree(repo_root, preview_worktree, sheet.branch)
+        except GitError as exc:
+            msg = str(exc)
+            if str(repo_root) in msg or str(preview_worktree) in msg:
+                msg = f"worktree for {task_id} is not valid for branch {sheet.branch!r}"
+            return 409, {"error": msg}
+
     worktree_started = False
-    if start and sheet.status in ("todo", "rework"):
+    if will_start:
         _action_start_task(repo_root, cfg, task_id, {})
         sheet = cli._load_task(repo_root, task_id)
         worktree_started = True
@@ -2399,26 +2555,16 @@ def _action_run_task(
                 "start the task first or pass start=true"
             )
         }
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     if not worktree.is_dir():
         return 400, {"error": f"worktree for {task_id} does not exist"}
-
-    # Validate runner template placeholders synchronously before spawning thread.
     try:
-        runner.preview_command(
-            spec,
-            {
-                "prompt_file": str(
-                    runner.agent_runs_dir(repo_root) / f"{sheet.id}-prompt.md"
-                ),
-                "worktree": str(worktree),
-                "branch": sheet.branch,
-                "id": sheet.id,
-                "title": sheet.title,
-            },
-        )
-    except ConfigError as exc:
-        return 400, {"error": str(exc)}
+        checks.require_task_worktree(repo_root, worktree, sheet.branch)
+    except GitError as exc:
+        msg = str(exc)
+        if str(repo_root) in msg or str(worktree) in msg:
+            msg = f"worktree for {task_id} is not valid for branch {sheet.branch!r}"
+        return 409, {"error": msg}
 
     key = server._run_key(repo_root, task_id)
     started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -3254,7 +3400,19 @@ class _ServeServer(ThreadingHTTPServer):
         task_id: str | None,
     ) -> dict:
         checksum = _state_checksum(repo_root)
-        key = (str(repo_root), checksum, day or "", days if days is not None else -1, task_id or "")
+        local_day = (
+            datetime.now().astimezone().strftime("%Y-%m-%d%z")
+            if days is not None
+            else ""
+        )
+        key = (
+            str(repo_root),
+            checksum,
+            day or "",
+            days if days is not None else -1,
+            task_id or "",
+            local_day,
+        )
         with self._events_cache_lock:
             hit = self._events_cache.get(key)
             if hit is not None:

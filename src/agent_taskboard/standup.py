@@ -40,7 +40,10 @@ def _format_utc(dt: datetime | None) -> str | None:
 
 def _parse_iso_utc(value: Any) -> datetime | None:
     if isinstance(value, datetime):
-        return _normalize_utc(value)
+        try:
+            return _normalize_utc(value)
+        except (ValueError, OverflowError, OSError):
+            return None
     if isinstance(value, date):
         return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
     if not isinstance(value, str):
@@ -52,9 +55,9 @@ def _parse_iso_utc(value: Any) -> datetime | None:
         raw = raw[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(raw)
-    except ValueError:
+        return _normalize_utc(parsed)
+    except (ValueError, OverflowError, OSError):
         return None
-    return _normalize_utc(parsed)
 
 
 def _format_idle(seconds: int | None) -> str:
@@ -81,17 +84,17 @@ def parse_since(
 
     match = _REL_SPEC_RE.fullmatch(raw)
     if match:
-        amount = int(match.group(1))
         unit = match.group(2).lower()
-        if amount <= 0:
-            raise AtbError(f"invalid --since {raw!r}: duration must be positive")
-        delta_map = {
-            "m": timedelta(minutes=amount),
-            "h": timedelta(hours=amount),
-            "d": timedelta(days=amount),
-            "w": timedelta(weeks=amount),
-        }
-        return now_dt - delta_map[unit], f"{amount}{unit}"
+        try:
+            amount = int(match.group(1))
+            if amount <= 0:
+                raise AtbError(f"invalid --since {raw!r}: duration must be positive")
+            unit_arg = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}[unit]
+            return now_dt - timedelta(**{unit_arg: amount}), f"{amount}{unit}"
+        except (ValueError, OverflowError, OSError) as exc:
+            raise AtbError(
+                f"invalid --since {raw!r}: duration out of range"
+            ) from exc
 
     parsed = _parse_iso_utc(raw)
     if parsed is not None:

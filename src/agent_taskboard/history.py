@@ -103,8 +103,9 @@ def _status_revisions(
         yield (*revision, sheet)
 
 
-def _status_events(
-    repo_root: Path, task_id: str
+def _build_status_events(
+    task_id: str,
+    revisions: Iterable[tuple[str, str, int, str, Sheet | None]],
 ) -> tuple[list[dict[str, Any]], int, str | None, str | None]:
     events: list[dict[str, Any]] = []
     parse_errors = 0
@@ -114,42 +115,161 @@ def _status_events(
     newer: tuple[str, str, int] | None = None
     confirmed_path = f".taskboard/tasks/{task_id}.md"
     latest_status = None
-    try:
-        for index, (_, short_hash, commit_ts, file_path, sheet) in enumerate(_status_revisions(repo_root, task_id)):
-            if sheet is not None and sheet.id != task_id and file_path != confirmed_path:
-                # --follow can cross into a different task used as a copy source.
-                break
-            if sheet is None or sheet.id != task_id:
-                parse_errors += 1
-                continue
-            confirmed_path = file_path
-            if index == 0:
-                # An older readable sheet cannot establish the state of a corrupt tip.
-                latest_status = sheet.status
-            if sheet.branch and not discovered_branch:
-                discovered_branch = sheet.branch
+    for index, (_, short_hash, commit_ts, file_path, sheet) in enumerate(revisions):
+        if sheet is not None and sheet.id != task_id and file_path != confirmed_path:
+            # --follow can cross into a different task used as a copy source.
+            break
+        if sheet is None or sheet.id != task_id:
+            parse_errors += 1
+            continue
+        confirmed_path = file_path
+        if index == 0:
+            # An older readable sheet cannot establish the state of a corrupt tip.
+            latest_status = sheet.status
+        if sheet.branch and not discovered_branch:
+            discovered_branch = sheet.branch
 
-            if newer and sheet.status != newer[0]:
-                status, sha, timestamp = newer
-                dt = datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone()
-                time_local = _format_local(dt)
-                events.append({
-                    "kind": "status",
-                    "_sort_ts": float(timestamp),
-                    "_order": 0,
-                    "timestamp": dt.isoformat(),
-                    "time_local": time_local,
-                    "commit": sha,
-                    "from": sheet.status,
-                    "to": status,
-                    "text": f"{time_local}  {sha}  {sheet.status} → {status}",
-                })
-            newer = sheet.status, short_hash, commit_ts
-    except (OSError, gitops.GitError):
-        return [], 0, None, None
+        if newer and sheet.status != newer[0]:
+            status, sha, timestamp = newer
+            dt = datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone()
+            time_local = _format_local(dt)
+            events.append({
+                "kind": "status",
+                "_sort_ts": float(timestamp),
+                "_order": 0,
+                "timestamp": dt.isoformat(),
+                "time_local": time_local,
+                "commit": sha,
+                "from": sheet.status,
+                "to": status,
+                "text": f"{time_local}  {sha}  {sheet.status} → {status}",
+            })
+        newer = sheet.status, short_hash, commit_ts
 
     events.reverse()
     return events, parse_errors, discovered_branch, latest_status
+
+
+def _status_events(
+    repo_root: Path, task_id: str
+) -> tuple[list[dict[str, Any]], int, str | None, str | None]:
+    try:
+        return _build_status_events(task_id, _status_revisions(repo_root, task_id))
+    except (OSError, gitops.GitError):
+        return [], 0, None, None
+
+
+def _batch_status_events(
+    repo_root: Path, task_ids: list[str]
+) -> dict[str, tuple[list[dict[str, Any]], int, str | None, str | None]]:
+    """Collect status history for many tasks in 2 Git calls (log + cat-file --batch).
+
+    Tasks that experienced renames, copies, deletions, or typechanges under
+    ``.taskboard/tasks`` are omitted so the caller falls back to single-task
+    ``--follow`` scanning for exact parity.
+    """
+    wanted = set(task_ids)
+    if not wanted:
+        return {}
+    path_to_id = {f".taskboard/tasks/{tid}.md": tid for tid in wanted}
+    entries: list[tuple[str, str, str, int, str]] = []
+    fallback_ids: set[str] = set()
+    added_commits: list[str] = []
+    seen_added_commits: set[str] = set()
+    try:
+        fields = iter(
+            gitops.log_fields(
+                [
+                    "--full-history", "--name-status", "-M", "--no-relative",
+                    "--format=__COMMIT__%n%H%x09%h%x09%ct",
+                    "--", ".taskboard/tasks",
+                ],
+                repo_root,
+            )
+        )
+        meta: tuple[str, str, int] | None = None
+        for field in fields:
+            stripped = field.lstrip("\n")
+            if stripped.startswith("__COMMIT__\n"):
+                parts = stripped.split("\n", 1)[1].split("\t")
+                if len(parts) == 3:
+                    try:
+                        meta = (parts[0], parts[1], int(parts[2]))
+                    except ValueError:
+                        meta = None
+                else:
+                    meta = None
+                continue
+            if meta is None or not stripped:
+                continue
+            code = stripped[0]
+            if code in ("R", "C"):
+                old_path = next(fields, None)
+                new_path = next(fields, None)
+                for path in (old_path, new_path):
+                    tid = path_to_id.get(path or "")
+                    if tid is not None:
+                        fallback_ids.add(tid)
+                continue
+            file_path = next(fields, None)
+            tid = path_to_id.get(file_path or "")
+            if tid is None:
+                continue
+            if code not in ("A", "M"):
+                fallback_ids.add(tid)
+            elif tid not in fallback_ids:
+                if code == "A" and meta[0] not in seen_added_commits:
+                    seen_added_commits.add(meta[0])
+                    added_commits.append(meta[0])
+                entries.append((tid, meta[0], meta[1], meta[2], file_path or ""))
+
+        if added_commits:
+            # A rename/copy from outside .taskboard/tasks/ appears as 'A' under the
+            # pathspec above; one batched diff-tree without pathspec catches those.
+            dt_proc = gitops._run(
+                [
+                    "diff-tree", "--stdin", "-r", "--root", "--no-commit-id",
+                    "--name-status", "-M", "--no-relative", "-z",
+                ],
+                cwd=repo_root,
+                stdin="\n".join(added_commits) + "\n",
+                raw=True,
+            )
+            dt_tokens = iter(
+                tok.decode("utf-8", errors="surrogateescape")
+                for tok in dt_proc.stdout.split(b"\x00")
+            )
+            for tok in dt_tokens:
+                if not tok:
+                    continue
+                if tok[0] in ("R", "C"):
+                    _old = next(dt_tokens, None)
+                    new_p = next(dt_tokens, None)
+                    tid = path_to_id.get(new_p or "")
+                    if tid is not None:
+                        fallback_ids.add(tid)
+                else:
+                    next(dt_tokens, None)
+
+        eligible = wanted - fallback_ids
+        kept = [row for row in entries if row[0] in eligible]
+        per_task: dict[str, list[tuple[str, str, int, str, Sheet | None]]] = {
+            tid: [] for tid in eligible
+        }
+        if kept:
+            specs = (f"{sha}:{path}" for _tid, sha, _short, _ts, path in kept)
+            blobs = gitops.iter_cat_file_frontmatter(specs, cwd=repo_root, max_header_bytes=None)
+            for row, (_spec, raw) in zip(kept, blobs, strict=True):
+                tid, sha, short, ts, path = row
+                sheet = _status_sheet(raw)
+                del raw
+                per_task[tid].append((sha, short, ts, path, sheet))
+        return {
+            tid: _build_status_events(tid, per_task[tid])
+            for tid in eligible
+        }
+    except (OSError, gitops.GitError, ValueError):
+        return {}
 
 
 def _test_events(
@@ -479,11 +599,16 @@ def _collect_local_task_parts(
     *,
     verbose: bool = False,
     lang: str = "zh",
+    prefetched_status: tuple[list[dict[str, Any]], int, str | None, str | None] | None = None,
 ) -> tuple[list[dict[str, Any]], int, str | None, list[dict[str, str]]]:
     """Collect non-merge task history pieces and effective branch for ``sheet``."""
-    status_evts, parse_errors, hist_branch, last_committed_status = _status_events(
-        repo_root, sheet.id
-    )
+    if prefetched_status is not None:
+        raw_evts, parse_errors, hist_branch, last_committed_status = prefetched_status
+        status_evts = list(raw_evts)
+    else:
+        status_evts, parse_errors, hist_branch, last_committed_status = _status_events(
+            repo_root, sheet.id
+        )
     if last_committed_status is not None and sheet.status != last_committed_status:
         sheet_path = repo_root / ".taskboard" / "tasks" / f"{sheet.id}.md"
         mtime = sheet_path.stat().st_mtime if sheet_path.exists() else datetime.now(timezone.utc).timestamp()
@@ -573,12 +698,21 @@ def collect_tasks_history(
     lang: str = "zh",
     skip_errors: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Collect history for multiple tasks sharing ONE target-branch merge-log scan."""
+    """Collect history for multiple tasks sharing ONE status-log and ONE merge-log scan."""
+    prefetched_map = (
+        _batch_status_events(repo_root, [sheet.id for sheet in sheets])
+        if len(sheets) >= 2
+        else {}
+    )
     collected_parts: list[tuple[Sheet, list[dict[str, Any]], int, str | None, list[dict[str, str]]]] = []
     for sheet in sheets:
         try:
             local_evts, parse_errors, branch, rework_notes = _collect_local_task_parts(
-                repo_root, sheet, verbose=verbose, lang=lang,
+                repo_root,
+                sheet,
+                verbose=verbose,
+                lang=lang,
+                prefetched_status=prefetched_map.get(sheet.id),
             )
         except (AtbError, OSError):
             if skip_errors:
