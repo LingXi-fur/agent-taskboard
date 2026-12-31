@@ -36,7 +36,9 @@ class Iteration30(unittest.TestCase):
         self.git("init", "-qb", "main")
         self.git("config", "user.name", "test")
         self.git("config", "user.email", "test@example.org")
-        self.git("commit", "--allow-empty", "-qm", "initial")
+        # Keep the setup commit's detached maintenance from changing
+        # .git/objects/maintenance.lock during a read-only inventory.
+        self.git("-c", "maintenance.auto=false", "commit", "--allow-empty", "-qm", "initial")
         self.cfg = config.Config(repo_root=self.repo, target="main", test="")
         self.tasks = self.repo / ".taskboard/tasks"
 
@@ -519,20 +521,28 @@ class Iteration30(unittest.TestCase):
             return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
                     for p in self.repo.rglob("*")}
 
+        def assert_unchanged(before):
+            after = inventory()
+            # Include .git and directory timestamps. Report the affected paths
+            # instead of letting a huge dump of the object store hide the diff.
+            changed = sorted(str(p.relative_to(self.repo)) for p in before.keys() | after.keys()
+                             if before.get(p) != after.get(p))
+            self.assertEqual(changed, [])
+
         before = inventory()
         out, _ = self.atb("init", "--detect", "--lang", "en")
         self.assertIn("target=main stack=none test=''", out)
         self.assertIn("does not exist", out)
         for flag in ("--json", "--hooks", "--agent-rules"):
             self.assertIn("--detect", self.atb("init", "--detect", flag, expected=2)[1])
-        self.assertEqual(before, inventory())
+        assert_unchanged(before)
         self.atb("init", "--lang", "en")
         (self.repo / "Cargo.toml").touch()
         before = inventory()
         out, _ = self.atb("init", "--detect", "--lang", "zh")
         for word in ("目标分支=main", "技术栈=rust", "cargo test", "已存在"):
             self.assertIn(word, out)
-        self.assertEqual(before, inventory())
+        assert_unchanged(before)
 
     def test_seven_active_git_subprocess_budget(self):
         self.atb("init")
