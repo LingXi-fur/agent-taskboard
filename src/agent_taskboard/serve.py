@@ -3688,7 +3688,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             if getattr(self, "command", "") != "HEAD":
                 self.wfile.write(payload)
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
     def _send_not_modified(self, etag: str) -> None:
@@ -3700,7 +3700,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
             self._send_security_headers()
             self.end_headers()
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
     def _send_json(self, payload: Any, status: int = 200) -> None:

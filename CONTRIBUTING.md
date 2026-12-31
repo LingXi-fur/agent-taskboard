@@ -133,7 +133,8 @@ atb sessions --adapter my-agent --json
 ## Reading a Red CI Run
 
 CI runs Python 3.11–3.14 on Ubuntu and Python 3.13 on `macos-15` and `windows-latest`.
-Each matrix job has a 45-minute timeout. New commits cancel superseded PR runs.
+Each matrix job runs both time zones and installs the wheel. Windows has a 60-minute timeout.
+Ubuntu and macOS have a 45-minute timeout. New commits cancel superseded PR runs.
 Every push to `main` keeps its own CI run. Inspect the jobs before retrying a failed run.
 
 ```bash

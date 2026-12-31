@@ -45,6 +45,28 @@ EXPECTED_SECURITY_HEADERS = {
 }
 
 
+class ResponseDisconnectTests(unittest.TestCase):
+    def test_aborted_writes_close_the_connection_without_masking_other_io_errors(self):
+        # On Windows an early disconnect can surface as WSAECONNABORTED
+        # after the status and headers have already been sent.
+        for action, args, fail_at in (
+            (serve._RequestHandler._send, (b"{}", "application/json", 403), "write"),
+            (serve._RequestHandler._send_not_modified, ('"etag"',), "flush"),
+        ):
+            handler = mock.Mock(spec=serve._RequestHandler)
+            handler.wfile = mock.Mock(spec=["write", "flush"])
+            for error in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                with self.subTest(response=action.__name__, error=error.__name__):
+                    handler.close_connection = False
+                    getattr(handler.wfile, fail_at).side_effect = error("write failed")
+                    if error is OSError:
+                        with self.assertRaisesRegex(OSError, "write failed"):
+                            action(handler, *args)
+                    else:
+                        action(handler, *args)
+                        self.assertTrue(handler.close_connection)
+
+
 class ServeSecurityTests(unittest.TestCase):
     EMPTY_HOMES = (
         "ATB_ANTIGRAVITY_DIR",

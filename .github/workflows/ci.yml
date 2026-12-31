@@ -29,7 +29,9 @@ jobs:
   test:
     if: github.event_name != 'workflow_dispatch' || !inputs.ui_only
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    # A single timezone can take 23 minutes on Windows. Leave room for
+    # the second suite and wheel installation without changing the matrix.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
     # Use bash everywhere (Git Bash on Windows) so PYTHONPATH=... and heredocs
     # work the same on every runner.
     defaults:
