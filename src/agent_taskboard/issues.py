@@ -72,7 +72,12 @@ _NETWORK_MARKERS = (
 # Subprocess seam (read-only)
 # --------------------------------------------------------------------------- #
 
-def run_gh(args: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
+def run_gh(
+    args: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: int = 20,
+) -> tuple[int, str, str]:
     """Run ``gh`` with ``args`` and return ``(returncode, stdout, stderr)``.
 
     This is the sole subprocess entry point in this module so tests can
@@ -82,15 +87,19 @@ def run_gh(args: list[str], *, cwd: Path | None = None) -> tuple[int, str, str]:
         proc = subprocess.run(
             ["gh", *args],
             cwd=str(cwd) if cwd is not None else None,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
             check=False,
         )
     except FileNotFoundError as exc:
         raise AtbError(_GH_MISSING_MSG) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise AtbError(f"gh command timed out after {timeout}s") from exc
     except OSError as exc:
         raise AtbError(f"failed to run gh CLI: {exc}") from exc
     return proc.returncode, proc.stdout, proc.stderr
@@ -179,11 +188,19 @@ def parse_issue_ref(raw: str) -> tuple[str, str | None]:
 # Fetching via gh (read-only)
 # --------------------------------------------------------------------------- #
 
+_SECRET_TOKEN_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|Bearer\s+\S+)",
+    re.IGNORECASE,
+)
+
+
 def _first_error_line(text: str) -> str:
     for line in text.splitlines():
         stripped = line.strip()
         if stripped:
-            return stripped
+            cleaned = "".join(ch if ord(ch) >= 0x20 and ord(ch) != 0x7F else " " for ch in stripped)
+            cleaned = _SECRET_TOKEN_RE.sub("[redacted]", cleaned)
+            return cleaned[:200]
     return ""
 
 
@@ -206,6 +223,20 @@ def _classify_gh_error(
     if any(marker in lower for marker in _NETWORK_MARKERS):
         return f"cannot reach GitHub (check your network): {detail}"
     return f"gh command failed (exit {rc}): {detail}"
+
+
+def sanitize_issue_error(exc: Exception) -> str:
+    """Return a transport-safe error message without raw ``gh`` stderr/diagnostics."""
+    msg = str(exc).strip() or "failed to fetch GitHub issue"
+    if msg.startswith("gh command failed"):
+        return "failed to fetch GitHub issue via gh CLI"
+    if msg.startswith("cannot reach GitHub"):
+        return "cannot reach GitHub (check your network)"
+    if msg.startswith("failed to run gh CLI"):
+        return "failed to run gh CLI"
+    if msg.startswith("gh returned invalid JSON"):
+        return "gh returned invalid JSON"
+    return msg
 
 
 def fetch_issue(
@@ -232,6 +263,8 @@ def fetch_issue(
         rc, stdout, stderr = run_gh(gh_args, cwd=cwd)
     except FileNotFoundError as exc:
         raise AtbError(_GH_MISSING_MSG) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise AtbError(f"gh command timed out after {exc.timeout}s") from exc
     except OSError as exc:
         raise AtbError(f"failed to run gh CLI: {exc}") from exc
 

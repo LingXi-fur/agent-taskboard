@@ -15,23 +15,35 @@ import sys
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from . import (
-    __version__,
-    archive,
-    config,
-    doctor,
-    history,
-    issues,
-    lint,
-    mcp_scan,
-    next_cmd,
-    notes,
-    pr,
-    serve,
-    standup,
-)
+from . import __version__
+from ._lazy import LazyModule
 from .errors import AtbError, CheckError
-from .sheet import to_dict
+
+archive = LazyModule("archive", globals())
+config = LazyModule("config", globals())
+doctor = LazyModule("doctor", globals())
+history = LazyModule("history", globals())
+issues = LazyModule("issues", globals())
+lint = LazyModule("lint", globals())
+mcp_scan = LazyModule("mcp_scan", globals())
+next_cmd = LazyModule("next_cmd", globals())
+notes = LazyModule("notes", globals())
+pr = LazyModule("pr", globals())
+serve = LazyModule("serve", globals())
+sheet = LazyModule("sheet", globals())
+standup = LazyModule("standup", globals())
+
+
+def __getattr__(name: str) -> Any:
+    """Preserve explicit imports of the original MCP re-exports."""
+    if name == "to_dict":
+        return sheet.to_dict
+    if name == "scan":
+        from importlib import import_module
+
+        return import_module(".scan", __package__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOLS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
@@ -39,6 +51,23 @@ _MODERN = "2026-07-28"
 _META = "io.modelcontextprotocol/"
 _INFO = {"name": "agent-taskboard", "version": __version__}
 _CAPABILITIES = {"tools": {}, "resources": {}, "prompts": {}}
+_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+_EOF = object()
+
+
+class _FrameError(ValueError):
+    """Malformed or oversized JSON-RPC stdio frame."""
+
+    def __init__(
+        self, message: str, *, framing: str = "line", fatal: bool = False
+    ) -> None:
+        super().__init__(message)
+        self.framing = framing
+        self.fatal = fatal
+
+
+class _UnknownToolError(Exception):
+    """Raised when a client invokes an unknown MCP tool name."""
 
 _READ_ONLY_TOOLS: tuple[dict[str, Any], ...] = (
     {
@@ -369,7 +398,44 @@ _WRITE_TOOLS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "atb_edit",
+        "description": "Edit an active or todo task sheet (title, agent, allow/deny scope, depends, body).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Task ID, e.g. T001."},
+                "title": {"type": "string", "description": "Updated task title."},
+                "agent": {"type": "string", "description": "Updated target agent name."},
+                "allow": {"type": "array", "items": {"type": "string"}},
+                "deny": {"type": "array", "items": {"type": "string"}},
+                "depends": {"type": "array", "items": {"type": "string"}},
+                "body": {"type": "string", "description": "Updated Markdown body."},
+            },
+            "required": ["id"],
+        },
+    },
 )
+
+_READ_ONLY_TOOL_NAMES = frozenset(tool["name"] for tool in _READ_ONLY_TOOLS)
+_WRITE_TOOL_NAMES = frozenset(tool["name"] for tool in _WRITE_TOOLS)
+
+
+def _unwrap_action(
+    result: tuple[int, dict[str, Any]],
+    *,
+    default_error: str = "action failed",
+    error_cls: type[Exception] = AtbError,
+) -> dict[str, Any]:
+    status_code, payload = result
+    if status_code >= 400:
+        msg = (
+            str(payload.get("error") or default_error)
+            if isinstance(payload, dict)
+            else default_error
+        )
+        raise error_cls(msg)
+    return payload
 
 
 def _cli():
@@ -409,16 +475,26 @@ def _parse_archive_filters(args: dict[str, Any]) -> tuple[Any, int | None, int]:
     return before_dt, older_than_days, keep_recent
 
 
+def _strict_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in args:
+        return default
+    val = args[key]
+    if not isinstance(val, bool):
+        raise AtbError(f"{key} must be a boolean")
+    return val
+
+
 class McpServer:
     """One local checkout. Keep the selected tool boundary fixed until restart."""
 
     def __init__(
         self, repo_root: Path, *, read_only: bool = False, scan_only: bool = False,
-        sample: bool = False,
+        sample: bool = False, checkout_root: Path | None = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
+        self.checkout_root = checkout_root or self.repo_root
         self.sample = sample
-        self.scan_only = sample or scan_only or not (self.repo_root / ".taskboard" / "config.toml").is_file()
+        self.scan_only = sample or scan_only or config.read_board_config(self.repo_root) is None
         self.read_only = read_only or self.scan_only
 
     def _tools(self) -> list[dict[str, Any]]:
@@ -437,32 +513,40 @@ class McpServer:
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> Any:
         if name in ("atb_scan", "atb_handoff"):
-            return mcp_scan.call(self.repo_root, name, args, scan_only=self.scan_only, sample=self.sample)
+            return mcp_scan.call(self.checkout_root, name, args, scan_only=self.scan_only,
+                                 sample=self.sample, board_root=self.repo_root)
         if self.scan_only:
             raise AtbError("Only atb_scan and atb_handoff are available in read-only scan mode.")
+        if self.read_only and name in _WRITE_TOOL_NAMES:
+            raise AtbError(f"tool {name!r} is disabled in --read-only mode")
+        if name not in _READ_ONLY_TOOL_NAMES and name not in _WRITE_TOOL_NAMES:
+            raise _UnknownToolError(f"unknown tool: {name}")
+
         cli = _cli()
         cfg = config.load_config(self.repo_root)
-        sheets = cli._load_tasks(self.repo_root)
 
         if name == "atb_status":
+            stale_only = _strict_bool(args, "stale_only", False)
+            sheets = cli._load_tasks(self.repo_root)
             payload = serve._payload_tasks(self.repo_root, cfg, sheets)
-            if bool(args.get("stale_only", False)):
+            if stale_only:
                 payload["tasks"] = [row for row in payload["tasks"] if row.get("stale")]
             return payload
 
         if name == "atb_next":
             agent_filter = str(args.get("agent") or "").strip() or None
+            sheets = cli._load_tasks(self.repo_root)
             return next_cmd.collect_next(
                 self.repo_root, cfg, sheets, agent=agent_filter
             )
 
         if name == "atb_show":
             tid = self._validate_id(args.get("id"))
-            sheet = cli._load_task(self.repo_root, tid)
-            if sheet.branch and sheet.base:
-                return serve._payload_task(self.repo_root, cfg, tid)
-            data = to_dict(sheet)
-            data["body"] = sheet.body or ""
+            task = cli._load_task(self.repo_root, tid)
+            if task.branch and task.base:
+                return serve._payload_task(self.repo_root, cfg, tid, task=task)
+            data = sheet.to_dict(task)
+            data["body"] = task.body or ""
             return data
 
         if name == "atb_prompt":
@@ -471,20 +555,38 @@ class McpServer:
             return serve._task_prompt(self.repo_root, cfg, tid, lang=lang)
 
         if name == "atb_conflicts":
+            sheets = cli._load_tasks(self.repo_root)
             return serve._payload_conflicts(self.repo_root, cfg, sheets)
 
         if name == "atb_lint":
             ids = args.get("ids")
-            if isinstance(ids, list) and ids:
-                targets = [cli._load_task(self.repo_root, self._validate_id(i)) for i in ids]
+            validated_ids: list[str] | None = None
+            if ids is not None:
+                if not isinstance(ids, list):
+                    raise AtbError("ids must be a list of task IDs")
+                if ids:
+                    validated_ids = [self._validate_id(raw_id) for raw_id in ids]
+            sheet_files: dict[int, str] = {}
+            sheets = cli._load_tasks(self.repo_root, sheet_files=sheet_files)
+            if validated_ids is not None:
+                by_id = {
+                    s.id: s for s in sheets
+                    if sheet_files.get(id(s)) == f"{s.id}.md"
+                }
+                targets = [
+                    by_id[valid] if valid in by_id else cli._load_task(self.repo_root, valid)
+                    for valid in validated_ids
+                ]
             else:
                 targets = [s for s in sheets if s.status == "todo"]
             known_ids = {s.id for s in sheets}
+            tree_cache: dict[str, tuple[set[str], set[str]] | None] = {}
             lint_issues = []
-            for sheet in targets:
+            for task in targets:
                 lint_issues.extend(
                     lint.lint_sheet(
-                        sheet, self.repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix
+                        task, self.repo_root, known_ids=known_ids, id_prefix=cfg.id_prefix,
+                        lang=config.resolve_lang(cfg=cfg), tree_cache=tree_cache,
                     )
                 )
             return {
@@ -499,8 +601,8 @@ class McpServer:
 
         if name == "atb_log":
             tid = self._validate_id(args.get("id"))
-            sheet = cli._load_task(self.repo_root, tid)
-            return history.collect_task_history(self.repo_root, cfg, sheet)
+            task = cli._load_task(self.repo_root, tid)
+            return history.collect_task_history(self.repo_root, cfg, task)
 
         if name == "atb_diff":
             tid = self._validate_id(args.get("id"))
@@ -510,17 +612,18 @@ class McpServer:
         if name == "atb_stats":
             since_raw = str(args.get("since") or "").strip() or None
             agent_filter = str(args.get("agent") or "").strip() or None
+            sheets = cli._load_tasks(self.repo_root)
             return serve._payload_stats(
                 self.repo_root, cfg, sheets, since_raw=since_raw, agent=agent_filter
             )
 
         if name == "atb_pr":
             tid = self._validate_id(args.get("id"))
-            sheet = cli._load_task(self.repo_root, tid)
+            include_notes = _strict_bool(args, "include_notes", True)
+            task = cli._load_task(self.repo_root, tid)
             lang = str(args.get("lang") or "en")
-            include_notes = bool(args.get("include_notes", True))
             return pr.build_pr(
-                self.repo_root, cfg, sheet, include_notes=include_notes, lang=lang
+                self.repo_root, cfg, task, include_notes=include_notes, lang=lang
             )
 
         if name == "atb_standup":
@@ -529,6 +632,7 @@ class McpServer:
             lang = str(args.get("lang") or "en")
             if lang not in ("en", "zh"):
                 lang = "en"
+            sheets = cli._load_tasks(self.repo_root)
             digest = standup.collect_standup(
                 self.repo_root, cfg, sheets, since=since_raw, agent=agent_filter
             )
@@ -538,6 +642,7 @@ class McpServer:
 
         if name == "atb_archive_list":
             before_dt, older_than_days, keep_recent = _parse_archive_filters(args)
+            sheets = cli._load_tasks(self.repo_root)
             plan = archive.collect_archive_candidates(
                 self.repo_root,
                 cfg,
@@ -557,9 +662,13 @@ class McpServer:
             }
 
         if self.read_only:
-            raise AtbError(f"tool {name!r} is disabled in --read-only mode")
+            if name in _WRITE_TOOL_NAMES:
+                raise AtbError(f"tool {name!r} is disabled in --read-only mode")
+            raise _UnknownToolError(f"unknown tool: {name}")
 
         if name == "atb_new":
+            if "test" in args:
+                raise AtbError(serve._CUSTOM_TEST_DENIED_MSG)
             raw_from_issue = args.get("from_issue")
             has_from_issue = raw_from_issue is not None and not (
                 isinstance(raw_from_issue, str) and not raw_from_issue.strip()
@@ -567,8 +676,9 @@ class McpServer:
             if not has_from_issue:
                 if not str(args.get("title") or "").strip():
                     raise AtbError("title is required (or pass from_issue)")
-                _status, payload = serve._action_create_task(self.repo_root, cfg, args)
-                return payload
+                return _unwrap_action(
+                    serve._action_create_task(self.repo_root, cfg, args)
+                )
 
             if not isinstance(raw_from_issue, str):
                 raise AtbError("from_issue must be a string")
@@ -580,11 +690,14 @@ class McpServer:
             else:
                 raise AtbError("issue_repo must be a string in 'owner/repo' format")
 
-            issue_data = issues.fetch_issue(
-                raw_from_issue,
-                repo=issue_repo,
-                cwd=self.repo_root,
-            )
+            try:
+                issue_data = issues.fetch_issue(
+                    raw_from_issue,
+                    repo=issue_repo,
+                    cwd=self.repo_root,
+                )
+            except (AtbError, ValueError) as exc:
+                raise AtbError(issues.sanitize_issue_error(exc)) from exc
             create_args = {
                 k: v for k, v in args.items() if k not in ("from_issue", "issue_repo")
             }
@@ -599,20 +712,17 @@ class McpServer:
             if not (isinstance(raw_body, str) and raw_body.strip()):
                 create_args["body"] = issues.render_issue_body(issue_data)
 
-            _status, payload = serve._action_create_task(
-                self.repo_root, cfg, create_args
-            )
-            task_id = payload["task"]["id"]
-            sheet = cli._load_task(self.repo_root, task_id)
             issue_ref = str(issue_data.get("ref") or "").strip()
-            issue_url = str(issue_data.get("url") or "").strip()
+            raw_issue_url = str(issue_data.get("url") or "").strip()
+            issue_url = serve._sanitize_github_issue_url(raw_issue_url) or ""
             if issue_ref:
-                sheet.extra["issue"] = issue_ref
+                create_args["issue"] = issue_ref
             if issue_url:
-                sheet.extra["issue_url"] = issue_url
-            path = cli._tasks_dir(self.repo_root) / f"{task_id}.md"
-            path.write_text(cli._dump_checked(sheet), encoding="utf-8")
-            payload["task"] = to_dict(sheet)
+                create_args["issue_url"] = issue_url
+
+            payload = _unwrap_action(
+                serve._action_create_task(self.repo_root, cfg, create_args)
+            )
             if issue_ref:
                 payload["issue"] = issue_ref
             if issue_url:
@@ -621,13 +731,15 @@ class McpServer:
 
         if name == "atb_start":
             tid = self._validate_id(args.get("id"))
-            _status, payload = serve._action_start_task(self.repo_root, cfg, tid, args)
-            return payload
+            return _unwrap_action(
+                serve._action_start_task(self.repo_root, cfg, tid, args)
+            )
 
         if name == "atb_check":
             tid = self._validate_id(args.get("id"))
-            _status, payload = serve._action_check_task(self.repo_root, cfg, tid, args)
-            return payload
+            return _unwrap_action(
+                serve._action_check_task(self.repo_root, cfg, tid, args)
+            )
 
         if name == "atb_note":
             tid = self._validate_id(args.get("id"))
@@ -635,18 +747,21 @@ class McpServer:
             if text is None or not str(text).strip():
                 cli._load_task(self.repo_root, tid)
                 return {"id": tid, "notes": notes.load_notes(self.repo_root, tid)}
-            _status, payload = serve._action_add_note(self.repo_root, cfg, tid, args)
-            return payload
+            return _unwrap_action(
+                serve._action_add_note(self.repo_root, cfg, tid, args)
+            )
 
         if name == "atb_review":
             tid = self._validate_id(args.get("id"))
-            _status, payload = serve._action_review_task(self.repo_root, cfg, tid)
-            return payload
+            return _unwrap_action(
+                serve._action_review_task(self.repo_root, cfg, tid)
+            )
 
         if name == "atb_rework":
             tid = self._validate_id(args.get("id"))
-            _status, payload = serve._action_rework_task(self.repo_root, cfg, tid, args)
-            return payload
+            return _unwrap_action(
+                serve._action_rework_task(self.repo_root, cfg, tid, args)
+            )
 
         if name == "atb_sync":
             tid = self._validate_id(args.get("id"))
@@ -654,12 +769,11 @@ class McpServer:
                 "mode": args.get("mode", "rebase"),
                 "dry_run": args.get("dry_run", True),
             }
-            status_code, payload = serve._action_sync_task(
-                self.repo_root, cfg, tid, sync_args
+            return _unwrap_action(
+                serve._action_sync_task(self.repo_root, cfg, tid, sync_args),
+                default_error="sync failed",
+                error_cls=CheckError,
             )
-            if status_code >= 400:
-                raise CheckError(str(payload.get("error") or "sync failed"))
-            return payload
 
         if name == "atb_archive_apply":
             if args.get("restore_id") is not None:
@@ -679,9 +793,18 @@ class McpServer:
                     if not isinstance(item, str):
                         raise AtbError("ids entries must be strings")
                     validated_ids.append(self._validate_id(item))
-                ids = validated_ids or None
+                ids = validated_ids
 
             before_dt, older_than_days, keep_recent = _parse_archive_filters(args)
+            if ids is not None and len(ids) == 0:
+                return {
+                    "applied": True,
+                    "moved": [],
+                    "candidates": [],
+                    "skipped": [],
+                    "errors": [],
+                }
+            sheets = cli._load_tasks(self.repo_root)
             return archive.apply_archive(
                 self.repo_root,
                 cfg,
@@ -693,7 +816,16 @@ class McpServer:
                 apply=True,
             )
 
-        raise KeyError(f"unknown tool: {name}")
+        if name == "atb_edit":
+            if "test" in args:
+                raise AtbError(serve._CUSTOM_TEST_DENIED_MSG)
+            tid = self._validate_id(args.get("id"))
+            edit_args = {k: v for k, v in args.items() if k != "id"}
+            return _unwrap_action(
+                serve._action_edit_task(self.repo_root, cfg, tid, edit_args)
+            )
+
+        raise _UnknownToolError(f"unknown tool: {name}")
 
     def _list_resources(self) -> list[dict[str, Any]]:
         if self.scan_only:
@@ -743,25 +875,32 @@ class McpServer:
             return {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(data)}]}
         if self.scan_only:
             raise AtbError("Only atb://scan is available in read-only scan mode.")
-        cfg = config.load_config(self.repo_root)
-        sheets = _cli()._load_tasks(self.repo_root)
         if uri == "atb://status":
+            cfg = config.load_config(self.repo_root)
+            sheets = _cli()._load_tasks(self.repo_root)
             data = serve._payload_tasks(self.repo_root, cfg, sheets)
         elif uri == "atb://conflicts":
+            cfg = config.load_config(self.repo_root)
+            sheets = _cli()._load_tasks(self.repo_root)
             data = serve._payload_conflicts(self.repo_root, cfg, sheets)
         elif uri == "atb://stats":
+            cfg = config.load_config(self.repo_root)
+            sheets = _cli()._load_tasks(self.repo_root)
             data = serve._payload_stats(self.repo_root, cfg, sheets)
         elif uri == "atb://standup":
+            cfg = config.load_config(self.repo_root)
+            sheets = _cli()._load_tasks(self.repo_root)
             data = standup.collect_standup(self.repo_root, cfg, sheets, since="24h")
             data["markdown"] = standup.render_standup(data, lang="en", fmt="markdown")
             data["text"] = standup.render_standup(data, lang="en", fmt="text")
         elif uri.startswith("atb://tasks/"):
             tid = self._validate_id(uri[len("atb://tasks/"):])
-            sheet = _cli()._load_task(self.repo_root, tid)
+            cfg = config.load_config(self.repo_root)
+            task = _cli()._load_task(self.repo_root, tid)
             data = (
-                serve._payload_task(self.repo_root, cfg, tid)
-                if (sheet.branch and sheet.base)
-                else {**to_dict(sheet), "body": sheet.body or ""}
+                serve._payload_task(self.repo_root, cfg, tid, task=task)
+                if (task.branch and task.base)
+                else {**sheet.to_dict(task), "body": task.body or ""}
             )
         else:
             raise AtbError(f"unknown resource URI: {uri}")
@@ -780,13 +919,15 @@ class McpServer:
         if not isinstance(msg, dict):
             return _jsonrpc_error(None, -32600, "Invalid Request")
         method = msg.get("method")
+        has_id = "id" in msg
         req_id = msg.get("id")
         params = msg.get("params", {})
 
         if not isinstance(method, str):
             return _jsonrpc_error(req_id, -32600, "Invalid Request")
-        # Never dispatch an unacknowledged notification as a tool call.
-        if req_id is None:
+        # Per JSON-RPC 2.0, any message without "id" is a notification and
+        # must never produce a response. Also ignore id=None notifications.
+        if not has_id or req_id is None:
             return None
         if not isinstance(params, dict):
             return _jsonrpc_error(req_id, -32602, "params must be an object")
@@ -868,7 +1009,7 @@ class McpServer:
                             **({"structuredContent": result} if structured else {}),
                         },
                     )
-                except KeyError as exc:
+                except _UnknownToolError as exc:
                     return _jsonrpc_error(req_id, -32601, str(exc))
                 except (AtbError, CheckError) as exc:
                     return _jsonrpc_result(
@@ -888,8 +1029,8 @@ class McpServer:
             return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
         except AtbError as exc:
             return _jsonrpc_error(req_id, -32602, str(exc))
-        except Exception as exc:
-            return _jsonrpc_error(req_id, -32603, f"Internal error: {exc}")
+        except Exception:
+            return _jsonrpc_error(req_id, -32603, "internal server error")
 
 
 def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
@@ -900,57 +1041,129 @@ def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-class _ParseError(ValueError):
-    """Remember how to reply without echoing potentially sensitive input."""
-
-    def __init__(self, framing: str) -> None:
-        super().__init__("Parse error")
-        self.framing = framing
-
-
-def _decode_message(data: bytes, framing: str) -> tuple[dict, str]:
-    try:
-        msg = json.loads(data.decode("utf-8"))
-    except (ValueError, RecursionError):
-        raise _ParseError(framing) from None
-    # Reserve None for EOF. Non-object messages get an Invalid Request reply.
-    return (msg if isinstance(msg, dict) else {}), framing
+def _read_exact(stream: BinaryIO, length: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
-def _read_framed_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
-    """Read one JSON-RPC message; returns ``(msg, framing)`` where framing is ``line`` or ``header``."""
+def _drain_line(stream: BinaryIO) -> None:
     while True:
-        raw_line = stream.readline()
+        chunk = stream.readline(64 * 1024)
+        if not chunk or chunk.endswith(b"\n"):
+            return
+
+
+def _read_framed_message(stream: BinaryIO) -> tuple[Any, str]:
+    """Read one JSON-RPC message; returns ``(msg, framing)`` or ``(_EOF, framing)`` on EOF."""
+    while True:
+        raw_line = stream.readline(_MAX_MESSAGE_BYTES + 1)
         if not raw_line:
-            return None, "line"
+            return _EOF, "line"
+        if len(raw_line) > _MAX_MESSAGE_BYTES and not raw_line.endswith(b"\n"):
+            _drain_line(stream)
+            raise _FrameError(
+                f"Parse error: message exceeds {_MAX_MESSAGE_BYTES} byte limit",
+                framing="line",
+            )
+        if len(raw_line) > _MAX_MESSAGE_BYTES:
+            raise _FrameError(
+                f"Parse error: message exceeds {_MAX_MESSAGE_BYTES} byte limit",
+                framing="line",
+            )
         stripped = raw_line.strip()
         if not stripped:
             continue
-        if not stripped.lower().startswith((b"content-length:", b"content-type:")):
-            return _decode_message(stripped, "line")
+        if stripped[:1] in (b"{", b"[", b'"') or b":" not in raw_line:
+            try:
+                text = stripped.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise _FrameError("Parse error: invalid UTF-8", framing="line") from exc
+            try:
+                return json.loads(text), "line"
+            except (json.JSONDecodeError, RecursionError) as exc:
+                raise _FrameError("Parse error: invalid JSON", framing="line") from exc
         # Header-framed (Content-Length: N)
         headers: dict[str, str] = {}
         line = raw_line.decode("latin-1", "replace").strip()
+        header_count = 0
         while line:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
-            next_raw = stream.readline()
+            header_count += 1
+            if header_count > 64:
+                raise _FrameError(
+                    "Parse error: too many headers", framing="header", fatal=True
+                )
+            if ":" not in line:
+                raise _FrameError(
+                    "Parse error: malformed header", framing="header", fatal=True
+                )
+            k, v = line.split(":", 1)
+            key = k.strip().lower()
+            if key == "content-length" and key in headers:
+                raise _FrameError(
+                    "Parse error: duplicate Content-Length", framing="header", fatal=True
+                )
+            headers[key] = v.strip()
+            next_raw = stream.readline(_MAX_MESSAGE_BYTES + 1)
             if not next_raw:
-                return None, "header"
+                return _EOF, "header"
+            if len(next_raw) > _MAX_MESSAGE_BYTES:
+                if not next_raw.endswith(b"\n"):
+                    _drain_line(stream)
+                raise _FrameError(
+                    "Parse error: header line too large", framing="header", fatal=True
+                )
             line = next_raw.decode("latin-1", "replace").strip()
+        raw_len = headers.get("content-length")
+        if raw_len is None:
+            raise _FrameError("Parse error: missing Content-Length", framing="header")
+        stripped_len = raw_len.strip()
+        if stripped_len.startswith("+"):
+            stripped_len = stripped_len[1:]
+        if stripped_len.isascii() and stripped_len.isdigit():
+            trimmed = stripped_len.lstrip("0") or "0"
+            if len(trimmed) > len(str(_MAX_MESSAGE_BYTES)):
+                raise _FrameError(
+                    f"Parse error: Content-Length exceeds {_MAX_MESSAGE_BYTES} byte limit",
+                    framing="header",
+                    fatal=True,
+                )
+            length = int(trimmed)
+        else:
+            raise _FrameError("Parse error: invalid Content-Length", framing="header")
+        if length <= 0:
+            raise _FrameError("Parse error: invalid Content-Length", framing="header")
+        if length > _MAX_MESSAGE_BYTES:
+            raise _FrameError(
+                f"Parse error: Content-Length {length} exceeds {_MAX_MESSAGE_BYTES} byte limit",
+                framing="header",
+                fatal=True,
+            )
+        body = _read_exact(stream, length)
+        if not body:
+            return _EOF, "header"
+        if len(body) < length:
+            raise _FrameError(
+                "Parse error: truncated message body", framing="header", fatal=True
+            )
         try:
-            length = int(headers.get("content-length", "0"))
-            if length <= 0:
-                raise ValueError
-            body = stream.read(length)
-        except (ValueError, OverflowError):
-            raise _ParseError("header") from None
-        return _decode_message(body, "header")
+            text = body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise _FrameError("Parse error: invalid UTF-8", framing="header") from exc
+        try:
+            return json.loads(text), "header"
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise _FrameError("Parse error: invalid JSON", framing="header") from exc
 
 
 def _write_framed_message(stream: BinaryIO, payload: dict[str, Any], framing: str) -> None:
-    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
+    encoded = json.dumps(payload, ensure_ascii=True).encode("utf-8")
     if framing == "header":
         header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
         stream.write(header + encoded)
@@ -965,32 +1178,53 @@ def serve_stdio(
     read_only: bool = False,
     scan_only: bool = False,
     sample: bool = False,
+    checkout_root: Path | None = None,
     stdin: BinaryIO | None = None,
     stdout: BinaryIO | None = None,
 ) -> int:
     """Run the MCP JSON-RPC loop over stdio until EOF."""
-    server = McpServer(repo_root, read_only=read_only, scan_only=scan_only, sample=sample)
+    server = McpServer(repo_root, read_only=read_only, scan_only=scan_only, sample=sample,
+                       checkout_root=checkout_root)
     in_stream = stdin if stdin is not None else sys.stdin.buffer
     out_stream = stdout if stdout is not None else sys.stdout.buffer
     while True:
         try:
-            msg, framing = _read_framed_message(in_stream)
-        except _ParseError as exc:
-            _write_framed_message(
-                out_stream, _jsonrpc_error(None, -32700, "Parse error"), exc.framing
-            )
-            continue
-        if msg is None:
+            try:
+                msg, framing = _read_framed_message(in_stream)
+            except _FrameError as exc:
+                _write_framed_message(
+                    out_stream,
+                    _jsonrpc_error(None, -32700, str(exc) or "Parse error"),
+                    exc.framing,
+                )
+                if exc.fatal:
+                    return 0
+                continue
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError):
+                _write_framed_message(
+                    out_stream, _jsonrpc_error(None, -32700, "Parse error"), "line"
+                )
+                continue
+            if msg is _EOF:
+                return 0
+            response = server.handle_message(msg)
+            if response is not None:
+                _write_framed_message(out_stream, response, framing)
+        except (BrokenPipeError, ConnectionResetError):
             return 0
-        response = server.handle_message(msg)
-        if response is not None:
-            _write_framed_message(out_stream, response, framing)
 
 
-PRINT_CONFIG_CLIENTS = config.MCP_CONFIG_CHOICES
+# Keep discovery independent of config. Tests enforce exact CLI parity.
+PRINT_CONFIG_CLIENTS: tuple[str, ...] = (
+    "claude", "cursor", "codex", "antigravity", "opencode", "opencode-v1", "all",
+)
 
 
-def _mcp_args(repo_root: Path | None, *, read_only: bool = False, scan_only: bool = False) -> list[str]:
+def _mcp_args(
+    repo_root: Path | None, *, read_only: bool = False, scan_only: bool = False, sample: bool = False,
+) -> list[str]:
+    if sample:
+        return ["mcp", "--demo"]
     args = ["mcp"]
     if repo_root is not None:
         args.extend(["--repo", str(repo_root)])
@@ -999,6 +1233,22 @@ def _mcp_args(repo_root: Path | None, *, read_only: bool = False, scan_only: boo
     if scan_only:
         args.append("--scan-only")
     return args
+
+
+def client_config_entry(client: str, args: list[str], *, command: str = "atb") -> dict[str, Any]:
+    """Shared server value for printed snippets and config file edits."""
+    if client in ("opencode", "opencode-v1"):
+        return {"type": "local", "command": [command, *args]}
+    return {"command": command, "args": args}
+
+
+def codex_table(args: list[str], *, command: str = "atb") -> str:
+    toml_args = ", ".join(json.dumps(item, ensure_ascii=False) for item in args)
+    return (
+        "[mcp_servers.agent-taskboard]\n"
+        f'command = {json.dumps(command, ensure_ascii=False)}\n'
+        f"args = [{toml_args}]\n"
+    )
 
 
 def format_client_config(
@@ -1015,25 +1265,12 @@ def format_client_config(
         allowed = ", ".join(PRINT_CONFIG_CLIENTS)
         raise AtbError(f"unknown MCP client {client!r} (expected one of: {allowed})")
 
-    args = ["mcp", "--demo"] if sample else _mcp_args(repo_root, read_only=read_only, scan_only=scan_only)
-    json_entry = {
-        "mcpServers": {
-            "agent-taskboard": {
-                "command": "atb",
-                "args": args,
-            }
-        }
-    }
+    args = _mcp_args(repo_root, read_only=read_only, scan_only=scan_only, sample=sample)
+    json_entry = {"mcpServers": {"agent-taskboard": client_config_entry("claude", args)}}
     # OpenCode 2 nests servers under mcp.servers. Keep the v1 shape opt-in
     # so a client never sees two entries for the same process.
-    opencode_servers = {"agent-taskboard": {"type": "local", "command": ["atb", *args]}}
-    toml_args = ", ".join(json.dumps(item, ensure_ascii=False) for item in args)
-    codex_snippet = (
-        "# ~/.codex/config.toml\n"
-        "[mcp_servers.agent-taskboard]\n"
-        'command = "atb"\n'
-        f"args = [{toml_args}]\n"
-    )
+    opencode_servers = {"agent-taskboard": client_config_entry("opencode", args)}
+    codex_snippet = "# ~/.codex/config.toml\n" + codex_table(args)
     cli_args = shlex.join(args)
     claude_snippet = (
         f"# Claude Code CLI one-liner:\n"

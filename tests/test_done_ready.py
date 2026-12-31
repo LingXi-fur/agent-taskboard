@@ -19,6 +19,7 @@ BASE_CONTENT = "line1\nline2\nline3\n"
 class DoneReadyTests(unittest.TestCase):
     def _env(self, base: Path) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = "zh"
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -65,10 +66,22 @@ class DoneReadyTests(unittest.TestCase):
         )
 
     def _write_run(self, repo: Path, exit_code: int, tid: str = "T001") -> None:
+        from datetime import datetime, timezone
+
+        sheet = sheet_mod.parse(
+            (repo / ".taskboard" / "tasks" / f"{tid}.md").read_text(encoding="utf-8")
+        )
+        head_sha = (
+            self._git(repo, "rev-parse", sheet.branch).stdout.strip()
+            if sheet.branch
+            else ""
+        )
         runs = repo / ".taskboard" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         record = {
-            "timestamp": "2026-11-19T00:00:00+00:00",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "head_sha": head_sha,
+            "dirty": False,
             "exit_code": exit_code,
             "duration": 0.1,
             "command": "python3 -c 'pass'",

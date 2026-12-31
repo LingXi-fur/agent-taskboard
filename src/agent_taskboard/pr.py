@@ -1,4 +1,4 @@
-"""Read-only evidence-backed GitHub PR description generator (``atb pr``).
+"""Read-only evidence-backed PR description generator (``atb pr``).
 
 This module is strictly read-only: it never runs ``gh``, never pushes, and
 never modifies any worktree, index, or task sheet.  It gathers git commits,
@@ -13,44 +13,16 @@ from __future__ import annotations
 
 import re
 import shlex
-import subprocess
 from pathlib import Path
 from typing import Any
 
 from . import checks, config, gitops, issues, notes, render, report
 from .errors import AtbError
-from .sheet import Sheet
-
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-_HEADING_RE = re.compile(r"^(#{1,6})\s*(.+?)\s*$")
-_CHECKBOX_RE = re.compile(r"^\s*[-*+]\s+\[([ xX])\]\s*(.+?)\s*$")
-_EMPTY_CHECKBOX_RE = re.compile(r"^\s*[-*+]\s+\[[ xX]\]\s*$")
-_LIST_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
-
-#: Internal rework headings stripped from public PR summaries and checklists.
-_REWORK_HEADING_RE = re.compile(r"返工|\brework\b", re.IGNORECASE)
-#: Acceptance headings stripped from PR summaries (rendered in their own section).
-_ACCEPTANCE_HEADING_RE = re.compile(r"验收|\bacceptance\b", re.IGNORECASE)
+from .sheet import Sheet, scan_markdown, unclosed_fence_cutoff
 
 
 def _is_zh(lang: str) -> bool:
     return str(lang).lower().startswith("zh")
-
-
-def _update_fence(line: str, fence_marker: str | None) -> tuple[str | None, bool]:
-    """Track fenced code blocks; return ``(new_marker, is_fence_line)``."""
-    match = _FENCE_RE.match(line)
-    if not match:
-        return fence_marker, False
-    token = match.group(1)
-    if fence_marker is None:
-        return token, True
-    if token[0] == fence_marker[0] and len(token) >= len(fence_marker):
-        # Closing fence lines contain only fence chars and optional whitespace.
-        stripped = line.strip()
-        if stripped == token[0] * len(stripped):
-            return None, True
-    return fence_marker, False
 
 
 def _extract_summary_markdown(body: str) -> str:
@@ -66,39 +38,20 @@ def _extract_summary_markdown(body: str) -> str:
     if not body:
         return ""
 
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
-    kept: list[str] = []
-    skip_level: int | None = None
-    fence_marker: str | None = None
-
-    for line in text.split("\n"):
-        new_marker, is_fence = _update_fence(line, fence_marker)
-        if is_fence:
-            fence_marker = new_marker
-            if skip_level is None:
-                kept.append(line)
-            continue
-
-        if fence_marker is not None:
-            if skip_level is None:
-                kept.append(line)
-            continue
-
-        heading = _HEADING_RE.match(line)
-        if heading:
-            level = len(heading.group(1))
-            title = heading.group(2)
-            if skip_level is not None and level <= skip_level:
-                skip_level = None
-            if skip_level is None and (
-                _REWORK_HEADING_RE.search(title)
-                or _ACCEPTANCE_HEADING_RE.search(title)
-            ):
-                skip_level = level
-                continue
-
-        if skip_level is None:
-            kept.append(line)
+    rows = list(scan_markdown(body))
+    # The tail of an unterminated example may contain legacy private notes.
+    # Complete fenced examples remain public.
+    start = unclosed_fence_cutoff(rows)
+    closing_fence = ""
+    if start is not None:
+        dangling = rows[start].open_fence
+        del rows[start:]
+        if dangling and rows and rows[-1].open_fence:
+            closing_fence = dangling
+    kept = [row.text for row in rows
+            if row.section not in {"rework", "acceptance"}]
+    if closing_fence:
+        kept.append(closing_fence)
 
     # Collapse runs of multiple blank lines into a single blank line.
     collapsed: list[str] = []
@@ -122,137 +75,13 @@ def _extract_summary_markdown(body: str) -> str:
 
 
 def _extract_acceptance(body: str) -> list[dict[str, Any]]:
-    """Parse acceptance checklist items from ``body`` with checked state.
-
-    Skips fenced code blocks and internal ``## 返工`` / ``## Rework`` sections.
-    Collects ``- [x]`` / ``- [ ]`` checkboxes anywhere else in the sheet, plus
-    plain list bullets under ``## 验收`` / ``## Acceptance`` headings (marked
-    unchecked).  Empty placeholder checkboxes (``- [ ] ``) are ignored and
-    duplicates keep their first occurrence.
-    """
-    if not body:
-        return []
-
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    in_acceptance = False
-    acceptance_level = 0
-    rework_level: int | None = None
-    fence_marker: str | None = None
-
-    def add(item_text: str, checked: bool) -> None:
-        cleaned = item_text.strip()
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            items.append({"text": cleaned, "checked": checked})
-
-    for line in text.split("\n"):
-        new_marker, is_fence = _update_fence(line, fence_marker)
-        if is_fence:
-            fence_marker = new_marker
-            continue
-        if fence_marker is not None:
-            continue
-
-        heading = _HEADING_RE.match(line)
-        if heading:
-            level = len(heading.group(1))
-            title = heading.group(2)
-            if rework_level is not None and level <= rework_level:
-                rework_level = None
-            if in_acceptance and level <= acceptance_level:
-                in_acceptance = False
-
-            if rework_level is None and _REWORK_HEADING_RE.search(title):
-                rework_level = level
-                in_acceptance = False
-            elif rework_level is None and _ACCEPTANCE_HEADING_RE.search(title):
-                in_acceptance = True
-                acceptance_level = level
-            continue
-
-        if rework_level is not None:
-            continue
-
-        if _EMPTY_CHECKBOX_RE.match(line):
-            continue
-
-        checkbox = _CHECKBOX_RE.match(line)
-        if checkbox:
-            add(checkbox.group(2), checkbox.group(1).lower() == "x")
-            continue
-
-        if in_acceptance:
-            bullet = _LIST_RE.match(line)
-            if bullet:
-                add(bullet.group(1), False)
-
-    return items
+    return report.acceptance_items(body)
 
 
 def _structured_diffstat(
     base_ref: str, branch: str, repo_root: Path
 ) -> dict[str, Any]:
-    """Return structured per-file insertions/deletions and totals."""
-    proc = subprocess.run(
-        ["git", "diff", "--numstat", "-z", "-M", f"{base_ref}...{branch}"],
-        cwd=str(repo_root),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        env=gitops.git_env(),
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or "git diff --numstat failed"
-        raise gitops.GitError(detail)
-
-    tokens = proc.stdout.split("\0")
-    if tokens and tokens[-1] == "":
-        tokens.pop()
-
-    files: list[dict[str, Any]] = []
-    i = 0
-    while i < len(tokens):
-        entry = tokens[i]
-        i += 1
-        parts = entry.split("\t", 2)
-        if len(parts) != 3:
-            continue
-        ins_raw, del_raw, path_part = parts
-        binary = ins_raw == "-" or del_raw == "-"
-        insertions = None if binary else int(ins_raw)
-        deletions = None if binary else int(del_raw)
-        if path_part == "" and i + 1 < len(tokens):
-            old_path = tokens[i]
-            new_path = tokens[i + 1]
-            i += 2
-            files.append({
-                "path": new_path,
-                "old_path": old_path,
-                "insertions": insertions,
-                "deletions": deletions,
-                "binary": binary,
-            })
-        else:
-            files.append({
-                "path": path_part,
-                "insertions": insertions,
-                "deletions": deletions,
-                "binary": binary,
-            })
-
-    return {
-        "files": files,
-        "totals": {
-            "files": len(files),
-            "insertions": sum(f["insertions"] or 0 for f in files),
-            "deletions": sum(f["deletions"] or 0 for f in files),
-        },
-    }
+    return gitops.structured_diffstat(base_ref, branch, cwd=repo_root)
 
 
 def _md_cell(text: str) -> str:
@@ -299,6 +128,60 @@ def _extract_closes_ref(sheet: Sheet) -> str | None:
     return None
 
 
+def _provider(url: str) -> str:
+    """Recognize URL and scp-like hosts without exposing credentials or paths."""
+    from urllib.parse import urlsplit
+
+    if "://" in url:
+        try:
+            host = urlsplit(url).hostname or ""
+        except ValueError:
+            return "other"
+    else:
+        match = re.match(r"^(?:[^@/]+@)?([^/:]+):", url)
+        host = match[1] if match else ""
+    host = host.lower()
+    if host == "codeberg.org":
+        return "forgejo"
+    return next((name for name in ("github", "gitlab", "gitea", "forgejo", "bitbucket")
+                 if name in host.split(".")), "other")
+
+
+def _gh_command(target: str, branch: str, title: str) -> str:
+    return shlex.join(["gh", "pr", "create", "--base", target, "--head", branch,
+                       "--title", title, "--body-file", "-"])
+
+
+def creation_hint(root: Path, data: dict[str, Any], *, lang: str = "en") -> str:
+    """Render host-specific CLI advice. The legacy JSON gh_command stays stable."""
+    branch, target = data["branch"], data["target"]
+    try:
+        tracking = gitops.tracking_target(target, root)
+        remote = (gitops.config_value(f"branch.{branch}.pushRemote", root)
+                  or gitops.config_value("remote.pushDefault", root)
+                  or gitops.config_value(f"branch.{branch}.remote", root)
+                  or (tracking[0] if tracking else gitops.preferred_remote(root)))
+        url = gitops.single_push_url(remote, root) if remote else None
+    except gitops.GitError:
+        return ("请先检查上游分支和推送远程仓库配置。" if lang == "zh" else
+                "Check the upstream branch and push remote configuration first.")
+    if not url:
+        return (
+            "请先配置推送远程仓库，再运行 " if lang == "zh" else
+            "Configure a push remote first, then run "
+        ) + f"git push -u REMOTE {shlex.quote(branch)}"
+    if tracking:
+        target = tracking[1]
+    provider = _provider(url)
+    if provider == "github":
+        return _gh_command(target, branch, data["pr_title"])
+    if provider == "gitlab":
+        return shlex.join(["glab", "mr", "create", "--target-branch", target,
+                           "--source-branch", branch, "--title", data["pr_title"]])
+    refspec = f"refs/heads/{branch}:refs/heads/{branch}"
+    return f"git push -u -- {shlex.quote(remote)} {shlex.quote(refspec)}"
+
+
 def build_pr(
     repo_root: Path,
     cfg: config.Config,
@@ -313,25 +196,95 @@ def build_pr(
             f"task {sheet.id} has not been started yet (missing branch or base); "
             f"run `atb start {sheet.id}` first"
         )
-    if not gitops.branch_exists(sheet.branch, cwd=repo_root):
-        raise AtbError(
-            f"task {sheet.id} branch {sheet.branch!r} does not exist"
+    norm_lang = "zh" if _is_zh(lang) else "en"
+    targets = gitops.local_branch_candidates(cfg.target, allow_full_ref=True)
+    worktree = checks.resolve_worktree(cfg, sheet)
+    names = [sheet.branch, *targets]
+    refs = gitops.local_branch_refs(names, cwd=repo_root)
+    had_worktree = False
+    for attempt in range(2):
+        branch_ref = refs[sheet.branch]
+        if branch_ref is None:
+            raise AtbError(f"task {sheet.id} branch {sheet.branch!r} does not exist")
+        canonical_branch, branch_tip = branch_ref
+        target_ref = gitops.unique_branch_ref(targets, refs)
+        target_tip = target_ref[1] if target_ref else None
+        doctor_fails = []
+        uncommitted = []
+        head_moved = False
+
+        base_ref = cfg.target if target_tip else sheet.base
+        base_oid = target_tip or sheet.base
+        if not gitops._HEX_OID_RE.fullmatch(base_oid):
+            base_oid = gitops.resolve_commit(base_oid, repo_root)
+        commits = report._commits(repo_root, cfg, sheet, base_rev=base_oid, head_rev=branch_tip)
+        diffstat = _structured_diffstat(base_oid, branch_tip, repo_root)
+        committed = gitops._dedup(
+            path
+            for item in diffstat["files"]
+            for path in ((item["old_path"], item["path"]) if "old_path" in item else (item["path"],))
         )
 
-    norm_lang = "zh" if _is_zh(lang) else "en"
-    base_ref = checks.task_base_rev(sheet, cfg, repo_root)
-    commits = report._commits(repo_root, cfg, sheet)
-    diffstat = _structured_diffstat(base_ref, sheet.branch, repo_root)
+        present = worktree.exists()
+        initial = checks.checkout_identity(worktree, repo_root) if present else None
+        had_worktree = had_worktree or present
+        if not present and had_worktree:
+            doctor_fails.append("worktree disappeared while refreshing the task branch tip")
+        elif present and not (worktree / ".git").exists():
+            doctor_fails.append(f"no Git worktree at {worktree}")
+        elif present:
+            try:
+                with gitops.per_worktree():
+                    entries, live_branch, live_oid = gitops.uncommitted_entries_and_branch(worktree)
+            except (gitops.GitError, OSError) as exc:
+                doctor_fails.append(f"cannot verify worktree HEAD: {exc}")
+            else:
+                uncommitted = list(dict.fromkeys(path for _, paths in entries for path in paths))
+                if isinstance(live_branch, gitops.GitError):
+                    doctor_fails.append(str(live_branch))
+                elif live_branch != canonical_branch:
+                    doctor_fails.append(f"worktree is on {live_branch!r} instead of {canonical_branch!r}")
+                elif live_oid != branch_tip:
+                    head_moved = True
+                    doctor_fails.append("worktree HEAD differs from the task branch tip")
 
-    committed = checks.task_committed(sheet, cfg, repo_root)
-    uncommitted = checks.task_uncommitted(sheet, cfg)
+        evidence = checks.evaluate_test_evidence(
+            repo_root, cfg, sheet, current_head=branch_tip, uncommitted=uncommitted, head_resolved=True,
+        )
+
+        try:
+            if not target_tip:
+                raise gitops.GitError(f"git merge-tree {cfg.target} {branch_tip} failed: local target missing")
+            target_conflicts = gitops.merge_tree_conflicts(target_tip, branch_tip, cwd=repo_root)
+            target_merge_error: str | None = None
+        except (gitops.GitError, OSError) as exc:
+            target_conflicts = []
+            target_merge_error = str(exc) or "merge-tree failed"
+
+        # Reuse the verification as the retry snapshot, even without a checkout.
+        worktrees = {} if had_worktree else None
+        fresh = gitops.local_branch_refs(names, cwd=repo_root, worktrees=worktrees)
+        checkout_changed = worktree.exists() != present or (
+            had_worktree and not checks.checkout_still_matches(
+                worktree, repo_root, canonical_branch, initial, worktrees=worktrees,
+            )
+        )
+        if not head_moved and fresh == refs and not checkout_changed:
+            break
+        if attempt:
+            target_conflicts = []
+            target_merge_error = "branch or target moved while building PR"
+            if checkout_changed and not head_moved and fresh == refs:
+                target_merge_error = "worktree changed during readiness check"
+            doctor_fails.append(target_merge_error)
+        refs = fresh
+
     all_paths = list(dict.fromkeys(committed + uncommitted))
     denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
     scope_ok = not (denied or outside)
 
-    last_test = checks.last_test_record(repo_root, sheet.id)
-    test_ok = last_test is not None and last_test.get("exit_code") == 0
-    test_result = "ok" if test_ok else ("fail" if last_test is not None else None)
+    last_test = evidence["record"]
+    test_result = checks.test_status(evidence)
     last_run: dict[str, Any] | None = None
     if last_test is not None:
         last_run = {
@@ -340,15 +293,6 @@ def build_pr(
             "duration": last_test.get("duration"),
             "timestamp": last_test.get("timestamp"),
         }
-
-    try:
-        target_conflicts = gitops.merge_tree_conflicts(
-            cfg.target, sheet.branch, cwd=repo_root
-        )
-        target_merge_error: str | None = None
-    except gitops.GitError as exc:
-        target_conflicts = []
-        target_merge_error = str(exc)
 
     acceptance = _extract_acceptance(sheet.body)
     task_notes = notes.load_notes(repo_root, sheet.id) if include_notes else []
@@ -359,26 +303,16 @@ def build_pr(
         outside=outside,
         uncommitted=uncommitted,
         test_result=test_result,
+        test_evidence=evidence,
         target=cfg.target,
         target_conflicts=target_conflicts,
         target_merge_error=target_merge_error,
+        doctor_fails=doctor_fails,
         lang=norm_lang,
     )
 
     pr_title = f"{sheet.id}: {sheet.title}"
-    gh_command = shlex.join([
-        "gh",
-        "pr",
-        "create",
-        "--base",
-        cfg.target,
-        "--head",
-        sheet.branch,
-        "--title",
-        pr_title,
-        "--body-file",
-        "-",
-    ])
+    gh_command = _gh_command(cfg.target, sheet.branch, pr_title)
     summary = _extract_summary_markdown(sheet.body)
     closes = _extract_closes_ref(sheet)
 
@@ -409,7 +343,8 @@ def build_pr(
             "deny": list(sheet.deny),
         },
         "test": {
-            "ok": test_ok,
+            **render.test_evidence_fields(evidence),
+            "ok": test_result == "ok",
             "result": test_result,
             "last_run": last_run,
         },
@@ -577,7 +512,10 @@ def render_pr_markdown(data: dict[str, Any], *, lang: str = "en") -> str:
     test_info = data.get("test") or {}
     last_run = test_info.get("last_run")
     test_ok = bool(test_info.get("ok"))
-    if last_run is None:
+    if test_info.get("state") == "disabled":
+        test_status = "未启用" if zh else "Disabled"
+        test_detail = "未配置测试命令" if zh else "No test command configured"
+    elif last_run is None:
         test_status = "⚠️ 未记录" if zh else "⚠️ Not recorded"
         test_detail = (
             "未找到 `atb check --test` 运行记录"
@@ -590,6 +528,8 @@ def render_pr_markdown(data: dict[str, Any], *, lang: str = "en") -> str:
             if zh
             else ("✅ Pass" if test_ok else "❌ Fail")
         )
+        if test_info.get("stale"):
+            test_status = "⚠️ 已过期" if zh else "⚠️ Stale"
         cmd = str(last_run.get("command") or "")
         exit_code = last_run.get("exit_code")
         duration = last_run.get("duration")

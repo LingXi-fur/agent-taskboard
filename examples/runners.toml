@@ -8,8 +8,10 @@
 #   atb run T001 --dry-run      # preview the rendered command without running it
 #   atb run T001                # execute the configured runner in T001's worktree
 #   atb run --list-presets      # print built-in preset examples
+#   atb run ID --status | --tail | --cancel  (choose one flag per invocation)
 #
-# Allowed placeholders (automatically shell-quoted):
+# Leave placeholders unquoted. atb shell-quotes each value automatically.
+# In POSIX shells, quote the output of $(cat ...) as in the Claude example.
 #   {prompt_file}  Path to the rendered handoff prompt under .taskboard/agent-runs/
 #   {worktree}     Absolute path to the task's isolated git worktree
 #   {branch}       Task git branch name
@@ -26,7 +28,8 @@ timeout = 1800
 
 [runners.codex]
 # Codex CLI non-interactive execution from stdin
-command = "codex exec - < {prompt_file}"
+# On macOS, atb auto-detects the codex bundled with ChatGPT.app if missing from PATH.
+command = 'codex exec - < {prompt_file}'
 timeout = 1800
 
 [runners.opencode]
@@ -41,5 +44,5 @@ timeout = 1800
 
 [runners.aider]
 # Aider non-interactive run using the generated prompt file
-command = "aider --message-file {prompt_file} --yes"
+command = 'aider --message-file {prompt_file} --yes'
 timeout = 1800

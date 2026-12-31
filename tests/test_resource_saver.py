@@ -295,7 +295,7 @@ class BoundedRecordTests(unittest.TestCase):
                 self.assertEqual(tail, expected[-limit:])
                 self.assertLessEqual(log.count, 4 * (limit + 1))
             stream = CountedBytes(b'{"unused":1}\n' * 4096 + b'{"exit_code":0}\n')
-            with patch.object(Path, "open", return_value=stream):
+            with patch.object(records, "_open_record", return_value=stream):
                 self.assertEqual(checks.last_test_result(Path("."), "T001"), "ok")
             self.assertEqual(stream.count, 8192)
 

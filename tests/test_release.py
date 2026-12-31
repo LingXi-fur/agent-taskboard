@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -91,6 +92,83 @@ class PackagingTests(unittest.TestCase):
         self.assertGreaterEqual(
             (int(match.group(1)), int(match.group(2))), (77, 0), setuptools_reqs[0]
         )
+
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    workflows = ROOT / ".github" / "workflows"
+    release = (workflows / "release.yml").read_text(encoding="utf-8")
+
+    def test_actions_match_ci_and_checkouts_drop_credentials(self):
+        ci = (self.workflows / "ci.yml").read_text(encoding="utf-8")
+        for action in ("checkout", "setup-python"):
+            pattern = rf"uses: actions/{action}@(\S+)"
+            expected = re.findall(pattern, ci)
+            actual = re.findall(pattern, self.release)
+            self.assertTrue(actual)
+            self.assertEqual(set(actual), set(expected))
+        checkouts = self.release.split("uses: actions/checkout@")[1:]
+        for checkout in checkouts:
+            step = checkout.split("\n      - ", 1)[0]
+            self.assertRegex(step, r"(?m)^ +persist-credentials: false$")
+
+    def test_publication_requires_matching_tag(self):
+        from agent_taskboard import __version__
+
+        # Execute the workflow's own Python guard, without GitHub or a YAML dependency.
+        step = self.release.split("- name: Verify tag matches package version", 1)[1]
+        step = step.split("\n      - ", 1)[0]
+        condition = "github.event_name == 'push' || inputs.publish_pypi == true"
+        self.assertIn(f"if: {condition}", step)
+        script = step.split("python - <<'PY'\n", 1)[1].split("\n          PY", 1)[0]
+        for ref, allowed in (
+            (f"refs/tags/v{__version__}", True),
+            ("refs/heads/main", False),
+            (f"refs/heads/v{__version__}", False),
+            (f"refs/tags/{__version__}", False),
+            ("refs/tags/v1.2", False),
+            (f"refs/tags/v{__version__}-rc1", False),
+            (f"refs/tags/v1{__version__}", False),
+        ):
+            with self.subTest(ref=ref):
+                result = subprocess.run(
+                    [sys.executable, "-c", textwrap.dedent(script)],
+                    cwd=ROOT, env={**os.environ, "GITHUB_REF": ref},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode == 0, allowed, result.stderr)
+        for name in ("publish-pypi", "github-release"):
+            job = self.release.split(f"\n  {name}:\n", 1)[1].split("    steps:", 1)[0]
+            self.assertIn("needs: verify-and-build", job)
+            self.assertIn("startsWith(github.ref, 'refs/tags/v') &&", job)
+            self.assertIn(f"({condition})", job)
+
+    def test_github_release_includes_formula_on_create_and_retry(self):
+        job = self.release.split("\n  github-release:", 1)[1]
+        self.assertIn("scripts/gen_homebrew_formula.py", job)
+        self.assertIn("--output dist/agent-taskboard.rb", job)
+        self.assertIn("dist/SHA256SUMS.txt dist/agent-taskboard.rb)", job)
+        self.assertIn("gh release view", job)
+        self.assertIn('gh release create "$GITHUB_REF_NAME" "${assets[@]}"', job)
+        self.assertIn('gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber', job)
+
+
+class FormulaTests(unittest.TestCase):
+    def test_version_only_omitted_for_matching_sdist(self):
+        from scripts.gen_homebrew_formula import render_formula
+
+        pypi = "https://files.pythonhosted.org/packages/source/a/agent-taskboard"
+        github = "https://github.com/org/repo/releases/download/v1.2.3"
+        for url, explicit in (
+            (f"{pypi}/agent_taskboard-1.2.3.tar.gz", False),
+            (f"{pypi}/agent-taskboard-1.2.3.tar.gz", False),
+            (f"{github}/agent_taskboard-1.2.3.tar.gz", False),
+            (f"{pypi}/agent_taskboard-1.2.30.tar.gz", True),
+            ("https://example.org/latest.tar.gz", True),
+        ):
+            with self.subTest(url=url):
+                formula = render_formula(url=url, sha256="a" * 64, version="1.2.3")
+                self.assertEqual('  version "1.2.3"' in formula.splitlines(), explicit)
+                self.assertIn(f'  url "{url}"', formula)
 
 
 class FriendlyErrorTests(_Base):

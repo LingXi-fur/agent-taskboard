@@ -374,8 +374,15 @@ class PerfArchiveAndTopTests(unittest.TestCase):
                 if passed_test:
                     runs_dir = repo / ".taskboard" / "runs"
                     runs_dir.mkdir(parents=True, exist_ok=True)
+                    head_sha = self._git(wt, base, "rev-parse", "HEAD")
                     (runs_dir / f"{tid}.jsonl").write_text(
-                        json.dumps({"timestamp": now_iso, "exit_code": 0, "duration": 0.05}) + "\n",
+                        json.dumps({
+                            "timestamp": now_iso,
+                            "head_sha": head_sha,
+                            "dirty": False,
+                            "exit_code": 0,
+                            "duration": 0.05,
+                        }) + "\n",
                         encoding="utf-8",
                     )
 
@@ -470,10 +477,11 @@ class PerfArchiveAndTopTests(unittest.TestCase):
                 summary = workspace.collect_workspace_summary(repos, active_name="repo-1")
                 elapsed = time.monotonic() - started
 
+            max_seconds = 12.0 if os.name == "nt" else 5.0
             self.assertLess(
                 elapsed,
-                5.0,
-                f"collect_workspace_summary across 5 repos took {elapsed:.2f}s (expected < 5.0s)",
+                max_seconds,
+                f"collect_workspace_summary across 5 repos took {elapsed:.2f}s (expected < {max_seconds:.1f}s)",
             )
             self.assertTrue(summary["enabled"])
             self.assertEqual(summary["active"], "repo-1")

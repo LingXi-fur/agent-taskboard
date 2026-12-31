@@ -5,12 +5,14 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_taskboard import config, demo, standup, top_tui
+from agent_taskboard import config, demo, sheet, standup, top_tui
+from agent_taskboard.errors import AtbError, GitError
 
 
 class TopTuiTests(unittest.TestCase):
@@ -372,7 +374,127 @@ class TopTuiTests(unittest.TestCase):
         for line in empty_frame.splitlines():
             self.assertLessEqual(top_tui._display_width(line), 60)
 
-    def test_help_overlay_documents_detail_and_standup_shortcuts(self):
+    def test_radar_scans_tracked_and_unmanaged_worktrees(self):
+        with demo.scan_repository() as repo:
+            board = repo / ".taskboard"
+            (board / "tasks").mkdir(parents=True)
+            (board / "config.toml").write_text('target = "refs/heads/main"\n', encoding="utf-8")
+            for task in (
+                sheet.Sheet("T001", "Payments", "doing", branch="codex/payments"),
+                sheet.Sheet("T002", "Setup", "todo", extra={"worktree": "../setup"}),
+                sheet.Sheet("T003", "Old checkout", "done", branch="claude/checkout"),
+            ):
+                (board / "tasks" / f"{task.id}.md").write_text(sheet.dump(task), encoding="utf-8")
+
+            payload = top_tui._collect_radar_payload(repo, config.load_config(repo))
+            self.assertNotIn("error", payload)
+            self.assertNotIn(str(repo.parent), str(payload))
+            self.assertEqual(payload["target"]["ref"], "main")
+            self.assertEqual(payload["counts"], {
+                "worktrees": 5, "conflicts": 1, "pending": 1,
+                "mergeable": 1, "adoptable": 2, "errors": 0,
+            })
+            trees = {r["branch"]: r for r in payload["worktrees"]}
+            self.assertFalse(trees["main"]["adoptable"])
+            self.assertEqual(trees["codex/payments"]["task_id"], "T001")
+            self.assertFalse(trees["codex/payments"]["adoptable"])
+            self.assertEqual(trees["docs/setup"]["task_id"], "T002")
+            self.assertFalse(trees["docs/setup"]["adoptable"])
+            self.assertIsNone(trees["claude/checkout"]["task_id"])
+            self.assertTrue(trees["claude/checkout"]["adoptable"])
+            conflict = next(r for r in payload["reviews"] if r["kind"] == "conflicts")
+            self.assertEqual(conflict["file"], "src/routes.ts")
+            self.assertEqual(conflict["shared"], [[1, 1]])
+            self.assertEqual({conflict["a"], conflict["b"]}, {
+                trees["codex/payments"]["id"], trees["claude/checkout"]["id"],
+            })
+            self.assertRegex(conflict["id"], r"^[0-9a-f]{20}$")
+            frame = top_tui.render_frame({}, show_radar=True, radar_payload=payload, color=False)
+            self.assertNotIn(str(repo.parent), frame)
+            self.assertIn(f"--file src/routes.ts --handoff {conflict['id']}", frame)
+            self.assertIn("Shared base line 1", frame)
+            self.assertIn("[PENDING]", frame)
+            self.assertIn("[MERGEABLE]", frame)
+
+    def test_render_radar_bilingual_color_and_terminal_bounds(self):
+        payload = {
+            "counts": {"worktrees": 3, "conflicts": 1, "adoptable": 1, "pending": 0},
+            "reviews": [{
+                "kind": "conflicts", "file": "src/入口.py", "a": "W2", "b": "W3",
+                "shared": [[12, 3]], "id": "0123456789abcdef0123",
+            }],
+            "worktrees": [
+                {"id": "W1", "name": "repo", "branch": "main"},
+                {"id": "W2", "name": "tracked", "branch": "codex/ui", "task_id": "T123"},
+                {"id": "W3", "name": "修复", "branch": "fix/入口", "adoptable": True},
+            ],
+        }
+        for lang, title, where, tag in (
+            ("en", "Worktree Radar", "Shared base lines 12–14", "[adoptable]"),
+            ("zh", "工作树雷达", "共同基准第 12–14 行", "[可接管]"),
+        ):
+            for color, no_color in ((False, ""), (True, ""), (True, "1")):
+                with self.subTest(lang=lang, color=color, no_color=no_color), mock.patch.dict(
+                    os.environ, {"NO_COLOR": no_color}
+                ):
+                    for width, height in ((80, 20), (60, 14), (37, 8), (2, 2), (1, 1)):
+                        frame = top_tui.render_frame(
+                            self._sample_snapshot(), width=width, height=height, lang=lang,
+                            color=color, show_radar=True, radar_payload=payload,
+                        )
+                        self.assertEqual("\033[" in frame, color and not no_color)
+                        plain = re.sub(r"\033\[[0-9;]*m", "", frame)
+                        self.assertLessEqual(len(plain.splitlines()), height)
+                        for line in plain.splitlines():
+                            self.assertEqual(top_tui._display_width(line), width)
+                        if width >= 60:
+                            for expected in (
+                                title, "[CONFLICT]", "W2 ↔ W3", where, "T123", tag,
+                                "--file 'src/入口.py' --handoff 0123456789abcdef0123",
+                                "fix/入口", "修复", "atb adopt",
+                            ):
+                                self.assertIn(expected, plain)
+
+    def test_radar_empty_incomplete_and_failed_scans(self):
+        for lang, clean, failure in (
+            ("en", "No conflicts", "Scan failed"),
+            ("zh", "未发现冲突", "扫描失败"),
+        ):
+            empty = top_tui.render_frame({}, lang=lang, show_radar=True, color=False)
+            self.assertIn(clean, empty)
+            for error in (AtbError, GitError, OSError, ValueError):
+                with (
+                    mock.patch.object(top_tui.gitops, "branch_exists", return_value=False),
+                    mock.patch.object(top_tui.scan, "collect_scan", side_effect=error("/private/repo")) as scan,
+                ):
+                    payload = top_tui._collect_radar_payload(Path("/private/repo"), config.Config())
+                self.assertIsNone(scan.call_args.kwargs["target"])
+                self.assertIn("error", payload)
+                self.assertNotIn("/private/repo", str(payload))
+                frame = top_tui.render_frame({}, lang=lang, show_radar=True, radar_payload=payload)
+                self.assertIn(failure, frame)
+                self.assertNotIn(clean, frame)
+                self.assertNotIn("/private/repo", frame)
+
+        partial = {
+            "target": {"ref": "main"}, "reviews": [], "unreviewed": 0,
+            "conflicts": [], "pending": [], "mergeable": [],
+            "errors": [{"code": "worktrees_changed"}],
+            "worktrees": [{"id": "W2", "branch": "feature", "name": "bad\n\033[2J"}],
+        }
+        with (
+            mock.patch.object(top_tui.scan, "collect_scan", return_value=partial),
+            mock.patch.object(top_tui._cli(), "_load_tasks", return_value=[]),
+        ):
+            payload = top_tui._collect_radar_payload(Path("."), config.Config(target=""))
+        self.assertEqual(payload["counts"]["adoptable"], 0)
+        frame = top_tui.render_frame({}, show_radar=True, radar_payload=payload, color=False)
+        self.assertIn("Incomplete scan", frame)
+        self.assertNotIn("No conflicts", frame)
+        self.assertNotIn("atb adopt", frame)
+        self.assertNotIn("\033", frame)
+
+    def test_help_overlay_documents_detail_standup_and_radar_shortcuts(self):
         snap = self._sample_snapshot()
         en_help = top_tui.render_frame(snap, width=80, height=24, lang="en", show_help=True, color=False)
         self.assertIn("d / Enter", en_help)
@@ -380,15 +502,20 @@ class TopTuiTests(unittest.TestCase):
         self.assertIn("standup", en_help.lower())
         self.assertIn("[d/Enter] detail", en_help)
         self.assertIn("[u] standup", en_help)
+        self.assertIn("[r] radar", en_help)
+        self.assertIn("Toggle Worktree Radar & line overlaps", en_help)
+        self.assertIn("R / Space", en_help)
 
         zh_help = top_tui.render_frame(snap, width=80, height=24, lang="zh", show_help=True, color=False)
         self.assertIn("d / Enter", zh_help)
         self.assertIn("任务详情", zh_help)
         self.assertIn("每日站会", zh_help)
+        self.assertIn("[r] 雷达", zh_help)
+        self.assertIn("切换工作树雷达与行级重叠", zh_help)
         for line in zh_help.splitlines():
             self.assertLessEqual(top_tui._display_width(line), 80)
 
-    def test_interactive_key_loop_overlays_navigation_and_standup_refresh(self):
+    def test_interactive_key_loop_overlays_navigation_and_refresh(self):
         snap = self._rich_detail_snapshot()
         cfg = config.Config()
         fake_payload = {
@@ -410,7 +537,10 @@ class TopTuiTests(unittest.TestCase):
             rendered_calls.append(dict(kwargs))
             return orig_render(*args, **kwargs)
 
-        keys = iter(["\r", "j", "u", "l", "r", "?", "ESC", "d", "ESC", "q"])
+        keys = iter([
+            "\r", "j", "u", "l", "R", "?", "ESC", "d", "ESC",
+            "r", "R", " ", "r", "r", "ESC", "u", "r", "?", "r", "d", "r", "u", "q",
+        ])
 
         class _FakeTtyStream(io.StringIO):
             def isatty(self) -> bool:
@@ -448,11 +578,14 @@ class TopTuiTests(unittest.TestCase):
             mock_standup = stack.enter_context(
                 mock.patch.object(top_tui, "_collect_standup_payload", return_value=fake_payload)
             )
+            mock_radar = stack.enter_context(
+                mock.patch.object(top_tui, "_collect_radar_payload", side_effect=[
+                    {"counts": {"pending": n}} for n in range(7)
+                ])
+            )
             rc = top_tui.run_top(Path("/tmp/fake-repo"), cfg, interval=60.0, lang="en", color=False)
 
         self.assertEqual(rc, 0)
-        # Frames rendered: initial, after Enter, j, u, l, r, ?, ESC, d, ESC -> 10 frames
-        self.assertEqual(len(rendered_calls), 10)
         # 0: initial board
         self.assertFalse(rendered_calls[0]["show_detail"])
         self.assertFalse(rendered_calls[0]["show_standup"])
@@ -470,9 +603,9 @@ class TopTuiTests(unittest.TestCase):
         self.assertEqual(rendered_calls[4]["lang"], "zh")
         self.assertTrue(rendered_calls[4]["show_standup"])
         self.assertIn("每日 Agent 进展简报", rendered_calls[4]["standup_text"] or "")
-        # 5: r refreshes standup while standup overlay is active
+        # 5: R refreshes standup while standup overlay is active
         self.assertTrue(rendered_calls[5]["show_standup"])
-        self.assertEqual(mock_standup.call_count, 2)  # initial 'u' + 'r' refresh
+        self.assertEqual(mock_standup.call_count, 3)  # initial, R, reopen after board refresh
         # 6: ? opens help (closes standup)
         self.assertTrue(rendered_calls[6]["show_help"])
         self.assertFalse(rendered_calls[6]["show_standup"])
@@ -482,6 +615,23 @@ class TopTuiTests(unittest.TestCase):
         self.assertTrue(rendered_calls[8]["show_detail"])
         # 9: ESC closes detail
         self.assertFalse(rendered_calls[9]["show_detail"])
+
+        # Open, refresh twice, close with r, reopen, close with Esc, then switch overlays.
+        self.assertTrue(all(c["radar_payload"] is None for c in rendered_calls[:10]))
+        overlays = []
+        for call in rendered_calls[10:]:
+            visible = [k for k in ("help", "detail", "standup", "radar") if call[f"show_{k}"]]
+            self.assertLessEqual(len(visible), 1)
+            overlays.append(visible[0] if visible else "board")
+        self.assertEqual(overlays, [
+            "radar", "radar", "radar", "board", "radar", "board",
+            "standup", "radar", "help", "radar", "detail", "radar", "standup",
+        ])
+        self.assertEqual(mock_radar.call_count, 7)
+        self.assertEqual(
+            [c["radar_payload"]["counts"]["pending"] for c in rendered_calls if c["show_radar"]],
+            list(range(7)),
+        )
 
 
 if __name__ == "__main__":

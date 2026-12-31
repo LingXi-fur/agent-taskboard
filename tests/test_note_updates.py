@@ -91,10 +91,9 @@ class NoteUpdateTests(unittest.TestCase):
             (self.board / "agent-runs/log.jsonl").write_text("changed")
             self.assertNotEqual(updated, probe())
 
-    def test_saver_watches_live_stores_without_walking_exports(self):
+    def test_progress_watches_live_stores_without_walking_exports_or_tailing_logs(self):
         artifact = self.board / "export" / "assets" / "example.txt"
         artifact.parent.mkdir(parents=True)
-        before = serve._state_checksum(self.root, progress=True)
         visited = []
         real_scan = os.scandir
 
@@ -104,14 +103,17 @@ class NoteUpdateTests(unittest.TestCase):
 
         def check():
             with patch.object(os, "scandir", side_effect=track):
-                return serve._state_checksum(self.root, progress=True, low_resource=True)
+                return serve._state_checksum(self.root, progress=True)
 
         saved = check()
         artifact.write_text("unrelated")
         self.assertEqual(check(), saved)
         self.assertNotIn(self.board / "export", visited)
-        self.assertNotEqual(serve._state_checksum(self.root, progress=True), before)
-        for name in ("config.toml", "events.jsonl", "archive/T001.md", "agent-runs/T001-agent.log"):
+        log = self.board / "agent-runs" / "T001-agent.log"
+        log.parent.mkdir(exist_ok=True)
+        log.write_text("streaming")
+        self.assertEqual(check(), saved)
+        for name in ("config.toml", "events.jsonl", "archive/T001.md", "agent-runs/T001.jsonl"):
             target = self.board / name
             target.parent.mkdir(exist_ok=True)
             target.write_bytes(b"change")

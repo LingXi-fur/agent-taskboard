@@ -1,7 +1,10 @@
 """Real Git tests for the zero-setup scanner, including detached worktrees."""
 
+import contextlib
+import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -29,7 +32,7 @@ class ScanTests(unittest.TestCase):
         self.git(self.repo, "config", "user.name", "fixture")
         self.git(self.repo, "config", "user.email", "fixture@example.org")
         self.file = "路径 name.txt"
-        (self.repo / self.file).write_text("one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n")
+        (self.repo / self.file).write_text("one\n2\n3\n4\n5\n6\n7\n8\n9\nten\n", encoding="utf-8")
         self.commit(self.repo)
 
     def git(self, root, *args):
@@ -55,20 +58,63 @@ class ScanTests(unittest.TestCase):
         return proc
 
     def test_single_checkout_without_init_or_session_reads(self):
-        self.assertIn("atb serve --demo --open", self.cli().stdout)
+        text = self.cli().stdout
+        self.assertIn("atb serve --demo --open", text)
+        self.assertNotIn("atb adopt", text)
         self.assertIn("工作树", self.cli("--lang", "zh").stdout)
         self.assertFalse((self.repo / ".taskboard").exists())
         self.assertIn("error", json.loads(self.cli("--json", "--target", "bad-ref", expect=2).stderr))
         self.assertIn("error", json.loads(self.cli("--json", cwd=self.base, expect=2).stderr))
 
+    def test_adopt_hint_quotes_first_changed_linked_branch_in_both_languages(self):
+        self.checkout("a-clean", "feature/clean")
+        detached = self.checkout("b-detached")
+        (detached / "draft").touch()
+        worker = self.checkout("树's $draft", "claude/review")
+        (self.repo / "local").touch()
+        self.assertNotIn("atb adopt", self.cli().stdout)
+        (worker / "draft").touch()
+        for lang, label in (("en", "Next: "), ("zh", "下一步：")):
+            with self.subTest(lang=lang):
+                output = self.cli("--lang", lang, cwd=worker).stdout
+                self.assertEqual(output.count("atb adopt"), 1)
+                line = output.splitlines()[-1]
+                self.assertTrue(line.startswith(label), line)
+                self.assertEqual(shlex.split(line.removeprefix(label)), [
+                    "atb", "adopt", f"../{worker.name}", "--agent", "claude", "--dry-run",
+                ])
+
+    def test_adopt_hint_skips_linked_target_and_uses_generic_agent(self):
+        target = self.checkout("a-target", "integration")
+        worker = self.checkout("b-worker", "feature/fix")
+        (target / "draft").touch()
+        (worker / "other").touch()
+        text = self.cli("--target", "integration").stdout
+        self.assertEqual(text.splitlines()[-1], "Next: atb adopt ../b-worker --agent agent --dry-run")
+
+    def test_conflict_hint_and_scan_json_contract(self):
+        from tests.test_json_contracts import FIXTURES, _shape
+
+        worker = self.checkout("worker", "codex/fix")
+        for path in (self.repo, worker):
+            (path / self.file).write_text(path.name, encoding="utf-8")
+            self.commit(path)
+        (worker / "draft").touch()
+        text = self.cli(expect=1).stdout
+        self.assertEqual(text.splitlines()[-1], "Next: atb adopt ../worker --agent codex --dry-run")
+        result = self.cli("--json", expect=1)
+        self.assertEqual(_shape(json.loads(result.stdout)), json.loads((FIXTURES / "scan.json").read_text(encoding="utf-8")))
+        self.assertNotIn(str(self.base), result.stdout)
+        self.assertNotIn("atb adopt", result.stdout)
+
     def test_detached_overlap_with_main_untracked_staged_and_ignored(self):
         wt = self.checkout("树 with spaces")
         self.git(self.repo, "worktree", "lock", str(wt))
         for path in (self.repo, wt):
-            (path / "local.py").write_text("private contents")
-            (path / self.file).write_text("uncommitted")
+            (path / "local.py").write_text("private contents", encoding="utf-8")
+            (path / self.file).write_text("uncommitted", encoding="utf-8")
             (path / "ignored.log").touch()
-        (self.repo / ".git/info/exclude").write_text("*.log\n")
+        (self.repo / ".git/info/exclude").write_text("*.log\n", encoding="utf-8")
         self.git(wt, "add", self.file)
         index = Path(self.git(wt, "rev-parse", "--git-path", "index").decode().strip())
         before = (index.stat().st_mtime_ns, index.read_bytes())
@@ -88,9 +134,9 @@ class ScanTests(unittest.TestCase):
 
     def test_git_hook_overrides_cannot_redirect_other_worktrees(self):
         wt = self.checkout("linked")
-        (wt / "worker.txt").write_text("worker")
+        (wt / "worker.txt").write_text("worker", encoding="utf-8")
         self.git(wt, "add", "worker.txt")
-        (self.repo / "local.txt").write_text("primary")
+        (self.repo / "local.txt").write_text("primary", encoding="utf-8")
         overrides = {
             "GIT_DIR": str(self.repo / ".git"),
             "GIT_WORK_TREE": str(self.repo),
@@ -107,7 +153,7 @@ class ScanTests(unittest.TestCase):
     def test_summary_allows_only_counts_and_preserves_exit_policy(self):
         worker = self.checkout("private-directory", "private-branch")
         for path in (self.repo, worker):
-            (path / "private-name.txt").write_text("uncommitted")
+            (path / "private-name.txt").write_text("uncommitted", encoding="utf-8")
         counts = {
             "worktrees": 2, "conflicting_pairs": 0, "pending_pairs": 1, "mergeable_pairs": 0,
             "unmerged_worktrees": 0, "errors": 0,
@@ -119,7 +165,7 @@ class ScanTests(unittest.TestCase):
         for lang in ("zh", "en"):
             output = self.cli("--summary", "--lang", lang, "--target", revision)
             self.assertIn("1", output.stdout)
-            for private in ("private", revision[:7], str(self.base), "main"):
+            for private in ("private", revision[:7], str(self.base), self.repo.name, "main", "atb adopt"):
                 self.assertNotIn(private, output.stdout + output.stderr)
         report = self.base / "unexpected.html"
         self.cli("--summary", "--html", str(report), expect=2)
@@ -127,6 +173,22 @@ class ScanTests(unittest.TestCase):
         shutil.rmtree(worker)
         incomplete = self.cli("--json", "--summary", "--fail-on", "never", expect=2)
         self.assertEqual(json.loads(incomplete.stdout), dict(counts, pending_pairs=0, errors=1))
+
+    def test_share_flag_at_scan_handler_only_emits_anonymous_counts(self):
+        from agent_taskboard import cli
+
+        worker = self.checkout("private-directory", "codex/private-branch")
+        (worker / "private-file").touch()
+        for lang in ("en", "zh"):
+            args = cli.build_parser().parse_args(["scan", "--lang", lang])
+            # The CLI currently exposes anonymous mode as --summary.
+            args.share = True
+            output = io.StringIO()
+            with contextlib.chdir(self.repo), contextlib.redirect_stdout(output):
+                self.assertEqual(scan.run_scan(args), 0)
+            self.assertEqual(output.getvalue(), self.cli("--summary", "--lang", lang).stdout)
+            for private in (str(self.base), self.repo.name, "private", "codex", "main", "atb adopt"):
+                self.assertNotIn(private, output.getvalue())
 
     def test_summary_does_not_expose_repository_details_on_failure(self):
         from agent_taskboard import cli
@@ -148,7 +210,7 @@ class ScanTests(unittest.TestCase):
         a, b, c = self.checkout("a", "feature/a"), self.checkout("b"), self.checkout("c", "feature/c")
         for wt, old in ((a, "one"), (b, "one"), (c, "ten")):
             file = wt / self.file
-            file.write_text(file.read_text().replace(old, wt.name))
+            file.write_text(file.read_text(encoding="utf-8").replace(old, wt.name), encoding="utf-8")
             self.commit(wt)
         payload = json.loads(self.cli("--json", expect=1).stdout)
         self.assertEqual(payload["conflicts"], [{"a": "W2", "b": "W3", "files": [self.file]}])
@@ -160,8 +222,8 @@ class ScanTests(unittest.TestCase):
 
     def test_drift_dirty_then_committed_vs_target_without_checkout(self):
         wt = self.checkout("work", "agent")
-        (wt / self.file).write_text("worker")
-        (self.repo / self.file).write_text("target")
+        (wt / self.file).write_text("worker", encoding="utf-8")
+        (self.repo / self.file).write_text("target", encoding="utf-8")
         self.commit(self.repo)
         self.git(self.repo, "tag", "integration")
         data = scan.collect_scan(self.repo)
@@ -174,24 +236,24 @@ class ScanTests(unittest.TestCase):
 
     def test_stacked_branches_do_not_report_inherited_commits(self):
         a = self.checkout("parent", "topic")
-        (a / self.file).write_text("shared history")
+        (a / self.file).write_text("shared history", encoding="utf-8")
         self.commit(a)
         child = self.base / "child"
         self.git(a, "worktree", "add", "-q", "-b", "next", str(child), "HEAD")
-        (child / "other").write_text("child only")
+        (child / "other").write_text("child only", encoding="utf-8")
         self.commit(child)
-        (child / self.file).write_text("draft on top of parent")
+        (child / self.file).write_text("draft on top of parent", encoding="utf-8")
         result = json.loads(self.cli("--fail-on", "overlap", "--json").stdout)
         self.assertEqual(result["pending"], [])
         self.assertEqual(result["mergeable"], [])
-        (a / self.file).write_text("another draft")
+        (a / self.file).write_text("another draft", encoding="utf-8")
         self.cli("--fail-on", "overlap", expect=1)
 
     def test_file_directory_collision_without_common_path(self):
         a, b = self.checkout("a"), self.checkout("b")
-        (a / "new").write_text("a")
+        (a / "new").write_text("a", encoding="utf-8")
         (b / "new").mkdir()
-        (b / "new/b").write_text("b")
+        (b / "new/b").write_text("b", encoding="utf-8")
         for path in (a, b):
             self.commit(path)
         data = json.loads(self.cli("--json", expect=1).stdout)
@@ -248,7 +310,7 @@ class ScanTests(unittest.TestCase):
     def test_live_merge_conflict_inside_checkout_blocks_default_exit(self):
         worker = self.checkout("other", "agent")
         for path in (self.repo, worker):
-            (path / self.file).write_text(path.name)
+            (path / self.file).write_text(path.name, encoding="utf-8")
             self.commit(path)
         self.git(worker, "config", "commit.gpgSign", "false")
         proc = subprocess.run(["git", "merge", "main"], cwd=worker, capture_output=True)

@@ -3,24 +3,30 @@
 
 const state = {
   lang: null,
+  localeToken: 0,
   texts: {},
   tasks: [],
   conflicts: { conflicts: [], mergeable: [], drift: [] },
   overview: null,
   workspace: null,
   activeRepo: null,
+  fetchGen: 0,
+  templatesGen: 0,
   readOnly: true,
   demo: false,
   actionToken: "",
   sessions: null,
   sessionsLoading: false,
+  sessionsToken: null,
   stats: null,
   templates: [],
+  selectedTemplateName: null,
   events: [],
   eventsRange: null,
   selected: null,
   focusedTaskId: null,
   detail: null,
+  detailRepo: null,
   detailRequest: 0,
   createIssue: null,
   createIssueAutoTitle: null,
@@ -37,7 +43,8 @@ const state = {
   runLogData: null,
   runLogFetchToken: null,
   runPreview: null,
-  runBusy: null, // "preview" | "run" | null
+  runToken: null,
+  runBusy: null, // "preview" | "run" | "cancel" | null
   runPollTimer: null,
   runPollTaskId: null,
   runPollToken: null,
@@ -71,6 +78,7 @@ const state = {
   detailRefresh: null,
   actionBusy: false,
   batchBusy: false,
+  batchDone: null,
   dragTask: null,
   dragJustEnded: false,
   dndModal: null,
@@ -82,6 +90,14 @@ const state = {
   standupLoading: false,
   standupToken: null,
   standupReturnFocus: null,
+  radarFetchToken: 0,
+  handoffFetchToken: 0,
+  radarReturnFocus: null,
+  radarWrites: new Map(),
+  doctorFetchToken: 0,
+  mcpConfigFetchToken: 0,
+  doctorReturnFocus: null,
+  mcpClient: "claude",
   archiveData: null,
   archiveLoading: false,
   archiveBusy: false,
@@ -93,12 +109,12 @@ const state = {
   prLoading: false,
   prToken: null,
   prReturnFocus: null,
-  repoSwitchToken: null,
   themes: ["dark", "light", "auto", "contrast"],
 };
 
 const AGENT_PRESETS = ["claude", "codex", "opencode", "gemini", "cursor", "antigravity"];
 const STANDUP_WINDOWS = ["12h", "24h", "3d", "7d"];
+const MCP_CLIENTS = ["claude", "codex", "cursor", "opencode", "opencode-v1", "antigravity"];
 const KANBAN_STATUSES = ["todo", "doing", "review", "rework", "done"];
 const ALLOWED_KANBAN_TRANSITIONS = {
   todo: { doing: "start" },
@@ -131,19 +147,38 @@ function t(path, params) {
   return params ? fmt(node, params) : node;
 }
 
-function apiUrl(base, extraParams) {
+function activeRepoKey() {
+  return state.activeRepo || "";
+}
+
+function isStaleFetch(gen, repo, checkGen) {
+  if (repo !== activeRepoKey()) return true;
+  if (checkGen && gen !== state.fetchGen) return true;
+  return false;
+}
+
+function diffCacheKey(taskId, filePath, repoOverride) {
+  const repo = repoOverride !== undefined ? repoOverride : state.activeRepo;
+  return `${repo || "__default__"}:${taskId}:${filePath}`;
+}
+
+function apiUrl(base, extraParams, repoOverride) {
   const params = new URLSearchParams(extraParams || {});
-  if (state.activeRepo) params.set("repo", state.activeRepo);
+  const repo = repoOverride !== undefined ? repoOverride : state.activeRepo;
+  if (repo) params.set("repo", repo);
   const qs = params.toString();
   return qs ? `${base}?${qs}` : base;
 }
 
-async function fetchJSON(url, signal) {
-  const response = await fetch(url, { signal });
+async function fetchJSON(url, signal, cache = "default") {
+  const response = await fetch(url, { signal, cache });
   if (!response.ok) {
-    let detail = "";
-    try { detail = (await response.json()).error || ""; } catch (e) { /* ignore */ }
-    throw new Error(detail || `${url} → ${response.status}`);
+    let payload;
+    try { payload = await response.json(); } catch (e) { /* ignore */ }
+    const error = new Error(payload?.error || `${url} → ${response.status}`);
+    error.status = response.status;
+    error.payload = payload;
+    throw error;
   }
   return response.json();
 }
@@ -171,6 +206,181 @@ function escapeHTML(text) {
   return String(text == null ? "" : text).replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
   })[ch]);
+}
+
+function prefersReducedMotion() {
+  if (state.lowResource || document.hidden || document.body?.dataset.motion === "off") return true;
+  if (document.documentElement.dataset.theme === "contrast") return true;
+  return typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+const _motionTimers = new WeakMap();
+
+/* NumberFlow-style per-digit rolling odometer keeping DOM textContent exact even mid-flight. */
+function parseNumericParts(str) {
+  const match = /^([+\-\u2212]?)(\d+)([^0-9]*)$/.exec(str);
+  if (!match) return null;
+  const sign = match[1] === "\u2212" ? "-" : match[1];
+  return {
+    sign: match[1],
+    digits: match[2],
+    suffix: match[3],
+    value: Number(`${sign}${match[2]}`),
+  };
+}
+
+function setAnimatedNumber(el, nextValue) {
+  if (!el) return;
+  const nextStr = String(nextValue == null ? "" : nextValue);
+  const prevStr = el.dataset.nfValue;
+  el.dataset.nfValue = nextStr;
+
+  const prevTimer = _motionTimers.get(el);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    _motionTimers.delete(el);
+  }
+
+  if (prevStr == null || prevStr === nextStr || prefersReducedMotion()) {
+    if (el.textContent !== nextStr) el.textContent = nextStr;
+    return;
+  }
+
+  const prevParts = parseNumericParts(prevStr);
+  const nextParts = parseNumericParts(nextStr);
+  if (!prevParts || !nextParts || prevParts.suffix !== nextParts.suffix) {
+    if (el.textContent !== nextStr) el.textContent = nextStr;
+    return;
+  }
+
+  const goingUp = nextParts.value >= prevParts.value;
+  const maxLen = Math.max(prevParts.digits.length, nextParts.digits.length);
+  const paddedPrev = prevParts.digits.padStart(maxLen, " ");
+  const paddedNext = nextParts.digits.padStart(maxLen, " ");
+  const wrap = document.createElement("span");
+  wrap.className = "nf-wrap";
+
+  if (nextParts.sign) {
+    const signSpan = document.createElement("span");
+    signSpan.className = "nf-static";
+    signSpan.textContent = nextParts.sign;
+    wrap.append(signSpan);
+  }
+
+  let animatedAny = false;
+  for (let i = 0; i < maxLen; i += 1) {
+    const chNext = paddedNext[i];
+    const chPrev = paddedPrev[i];
+    if (chNext === " ") continue;
+    if (chPrev === chNext) {
+      const span = document.createElement("span");
+      span.className = "nf-static";
+      span.textContent = chNext;
+      wrap.append(span);
+      continue;
+    }
+    animatedAny = true;
+    const slot = document.createElement("span");
+    slot.className = "nf-slot";
+    const digit = document.createElement("span");
+    digit.className = "nf-digit " + (goingUp ? "is-roll-up" : "is-roll-down");
+    digit.dataset.prev = chPrev >= "0" && chPrev <= "9" ? chPrev : (goingUp ? "0" : " ");
+    digit.textContent = chNext;
+    slot.append(digit);
+    wrap.append(slot);
+  }
+
+  if (nextParts.suffix) {
+    const suffixSpan = document.createElement("span");
+    suffixSpan.className = "nf-static";
+    suffixSpan.textContent = nextParts.suffix;
+    wrap.append(suffixSpan);
+  }
+
+  if (!animatedAny) {
+    if (el.textContent !== nextStr) el.textContent = nextStr;
+    return;
+  }
+
+  el.textContent = "";
+  el.append(wrap);
+  const timer = setTimeout(() => {
+    _motionTimers.delete(el);
+    if (el.isConnected && el.dataset.nfValue === nextStr) {
+      el.textContent = nextStr;
+    }
+  }, 450);
+  _motionTimers.set(el, timer);
+}
+
+/* Motion-style shared-element sliding indicator for .segmented controls. */
+function syncSegmentedThumb(container, instant) {
+  // Only the board view group has a selection lens managed by BoardUI.
+  if (!container || !container.isConnected || container.id === "view-modes") return;
+  const active = container.querySelector('.seg-btn[aria-pressed="true"], .seg-btn[aria-selected="true"]');
+  if (!active || active.offsetWidth <= 0) {
+    container.classList.remove("has-seg-thumb");
+    return;
+  }
+  let thumb = container.querySelector(":scope > .seg-thumb");
+  if (!thumb) {
+    thumb = document.createElement("span");
+    thumb.className = "seg-thumb";
+    thumb.setAttribute("aria-hidden", "true");
+    container.prepend(thumb);
+  }
+  const x = active.offsetLeft;
+  const w = active.offsetWidth;
+  if (instant || prefersReducedMotion() || !container.classList.contains("has-seg-thumb")) {
+    thumb.style.transition = "none";
+    container.style.setProperty("--seg-x", `${x}px`);
+    container.style.setProperty("--seg-w", `${w}px`);
+    container.classList.add("has-seg-thumb");
+    void thumb.offsetWidth;
+    thumb.style.transition = "";
+  } else {
+    container.style.setProperty("--seg-x", `${x}px`);
+    container.style.setProperty("--seg-w", `${w}px`);
+    container.classList.add("has-seg-thumb");
+  }
+}
+
+function syncAllSegmentedThumbs(instant) {
+  document.querySelectorAll(".segmented").forEach((el) => {
+    if (!el.closest("[hidden]")) syncSegmentedThumb(el, instant);
+  });
+}
+
+// Split only short, visible text. A newer render owns the cleanup timer.
+function animateSplitText(el, text) {
+  if (!el) return;
+  const prevTimer = _motionTimers.get(el);
+  if (prevTimer) {
+    clearTimeout(prevTimer);
+    _motionTimers.delete(el);
+  }
+  const str = String(text == null ? "" : text);
+  if (prefersReducedMotion() || !str || str.length > 48) {
+    el.textContent = str;
+    return;
+  }
+  const chars = Array.from(str);
+  const step = Math.min(22, Math.max(10, Math.round(160 / Math.max(1, chars.length))));
+  el.textContent = "";
+  chars.forEach((ch, idx) => {
+    const span = document.createElement("span");
+    span.className = "rb-seg";
+    span.style.setProperty("--rb-delay", `${idx * step}ms`);
+    span.textContent = ch;
+    el.append(span);
+  });
+  const totalMs = chars.length * step + 400;
+  const timer = setTimeout(() => {
+    _motionTimers.delete(el);
+    if (el.isConnected) el.textContent = str;
+  }, totalMs);
+  _motionTimers.set(el, timer);
 }
 
 function showToast(message, kind) {
@@ -207,6 +417,7 @@ function svgIcon(name, size) {
     link: `<path d="M6.8 9.2 9.2 6.8"/><path d="M9.6 10.2 8.2 11.6a2.6 2.6 0 0 1-3.7-3.7l1.4-1.4"/><path d="M6.4 5.8 7.8 4.4a2.6 2.6 0 0 1 3.7 3.7l-1.4 1.4"/>`,
     plus: `<path d="M8 3.2v9.6M3.2 8h9.6"/>`,
     play: `<path d="M5 3.6 12.6 8 5 12.4V3.6Z" fill="currentColor" stroke="none"/>`,
+    stop: `<rect x="4.2" y="4.2" width="7.6" height="7.6" rx="1.5" fill="currentColor" stroke="none"/>`,
     eye: `<path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z"/><circle cx="8" cy="8" r="1.8"/>`,
     issue: `<circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none"/>`,
     board: `<rect x="2.4" y="2.8" width="4.8" height="4.8" rx="1.1"/><rect x="8.8" y="2.8" width="4.8" height="4.8" rx="1.1"/><rect x="2.4" y="9" width="4.8" height="4.2" rx="1.1"/><path d="M9.2 11.1h4.2"/>`,
@@ -487,9 +698,12 @@ function setViewMode(mode) {
 }
 
 async function loadTexts(lang = detectLanguage()) {
-  state.texts = await fetchJSON(`/locales/${lang}.json`);
+  const token = ++state.localeToken;
+  const texts = await fetchJSON(`/locales/${lang}.json`);
+  if (token !== state.localeToken) return false;
   BoardUI.clearCopies();
   state.lang = lang;
+  state.texts = texts;
   document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
   document.title = `${t("appTitle")} — ${t("taskList")}`;
   $("summary-heading").textContent = t("overview.heading");
@@ -499,6 +713,7 @@ async function loadTexts(lang = detectLanguage()) {
   $("sessions-loading").textContent = t("sessionsLoading");
   $("task-list-heading").textContent = t("taskList");
   $("task-filter-clear").textContent = t("clearFilter");
+  requestAnimationFrame(() => syncAllSegmentedThumbs(true));
   $("task-search").placeholder = t("toolbar.searchPlaceholder");
   $("detail-heading").textContent = t("detail");
   $("detail-close").title = `${t("close")} (Esc)`;
@@ -509,6 +724,18 @@ async function loadTexts(lang = detectLanguage()) {
   $("lbl-template").textContent = t("create.template");
   $("standup-btn").innerHTML = `${svgIcon("digest", 15)}<span>${escapeHTML(t("standup.button"))}</span>`;
   $("standup-btn").title = t("standup.tooltip");
+  $("radar-btn").querySelector("span").textContent = radarText("button");
+  $("radar-btn").title = `${radarText("heading")} (r)`;
+  $("conflicts-radar-btn").textContent = radarText("conflictsButton");
+  $("radar-heading").textContent = radarText("heading");
+  $("radar-sub").textContent = radarText("sub");
+  $("radar-refresh-btn").textContent = t("standup.refresh");
+  $("radar-close").setAttribute("aria-label", t("close"));
+  $("radar-close").title = `${t("close")} (Esc)`;
+  $("radar-findings-heading").textContent = radarText("findings");
+  $("radar-worktrees-heading").textContent = radarText("worktreesHeading");
+  $("radar-readonly").textContent = radarText("readOnly");
+  renderDoctorLabels();
   $("standup-btn").setAttribute("aria-label", t("standup.tooltip"));
   $("standup-heading").textContent = t("standup.heading");
   $("standup-sub").textContent = t("standup.sub");
@@ -584,6 +811,7 @@ async function loadTexts(lang = detectLanguage()) {
   $("lang-toggle").title = t("languageTooltip");
   renderThemeLabel();
   renderAgentPresets();
+  return true;
 }
 
 function renderAgentPresets() {
@@ -623,7 +851,16 @@ function refreshPanel(load, minInterval = 0) {
       do {
         job.again = false;
         state.panelTimes.set(load, Date.now());
-        await load(panels, job.controller.signal);
+        const gen = state.fetchGen;
+        await load(gen, activeRepoKey(), job.controller.signal);
+        // A newer board read can invalidate the first sample before it
+        // arrives. Don't leave an empty panel throttled for a full minute.
+        const missing = (load === fetchSessionsAsync && !state.sessions) ||
+          (load === fetchStatsAsync && !state.stats);
+        if (missing && panels === state.panels && gen !== state.fetchGen && !job.retried) {
+          job.retried = true;
+          job.again = true;
+        }
       } while (job.again && panels === state.panels);
     } finally {
       panels.delete(load);
@@ -632,33 +869,40 @@ function refreshPanel(load, minInterval = 0) {
   return job.promise;
 }
 
-async function fetchSessionsAsync(panels = state.panels, signal) {
+async function fetchSessionsAsync(gen = state.fetchGen, repo = activeRepoKey(), signal) {
   if (state.suspended || (state.lowResource && !state.observe)) return;
-  const task = state.detail?.id;
-  const linked = () => (state.sessions?.sessions || []).filter(item => item.task === task);
-  const before = task && JSON.stringify(linked());
+  const token = Symbol("sessions");
+  state.sessionsToken = token;
   state.sessionsLoading = true;
   renderSessionsLoading();
   try {
-    const data = await fetchJSON(apiUrl("/api/v1/sessions"), signal);
-    if (panels !== state.panels) return;
+    const data = await fetchJSON(apiUrl("/api/v1/sessions", null, repo), signal);
+    if (state.sessionsToken !== token || isStaleFetch(gen, repo, true)) return;
     state.sessions = data;
-  } catch (error) {
-    if (panels === state.panels && state.observe) throw error;
-  } finally {
-    if (panels !== state.panels) return;
-    state.sessionsLoading = false;
-    renderSessionsLoading();
-    if (state.observe) {
-      renderObserveLanes();
-      const sessions = (state.sessions && state.sessions.sessions) || [];
-      $("status-line").textContent = fmt(t("statusLineObserve"), {
-        tasks: sessions.length,
-        time: new Date().toLocaleTimeString(),
-      }) + " · " + t("keyboardHint");
+    // Sessions finish independently. Update just this section, without a
+    // second detail GET or replacing a note or sheet being edited.
+    const linked = $("detail").querySelector(".detail-sessions");
+    if (linked && state.detail && state.detailRepo === repo && !state.observe) {
+      const row = state.tasks.find(item => item.id === state.detail.id) || {};
+      linked.innerHTML = renderDetailSessions(state.detail, row);
     }
-    renderSessions();
-    if (task && state.detail?.id === task && before !== JSON.stringify(linked())) refreshOpenDetail();
+  } catch (error) {
+    if (state.sessionsToken === token && !isStaleFetch(gen, repo, true) && state.observe) throw error;
+  } finally {
+    if (state.sessionsToken === token) {
+      state.sessionsToken = null;
+      state.sessionsLoading = false;
+      renderSessionsLoading();
+      if (state.observe) {
+        renderObserveLanes();
+        const sessions = state.sessions?.sessions || [];
+        $("status-line").textContent = fmt(t("statusLineObserve"), {
+          tasks: sessions.length,
+          time: new Date().toLocaleTimeString(),
+        }) + " · " + t("keyboardHint");
+      }
+      renderSessions();
+    }
   }
 }
 
@@ -671,15 +915,15 @@ function renderSessionsLoading() {
   }
 }
 
-async function fetchEventsAsync(panels = state.panels, signal) {
-  if (state.observe) return;
+async function fetchEventsAsync(gen = state.fetchGen, repo = activeRepoKey(), signal) {
+  if (state.observe || state.suspended) return;
   try {
-    let events = await fetchJSON(apiUrl("/api/v1/events", { day: localDate() }), signal);
-    if (panels !== state.panels) return;
+    let events = await fetchJSON(apiUrl("/api/v1/events", { day: localDate() }, repo), signal);
+    if (isStaleFetch(gen, repo, true)) return;
     if (!events.events.length) {
-      events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }), signal);
+      events = await fetchJSON(apiUrl("/api/v1/events", { days: "7" }, repo), signal);
     }
-    if (panels !== state.panels) return;
+    if (isStaleFetch(gen, repo, true)) return;
     state.events = events.events || [];
     state.eventsRange = events.range || null;
     renderSwimlanes();
@@ -688,11 +932,11 @@ async function fetchEventsAsync(panels = state.panels, signal) {
   }
 }
 
-async function fetchStatsAsync(panels = state.panels, signal) {
-  if (state.observe) return;
+async function fetchStatsAsync(gen = state.fetchGen, repo = activeRepoKey(), signal) {
+  if (state.observe || state.suspended) return;
   try {
-    const stats = await fetchJSON(apiUrl("/api/v1/stats"), signal);
-    if (panels !== state.panels) return;
+    const stats = await fetchJSON(apiUrl("/api/v1/stats", null, repo), signal);
+    if (isStaleFetch(gen, repo, true)) return;
     state.stats = stats;
     renderStats();
   } catch (error) {
@@ -700,31 +944,37 @@ async function fetchStatsAsync(panels = state.panels, signal) {
   }
 }
 
-async function fetchTemplatesAsync(panels = state.panels, signal) {
-  if (state.observe) return;
+async function fetchTemplatesAsync(gen = state.fetchGen, repo = activeRepoKey(), signal) {
+  if (state.observe || state.suspended) return;
   try {
-    const payload = await fetchJSON(apiUrl("/api/v1/templates"), signal);
-    if (panels !== state.panels) return;
+    const payload = await fetchJSON(apiUrl("/api/v1/templates", null, repo), signal);
+    if (signal?.aborted || isStaleFetch(gen, repo, false) || state.observe || gen < state.templatesGen) return;
+    state.templatesGen = gen;
     state.templates = (payload && Array.isArray(payload.templates)) ? payload.templates : [];
+    if (state.selectedTemplateName && !state.templates.some((tpl) => tpl.name === state.selectedTemplateName)) {
+      state.selectedTemplateName = null;
+    }
     renderTemplatePresets();
   } catch (error) {
-    if (panels !== state.panels) return;
+    if (signal?.aborted || isStaleFetch(gen, repo, false) || state.observe || gen < state.templatesGen) return;
+    state.templatesGen = gen;
     state.templates = [];
+    state.selectedTemplateName = null;
     renderTemplatePresets();
   }
 }
 
-async function fetchRunnersAsync() {
-  if (state.observe) return;
+async function fetchRunnersAsync(gen = state.fetchGen, repo = activeRepoKey()) {
+  if (state.observe || state.suspended) return;
   const panels = state.panels;
-  const repoKey = state.activeRepo || "__default__";
+  const repoKey = repo || "__default__";
   if (state.runners && state.runnersRepo === repoKey) return;
   if (state.suspended || state.runnersLoading) return;
   const controller = new AbortController();
   state.runnersLoading = controller;
   try {
-    const payload = await fetchJSON(apiUrl("/api/v1/runners"), controller.signal);
-    if (panels !== state.panels || (state.activeRepo || "__default__") !== repoKey || state.observe) return;
+    const payload = await fetchJSON(apiUrl("/api/v1/runners", null, repo), controller.signal);
+    if (controller.signal.aborted || panels !== state.panels || isStaleFetch(gen, repo, false) || state.observe) return;
     state.runners = payload && typeof payload === "object"
       ? {
           configured: Array.isArray(payload.configured) ? payload.configured : [],
@@ -754,16 +1004,27 @@ function renderTemplatePresets() {
   }
   field.hidden = false;
   for (const tpl of state.templates) {
+    const isSelected = state.selectedTemplateName === tpl.name;
     const chip = document.createElement("button");
     chip.type = "button";
-    chip.className = "preset-chip";
+    chip.className = "preset-chip" + (isSelected ? " is-selected" : "");
+    chip.setAttribute("aria-pressed", String(isSelected));
+    chip.dataset.templateName = tpl.name;
     chip.textContent = tpl.name;
     chip.title = tpl.agent ? `${tpl.name} (${tpl.agent})` : tpl.name;
     chip.addEventListener("click", () => {
+      if (state.selectedTemplateName === tpl.name) {
+        state.selectedTemplateName = null;
+        renderTemplatePresets();
+        showToast(fmt(t("create.templateCleared"), { name: tpl.name }), "ok");
+        return;
+      }
+      state.selectedTemplateName = tpl.name;
       if (tpl.agent) $("inp-agent").value = tpl.agent;
       if (Array.isArray(tpl.allow)) $("inp-allow").value = tpl.allow.join("\n");
       if (Array.isArray(tpl.deny)) $("inp-deny").value = tpl.deny.join("\n");
       if (tpl.body) $("inp-body").value = tpl.body;
+      renderTemplatePresets();
       showToast(fmt(t("create.templateApplied"), { name: tpl.name }), "ok");
       $("inp-title").focus();
     });
@@ -783,6 +1044,8 @@ function cancelNoteRead() {
 
 function resetReads() {
   cancelNoteRead();
+  state.fetchGen += 1;
+  state.sessionsToken = null;
   cancelDetailRefresh();
   clearTimeout(state.syncRetry);
   clearTimeout(state.reconcileTimer);
@@ -794,6 +1057,7 @@ function resetReads() {
   state.runnersLoading?.abort();
   state.runnersLoading = null;
   state.sessionsLoading = false;
+  renderSessionsLoading();
 }
 
 function activityMode() {
@@ -1055,32 +1319,54 @@ function showProgress() {
 }
 
 async function readBoard(batch, signal) {
+  const gen = ++state.fetchGen;
+  let repo = activeRepoKey();
   const [ws, overview] = await Promise.all([
-    fetchJSON(apiUrl("/api/v1/workspace"), signal),
-    fetchJSON(apiUrl("/api/v1/overview", state.lowResource ? { activity: "paused" } : {}), signal),
+    fetchJSON(apiUrl("/api/v1/workspace", null, repo), signal),
+    fetchJSON(apiUrl("/api/v1/overview", state.lowResource ? { activity: "paused" } : null, repo), signal),
   ]);
-  if (state.syncBatch !== batch) return;
+  if (state.syncBatch !== batch || isStaleFetch(gen, repo, true)) return;
   const observe = overview.mode === "observe";
+  const observeChanged = state.observe !== observe;
   state.workspace = ws;
+  const modeChanged = state.readOnly !== Boolean(ws.read_only);
+  const demoChanged = state.demo !== Boolean(ws.demo);
   state.readOnly = Boolean(ws.read_only);
   state.demo = Boolean(ws.demo);
-  if (ws.enabled && ws.active && !state.activeRepo) state.activeRepo = ws.active;
+  if (ws.enabled && ws.active && !state.activeRepo) {
+    state.activeRepo = ws.active;
+    repo = activeRepoKey();
+    // Bind the initially implicit workspace stream to the resolved repo.
+    if (liveEnabled) startStream();
+  }
   state.observe = observe;
+  if (observe) {
+    closeDoctorModal();
+    closeRadarModal();
+  } else {
+    if (demoChanged && !$("doctor-modal").hidden) refreshDoctorPanel();
+    if (modeChanged && !$("radar-modal").hidden) fetchRadar();
+  }
   if (!state.overview) {
     state.overview = overview;
     showProgress();
   }
+  if (observeChanged && !$("cmdk-modal").hidden) {
+    BoardUI.updateCommands();
+  }
+  if (observeChanged && !$("help-modal").hidden) renderHelp();
   const progress = state.progress;
   // A note can arrive while this older full snapshot is still in transit.
   batch.notes = new Map();
-  const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: activityMode() }), signal);
-  if (state.syncBatch !== batch) return;
+  const tasks = observe ? null : await fetchJSON(apiUrl("/api/v1/tasks", { activity: activityMode() }, repo), signal);
+  if (state.syncBatch !== batch || isStaleFetch(gen, repo, true)) return;
   // A sheet or note received while Git was checking the old snapshot wins.
   // Keep it visible until a complete read catches up.
   if (progress !== state.progress) {
     batch.again = true;
     return;
   }
+  state.diffCache = {};
   state.tasks = tasks?.tasks || [];
   for (const row of state.tasks) {
     if (batch.notes.has(row.id)) row.latest_note = batch.notes.get(row.id);
@@ -1091,13 +1377,20 @@ async function readBoard(batch, signal) {
     activityState: tasks.activity_state, otherWorktrees: tasks.other_worktrees,
   };
   if (observe) {
+    state.events = [];
+    state.eventsRange = null;
+    state.runners = state.runnersRepo = null;
+    state.runnersLoading?.abort();
+    state.runnersLoading = null;
     stopRunLogPolling();
     renderAll();
-    await fetchSessionsAsync(state.panels, signal);
+    await fetchSessionsAsync(gen, repo, signal);
   } else {
     state.lastSync = new Date();
     inbox.setPending(false);
     renderAll();
+    // A queued board read will sample these panels from the newer snapshot.
+    if (batch.again) return;
     refreshOpenDetail();
     if (state.timelineVisible) refreshPanel(fetchEventsAsync);
     // A file save need not reread every session, template or history panel.
@@ -1105,7 +1398,7 @@ async function readBoard(batch, signal) {
     // Resource saver needs these only for task creation and the drawer.
     if (!state.lowResource || !$("create-modal").hidden) {
       if (canWriteTasks()) refreshPanel(fetchTemplatesAsync, 60000);
-      fetchRunnersAsync();
+      fetchRunnersAsync(gen, repo);
     }
     refreshPanel(fetchSessionsAsync, 60000);
   }
@@ -1212,11 +1505,13 @@ function startStream() {
   if (state.stream) state.stream.close();
   setLiveState("reconnecting");
   state.noteUpdates = false;
-  const source = new EventSource(apiUrl("/api/v1/stream", { progress: "1", delta: "notes" }));
+  const repo = activeRepoKey();
+  const source = new EventSource(apiUrl("/api/v1/stream", { progress: "1", delta: "notes" }, repo));
+  const current = () => state.stream === source && repo === activeRepoKey();
   state.stream = source;
   let firstRefresh = true;
   source.addEventListener("progress", (event) => {
-    if (state.stream !== source) return;
+    if (!current()) return;
     const data = JSON.parse(event.data);
     if (!Array.isArray(data.tasks)) return;
     state.noteUpdates = data.note_updates === true;
@@ -1226,12 +1521,12 @@ function startStream() {
     if (state.detail && hasDetailDraft()) refreshNoteHistory(state.detail.id);
   });
   source.addEventListener("notes", (event) => {
-    if (state.stream !== source || !state.noteUpdates) return;
+    if (!current() || !state.noteUpdates) return;
     const data = JSON.parse(event.data);
     if (Array.isArray(data.updates)) applyNoteUpdates(data.updates);
   });
   source.addEventListener("refresh", () => {
-    if (state.stream !== source) return;
+    if (!current()) return;
     const initial = firstRefresh;
     firstRefresh = false;
     // The initial progress event already invalidates a read in flight.
@@ -1239,13 +1534,13 @@ function startStream() {
     fetchAll().catch(showError);
   });
   source.onerror = () => {
-    if (state.stream !== source) return;
+    if (!current()) return;
     setLiveState("reconnecting");
     // EventSource reconnects after a transient disconnect. Some HTTP errors
     // permanently close it, so provide a fresh connection in that case.
     if (source.readyState === EventSource.CLOSED) {
       state.reconnectTimer = setTimeout(() => {
-        if (state.stream === source) startStream();
+        if (current()) startStream();
       }, 5000);
     }
   };
@@ -1259,12 +1554,10 @@ function switchRepo(repoName, options) {
   inbox.setPending(true);
   state.noteUpdates = false;
   state.actionBusy = false;
+  $("create-submit").disabled = false;
   const openTaskId = options && options.openTaskId ? String(options.openTaskId) : null;
   const triggerEl = (options && options.triggerEl) || null;
   resetReads();
-  state.sessions = state.stats = state.eventsRange = null;
-  state.events = [];
-  state.templates = [];
   state.lastSync = null;
   state.progress = state.overview = null;
   state.tasks = [];
@@ -1275,17 +1568,31 @@ function switchRepo(repoName, options) {
   state.quickFilter = null;
   state.searchQuery = "";
   state.focusedTaskId = null;
+  clearBatchDone();
   state.conflicts = { conflicts: [], mergeable: [], drift: [] };
+  state.diffCache = {};
+  state.diffOpenFiles = new Set();
+  state.detailRepo = null;
+  state.sessions = null;
+  state.events = [];
+  state.eventsRange = null;
+  state.stats = null;
+  state.templates = [];
+  state.templatesGen = 0;
+  state.selectedTemplateName = null;
   state.runners = null;
   state.runnersRepo = null;
   state.runLogData = null;
   state.runLogFetchToken = null;
   state.runPreview = null;
+  state.runToken = null;
   state.runBusy = null;
   stopRunLogPolling();
   $("task-search").value = "";
   closeCreateModal();
   closeStandupModal();
+  closeRadarModal();
+  closeDoctorModal();
   state.standupData = null;
   closeArchiveModal();
   state.archiveData = null;
@@ -1302,10 +1609,10 @@ function switchRepo(repoName, options) {
   $("summary-sec").hidden = true;
   $("task-list-sec").hidden = true;
   $("status-line").textContent = t("live.syncing");
-  const reqToken = Symbol("switch-repo");
-  state.repoSwitchToken = reqToken;
+  const version = state.repoVersion;
+  const targetRepo = activeRepoKey();
   const promise = fetchAll().then(() => {
-    if (openTaskId && state.repoSwitchToken === reqToken && !state.observe) {
+    if (openTaskId && state.repoVersion === version && targetRepo === activeRepoKey() && !state.observe) {
       openDetail(openTaskId, triggerEl);
     }
   }).catch(showError);
@@ -1351,6 +1658,8 @@ function renderModeBadges() {
     $("demo-pr").disabled = !state.tasks.some(row => row.id === "T002");
   }
   roBadge.hidden = state.observe || !state.readOnly;
+  $("radar-btn").hidden = $("conflicts-radar-btn").hidden = !radarAvailable();
+  $("doctor-btn").hidden = !state.overview || state.observe;
   if (standupBtn) {
     standupBtn.hidden = Boolean(state.observe);
     standupBtn.disabled = Boolean(state.observe);
@@ -1590,6 +1899,7 @@ function renderSummary() {
   const overview = state.overview;
   if (!overview) return;
   const box = $("summary");
+
   const counts = { todo: 0, doing: 0, review: 0, rework: 0, done: 0 };
   if (overview.summary) {
     for (const key of Object.keys(counts)) {
@@ -2137,6 +2447,7 @@ async function refreshAfterWrite(version, movedId) {
 async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
   if (!canDragKanban()) return;
   const version = state.repoVersion;
+  const repo = activeRepoKey();
   const trigger = document.activeElement;
   const card = trigger?.dataset.move === taskId && trigger.parentElement.querySelector(".kanban-card");
   // A disabled move control cannot keep keyboard focus while the write runs.
@@ -2144,7 +2455,7 @@ async function runKanbanDirectTransition(taskId, labelFn, requestFn) {
   state.actionBusy = true;
   syncKanbanDraggable();
   try {
-    const result = await requestFn();
+    const result = await requestFn(repo);
     if (version !== state.repoVersion) return;
     showToast(labelFn(result), "ok");
     await refreshAfterWrite(version, taskId);
@@ -2176,7 +2487,7 @@ function handleKanbanDrop(dragged, targetStatus) {
     runKanbanDirectTransition(
       id,
       (res) => fmt(t("actions.startedOk"), { branch: (res && res.branch) || "" }),
-      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`), {}),
+      (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`, null, repo), {}),
     );
     return;
   }
@@ -2184,7 +2495,7 @@ function handleKanbanDrop(dragged, targetStatus) {
     runKanbanDirectTransition(
       id,
       () => fmt(t("actions.reviewOk"), { id }),
-      () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`), {}),
+      (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`, null, repo), {}),
     );
     return;
   }
@@ -2383,7 +2694,7 @@ function buildEmptyBoardCard() {
 
   const heading = document.createElement("h3");
   heading.className = "empty-hero-title";
-  heading.textContent = t("emptyState.welcomeHeading");
+  animateSplitText(heading, t("emptyState.welcomeHeading"));
 
   const sub = document.createElement("p");
   sub.className = "empty-hero-sub";
@@ -2718,6 +3029,8 @@ function pendingDetail(id) {
 }
 
 function openDetail(id, triggerEl, checks = false) {
+  closeDoctorModal();
+  closeRadarModal();
   closeStandupModal();
   closeArchiveModal();
   closePrModal({ skipFocus: true });
@@ -2732,6 +3045,7 @@ function openDetail(id, triggerEl, checks = false) {
     state.runLogData = null;
     state.runLogFetchToken = null;
     state.runPreview = null;
+    state.runToken = null;
     state.runBusy = null;
   }
   state.lastFocus = triggerEl || document.activeElement;
@@ -2796,42 +3110,40 @@ function stopRunLogPolling() {
   state.runPollToken = null;
 }
 
-function startRunLogPolling(taskId) {
+function startRunLogPolling(taskId, repoOverride) {
   if (!taskId || state.observe || state.suspended) return;
   if (state.runPollTaskId === taskId && state.runPollTimer) return;
   stopRunLogPolling();
+  const repo = repoOverride !== undefined
+    ? repoOverride
+    : (state.detailRepo != null ? state.detailRepo : activeRepoKey());
   const token = Symbol("run-poll");
   state.runPollTaskId = taskId;
   state.runPollToken = token;
   let consecutiveErrors = 0;
 
   const scheduleNext = () => {
-    if (state.runPollToken !== token) return;
+    if (state.runPollToken !== token || repo !== activeRepoKey()) return;
     state.runPollTimer = setTimeout(pollOnce, RUN_POLL_INTERVAL_MS);
   };
 
-  const pollOnce = async () => {
-    state.runPollTimer = null;
-    if (
-      state.runPollToken !== token
-      || state.observe
-      || $("detail-sec").hidden
-      || !state.detail
-      || state.detail.id !== taskId
-    ) {
+  // A callback from a previous drawer must never stop a newer poll.
+  const stillPolling = () => {
+    if (state.runPollToken !== token) return false;
+    if (repo !== activeRepoKey() || state.suspended || state.observe ||
+        $("detail-sec").hidden || state.detail?.id !== taskId) {
       stopRunLogPolling();
-      return;
+      return false;
     }
+    return true;
+  };
+
+  const pollOnce = async () => {
+    if (!stillPolling()) return;
+    state.runPollTimer = null;
     try {
-      const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`));
-      if (
-        state.runPollToken !== token
-        || $("detail-sec").hidden
-        || !state.detail
-        || state.detail.id !== taskId
-      ) {
-        return;
-      }
+      const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`, null, repo));
+      if (!stillPolling()) return;
       consecutiveErrors = 0;
       const wasRunning = Boolean(
         state.runLogData && state.runLogData.taskId === taskId && state.runLogData.running
@@ -2848,8 +3160,15 @@ function startRunLogPolling(taskId) {
       stopRunLogPolling();
       renderAgentRunSection(state.detail);
       if (wasRunning) {
+        const wasCancelled = Boolean(
+          (payload && payload.cancelled)
+          || (payload && payload.status === "cancelled")
+          || (payload && payload.last_run && payload.last_run.cancelled)
+        );
         const exitCode = extractRunExitCode(payload, state.detail);
-        if (exitCode === 0) {
+        if (wasCancelled) {
+          showToast(fmt(t("runner.cancelledOk"), { id: taskId }), "warn");
+        } else if (exitCode === 0) {
           showToast(fmt(t("runner.finishedOk"), { id: taskId }), "ok");
         } else if (exitCode != null) {
           showToast(fmt(t("runner.finishedFail"), { id: taskId, code: exitCode }), "warn");
@@ -2859,15 +3178,7 @@ function startRunLogPolling(taskId) {
         fetchAll().catch(() => {});
       }
     } catch (error) {
-      if (
-        state.runPollToken !== token
-        || $("detail-sec").hidden
-        || !state.detail
-        || state.detail.id !== taskId
-      ) {
-        stopRunLogPolling();
-        return;
-      }
+      if (!stillPolling()) return;
       consecutiveErrors += 1;
       if (consecutiveErrors < 5) {
         scheduleNext();
@@ -2883,12 +3194,16 @@ function startRunLogPolling(taskId) {
 async function fetchRunLogForDetail(taskId, options) {
   if (!taskId || state.observe) return null;
   const expandOnDone = Boolean(options && options.expandOnDone);
+  const repo = options && options.repo !== undefined
+    ? options.repo
+    : (state.detailRepo != null ? state.detailRepo : activeRepoKey());
   const token = Symbol("run-log-fetch");
   state.runLogFetchToken = token;
   try {
-    const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`));
+    const payload = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run-log`, null, repo));
     if (
       state.runLogFetchToken !== token
+      || repo !== activeRepoKey()
       || $("detail-sec").hidden
       || !state.detail
       || state.detail.id !== taskId
@@ -2903,7 +3218,7 @@ async function fetchRunLogForDetail(taskId, options) {
     if (expandOnDone) state.runLogExpanded = true;
     renderAgentRunSection(state.detail);
     if (payload && payload.running) {
-      startRunLogPolling(taskId);
+      startRunLogPolling(taskId, repo);
     } else if (state.runPollTaskId === taskId) {
       stopRunLogPolling();
     }
@@ -2912,6 +3227,7 @@ async function fetchRunLogForDetail(taskId, options) {
     if (
       expandOnDone
       && state.runLogFetchToken === token
+      && repo === activeRepoKey()
       && state.detail
       && state.detail.id === taskId
     ) {
@@ -2923,18 +3239,32 @@ async function fetchRunLogForDetail(taskId, options) {
   }
 }
 
+// Runner writes outlive suspension of panel reads, but belong to one drawer.
+function beginRunnerAction(action, detail, repo) {
+  const token = Symbol(action);
+  state.runToken = token;
+  state.runBusy = action;
+  renderAgentRunSection(detail);
+  return () => state.runToken === token && repo === activeRepoKey();
+}
+
+function finishRunnerAction() {
+  state.runToken = null;
+  state.runBusy = null;
+  if (state.detail && !$("detail-sec").hidden) renderAgentRunSection(state.detail);
+}
+
 async function previewTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
-  const version = state.repoVersion;
   const taskId = detail.id;
-  state.runBusy = "preview";
-  renderAgentRunSection(detail);
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
+  const currentRun = beginRunnerAction("preview", detail, repo);
   try {
     const res = await postJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`, null, repo),
       { dry_run: true, lang: state.lang || "en" },
     );
-    if (version !== state.repoVersion || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    if (!currentRun() || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
     state.runPreview = {
       taskId,
       command: String((res && res.command) || ""),
@@ -2943,43 +3273,41 @@ async function previewTaskRunner(detail) {
       agent: String((res && res.agent) || detail.agent || ""),
     };
   } catch (error) {
-    if (version !== state.repoVersion) return;
+    if (!currentRun()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     setActionStatus(msg, true);
     showToast(msg, "error");
   } finally {
-    if (version !== state.repoVersion) return;
-    if (state.runBusy === "preview") state.runBusy = null;
-    if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
-      renderAgentRunSection(state.detail);
-    }
+    if (currentRun()) finishRunnerAction();
   }
 }
 
 async function startTaskRunner(detail) {
   if (!detail || !canWriteTasks() || state.runBusy) return;
-  const version = state.repoVersion;
   const taskId = detail.id;
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
   const shouldStart = detail.status === "todo" || detail.status === "rework";
-  state.runBusy = "run";
-  renderAgentRunSection(detail);
+  // Invalidate any pre-launch /run-log fetch so a delayed response cannot overwrite the new run.
+  state.runLogFetchToken = Symbol("run-log-launch");
+  const currentRun = beginRunnerAction("run", detail, repo);
   try {
     const res = await postJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`),
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run`, null, repo),
       { dry_run: false, start: shouldStart, lang: state.lang || "en" },
     );
-    if (version !== state.repoVersion || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
+    if (!currentRun() || !state.detail || state.detail.id !== taskId || $("detail-sec").hidden) return;
     const agentName = (res && res.agent) || detail.agent || "";
     const msg = fmt(t("runner.startedOk"), { id: taskId, agent: agentName });
     setActionStatus(msg, false);
     showToast(msg, "ok");
 
     if (res && res.running === false) {
-      await fetchRunLogForDetail(taskId);
-      fetchAll().catch(() => {});
+      await fetchRunLogForDetail(taskId, { repo });
+      if (currentRun()) fetchAll().catch(() => {});
       return;
     }
 
+    state.runLogFetchToken = Symbol("run-log-running");
     state.runLogData = {
       taskId,
       exists: true,
@@ -2991,28 +3319,79 @@ async function startTaskRunner(detail) {
     state.runLogText = "";
     state.runLogExpanded = true;
     renderAgentRunSection(state.detail);
-    startRunLogPolling(taskId);
+    startRunLogPolling(taskId, repo);
     if (shouldStart) {
       fetchAll().catch(() => {});
     }
   } catch (error) {
-    if (version !== state.repoVersion) return;
+    if (!currentRun()) return;
     if (error && error.status === 409) {
       const msg = error.message || fmt(t("runner.alreadyRunning"), { id: taskId });
       setActionStatus(msg, false);
       showToast(msg, "warn");
-      fetchRunLogForDetail(taskId);
+      fetchRunLogForDetail(taskId, { repo });
     } else {
       const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
       setActionStatus(msg, true);
       showToast(msg, "error");
     }
   } finally {
-    if (version !== state.repoVersion) return;
-    if (state.runBusy === "run") state.runBusy = null;
+    if (currentRun()) finishRunnerAction();
+  }
+}
+
+async function cancelTaskRunner(detail) {
+  if (!detail || !canWriteTasks() || state.runBusy) return;
+  const taskId = detail.id;
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
+  state.runLogFetchToken = Symbol("run-log-cancel");
+  const currentRun = beginRunnerAction("cancel", detail, repo);
+  try {
+    const res = await postJSON(
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/run/cancel`, null, repo),
+      {},
+    );
+    if (!currentRun()) return;
+    const cancelled = !(res && (res.cancelled === false || res.canceled === false));
+    const msg = cancelled
+      ? fmt(t("runner.cancelledOk"), { id: taskId })
+      : fmt(t("runner.cancelNotRunning"), { id: taskId });
+    setActionStatus(msg, false);
+    showToast(msg, cancelled ? "warn" : "ok");
+    if (state.runPollTaskId === taskId) {
+      stopRunLogPolling();
+    }
+    if (state.runLogData && state.runLogData.taskId === taskId) {
+      state.runLogData = {
+        ...state.runLogData,
+        running: Boolean(res && res.running === true),
+        cancelled,
+        status: (res && res.status) || (cancelled ? "cancelled" : state.runLogData.status),
+      };
+    }
     if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
       renderAgentRunSection(state.detail);
+      await fetchRunLogForDetail(taskId, { repo });
     }
+    if (currentRun()) {
+      fetchAll().catch(() => {});
+    }
+  } catch (error) {
+    if (!currentRun()) return;
+    if (error && (error.status === 409 || error.status === 404)) {
+      const msg = error.message || fmt(t("runner.cancelNotRunning"), { id: taskId });
+      setActionStatus(msg, false);
+      showToast(msg, "warn");
+      if (state.detail && state.detail.id === taskId && !$("detail-sec").hidden) {
+        await fetchRunLogForDetail(taskId, { repo });
+      }
+    } else {
+      const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
+      setActionStatus(msg, true);
+      showToast(msg, "error");
+    }
+  } finally {
+    if (currentRun()) finishRunnerAction();
   }
 }
 
@@ -3025,6 +3404,7 @@ function renderAgentRunSection(detail) {
   const canUseRunner = Boolean(isRunnableStatus && runnerSpec && canWriteTasks());
   const runLog = state.runLogData && state.runLogData.taskId === detail.id ? state.runLogData : null;
   const isRunning = Boolean(runLog && runLog.running);
+  const canCancelRun = Boolean(isRunning && canWriteTasks());
   const preview = state.runPreview && state.runPreview.taskId === detail.id ? state.runPreview : null;
   const hasRunRecord = Boolean(
     detail.last_agent_run
@@ -3094,6 +3474,15 @@ function renderAgentRunSection(detail) {
       `</button>`
     );
   }
+  if (canCancelRun) {
+    const cancelBusy = state.runBusy === "cancel";
+    const disableCancel = Boolean(state.runBusy);
+    controlParts.push(
+      `<button id="runner-cancel-btn" class="ctrl-btn ctrl-btn-compact ctrl-btn-cancel-run" type="button"${disableCancel ? " disabled" : ""}>` +
+        `${svgIcon("stop", 13)}<span>${escapeHTML(cancelBusy ? t("runner.cancelling") : t("runner.cancelRun"))}</span>` +
+      `</button>`
+    );
+  }
   if (hasRunRecord || isRunning || (state.runLogText != null && state.runLogText.length > 0)) {
     controlParts.push(
       `<button id="run-log-toggle" class="text-action" type="button">${escapeHTML(state.runLogExpanded ? t("detailSections.agentRunHide") : t("detailSections.agentRunExpand"))}</button>`
@@ -3153,6 +3542,10 @@ function renderAgentRunSection(detail) {
   if (startBtn) {
     startBtn.addEventListener("click", () => startTaskRunner(detail));
   }
+  const cancelBtn = $("runner-cancel-btn");
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", () => cancelTaskRunner(detail));
+  }
   const copyCmdBtn = $("runner-preview-copy");
   if (copyCmdBtn && preview) {
     copyCmdBtn.addEventListener("click", () =>
@@ -3198,15 +3591,17 @@ async function runTaskAction(labelFn, requestFn, applyResult) {
   if (state.actionBusy) return;
   const taskId = state.detail?.id;
   const version = state.repoVersion;
-  const stillOpen = () => version === state.repoVersion && state.detail?.id === taskId && state.selected === taskId;
+  const repo = state.detailRepo ?? activeRepoKey();
+  const sameRepo = () => version === state.repoVersion && repo === activeRepoKey();
+  const stillOpen = () => sameRepo() && state.detail?.id === taskId && state.selected === taskId;
   state.actionBusy = true;
   syncKanbanDraggable();
   setActionStatus(t("actions.working"), false);
   renderDetailActions(state.detail);
   try {
-    const result = await requestFn();
+    const result = await requestFn(repo);
     // A confirmed write stays successful even when the next Git read fails.
-    if (version !== state.repoVersion) return;
+    if (!sameRepo()) return;
     const msg = labelFn(result);
     if (stillOpen()) setActionStatus(msg, false);
     showToast(msg, "ok");
@@ -3217,11 +3612,11 @@ async function runTaskAction(labelFn, requestFn, applyResult) {
       return;
     }
     await fetchAll().catch(showError);
-    if (taskId && stillOpen() && !state.editOpen) {
+    if (taskId && stillOpen() && !state.editOpen && !state.suspended) {
       await renderDetail(taskId, { preserveFocus: true });
     }
   } catch (error) {
-    if (version !== state.repoVersion) return;
+    if (!sameRepo()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     if (stillOpen()) setActionStatus(msg, true);
     showToast(msg, "error");
@@ -3269,7 +3664,7 @@ function renderDetailActions(detail) {
       "ctrl-btn-accent",
       () => runTaskAction(
         (res) => fmt(t("actions.startedOk"), { branch: res.branch || "" }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`), {}),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/start`, null, repo), {}),
       ),
     ));
   }
@@ -3282,7 +3677,7 @@ function renderDetailActions(detail) {
         (res) => res.ok
           ? fmt(t("actions.checkOk"), { files: res.changed_files || 0 })
           : fmt(t("actions.checkFail"), { code: (res.test && res.test.exit_code != null) ? res.test.exit_code : 1 }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/check`), { run_tests: true }),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/check`, null, repo), { run_tests: true }),
       ),
     ));
 
@@ -3294,7 +3689,7 @@ function renderDetailActions(detail) {
           (res) => res.up_to_date
             ? t("actions.syncUpToDate")
             : fmt(t("actions.syncOk"), { behind: res.behind || 0, branch: res.branch || "" }),
-          () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`), { mode: "rebase", dry_run: false }),
+          (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`, null, repo), { mode: "rebase", dry_run: false }),
         ),
       ));
       box.append(makeBtn(
@@ -3302,15 +3697,17 @@ function renderDetailActions(detail) {
         "",
         async () => {
           if (state.actionBusy) return;
+          const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
           state.actionBusy = true;
           syncKanbanDraggable();
           setActionStatus(t("actions.working"), false);
           renderDetailActions(state.detail);
           try {
             const res = await postJSON(
-              apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`),
+              apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/sync`, null, repo),
               { mode: "rebase", dry_run: true },
             );
+            if (repo !== activeRepoKey()) return;
             const msg = res.up_to_date
               ? t("actions.syncUpToDate")
               : (res.clean
@@ -3319,6 +3716,7 @@ function renderDetailActions(detail) {
             setActionStatus(msg, !res.clean);
             showToast(msg, res.clean ? "ok" : "error");
           } catch (error) {
+            if (repo !== activeRepoKey()) return;
             const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
             setActionStatus(msg, true);
             showToast(msg, "error");
@@ -3338,7 +3736,7 @@ function renderDetailActions(detail) {
       "",
       () => runTaskAction(
         () => fmt(t("actions.reviewOk"), { id }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`), {}),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/review`, null, repo), {}),
       ),
     ));
   }
@@ -3350,7 +3748,7 @@ function renderDetailActions(detail) {
       "ctrl-btn-success",
       () => runTaskAction(
         () => fmt(t("actions.doneOk"), { id }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`), { merge: true, clean: false }),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`, null, repo), { merge: true, clean: false }),
       ),
       blocked,
     ));
@@ -3359,7 +3757,7 @@ function renderDetailActions(detail) {
       "",
       () => runTaskAction(
         () => fmt(t("actions.doneOk"), { id }),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`), { merge: true, clean: true }),
+        (repo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/done`, null, repo), { merge: true, clean: true }),
       ),
       blocked,
     ));
@@ -3403,9 +3801,7 @@ async function copyTextToClipboard(text) {
   const ta = document.createElement("textarea");
   ta.value = value;
   ta.setAttribute("readonly", "");
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  ta.style.pointerEvents = "none";
+  ta.className = "clipboard-fallback";
   const focus = document.activeElement;
   document.body.append(ta);
   try {
@@ -3514,9 +3910,80 @@ function renderDiffPayloadHTML(payload) {
   return parts.join("");
 }
 
-async function loadFileDiff(taskId, filePath, viewerEl) {
-  const key = `${taskId}:${filePath}`;
+function collectEvidenceNextSteps(detail) {
+  if (!detail || typeof detail !== "object") return [];
+  const seen = new Set();
+  const steps = [];
+  const addStep = (rawCmd, code) => {
+    const cmd = typeof rawCmd === "string" ? rawCmd.trim() : "";
+    if (!cmd || seen.has(cmd)) return;
+    seen.add(cmd);
+    steps.push({ command: cmd, code: code ? String(code) : "" });
+  };
+  const blockers = Array.isArray(detail.blockers) ? detail.blockers : [];
+  for (const item of blockers) {
+    if (item && typeof item === "object") {
+      addStep(item.next_step, item.code);
+    }
+  }
+  if (detail.test_evidence && typeof detail.test_evidence === "object") {
+    addStep(detail.test_evidence.next_step, detail.test_evidence.status || "test");
+  }
+  if (detail.test && typeof detail.test === "object") {
+    addStep(detail.test.next_step, "test");
+  }
+  return steps;
+}
+
+function renderEvidenceNextStepsHTML(nextSteps, containerId) {
+  if (!Array.isArray(nextSteps) || !nextSteps.length) return "";
+  const idAttr = containerId ? ` id="${escapeHTML(containerId)}"` : "";
+  return (
+    `<div${idAttr} class="evidence-next-steps">` +
+      `<span class="next-step-label">${escapeHTML(t("detailSections.nextStepLabel"))}</span>` +
+      `<div class="next-step-list">` +
+        nextSteps.map((step) => {
+          const tip = fmt(t("detailSections.nextStepCopyTooltip"), { command: step.command });
+          return (
+            `<button type="button" class="next-step-pill num" data-copy-next-step="${escapeHTML(step.command)}" title="${escapeHTML(tip)}" aria-label="${escapeHTML(tip)}">` +
+              `<span class="next-step-cmd">${escapeHTML(step.command)}</span>` +
+              `<span class="next-step-copy-icon" aria-hidden="true">${svgIcon("copy", 12)}</span>` +
+            `</button>`
+          );
+        }).join("") +
+      `</div>` +
+    `</div>`
+  );
+}
+
+function wireNextStepCopyButtons(root, onStatus) {
+  if (!root) return;
+  root.querySelectorAll("[data-copy-next-step]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const command = btn.dataset.copyNextStep || "";
+      if (!command) return;
+      try {
+        await copyTextToClipboard(command);
+        const msg = fmt(t("detailSections.nextStepCopied"), { command });
+        if (typeof onStatus === "function") onStatus(msg, false);
+        showToast(msg, "ok");
+      } catch (error) {
+        const msg = fmt(t("copyFailed"), { error: error.message || error });
+        if (typeof onStatus === "function") onStatus(msg, true);
+        showToast(msg, "error");
+      }
+    });
+  });
+}
+
+async function loadFileDiff(taskId, filePath, viewerEl, repoOverride) {
+  const repo = repoOverride !== undefined
+    ? repoOverride
+    : (state.detailRepo != null ? state.detailRepo : activeRepoKey());
+  const gen = state.fetchGen;
+  const detailReq = state.detailRequest;
   const cache = state.diffCache;
+  const key = diffCacheKey(taskId, filePath, repo);
   if (state.diffCache[key]) {
     applyDiffScopeDecoration(viewerEl, state.diffCache[key]);
     viewerEl.innerHTML = renderDiffPayloadHTML(state.diffCache[key]);
@@ -3525,15 +3992,67 @@ async function loadFileDiff(taskId, filePath, viewerEl) {
   viewerEl.innerHTML = `<div class="diff-viewer-note">${escapeHTML(t("detailSections.diffLoading"))}</div>`;
   try {
     const payload = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`, { file: filePath })
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/diff`, { file: filePath }, repo)
     );
-    if (state.diffCache !== cache) return;
-    cache[key] = payload;
+    if (
+      repo !== activeRepoKey()
+      || detailReq !== state.detailRequest
+      || !viewerEl.isConnected
+    ) {
+      return;
+    }
+    if (cache === state.diffCache && gen === state.fetchGen) {
+      cache[key] = payload;
+    }
     applyDiffScopeDecoration(viewerEl, payload);
     viewerEl.innerHTML = renderDiffPayloadHTML(payload);
   } catch (error) {
+    if (
+      repo !== activeRepoKey()
+      || detailReq !== state.detailRequest
+      || !viewerEl.isConnected
+    ) {
+      return;
+    }
     viewerEl.innerHTML = `<div class="diff-viewer-note error">${escapeHTML(error.message || String(error))}</div>`;
   }
+}
+
+function renderDetailSessions(detail, row) {
+  const allSessions = (state.sessions && state.sessions.sessions) || [];
+  const taskSessions = allSessions.filter((item) => item.task === detail.id);
+  const actPoints = [];
+  if (row.file_activity_at) {
+    actPoints.push(`${t("detailSections.fileActivity")}: ${localDateTime(row.file_activity_at)}`);
+  }
+  if (row.session_activity_at) {
+    actPoints.push(`${t("detailSections.sessionActivity")}: ${localDateTime(row.session_activity_at)}`);
+  }
+  let sessionsInner = "";
+  if (actPoints.length) {
+    sessionsInner += `<div class="detail-activity-strip num">${actPoints.map(escapeHTML).join(" · ")}</div>`;
+  }
+  if (taskSessions.length) {
+    sessionsInner += taskSessions.map((sess) => {
+      const msg = sess.last_message
+        ? `<p class="detail-session-msg">${escapeHTML(sess.last_message)}</p>`
+        : "";
+      return (
+        `<div class="detail-session-card">` +
+          `<div class="detail-session-top">` +
+            `<span class="session-adapter">${escapeHTML(sess.adapter)}</span>` +
+            `<span class="session-state state-${escapeHTML(sess.state)}">${svgIcon(sess.state, 12)}<span>${escapeHTML(t(`states.${sess.state}`))}</span></span>` +
+            `<span class="muted">${escapeHTML(sess.model || "—")}</span>` +
+            `<span class="muted num">${escapeHTML(localTime(sess.last_active_at))}</span>` +
+          `</div>` +
+          msg +
+        `</div>`
+      );
+    }).join("");
+  } else {
+    sessionsInner += `<p class="muted">${escapeHTML(t(state.lowResource ? "live.saverDetail" : "detailSections.sessionsEmpty"))}</p>`;
+  }
+  return sessionsInner;
 }
 
 function renderNoteHistory(detail) {
@@ -3611,19 +4130,21 @@ function refreshOpenDetail() {
 
 async function renderDetail(id, options) {
   const sameTask = state.detail?.id === id;
+  const repo = activeRepoKey();
   const request = ++state.detailRequest;
   const noteRevision = state.noteRevision;
   const preserveFocus = Boolean(options && options.preserveFocus);
   try {
     const data = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: activityMode() }), options?.signal,
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}`, { activity: activityMode() }, repo), options?.signal,
     );
-    if (request !== state.detailRequest || options?.signal?.aborted) return;
+    if (request !== state.detailRequest || repo !== activeRepoKey() || options?.signal?.aborted) return;
     if (options?.background && (state.actionBusy || hasDetailDraft())) return;
     state.diffCache = {};
     state.detail = data;
+    state.detailRepo = repo;
   } catch (error) {
-    if (request === state.detailRequest && !options?.signal?.aborted) {
+    if (request === state.detailRequest && repo === activeRepoKey() && !options?.signal?.aborted) {
       showError(error);
       if (!state.detail && !$("detail-sec").hidden) {
         const retry = document.createElement("button");
@@ -3640,7 +4161,7 @@ async function renderDetail(id, options) {
   const row = state.tasks.find((item) => item.id === detail.id) || {};
   const overlay = $("detail-sec");
   overlay.hidden = false;
-  document.body.style.overflow = "hidden";
+  syncBodyScrollLock();
 
   renderDetailHeader(detail);
   if (options?.checks) prChecks.show();
@@ -3776,7 +4297,10 @@ async function renderDetail(id, options) {
     scopeCount ? fmt(t("chips.scopeBad"), { count: scopeCount }) : t("chips.scopeOk"),
   ]);
   const test = detail.test || {};
-  if (test.result === "ok") {
+  const testStale = test.result === "stale" || test.stale === true || Boolean(detail.test_evidence && detail.test_evidence.stale);
+  if (testStale) {
+    chips.push(["test", "warn", t("chips.testStale")]);
+  } else if (test.result === "ok") {
     chips.push(["test", "ok", t("chips.testOk")]);
   } else if (test.last_run && test.last_run.exit_code != null) {
     chips.push(["test", "bad", fmt(t("chips.testBad"), { code: test.last_run.exit_code })]);
@@ -3832,6 +4356,8 @@ async function renderDetail(id, options) {
   if (warnings.length) {
     chips.push(["warnings", "warn", warnings.map((item) => item.message).join("; ")]);
   }
+  const nextSteps = collectEvidenceNextSteps(detail);
+  const nextStepsHtml = renderEvidenceNextStepsHTML(nextSteps, "detail-next-steps");
   sections.push(
     `<div class="detail-section">` +
       `<h3 class="detail-section-title">${escapeHTML(t("evidence"))}</h3>` +
@@ -3840,6 +4366,7 @@ async function renderDetail(id, options) {
           `<span class="chip ${cls}"><span class="chip-dot" aria-hidden="true"></span><b>${escapeHTML(t(`chips.${key}`))}</b><span class="num">${escapeHTML(text)}</span></span>`
         ).join("") +
       `</div>` +
+      nextStepsHtml +
     `</div>`
   );
 
@@ -3869,7 +4396,7 @@ async function renderDetail(id, options) {
             const ins = f.insertions != null ? `<span class="diff-ins num">+${f.insertions}</span>` : "";
             const del = f.deletions != null ? `<span class="diff-del num">−${f.deletions}</span>` : "";
             const isOpen = state.diffOpenFiles.has(f.path);
-            const cachedScope = worstDiffScope(state.diffCache[`${detail.id}:${f.path}`]);
+            const cachedScope = worstDiffScope(state.diffCache[diffCacheKey(detail.id, f.path, repo)]);
             const fileScope = cachedScope
               || (deniedSet.has(f.path) ? "denied" : (outsideSet.has(f.path) ? "outside" : "ok"));
             const scopeCls = fileScope === "denied"
@@ -3998,43 +4525,10 @@ async function renderDetail(id, options) {
   );
 
   // Linked session activity
-  const allSessions = (state.sessions && state.sessions.sessions) || [];
-  const taskSessions = allSessions.filter((item) => item.task === detail.id);
-  const actPoints = [];
-  if (row.file_activity_at) {
-    actPoints.push(`${t("detailSections.fileActivity")}: ${localDateTime(row.file_activity_at)}`);
-  }
-  if (row.session_activity_at) {
-    actPoints.push(`${t("detailSections.sessionActivity")}: ${localDateTime(row.session_activity_at)}`);
-  }
-  let sessionsInner = "";
-  if (actPoints.length) {
-    sessionsInner += `<div class="detail-activity-strip num">${actPoints.map(escapeHTML).join(" · ")}</div>`;
-  }
-  if (taskSessions.length) {
-    sessionsInner += taskSessions.map((sess) => {
-      const msg = sess.last_message
-        ? `<p class="detail-session-msg">${escapeHTML(sess.last_message)}</p>`
-        : "";
-      return (
-        `<div class="detail-session-card">` +
-          `<div class="detail-session-top">` +
-            `<span class="session-adapter">${escapeHTML(sess.adapter)}</span>` +
-            `<span class="session-state state-${escapeHTML(sess.state)}">${svgIcon(sess.state, 12)}<span>${escapeHTML(t(`states.${sess.state}`))}</span></span>` +
-            `<span class="muted">${escapeHTML(sess.model || "—")}</span>` +
-            `<span class="muted num">${escapeHTML(localTime(sess.last_active_at))}</span>` +
-          `</div>` +
-          msg +
-        `</div>`
-      );
-    }).join("");
-  } else {
-    sessionsInner += `<p class="muted">${escapeHTML(t(state.lowResource ? "live.saverDetail" : "detailSections.sessionsEmpty"))}</p>`;
-  }
   sections.push(
     `<div class="detail-section">` +
       `<h3 class="detail-section-title">${escapeHTML(t("detailSections.sessions"))}</h3>` +
-      `<div class="detail-sessions">${sessionsInner}</div>` +
+      `<div class="detail-sessions">${renderDetailSessions(detail, row)}</div>` +
     `</div>`
   );
 
@@ -4097,11 +4591,16 @@ async function renderDetail(id, options) {
     });
   }
 
+  // Wire click-to-copy evidence next-step pills
+  wireNextStepCopyButtons($("detail"), setActionStatus);
+
   // Wire inline edit form
   const editForm = $("detail-edit-form");
   if (editForm) {
     editForm.addEventListener("submit", (event) => {
       event.preventDefault();
+      const fields = Array.from(editForm.querySelectorAll("input, textarea"));
+      const submitted = fields.map(field => field.value);
       const title = ($("edit-title").value || "").trim();
       const agent = ($("edit-agent").value || "").trim();
       const allow = ($("edit-allow").value || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -4110,11 +4609,14 @@ async function renderDetail(id, options) {
       const body = $("edit-body").value || "";
       runTaskAction(
         () => fmt(t("actions.editOk"), { id: detail.id }),
-        async () => {
-          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`), {
+        async (actionRepo) => {
+          const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/edit`, null, actionRepo), {
             title, agent, allow, deny, depends, body,
           });
-          if (editForm.isConnected) state.editOpen = false;
+          if (actionRepo === activeRepoKey() && editForm.isConnected &&
+              fields.every((field, i) => field.value === submitted[i])) {
+            cancelSheetEdit();
+          }
           return result;
         },
       );
@@ -4129,7 +4631,7 @@ async function renderDetail(id, options) {
     const viewer = item.querySelector(".diff-viewer");
     if (!btn || !viewer || !filePath) return;
     if (state.diffOpenFiles.has(filePath)) {
-      loadFileDiff(detail.id, filePath, viewer);
+      loadFileDiff(detail.id, filePath, viewer, repo);
     }
     btn.addEventListener("click", () => {
       const opening = !item.classList.contains("is-open");
@@ -4138,7 +4640,7 @@ async function renderDetail(id, options) {
       viewer.hidden = !opening;
       if (opening) {
         state.diffOpenFiles.add(filePath);
-        loadFileDiff(detail.id, filePath, viewer);
+        loadFileDiff(detail.id, filePath, viewer, repo);
       } else {
         state.diffOpenFiles.delete(filePath);
       }
@@ -4165,7 +4667,7 @@ async function renderDetail(id, options) {
         if (viewer) viewer.hidden = !shouldOpen;
         if (shouldOpen) {
           state.diffOpenFiles.add(filePath);
-          if (viewer) loadFileDiff(detail.id, filePath, viewer);
+          if (viewer) loadFileDiff(detail.id, filePath, viewer, repo);
         } else {
           state.diffOpenFiles.delete(filePath);
         }
@@ -4185,14 +4687,15 @@ async function renderDetail(id, options) {
   // Wire agent run controls, live status & log output
   renderAgentRunSection(detail);
   if (!state.runners && !state.observe) {
-    fetchRunnersAsync();
+    fetchRunnersAsync(state.fetchGen, repo);
   }
   const shouldFetchRunLog = (
-    (!state.runLogData || state.runLogData.taskId !== detail.id)
+    !state.runBusy
+    && (!state.runLogData || state.runLogData.taskId !== detail.id)
     && (["todo", "doing", "review", "rework"].includes(detail.status) || Boolean(detail.last_agent_run))
   );
   if (shouldFetchRunLog) {
-    fetchRunLogForDetail(detail.id);
+    fetchRunLogForDetail(detail.id, { repo });
   }
 
   const noteForm = $("detail-note-form");
@@ -4205,7 +4708,7 @@ async function renderDetail(id, options) {
       const draft = input.value;
       runTaskAction(
         () => t("actions.noteOk"),
-        () => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`), { text }),
+        (actionRepo) => postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(detail.id)}/note`, null, actionRepo), { text }),
         ({ note }) => {
           // Use the stored entry immediately. Keep any new draft typed in flight.
           if (!input.isConnected) return;
@@ -4231,9 +4734,10 @@ async function renderDetail(id, options) {
 function copyHandoff() {
   const id = state.detail?.id;
   if (!id) return;
+  const repo = state.detailRepo != null ? state.detailRepo : activeRepoKey();
   return BoardUI.copy($("copy-handoff"), async () => {
     const payload = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/prompt`, { lang: state.lang || "en" })
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/prompt`, { lang: state.lang || "en" }, repo)
     );
     return payload.text;
   }, t("copied"), setActionStatus);
@@ -4252,6 +4756,7 @@ function syncPrLangButtons() {
   const isZh = state.prLang === "zh";
   if (enBtn) enBtn.setAttribute("aria-pressed", String(!isZh));
   if (zhBtn) zhBtn.setAttribute("aria-pressed", String(isZh));
+  syncSegmentedThumb($("pr-lang-group"), false);
 }
 
 function renderPrModalPayload(payload) {
@@ -4438,16 +4943,17 @@ async function fetchPrPreview(taskId, lang) {
     if (ghBox) ghBox.hidden = true;
   }
 
+  const repo = activeRepoKey();
   try {
     const payload = await fetchJSON(
-      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/pr`, { lang: chosenLang })
+      apiUrl(`/api/v1/tasks/${encodeURIComponent(taskId)}/pr`, { lang: chosenLang }, repo)
     );
-    if (state.prToken !== token || $("pr-modal").hidden) return;
+    if (state.prToken !== token || repo !== activeRepoKey() || $("pr-modal").hidden) return;
     state.prData = payload;
     state.prLoading = false;
     renderPrModalPayload(payload);
   } catch (error) {
-    if (state.prToken !== token || $("pr-modal").hidden) return;
+    if (state.prToken !== token || repo !== activeRepoKey() || $("pr-modal").hidden) return;
     state.prData = null;
     state.prLoading = false;
     const metaStrip = $("pr-meta-strip");
@@ -4491,6 +4997,7 @@ function openPrModal(taskId, triggerEl) {
   syncPrLangButtons();
   modal.hidden = false;
   syncBodyScrollLock();
+  requestAnimationFrame(() => syncSegmentedThumb($("pr-lang-group"), true));
   $("pr-close").focus();
   fetchPrPreview(id, state.prLang);
 }
@@ -4539,12 +5046,12 @@ function copyPrGhCommand() {
 }
 
 function syncBodyScrollLock() {
-  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "archive-modal", "pr-modal"]
+  const anyOpen = ["detail-sec", "create-modal", "cmdk-modal", "help-modal", "dnd-modal", "standup-modal", "radar-modal", "doctor-modal", "archive-modal", "pr-modal"]
     .some((id) => {
       const el = $(id);
       return el && !el.hidden;
     });
-  document.body.style.overflow = anyOpen ? "hidden" : "";
+  document.body.classList.toggle("modal-open", anyOpen);
 }
 
 function closeDetail() {
@@ -4558,6 +5065,7 @@ function closeDetail() {
   state.runLogData = null;
   state.runLogFetchToken = null;
   state.runPreview = null;
+  state.runToken = null;
   state.runBusy = null;
   state.runLogExpanded = false;
   state.runLogText = null;
@@ -4568,6 +5076,7 @@ function closeDetail() {
   syncBodyScrollLock();
   $("detail").textContent = "";
   state.detail = null;
+  state.detailRepo = null;
 
   let target = state.lastFocus;
   if (!target || !document.contains(target)) {
@@ -4649,6 +5158,7 @@ async function importIssuePreview() {
     return;
   }
 
+  const repo = activeRepoKey();
   const token = Symbol("issue-import");
   state.createIssueToken = token;
   state.createIssueBusy = true;
@@ -4656,10 +5166,10 @@ async function importIssuePreview() {
 
   try {
     const payload = await postJSON(
-      apiUrl("/api/v1/issues/preview"),
+      apiUrl("/api/v1/issues/preview", null, repo),
       { ref, lang: state.lang || "en" },
     );
-    if (state.createIssueToken !== token || $("create-modal").hidden) return;
+    if (state.createIssueToken !== token || repo !== activeRepoKey() || $("create-modal").hidden) return;
 
     const suggestedTitle = String(
       (payload && (payload.suggested_title || payload.title)) || ""
@@ -4698,7 +5208,7 @@ async function importIssuePreview() {
       titleInput.focus();
     }
   } catch (error) {
-    if (state.createIssueToken !== token || $("create-modal").hidden) return;
+    if (state.createIssueToken !== token || repo !== activeRepoKey() || $("create-modal").hidden) return;
     errEl.textContent = (error && error.message) ? error.message : String(error);
     errEl.hidden = false;
   } finally {
@@ -4711,6 +5221,8 @@ async function importIssuePreview() {
 
 function openCreateModal() {
   if (!canWriteTasks() || $("create-submit").disabled) return;
+  closeDoctorModal();
+  closeRadarModal();
   closeStandupModal();
   closeArchiveModal();
   closePrModal({ skipFocus: true });
@@ -4718,6 +5230,8 @@ function openCreateModal() {
   BoardUI.resetImport();
   BoardUI.renderChips();
   resetCreateIssueState();
+  state.selectedTemplateName = null;
+  renderTemplatePresets();
   const issueField = $("issue-import-field");
   if (issueField) {
     issueField.hidden = Boolean(state.demo || state.readOnly || state.observe);
@@ -4738,6 +5252,8 @@ function closeCreateModal() {
   modal.hidden = true;
   BoardUI.resetImport();
   resetCreateIssueState();
+  state.selectedTemplateName = null;
+  renderTemplatePresets();
   syncBodyScrollLock();
   $("new-task-btn").focus();
 }
@@ -4748,6 +5264,7 @@ async function submitCreateForm(event) {
   const version = state.repoVersion;
   const errEl = $("create-error");
   errEl.hidden = true;
+  const repo = activeRepoKey();
   const title = $("inp-title").value.trim();
   const agent = $("inp-agent").value.trim();
   const allow = $("inp-allow").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
@@ -4756,6 +5273,9 @@ async function submitCreateForm(event) {
   const body = $("inp-body").value;
 
   const payload = { title, agent, allow, deny, depends, body };
+  if (state.selectedTemplateName) {
+    payload.template = state.selectedTemplateName;
+  }
   if (state.createIssue) {
     if (state.createIssue.issue) payload.issue = state.createIssue.issue;
     if (state.createIssue.issue_url) payload.issue_url = state.createIssue.issue_url;
@@ -4764,7 +5284,7 @@ async function submitCreateForm(event) {
   const submitBtn = $("create-submit");
   submitBtn.disabled = true;
   try {
-    const res = await postJSON(apiUrl("/api/v1/tasks"), payload);
+    const res = await postJSON(apiUrl("/api/v1/tasks", null, repo), payload);
     if (version !== state.repoVersion) return;
     const original = !$("create-modal").hidden;
     if (original) closeCreateModal();
@@ -4780,7 +5300,7 @@ async function submitCreateForm(event) {
     errEl.textContent = error.message || String(error);
     errEl.hidden = false;
   } finally {
-    submitBtn.disabled = false;
+    if (version === state.repoVersion) submitBtn.disabled = false;
   }
 }
 
@@ -4959,7 +5479,7 @@ function renderStats() {
       : (entry.test_failure_rate === 0 ? "stats-ok" : "");
     return (
       `<tr>` +
-        `<td><span class="stats-agent-cell"><span>${escapeHTML(entry.agent)}</span><span class="stats-bar" aria-hidden="true"><span class="stats-bar-fill" style="width:${pct}%"></span></span></span></td>` +
+        `<td><span class="stats-agent-cell"><span>${escapeHTML(entry.agent)}</span><svg class="stats-bar" aria-hidden="true"><rect class="stats-bar-fill" width="${pct}%" height="100%" rx="2.5"/></svg></span></td>` +
         `<td class="is-num">${escapeHTML(String(entry.done || 0))}</td>` +
         `<td class="is-num">${escapeHTML(String(entry.active || 0))}</td>` +
         `<td class="is-num ${reworkCls}">${escapeHTML(fmtPercent(entry.rework_rate))}</td>` +
@@ -5009,6 +5529,8 @@ function buildCmdkItems(query) {
       { title: t("inbox.title"), icon: "board", keywords: "inbox triage dependencies 协作台 依赖 交接", run: () => inbox.show(true) },
       { title: t("cmdk.actStandup"), icon: "digest", keywords: "standup report 站会 日报", meta: "s", run: () => openStandupModal() },
       { title: t("cmdk.actArchive"), icon: "archive", keywords: "archive 归档", meta: "a", run: () => openArchiveModal($("cmdk-btn")) },
+      ...(radarAvailable() ? [{ title: radarText("command"), icon: "board", keywords: "radar handoff 雷达 交接", meta: "r", run: () => openRadarModal($("cmdk-btn")) }] : []),
+      ...(state.overview ? [{ title: t("doctor.command"), icon: "check", keywords: "doctor mcp diagnostics 诊断", meta: "d", run: () => openDoctorModal($("cmdk-btn")) }] : []),
     );
     if (!state.readOnly && state.actionToken) {
       actions.push({
@@ -5061,7 +5583,7 @@ function openCmdk() {
   if (!modal) return;
   state.cmdkReturnFocus = document.activeElement;
   modal.hidden = false;
-  document.body.style.overflow = "hidden";
+  syncBodyScrollLock();
   const input = $("cmdk-input");
   input.value = "";
   input.setAttribute("aria-expanded", "true");
@@ -5097,6 +5619,8 @@ function renderHelp() {
     ["@ · # · >", t("ui.searchKey")],
     ["n", t("help.newTask")],
     ["s", t("help.standup")],
+    ...(radarAvailable() ? [["r", radarText("command")]] : []),
+    ...(state.overview && !state.observe ? [["d", t("doctor.command")]] : []),
     ["a", t("help.archive")],
     ["c", t("help.copy")],
     ["p", t("help.copyPr")],
@@ -5115,6 +5639,8 @@ function renderHelp() {
 function openHelp() {
   const modal = $("help-modal");
   if (!modal) return;
+  closeDoctorModal();
+  closeRadarModal();
   state.helpReturnFocus = document.activeElement;
   renderHelp();
   modal.hidden = false;
@@ -5132,6 +5658,709 @@ function closeHelp() {
   if (prev && document.contains(prev) && typeof prev.focus === "function" && prev !== document.body) {
     prev.focus();
   }
+}
+
+/* ------------------------------------------------------- worktree radar */
+
+function radarText(key, params) {
+  return t(`radar.${key}`, params);
+}
+
+function radarAvailable() {
+  return Boolean(state.overview) && !state.observe;
+}
+
+function radarNode(tag, className, text) {
+  const el = document.createElement(tag);
+  el.className = className;
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+function radarButton(label, run, className = "ctrl-btn ctrl-btn-compact") {
+  const button = radarNode("button", className, label);
+  button.type = "button";
+  button.addEventListener("click", run);
+  return button;
+}
+
+function openRadarModal(trigger) {
+  const modal = $("radar-modal");
+  if (!radarAvailable() || !modal.hidden || state.dndModal?.submitting) return;
+  closeDoctorModal();
+  closeHelp();
+  closeStandupModal();
+  closeArchiveModal();
+  closeCreateModal();
+  closeDndModal();
+  closeDetail();
+  state.radarReturnFocus = trigger || document.activeElement;
+  modal.hidden = false;
+  syncBodyScrollLock();
+  $("radar-close").focus();
+  fetchRadar();
+}
+
+function closeRadarModal() {
+  const modal = $("radar-modal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  state.radarFetchToken++;
+  state.handoffFetchToken++;
+  $("radar-findings").replaceChildren();
+  $("radar-worktrees").replaceChildren();
+  syncBodyScrollLock();
+  const prev = state.radarReturnFocus;
+  state.radarReturnFocus = null;
+  if (prev?.isConnected && prev !== document.body && !prev.closest("[hidden]")) prev.focus();
+  else if (!state.observe) $("radar-btn").focus();
+}
+
+function renderRadarKpis(counts) {
+  const tiles = [
+    ["worktrees", "is-accent"], ["adoptable", "is-ok"],
+    ["conflicts", "is-error"], ["pending", "is-warn"],
+  ];
+  $("radar-kpis").replaceChildren(...tiles.map(([key, tone]) => {
+    const value = counts?.[key];
+    const tile = radarNode("div", "standup-kpi " + (value ? tone : "is-zero"));
+    tile.append(radarNode("span", "standup-kpi-value num", value ?? "—"),
+      radarNode("span", "standup-kpi-label", radarText(key)));
+    return tile;
+  }));
+}
+
+async function fetchRadar() {
+  const modal = $("radar-modal");
+  if (!radarAvailable() || modal.hidden) return;
+  const repo = activeRepoKey();
+  const token = ++state.radarFetchToken;
+  state.handoffFetchToken++;
+  const current = () => token === state.radarFetchToken && !modal.hidden &&
+    repo === activeRepoKey() && !state.observe;
+  const error = $("radar-error");
+  const status = $("radar-status");
+  const findings = $("radar-findings");
+  const trees = $("radar-worktrees");
+  const refresh = $("radar-refresh-btn");
+  if (findings.contains(document.activeElement) || trees.contains(document.activeElement)) refresh.focus();
+  modal.querySelector(".modal-body").scrollTop = 0;
+  findings.replaceChildren();
+  trees.replaceChildren();
+  renderRadarKpis();
+  error.hidden = true;
+  status.textContent = radarText("scanning");
+  $("radar-readonly").hidden = canWriteTasks();
+  refresh.setAttribute("aria-busy", "true");
+  try {
+    // A refresh or reopen during confirmation must scan the resulting checkout.
+    const write = state.radarWrites.get(repo);
+    if (write) {
+      await write.catch(() => {});
+      if (!current()) return;
+    }
+    const data = await fetchJSON(apiUrl("/api/v1/scan", { lines: 1 }, repo), undefined, "no-store");
+    if (!current()) return;
+    const { counts, worktrees, reviews, errors = [], unreviewed = 0 } = data;
+    const byId = new Map(worktrees.map(tree => [tree.id, tree]));
+    renderRadarKpis(counts);
+    const time = localDateTime(data.generated_at);
+    status.textContent = [
+      data.target?.ref && radarText("target", { ref: data.target.ref }),
+      time && t("standup.generatedAt", { time }),
+    ].filter(Boolean).join(" · ");
+    const incomplete = errors.length || counts.errors || unreviewed || counts.unmerged ||
+      worktrees.some(tree => tree.error || tree.unmerged?.length || tree.adopt_reason === "scan_incomplete");
+    if (incomplete) {
+      error.hidden = false;
+      error.textContent = [radarText("incomplete", {
+        errors: counts.errors || errors.length, unreviewed, unmerged: counts.unmerged || 0,
+      }), ...errors.map(item => (
+        item?.error || item?.message || (
+          item?.code
+            ? `${item.code}${item.tasks?.length ? ` (${item.tasks.join(", ")})` : ""}`
+            : String(item)
+        )
+      ))].join("\n");
+    }
+    for (const item of reviews) findings.append(radarFinding(item, byId, current));
+    if (!reviews.length) {
+      const empty = incomplete || counts.conflicts || counts.pending || counts.mergeable || !worktrees.length
+        ? "noReviews" : "clear";
+      findings.append(radarNode("p", "radar-note", radarText(empty)));
+    }
+    for (const tree of worktrees) trees.append(radarWorktree(tree, current));
+  } catch (err) {
+    if (!current()) return;
+    status.textContent = "";
+    error.hidden = false;
+    error.textContent = radarText("scanFailed", { error: err.message });
+  } finally {
+    if (current()) refresh.removeAttribute("aria-busy");
+  }
+}
+
+function radarTask(id, status) {
+  return radarButton(status ? `${id} · ${status}` : id,
+    () => openDetail(id, $("radar-btn")), "radar-pill radar-task num");
+}
+
+// Keep one panel of each kind open. Removing the old panel also retires its requests.
+function radarDisclosure(card, panelId, label, populate) {
+  const button = radarButton(label, () => {
+    const previous = $(panelId);
+    const closing = previous?.parentElement === card;
+    if (previous) {
+      const trigger = previous.parentElement.querySelector(`[aria-controls="${panelId}"]`);
+      trigger.setAttribute("aria-expanded", "false");
+      trigger.removeAttribute("aria-controls");
+      previous.remove();
+    }
+    if (closing) return;
+    const panel = radarNode("div", "radar-panel");
+    panel.id = panelId;
+    button.setAttribute("aria-controls", panelId);
+    button.setAttribute("aria-expanded", "true");
+    card.append(panel);
+    populate(panel);
+    panel.scrollIntoView?.({ block: "nearest" });
+  }, "ctrl-btn ctrl-btn-compact radar-action");
+  button.setAttribute("aria-expanded", "false");
+  return button;
+}
+
+function radarFinding(item, byId, current) {
+  const card = radarNode("article", "radar-row");
+  const head = radarNode("div", "radar-line");
+  const kind = item.kind === "conflicts" ? "conflict" : item.kind;
+  const position = ["overlap", "adjacent", "identical", "separate"].includes(item.position)
+    ? item.position : "unknown";
+  const location = state.lang === "zh" ? item.location_zh : item.location_en;
+  head.append(radarNode("span", "radar-pill radar-severity " +
+    (kind === "conflict" ? "is-error" : kind === "mergeable" ? "is-ok" : "is-warn"), radarText(`severity.${kind}`)),
+    radarNode("span", "radar-pill", radarText(`position.${position}`)),
+    radarNode("code", "radar-path", item.file));
+  if (location) head.append(radarNode("span", "radar-pill radar-location num", location));
+
+  const pair = radarNode("div", "radar-line");
+  const treeLabel = id => {
+    const tree = byId.get(id);
+    return tree ? `${id} (${tree.branch || tree.name})` : id;
+  };
+  for (const id of [item.a, item.b]) {
+    if (pair.childElementCount) pair.append(radarNode("span", "muted", "↔"));
+    const side = radarNode("div", "radar-line");
+    side.append(radarNode("span", "radar-pill", treeLabel(id)));
+    const task = item.tasks?.[id]?.id || byId.get(id)?.task_id;
+    if (task) side.append(radarTask(task));
+    pair.append(side);
+  }
+  if (item.id) {
+    pair.append(radarDisclosure(card, "radar-handoff-panel", radarText("draft"),
+      panel => openRadarHandoff(panel, item, treeLabel, current)));
+  } else {
+    const reason = item.index_blocked ? "indexBlocked" : item.local_edits ? "localEdits" : "unverified";
+    pair.append(radarNode("span", "radar-pill muted radar-action", radarText(reason)));
+  }
+  card.append(head, pair);
+  return card;
+}
+
+function radarChoices(label, options, selected, onChange, segmented = false) {
+  const group = radarNode("div", segmented ? "segmented" : "radar-line");
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", label);
+  for (const [value, text] of options) {
+    const button = radarButton(text, () => {
+      if (selected === value) return;
+      selected = value;
+      for (const child of group.querySelectorAll(":scope > button")) {
+        child.setAttribute("aria-pressed", String(child === button));
+      }
+      if (segmented) syncSegmentedThumb(group, false);
+      onChange(value);
+    }, segmented ? "seg-btn pr-lang-btn" : "radar-pill radar-choice");
+    button.setAttribute("aria-pressed", String(selected === value));
+    group.append(button);
+  }
+  if (segmented) requestAnimationFrame(() => syncSegmentedThumb(group, true));
+  return group;
+}
+
+function openRadarHandoff(panel, item, treeLabel, current) {
+  let owner = "";
+  let lang = state.lang;
+  const owners = [["", radarText("joint")]];
+  for (const id of item.owners || []) {
+    const label = treeLabel(id);
+    owners.push([id, item.suggested_owner === id ? radarText("suggested", { label }) : label]);
+  }
+  const header = radarNode("div", "radar-line");
+  header.append(radarNode("strong", "", radarText("studio")),
+    radarChoices(radarText("language"), [["en", radarText("en")], ["zh", radarText("zh")]], lang, value => {
+      lang = value;
+      loadDraft();
+    }, true));
+  const status = radarNode("span", "radar-feedback");
+  status.setAttribute("role", "status");
+  const draft = radarNode("pre", "radar-handoff-pre");
+  draft.tabIndex = 0;
+  const footer = radarNode("div", "radar-line");
+  const copy = radarButton(radarText("copy"), async () => {
+    const token = state.handoffFetchToken;
+    try {
+      await copyTextToClipboard(draft.textContent);
+      if (active(token)) status.textContent = radarText("copied");
+    } catch (err) {
+      if (active(token)) status.textContent = t("copyFailed", { error: err.message });
+    }
+  }, "ctrl-btn ctrl-btn-compact ctrl-btn-accent");
+  const rescan = radarButton(radarText("rescan"), fetchRadar);
+  footer.append(status, rescan, copy);
+  panel.append(header, radarChoices(radarText("owner"), owners, owner, value => {
+    owner = value;
+    loadDraft();
+  }), draft, footer);
+
+  function active(token) {
+    return current() && panel.isConnected && token === state.handoffFetchToken;
+  }
+
+  async function loadDraft() {
+    const token = ++state.handoffFetchToken;
+    const params = { finding: item.id, file: item.file, lang };
+    if (owner) params.owner = owner;
+    draft.hidden = copy.hidden = rescan.hidden = true;
+    draft.textContent = "";
+    status.classList.remove("form-error");
+    status.textContent = radarText("drafting");
+    try {
+      const data = await fetchJSON(apiUrl("/api/v1/handoff", params), undefined, "no-store");
+      if (!active(token)) return;
+      draft.lang = lang;
+      draft.textContent = data.draft;
+      draft.hidden = copy.hidden = false;
+      status.textContent = radarText("unsent");
+    } catch (err) {
+      if (!active(token)) return;
+      status.classList.add("form-error");
+      status.textContent = err.status === 409 && err.payload?.stale
+        ? radarText("stale") : err.message;
+      rescan.hidden = false;
+    }
+  }
+  loadDraft();
+}
+
+function radarWorktree(tree, current) {
+  const card = radarNode("article", "radar-row");
+  const head = radarNode("div", "radar-line");
+  head.append(radarNode("strong", "num", tree.id),
+    radarNode("span", "radar-pill radar-location", tree.branch || radarText("reason.detached")),
+    radarNode("span", "radar-pill", tree.name));
+  if (tree.task_id) {
+    const task = radarTask(tree.task_id, tree.task_status);
+    task.classList.add("radar-action");
+    head.append(task);
+  } else if (tree.adoptable === true && canWriteTasks()) {
+    head.append(radarDisclosure(card, "radar-adopt-panel", radarText("adopt"),
+      panel => openRadarAdopt(panel, tree, current)));
+  } else {
+    const reason = tree.adoptable ? t("modes.readOnly") :
+      tree.error || radarText(`reason.${tree.adopt_reason}`);
+    head.append(radarNode("span", "radar-pill muted radar-action", reason));
+  }
+  const stats = radarNode("div", "radar-line radar-meta num");
+  stats.append(radarNode("span", "", `+${tree.ahead ?? "—"} / -${tree.behind ?? "—"}`),
+    radarNode("span", "", radarText("files", {
+      committed: tree.committed?.length ?? "—", dirty: tree.uncommitted?.length ?? "—",
+    })));
+  if (tree.unmerged?.length) stats.append(radarNode("span", "form-error",
+    radarText("unmerged", { count: tree.unmerged.length })));
+  if (tree.error && tree.task_id) stats.append(radarNode("span", "form-error", tree.error));
+  card.append(head, stats);
+  return card;
+}
+
+function openRadarAdopt(panel, tree, current) {
+  const repo = activeRepoKey();
+  const fields = radarNode("div", "form-two-col");
+  function field(text) {
+    const label = radarNode("label", "form-field");
+    const input = radarNode("input", "form-input");
+    input.autocomplete = "off";
+    input.addEventListener("input", invalidate);
+    label.append(radarNode("span", "form-label", text), input);
+    fields.append(label);
+    return input;
+  }
+  const title = field(radarText("title"));
+  title.placeholder = radarText("derived", { branch: tree.branch });
+  const agent = field(t("create.agent"));
+  agent.required = true;
+  agent.value = AGENT_PRESETS.find(name => tree.branch.startsWith(name + "/")) || "";
+  const presets = radarNode("div", "preset-row");
+  for (const name of AGENT_PRESETS) {
+    presets.append(radarButton(name, () => {
+      agent.value = name;
+      invalidate();
+    }, "preset-chip"));
+  }
+
+  const preview = radarNode("div", "radar-note radar-scope");
+  preview.tabIndex = 0;
+  const status = radarNode("span", "radar-feedback");
+  status.setAttribute("role", "status");
+  const actions = radarNode("div", "radar-line");
+  const check = radarButton(radarText("preview"), () => submit(true));
+  const rescan = radarButton(radarText("rescan"), fetchRadar);
+  rescan.hidden = true;
+  const confirm = radarButton(radarText("confirm"), () => submit(false),
+    "ctrl-btn ctrl-btn-compact ctrl-btn-accent");
+  actions.append(status, rescan, check, confirm);
+  panel.append(fields, presets, preview, actions);
+  let reviewed = null;
+  let busy = false;
+
+  function invalidate() {
+    reviewed = null;
+    preview.hidden = confirm.hidden = rescan.hidden = true;
+    status.textContent = "";
+    check.disabled = !agent.value.trim();
+    for (const chip of presets.children) {
+      const selected = chip.textContent === agent.value.trim();
+      chip.setAttribute("aria-pressed", String(selected));
+      chip.classList.toggle("is-selected", selected);
+    }
+  }
+
+  function showScope(data) {
+    preview.replaceChildren(radarNode("strong", "", data.title),
+      radarNode("span", "num", radarText("dirty", { count: data.uncommitted_files.length })),
+      radarNode("span", "form-label", radarText("allow")));
+    for (const path of data.allow) preview.append(radarNode("code", "", path));
+    if (!data.allow.length) preview.append(radarNode("span", "muted", radarText("noPaths")));
+    for (const warning of data.warnings) {
+      preview.append(radarNode("span", "radar-warning", warning));
+    }
+    preview.hidden = confirm.hidden = false;
+  }
+
+  async function submit(dryRun) {
+    if (busy || !current() || !panel.isConnected || !canWriteTasks() || !agent.value.trim()) return;
+    if (!dryRun && (!reviewed || reviewed.title !== title.value.trim() ||
+      reviewed.agent !== agent.value.trim())) {
+      invalidate();
+      return;
+    }
+    const request = {
+      worktree_id: tree.id, expected_branch: tree.branch,
+      agent: agent.value.trim(), title: title.value.trim(), dry_run: dryRun,
+    };
+    if (!dryRun) {
+      request.allow = [...reviewed.allow];
+      if (reviewed.head) request.expected_head = reviewed.head;
+    }
+    const controls = [title, agent, check, confirm, rescan, ...presets.children];
+    if (!dryRun) controls.push(...$("radar-worktrees").querySelectorAll(".radar-action.ctrl-btn"));
+    busy = true;
+    for (const el of controls) el.disabled = true;
+    rescan.hidden = true;
+    status.classList.remove("form-error");
+    status.textContent = radarText(dryRun ? "previewing" : "adopting");
+    try {
+      const result = postJSON(apiUrl("/api/v1/adopt", null, repo), request);
+      if (!dryRun) state.radarWrites.set(repo, result);
+      const data = await result;
+      if (!dryRun && data.adopted && repo === activeRepoKey()) fetchAll().catch(showError);
+      if (!current() || !panel.isConnected) return;
+      if (dryRun && data.dry_run && !data.adopted) {
+        showScope(data);
+        reviewed = {
+          title: request.title,
+          agent: request.agent,
+          allow: Array.isArray(data.allow) ? [...data.allow] : [],
+          head: typeof data.head === "string" ? data.head : "",
+        };
+        status.textContent = radarText("review");
+      } else if (!dryRun && data.adopted && data.id) {
+        showToast(radarText("adopted", { id: data.id }), "ok");
+        if (document.activeElement === document.body) $("radar-refresh-btn").focus();
+        fetchRadar();
+      } else {
+        throw new Error(radarText("invalidResponse"));
+      }
+    } catch (err) {
+      if (!current() || !panel.isConnected) return;
+      invalidate();
+      status.classList.add("form-error");
+      const isStale = (err.status === 409 || err.status === 404) && err.payload?.stale;
+      status.textContent = isStale ? radarText("adoptStale") : err.message;
+      rescan.hidden = !isStale;
+    } finally {
+      if (!dryRun) state.radarWrites.delete(repo);
+      busy = false;
+      for (const el of controls) el.disabled = false;
+      if (current() && panel.isConnected && document.activeElement === document.body) {
+        (reviewed ? preview : check).focus();
+      }
+    }
+  }
+  invalidate();
+}
+
+/* ------------------------------------------ repository health & MCP setup */
+
+function renderDoctorLabels() {
+  $("doctor-btn").querySelector("span").textContent = t("doctor.button");
+  $("doctor-btn").title = `${t("doctor.heading")} (d)`;
+  $("doctor-heading").textContent = t("doctor.heading");
+  $("doctor-sub").textContent = t("doctor.sub");
+  $("doctor-refresh-btn").textContent = t("standup.refresh");
+  $("doctor-close").setAttribute("aria-label", t("close"));
+  $("doctor-close").title = `${t("close")} (Esc)`;
+  $("doctor-tab-health").textContent = t("doctor.healthTab");
+  $("doctor-tab-mcp").textContent = t("doctor.mcpTab");
+  $("doctor-checks-heading").textContent = t("doctor.checks");
+  $("doctor-adapters-heading").textContent = t("doctor.adapters");
+  $("mcp-client-heading").textContent = t("doctor.client");
+  $("mcp-mode-controls").setAttribute("aria-label", t("doctor.modes"));
+  $("mcp-readonly-label").textContent = t("doctor.readOnly");
+  $("mcp-scanonly-label").textContent = t("doctor.scanOnly");
+  $("mcp-demo-note").textContent = t("doctor.demo");
+  $("mcp-snippet-pre").setAttribute("aria-label", t("doctor.snippet"));
+  $("mcp-copy-btn").textContent = t("doctor.copyConfig");
+  $("mcp-client-pills").replaceChildren(...MCP_CLIENTS.map(client => {
+    const button = radarButton(t(`doctor.clients.${client}`), () => {
+      if (state.mcpClient === client) return;
+      state.mcpClient = client;
+      refreshDoctorPanel();
+    }, "radar-pill radar-choice");
+    button.dataset.client = client;
+    return button;
+  }));
+}
+
+function openDoctorModal(trigger) {
+  const modal = $("doctor-modal");
+  if (!state.overview || state.observe || !modal.hidden || state.dndModal?.submitting) return;
+  closeHelp();
+  closeRadarModal();
+  closeStandupModal();
+  closeArchiveModal();
+  closeCreateModal();
+  closeDndModal();
+  closeDetail();
+  state.doctorReturnFocus = trigger || document.activeElement;
+  modal.hidden = false;
+  syncBodyScrollLock();
+  selectDoctorTab("health");
+  requestAnimationFrame(() => syncSegmentedThumb($("doctor-tabs"), true));
+}
+
+function closeDoctorModal() {
+  const modal = $("doctor-modal");
+  if (modal.hidden) return;
+  modal.hidden = true;
+  clearDoctorResults();
+  syncBodyScrollLock();
+  const prev = state.doctorReturnFocus;
+  state.doctorReturnFocus = null;
+  if (prev?.isConnected && prev !== document.body && !prev.closest("[hidden]")) prev.focus();
+  else if (!state.observe) $("doctor-btn").focus();
+}
+
+function selectDoctorTab(tab) {
+  for (const name of ["health", "mcp"]) {
+    const selected = name === tab;
+    const button = $(`doctor-tab-${name}`);
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    $(`doctor-panel-${name}`).hidden = !selected;
+  }
+  $(`doctor-tab-${tab}`).focus();
+  syncSegmentedThumb($("doctor-tabs"), false);
+  $(`doctor-panel-${tab}`).scrollTop = 0;
+  refreshDoctorPanel();
+}
+
+function onDoctorTabKey(event) {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  let tab;
+  if (event.key === "Home") tab = "health";
+  else if (event.key === "End") tab = "mcp";
+  else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    tab = $("doctor-panel-health").hidden ? "health" : "mcp";
+  } else return;
+  event.preventDefault();
+  if ($(`doctor-panel-${tab}`).hidden) selectDoctorTab(tab);
+}
+
+function clearDoctorResults() {
+  // Retire both requests before switching panels, even on a rapid A → B → A.
+  state.doctorFetchToken++;
+  state.mcpConfigFetchToken++;
+  BoardUI.clearCopies($("doctor-modal"));
+  $("doctor-refresh-btn").removeAttribute("aria-busy");
+  $("doctor-kpis").replaceChildren();
+  $("doctor-checks").replaceChildren();
+  $("doctor-adapters").replaceChildren();
+  $("doctor-status").textContent = "";
+  $("doctor-error").hidden = $("mcp-error").hidden = true;
+  $("mcp-copy-btn").disabled = true;
+  $("mcp-snippet-pre").textContent = "";
+  $("mcp-counts").textContent = "";
+  $("mcp-copy-status").textContent = "";
+  $("mcp-copy-status").classList.remove("form-error");
+}
+
+async function refreshDoctorPanel() {
+  if (state.observe || $("doctor-modal").hidden) return;
+  const repo = activeRepoKey();
+  const mcp = !$("doctor-panel-mcp").hidden;
+  const error = $(mcp ? "mcp-error" : "doctor-error");
+  const status = $(mcp ? "mcp-copy-status" : "doctor-status");
+  const refresh = $("doctor-refresh-btn");
+  if ($("doctor-panel-health").contains(document.activeElement) || document.activeElement === $("mcp-copy-btn")) {
+    refresh.focus();
+  }
+  clearDoctorResults();
+  const token = mcp ? state.mcpConfigFetchToken : state.doctorFetchToken;
+  const current = () => token === (mcp ? state.mcpConfigFetchToken : state.doctorFetchToken) &&
+    repo === activeRepoKey() && !state.observe && !$("doctor-modal").hidden;
+  refresh.setAttribute("aria-busy", "true");
+  status.textContent = mcp ? t("doctor.generating") : t("doctor.checking");
+  try {
+    if (mcp) {
+      for (const button of $("mcp-client-pills").children) {
+        button.setAttribute("aria-pressed", String(button.dataset.client === state.mcpClient));
+      }
+      setMcpDemo(state.demo);
+      const params = {
+        client: state.mcpClient,
+        read_only: $("mcp-opt-readonly").checked ? "1" : "0",
+        scan_only: $("mcp-opt-scanonly").checked ? "1" : "0",
+      };
+      const data = await fetchJSON(apiUrl("/api/v1/mcp-config", params, repo), undefined, "no-store");
+      if (!current()) return;
+      if (data?.client !== params.client || typeof data.snippet !== "string" || !data.snippet.trim() ||
+          !Number.isInteger(data.tool_count) || !Number.isInteger(data.prompt_count) ||
+          typeof data.read_only !== "boolean" || typeof data.scan_only !== "boolean" ||
+          (!data.demo && (
+            data.read_only !== (params.read_only === "1") ||
+            data.scan_only !== (params.scan_only === "1")
+          ))) {
+        throw new Error(t("doctor.invalidResponse"));
+      }
+      setMcpDemo(data.demo);
+      $("mcp-counts").textContent = t(data.prompt_count === 1 ? "doctor.counts" : "doctor.countsPlural", {
+        tools: data.tool_count, prompts: data.prompt_count,
+      });
+      $("mcp-snippet-pre").textContent = data.snippet;
+      $("mcp-copy-btn").disabled = false;
+      const time = localDateTime(data.generated_at);
+      status.textContent = time ? t("standup.generatedAt", { time }) : "";
+    } else {
+      renderDoctorKpis();
+      $("doctor-panel-health").scrollTop = 0;
+      const data = await fetchJSON(apiUrl("/api/v1/doctor", null, repo), undefined, "no-store");
+      if (!current()) return;
+      if (!["OK", "WARN", "FAIL"].includes(data?.status) ||
+          !["ok", "info", "warn", "fail", "total"].every(key => Number.isInteger(data.counts?.[key])) ||
+          !Array.isArray(data.checks) || !Array.isArray(data.adapters)) {
+        throw new Error(t("doctor.invalidResponse"));
+      }
+      renderDoctorKpis(data);
+      renderDoctorRows("doctor-checks", data.checks, current);
+      renderDoctorRows("doctor-adapters", data.adapters, current);
+      const time = localDateTime(data.generated_at);
+      status.textContent = time ? t("standup.generatedAt", { time }) : "";
+    }
+  } catch (err) {
+    if (!current()) return;
+    status.textContent = "";
+    error.textContent = t("doctor.loadFailed", { error: err.message });
+    error.hidden = false;
+  } finally {
+    if (current()) refresh.removeAttribute("aria-busy");
+  }
+}
+
+function doctorTone(status) {
+  if (status === "OK") return "is-ok";
+  if (status === "WARN") return "is-warn";
+  if (status === "FAIL") return "is-error";
+  return "is-zero";
+}
+
+function renderDoctorKpis(data) {
+  const tiles = [
+    [t("doctor.overall"), data?.status, data?.status],
+    [t("doctor.passed"), data?.counts.ok, "OK"],
+    [t("doctor.warnings"), data?.counts.warn, "WARN"],
+    [t("doctor.failures"), data?.counts.fail, "FAIL"],
+  ];
+  $("doctor-kpis").replaceChildren(...tiles.map(([label, value, status]) => {
+    const tile = radarNode("div", "standup-kpi " + doctorTone(value ? status : null));
+    tile.append(radarNode("span", "standup-kpi-value num", value ?? "—"),
+      radarNode("span", "standup-kpi-label", label));
+    return tile;
+  }));
+}
+
+function renderDoctorRows(id, items, current) {
+  const adapter = id === "doctor-adapters";
+  const rows = items.map(item => {
+    const row = radarNode("article", "radar-row");
+    const head = radarNode("div", "radar-line");
+    const status = radarNode("span", "radar-pill radar-severity " + doctorTone(item.status), item.status);
+    if (adapter) {
+      head.append(radarNode("strong", "", item.name), status);
+      row.append(head, radarNode("span", "doctor-message", item.message));
+    } else {
+      head.append(status, radarNode("span", "radar-pill", item.name),
+        radarNode("span", "doctor-message", item.message));
+      row.append(head);
+    }
+    if (item.hint) {
+      const actions = radarNode("div", "radar-line doctor-hint");
+      const feedback = radarNode("span", "radar-feedback");
+      feedback.setAttribute("role", "status");
+      const copy = radarButton(t("doctor.copy"), async () => {
+        if (!current()) return;
+        try {
+          await copyTextToClipboard(item.hint);
+          if (current()) feedback.textContent = t("doctor.copied");
+        } catch (err) {
+          if (current()) feedback.textContent = t("copyFailed", { error: err.message });
+        }
+      });
+      copy.setAttribute("aria-label", t("doctor.copyHint", { name: item.name }));
+      actions.append(radarNode("code", "radar-pill", item.hint), copy, feedback);
+      row.append(actions);
+    }
+    return row;
+  });
+  if (!rows.length) rows.push(radarNode("p", "card-sub", t("doctor.empty")));
+  $(id).replaceChildren(...rows);
+}
+
+function setMcpDemo(demo) {
+  $("mcp-demo-note").hidden = !demo;
+  $("mcp-opt-readonly").disabled = $("mcp-opt-scanonly").disabled = Boolean(demo);
+}
+
+async function copyMcpConfig() {
+  const snippet = $("mcp-snippet-pre").textContent;
+  if (!snippet || $("mcp-copy-btn").disabled || state.observe) return;
+  const token = state.mcpConfigFetchToken;
+  const status = $("mcp-copy-status");
+  status.classList.remove("form-error");
+  return BoardUI.copy($("mcp-copy-btn"), snippet, t("doctor.configCopied"), (message, error) => {
+    if (token !== state.mcpConfigFetchToken) return;
+    status.classList.toggle("form-error", error);
+    status.textContent = message;
+  });
 }
 
 /* -------------------------------------------------- daily standup digest */
@@ -5167,23 +6396,36 @@ function renderStandupKpis(summary) {
   if (!box) return;
   const hasData = Boolean(summary && typeof summary === "object");
   const items = [
-    { label: t("standup.kpiShipped"), raw: hasData ? Number(summary.shipped || 0) : null, tone: "is-ok" },
-    { label: t("standup.kpiReady"), raw: hasData ? Number(summary.ready || 0) : null, tone: "is-ok" },
-    { label: t("standup.kpiBlocked"), raw: hasData ? Number(summary.blocked || 0) : null, tone: "is-error" },
-    { label: t("standup.kpiInProgress"), raw: hasData ? Number(summary.in_progress || 0) : null, tone: "is-accent" },
-    { label: t("standup.kpiStale"), raw: hasData ? Number(summary.stale || 0) : null, tone: "is-warn" },
-    { label: t("standup.kpiConflicts"), raw: hasData ? Number(summary.conflicts || 0) : null, tone: "is-error" },
+    { key: "shipped", label: t("standup.kpiShipped"), raw: hasData ? Number(summary.shipped || 0) : null, tone: "is-ok" },
+    { key: "ready", label: t("standup.kpiReady"), raw: hasData ? Number(summary.ready || 0) : null, tone: "is-ok" },
+    { key: "blocked", label: t("standup.kpiBlocked"), raw: hasData ? Number(summary.blocked || 0) : null, tone: "is-error" },
+    { key: "in_progress", label: t("standup.kpiInProgress"), raw: hasData ? Number(summary.in_progress || 0) : null, tone: "is-accent" },
+    { key: "stale", label: t("standup.kpiStale"), raw: hasData ? Number(summary.stale || 0) : null, tone: "is-warn" },
+    { key: "conflicts", label: t("standup.kpiConflicts"), raw: hasData ? Number(summary.conflicts || 0) : null, tone: "is-error" },
   ];
-  box.innerHTML = items.map((item) => {
+  const existing = new Map();
+  box.querySelectorAll(":scope > .standup-kpi[data-kpi]").forEach((node) => {
+    existing.set(node.dataset.kpi, node);
+  });
+  const canReuse = existing.size === items.length && items.every((item) => existing.has(item.key));
+  if (!canReuse) box.textContent = "";
+  for (const item of items) {
     const cls = item.raw == null || item.raw === 0 ? "is-zero" : item.tone;
     const text = item.raw == null ? "—" : String(item.raw);
-    return (
-      `<div class="standup-kpi ${cls}">` +
-        `<span class="standup-kpi-value num">${escapeHTML(text)}</span>` +
-        `<span class="standup-kpi-label">${escapeHTML(item.label)}</span>` +
-      `</div>`
-    );
-  }).join("");
+    let card = canReuse ? existing.get(item.key) : null;
+    if (!card) {
+      card = document.createElement("div");
+      card.dataset.kpi = item.key;
+      card.innerHTML =
+        `<span class="standup-kpi-value num"></span>` +
+        `<span class="standup-kpi-label"></span>`;
+      box.append(card);
+    }
+    card.className = `standup-kpi ${cls}`;
+    setAnimatedNumber(card.querySelector(".standup-kpi-value"), text);
+    const lbl = card.querySelector(".standup-kpi-label");
+    if (lbl) lbl.textContent = item.label;
+  }
 }
 
 function renderStandupPayload(payload) {
@@ -5249,16 +6491,17 @@ async function fetchStandup(since) {
   }
   renderStandupKpis(state.standupData ? state.standupData.summary : null);
 
+  const repo = activeRepoKey();
   try {
     const payload = await fetchJSON(
-      apiUrl("/api/v1/standup", { since: chosen, lang: state.lang || "en" })
+      apiUrl("/api/v1/standup", { since: chosen, lang: state.lang || "en" }, repo)
     );
-    if (state.standupToken !== token || $("standup-modal").hidden) return;
+    if (state.standupToken !== token || repo !== activeRepoKey() || $("standup-modal").hidden) return;
     state.standupData = payload;
     state.standupLoading = false;
     renderStandupPayload(payload);
   } catch (error) {
-    if (state.standupToken !== token || $("standup-modal").hidden) return;
+    if (state.standupToken !== token || repo !== activeRepoKey() || $("standup-modal").hidden) return;
     state.standupData = null;
     state.standupLoading = false;
     renderStandupKpis(null);
@@ -5277,6 +6520,8 @@ async function fetchStandup(since) {
 
 function openStandupModal(triggerEl) {
   if (state.observe) return;
+  closeDoctorModal();
+  closeRadarModal();
   const modal = $("standup-modal");
   if (!modal) return;
   closeHelp();
@@ -5324,16 +6569,28 @@ function copyStandupMarkdown() {
 function renderBatchButtons() {
   const checkBtn = $("batch-check-btn");
   if (checkBtn) {
-    const label = state.batchBusy === "check" ? t("actions.working") : t("batch.checkAll");
-    checkBtn.innerHTML = `${svgIcon("checkAll", 13)}<span>${escapeHTML(label)}</span>`;
+    const busy = state.batchBusy === "check";
+    const done = state.batchDone === "check";
+    const label = busy ? t("actions.working") : t("batch.checkAll");
+    const icon = busy
+      ? `<span class="btn-spinner" aria-hidden="true"></span>`
+      : (done ? `<span class="btn-check-pop" aria-hidden="true">${svgIcon("check", 13)}</span>` : svgIcon("checkAll", 13));
+    checkBtn.innerHTML = `${icon}<span>${escapeHTML(label)}</span>`;
+    checkBtn.classList.toggle("is-copied", done);
     checkBtn.title = t("batch.checkAllTooltip");
     checkBtn.setAttribute("aria-label", t("batch.checkAllTooltip"));
     checkBtn.disabled = state.observe || state.readOnly || !state.actionToken || Boolean(state.batchBusy);
   }
   const syncBtn = $("batch-sync-btn");
   if (syncBtn) {
-    const label = state.batchBusy === "sync" ? t("actions.working") : t("batch.syncPreview");
-    syncBtn.innerHTML = `${svgIcon("sync", 13)}<span>${escapeHTML(label)}</span>`;
+    const busy = state.batchBusy === "sync";
+    const done = state.batchDone === "sync";
+    const label = busy ? t("actions.working") : t("batch.syncPreview");
+    const icon = busy
+      ? `<span class="btn-spinner" aria-hidden="true"></span>`
+      : (done ? `<span class="btn-check-pop" aria-hidden="true">${svgIcon("check", 13)}</span>` : svgIcon("sync", 13));
+    syncBtn.innerHTML = `${icon}<span>${escapeHTML(label)}</span>`;
+    syncBtn.classList.toggle("is-copied", done);
     syncBtn.title = t("batch.syncPreviewTooltip");
     syncBtn.setAttribute("aria-label", t("batch.syncPreviewTooltip"));
     syncBtn.disabled = Boolean(state.observe) || Boolean(state.batchBusy);
@@ -5347,22 +6604,46 @@ function renderBatchButtons() {
   }
 }
 
+let _batchDoneTimer = null;
+function clearBatchDone() {
+  if (_batchDoneTimer) {
+    clearTimeout(_batchDoneTimer);
+    _batchDoneTimer = null;
+  }
+  state.batchDone = null;
+}
+
+function markBatchDone(kind) {
+  clearBatchDone();
+  state.batchDone = kind;
+  _batchDoneTimer = setTimeout(() => {
+    _batchDoneTimer = null;
+    if (state.batchDone === kind) {
+      state.batchDone = null;
+      renderBatchButtons();
+    }
+  }, 1500);
+}
+
 async function runBatchCheck() {
   if (state.observe || state.readOnly || !state.actionToken || state.batchBusy) return;
+  const repo = activeRepoKey();
+  clearBatchDone();
   state.batchBusy = "check";
   renderBatchButtons();
   try {
-    const res = await postJSON(apiUrl("/api/v1/batch/check"), {});
+    const res = await postJSON(apiUrl("/api/v1/batch/check", null, repo), {});
+    if (repo !== activeRepoKey()) return;
     await fetchAll();
-    if (state.detail && !$("detail-sec").hidden) {
-      await renderDetail(state.detail.id, { preserveFocus: true });
-    }
+    if (repo !== activeRepoKey()) return;
     const total = Number((res && res.total) || 0);
     const ok = Number((res && res.ok) || 0);
     const failed = Number((res && res.failed) || 0);
     const msg = fmt(t("batch.checkSummary"), { total, ok, failed });
     showToast(msg, failed > 0 ? "warn" : "ok");
+    if (failed === 0 && ok === total) markBatchDone("check");
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     showToast(fmt(t("actions.actionFailed"), { error: error.message || error }), "error");
   } finally {
     state.batchBusy = false;
@@ -5373,17 +6654,23 @@ async function runBatchCheck() {
 
 async function runBatchSyncPreview() {
   if (state.observe || state.batchBusy) return;
+  const repo = activeRepoKey();
+  clearBatchDone();
   state.batchBusy = "sync";
   renderBatchButtons();
   try {
-    const res = await fetchJSON(apiUrl("/api/v1/batch/sync-preview"));
+    const res = await fetchJSON(apiUrl("/api/v1/batch/sync-preview", null, repo));
+    if (repo !== activeRepoKey()) return;
     const target = (res && res.target) || (state.overview && state.overview.target) || "main";
+    const total = Number((res && res.total) || 0);
     const clean = Number((res && res.clean) || 0);
     const upToDate = Number((res && res.up_to_date) || 0);
     const conflicts = Number((res && res.conflicts) || 0);
     const msg = fmt(t("batch.syncPreviewSummary"), { target, clean, upToDate, conflicts });
     showToast(msg, conflicts > 0 ? "warn" : "ok");
+    if (conflicts === 0 && clean + upToDate === total) markBatchDone("sync");
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     showToast(fmt(t("actions.actionFailed"), { error: error.message || error }), "error");
   } finally {
     state.batchBusy = false;
@@ -5466,6 +6753,9 @@ function renderArchivePayload(payload) {
   box.textContent = "";
 
   const candidates = (payload && Array.isArray(payload.candidates)) ? payload.candidates : [];
+  const candidateIds = candidates
+    .map((item) => (item && item.id ? String(item.id).trim() : ""))
+    .filter(Boolean);
   const skipped = (payload && Array.isArray(payload.skipped)) ? payload.skipped : [];
   const archived = (payload && Array.isArray(payload.archived)) ? payload.archived : [];
   const candidateCount = (payload && payload.candidate_count != null)
@@ -5543,10 +6833,10 @@ function renderArchivePayload(payload) {
   const writable = canMutateArchive();
   if (applyBtn) {
     applyBtn.hidden = !writable;
-    applyBtn.disabled = !writable || candidateCount === 0 || Boolean(state.archiveBusy) || Boolean(state.archiveLoading);
+    applyBtn.disabled = !writable || candidateIds.length === 0 || Boolean(state.archiveBusy) || Boolean(state.archiveLoading);
     applyBtn.textContent = state.archiveBusy === "apply"
       ? t("actions.working")
-      : fmt(t("archive.applyButton"), { count: candidateCount });
+      : fmt(t("archive.applyButton"), { count: candidateIds.length });
   }
   if (refreshBtn) {
     refreshBtn.disabled = Boolean(state.archiveLoading || state.archiveBusy);
@@ -5559,6 +6849,7 @@ async function fetchArchive(options) {
     return;
   }
   const quiet = Boolean(options && options.quiet);
+  const repo = activeRepoKey();
   const token = Symbol("archive");
   state.archiveToken = token;
   state.archiveLoading = true;
@@ -5580,13 +6871,13 @@ async function fetchArchive(options) {
   }
 
   try {
-    const payload = await fetchJSON(apiUrl("/api/v1/archive"));
-    if (state.archiveToken !== token || $("archive-modal").hidden) return;
+    const payload = await fetchJSON(apiUrl("/api/v1/archive", null, repo));
+    if (state.archiveToken !== token || repo !== activeRepoKey() || $("archive-modal").hidden) return;
     state.archiveData = payload;
     state.archiveLoading = false;
     renderArchivePayload(payload);
   } catch (error) {
-    if (state.archiveToken !== token || $("archive-modal").hidden) return;
+    if (state.archiveToken !== token || repo !== activeRepoKey() || $("archive-modal").hidden) return;
     state.archiveLoading = false;
     if (errEl) {
       errEl.textContent = fmt(t("archive.loadFailed"), { error: error.message || error });
@@ -5608,14 +6899,19 @@ async function applyArchiveEligible() {
   const candidates = (state.archiveData && Array.isArray(state.archiveData.candidates))
     ? state.archiveData.candidates
     : [];
-  if (!candidates.length) return;
+  const candidateIds = candidates
+    .map((item) => (item && item.id ? String(item.id).trim() : ""))
+    .filter(Boolean);
+  if (!candidateIds.length) return;
 
+  const repo = activeRepoKey();
   state.archiveBusy = "apply";
   if (state.archiveData) renderArchivePayload(state.archiveData);
   setArchiveStatus(t("actions.working"), false);
 
   try {
-    const res = await postJSON(apiUrl("/api/v1/archive"), {});
+    const res = await postJSON(apiUrl("/api/v1/archive", null, repo), { ids: candidateIds });
+    if (repo !== activeRepoKey()) return;
     const moved = Array.isArray(res && res.moved) ? res.moved.length : 0;
     const errors = Array.isArray(res && res.errors) ? res.errors.length : 0;
     let msg;
@@ -5633,38 +6929,55 @@ async function applyArchiveEligible() {
     state.archiveBusy = false;
     await Promise.all([fetchArchive({ quiet: true }), fetchAll()]);
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     setArchiveStatus(msg, true);
     showToast(msg, "error");
     state.archiveBusy = false;
     if (state.archiveData) renderArchivePayload(state.archiveData);
+  } finally {
+    if (state.archiveBusy === "apply") {
+      state.archiveBusy = false;
+      if (repo === activeRepoKey() && state.archiveData) renderArchivePayload(state.archiveData);
+    }
   }
 }
 
 async function restoreArchivedTask(taskId) {
   if (!canMutateArchive() || state.archiveBusy || state.archiveLoading || !taskId) return;
-  state.archiveBusy = `restore:${taskId}`;
+  const repo = activeRepoKey();
+  const busyTag = `restore:${taskId}`;
+  state.archiveBusy = busyTag;
   if (state.archiveData) renderArchivePayload(state.archiveData);
   setArchiveStatus(t("actions.working"), false);
 
   try {
-    await postJSON(apiUrl("/api/v1/archive/restore"), { id: taskId });
+    await postJSON(apiUrl("/api/v1/archive/restore", null, repo), { id: taskId });
+    if (repo !== activeRepoKey()) return;
     const msg = fmt(t("archive.restoredOk"), { id: taskId });
     setArchiveStatus(msg, false);
     showToast(msg, "ok");
     state.archiveBusy = false;
     await Promise.all([fetchArchive({ quiet: true }), fetchAll()]);
   } catch (error) {
+    if (repo !== activeRepoKey()) return;
     const msg = fmt(t("actions.actionFailed"), { error: error.message || error });
     setArchiveStatus(msg, true);
     showToast(msg, "error");
     state.archiveBusy = false;
     if (state.archiveData) renderArchivePayload(state.archiveData);
+  } finally {
+    if (state.archiveBusy === busyTag) {
+      state.archiveBusy = false;
+      if (repo === activeRepoKey() && state.archiveData) renderArchivePayload(state.archiveData);
+    }
   }
 }
 
 function openArchiveModal(triggerEl) {
   if (state.observe) return;
+  closeDoctorModal();
+  closeRadarModal();
   const modal = $("archive-modal");
   if (!modal) return;
   closeHelp();
@@ -5747,6 +7060,7 @@ function openDndReworkModal(task) {
   const modal = $("dnd-modal");
   const body = $("dnd-body");
   if (!modal || !body) return;
+  const repo = activeRepoKey();
   state.dndReturnFocus = document.activeElement;
   state.dndReturnTaskId = task.id;
   state.dndModal = { kind: "rework", taskId: task.id, submitting: false };
@@ -5797,7 +7111,7 @@ function openDndReworkModal(task) {
     cancelBtn.disabled = true;
     submitBtn.textContent = t("actions.working");
     try {
-      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/rework`), { note });
+      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/rework`, null, repo), { note });
       if (version !== state.repoVersion) return;
       closeDndModal(true);
       showToast(t("actions.reworkOk", { id: task.id }), "ok");
@@ -5830,6 +7144,7 @@ async function openDndDoneModal(task) {
   const body = $("dnd-body");
   if (!modal || !body) return;
   const version = state.repoVersion;
+  const repo = activeRepoKey();
   const token = Symbol("dnd-done");
   state.dndReturnFocus = document.activeElement;
   state.dndReturnTaskId = task.id;
@@ -5854,9 +7169,9 @@ async function openDndDoneModal(task) {
 
   let detail;
   try {
-    detail = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}`));
+    detail = await fetchJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}`, null, repo));
   } catch (error) {
-    if (state.dndModalToken !== token || modal.hidden) return;
+    if (state.dndModalToken !== token || repo !== activeRepoKey() || modal.hidden) return;
     body.innerHTML =
       `<p class="dnd-task-summary">${escapeHTML(task.title || task.id)}</p>` +
       `<p class="form-error">${escapeHTML(fmt(t("actions.actionFailed"), { error: error.message || error }))}</p>` +
@@ -5871,7 +7186,7 @@ async function openDndDoneModal(task) {
     return;
   }
 
-  if (state.dndModalToken !== token || modal.hidden) return;
+  if (state.dndModalToken !== token || repo !== activeRepoKey() || modal.hidden) return;
 
   const targetBranch = (state.overview && state.overview.target) || "main";
   const branchText = detail.branch || t("taskMeta.noBranch");
@@ -5896,6 +7211,8 @@ async function openDndDoneModal(task) {
       `</ul>`
     : "";
 
+  const nextStepsHtml = renderEvidenceNextStepsHTML(collectEvidenceNextSteps(detail), "");
+
   const warningsHtml = warnings.length
     ? `<p class="dnd-list-title">${escapeHTML(t("chips.warnings"))}</p>` +
       `<ul class="dnd-warnings">` +
@@ -5909,6 +7226,7 @@ async function openDndDoneModal(task) {
     `<div class="dnd-readiness-box ${blocked ? "is-blocked" : "is-ready"}">` +
       `<div class="dnd-readiness-head">${readyPillHtml}<span class="dnd-readiness-copy">${escapeHTML(summaryCopy)}</span></div>` +
       blockersHtml +
+      nextStepsHtml +
       warningsHtml +
     `</div>` +
     `<div class="dnd-local-note">${svgIcon("branch", 14)}<span>${escapeHTML(fmt(t("dnd.localMergeReminder"), { target: targetBranch }))}</span></div>` +
@@ -5918,6 +7236,8 @@ async function openDndDoneModal(task) {
       `<button id="dnd-merge-clean" class="ctrl-btn" type="button"${blocked ? " disabled" : ""}>${escapeHTML(t("actions.mergeDoneClean"))}</button>` +
       `<button id="dnd-merge-done" class="ctrl-btn ctrl-btn-success" type="button"${blocked ? " disabled" : ""}>${escapeHTML(t("actions.mergeDone"))}</button>` +
     `</div>`;
+
+  wireNextStepCopyButtons(body);
 
   const cancelBtn = $("dnd-cancel");
   const mergeDoneBtn = $("dnd-merge-done");
@@ -5937,7 +7257,7 @@ async function openDndDoneModal(task) {
     const prevLabel = activeBtn.textContent;
     activeBtn.textContent = t("actions.working");
     try {
-      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/done`), {
+      await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(task.id)}/done`, null, repo), {
         merge: true,
         clean: Boolean(clean),
       });
@@ -5982,7 +7302,7 @@ function budgetScope(entry, scope) {
   if (limit == null) return "";
   const used = isDay ? entry.used_today : entry.used_week;
   const ratio = isDay ? entry.day_ratio : entry.week_ratio;
-  const status = isDay ? entry.day_status : entry.week_status;
+  const status = escapeHTML(isDay ? entry.day_status : entry.week_status);
   const label = t(`budget.${scope}`);
   if (used == null) {
     return `<span class="budget-scope"><span>${escapeHTML(label)}</span> ` +
@@ -5992,7 +7312,7 @@ function budgetScope(entry, scope) {
   const percent = ratio == null ? "?" : Math.round(ratio * 100);
   const width = Math.min(100, Math.max(0, ratio == null ? 0 : ratio * 100));
   return `<span class="budget-scope"><span>${escapeHTML(label)}</span> ` +
-    `<span class="budget-bar"><span class="budget-fill status-${status}" style="width:${width}%"></span></span>` +
+    `<svg class="budget-bar" aria-hidden="true"><rect class="budget-fill status-${status}" width="${width}%" height="100%" rx="3"/></svg>` +
     `<span class="num">${escapeHTML(fmt(t("budget.of"), {
       used: fmtTokens(used), limit: fmtTokens(limit), percent,
     }))}</span>` +
@@ -6072,7 +7392,7 @@ function renderObserveLanes() {
     head.className = "lane-head";
     head.innerHTML =
       `<span class="lane-agent">${escapeHTML(adapter)}</span>` +
-      `<span class="muted num">${fmt(t("laneEvents"), { count: items.length })}</span>`;
+      `<span class="muted num">${escapeHTML(fmt(t("laneEvents"), { count: items.length }))}</span>`;
     lane.append(head);
     for (const item of items) {
       const row = document.createElement("div");
@@ -6153,7 +7473,7 @@ function renderSwimlanes() {
     head.className = "lane-head";
     head.innerHTML =
       `<span class="lane-agent">${escapeHTML(agent)}</span>` +
-      `<span class="muted num">${fmt(t("laneEvents"), { count: agentEvents.length })}</span>`;
+      `<span class="muted num">${escapeHTML(fmt(t("laneEvents"), { count: agentEvents.length }))}</span>`;
     lane.append(head);
 
     const byTask = new Map();
@@ -6424,6 +7744,26 @@ function onKeyDown(event) {
     return;
   }
 
+  if (!$("doctor-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeDoctorModal();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer($("doctor-modal").querySelector(".modal-card"), event);
+    }
+    return;
+  }
+
+  if (!$("radar-modal").hidden) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeRadarModal();
+    } else if (event.key === "Tab") {
+      trapFocusInContainer($("radar-modal").querySelector(".modal-card"), event);
+    }
+    return;
+  }
+
   if (!$("standup-modal").hidden) {
     if (event.key === "Escape") {
       event.preventDefault();
@@ -6544,6 +7884,18 @@ function onKeyDown(event) {
     return;
   }
 
+  if ((event.key === "r" || event.key === "R") && radarAvailable()) {
+    event.preventDefault();
+    openRadarModal();
+    return;
+  }
+
+  if ((event.key === "d" || event.key === "D") && state.overview && !state.observe) {
+    event.preventDefault();
+    openDoctorModal();
+    return;
+  }
+
   if (event.key === "s" || event.key === "S") {
     if (!state.observe) {
       event.preventDefault();
@@ -6645,6 +7997,76 @@ function showError(error) {
     `<span class="error">${escapeHTML(String(error && error.message || error))}</span>`;
 }
 
+function initLiquidGlint() {
+  if (typeof window.matchMedia === "function") {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (window.matchMedia("(pointer: coarse)").matches) return;
+  }
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+  let activeCard = null;
+  let rafId = 0;
+  let pointerX = 0;
+  let pointerY = 0;
+
+  const clearGlint = () => {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (activeCard) {
+      activeCard.classList.remove("is-glint");
+      activeCard.style.removeProperty("--tilt-x");
+      activeCard.style.removeProperty("--tilt-y");
+      activeCard = null;
+    }
+  };
+
+  const paintGlint = () => {
+    rafId = 0;
+    if (!activeCard || !activeCard.isConnected) {
+      activeCard = null;
+      return;
+    }
+    const rect = activeCard.getBoundingClientRect();
+    const relX = pointerX - rect.left;
+    const relY = pointerY - rect.top;
+    activeCard.style.setProperty("--gx", `${Math.round(relX)}px`);
+    activeCard.style.setProperty("--gy", `${Math.round(relY)}px`);
+    if (rect.width > 0 && rect.height > 0) {
+      const nx = (relX / rect.width - 0.5) * 2;
+      const ny = (relY / rect.height - 0.5) * 2;
+      activeCard.style.setProperty("--tilt-x", `${(-ny * 1.35).toFixed(2)}deg`);
+      activeCard.style.setProperty("--tilt-y", `${(nx * 1.35).toFixed(2)}deg`);
+    }
+    activeCard.classList.add("is-glint");
+  };
+
+  document.addEventListener("pointermove", (event) => {
+    if (state.lowResource || state.suspended || document.body.dataset.motion === "off" ||
+        document.documentElement.dataset.theme === "contrast" || reduced.matches) { clearGlint(); return; }
+    if (event.pointerType === "touch") return;
+    const target = event.target;
+    const card = target && target.closest ? target.closest(".stat-card, .kanban-card, .standup-kpi, .workspace-repo-btn, .empty-hero-card") : null;
+    if (card !== activeCard) {
+      if (activeCard) {
+        activeCard.classList.remove("is-glint");
+        activeCard.style.removeProperty("--tilt-x");
+        activeCard.style.removeProperty("--tilt-y");
+      }
+      activeCard = card;
+    }
+    if (!activeCard) return;
+    pointerX = event.clientX;
+    pointerY = event.clientY;
+    if (!rafId) rafId = requestAnimationFrame(paintGlint);
+  }, { passive: true });
+
+  reduced.addEventListener("change", clearGlint);
+  $("motion-mode").addEventListener("change", clearGlint);
+  document.addEventListener("pointerleave", clearGlint);
+  window.addEventListener("blur", clearGlint);
+}
+
 /* ------------------------------------------------------------------- main */
 
 function scanCommand() {
@@ -6671,6 +8093,9 @@ async function main() {
   await loadTexts();
   BoardUI.bind();
   inbox.bind();
+  initLiquidGlint();
+  window.addEventListener("resize", () => syncAllSegmentedThumbs(true), { passive: true });
+  animateSplitText(document.querySelector(".brand-title"), "atb");
   try {
     const saved = sessionStorage.getItem("atb-low-resource");
     if (saved === "true" || saved === "false") state.lowResource = saved === "true";
@@ -6686,10 +8111,13 @@ async function main() {
   $("theme-toggle").addEventListener("click", cycleTheme);
   $("lang-toggle").addEventListener("click", () => {
     $("lang-toggle").disabled = true;
-    loadTexts(state.lang === "zh" ? "en" : "zh").then(() => {
+    loadTexts(state.lang === "zh" ? "en" : "zh").then(loaded => {
+      if (!loaded) return;
       savePreference("lang", state.lang);
       renderAll();
       refreshOpenDetail();
+      if (!$("radar-modal").hidden) fetchRadar();
+      if (!$("doctor-modal").hidden) refreshDoctorPanel();
       if (!state.observe && !$("standup-modal").hidden) {
         fetchStandup(state.standupWindow);
       } else {
@@ -6735,6 +8163,21 @@ async function main() {
     switchRepo(event.target.value);
   });
   $("standup-btn").addEventListener("click", () => openStandupModal($("standup-btn")));
+  $("radar-btn").addEventListener("click", () => openRadarModal($("radar-btn")));
+  $("conflicts-radar-btn").addEventListener("click", () => openRadarModal($("conflicts-radar-btn")));
+  $("radar-close").addEventListener("click", closeRadarModal);
+  $("radar-backdrop").addEventListener("click", closeRadarModal);
+  $("radar-refresh-btn").addEventListener("click", fetchRadar);
+  $("doctor-btn").addEventListener("click", () => openDoctorModal($("doctor-btn")));
+  $("doctor-close").addEventListener("click", closeDoctorModal);
+  $("doctor-backdrop").addEventListener("click", closeDoctorModal);
+  $("doctor-refresh-btn").addEventListener("click", refreshDoctorPanel);
+  $("doctor-tab-health").addEventListener("click", () => selectDoctorTab("health"));
+  $("doctor-tab-mcp").addEventListener("click", () => selectDoctorTab("mcp"));
+  $("doctor-tabs").addEventListener("keydown", onDoctorTabKey);
+  $("mcp-opt-readonly").addEventListener("change", refreshDoctorPanel);
+  $("mcp-opt-scanonly").addEventListener("change", refreshDoctorPanel);
+  $("mcp-copy-btn").addEventListener("click", copyMcpConfig);
   $("standup-close").addEventListener("click", closeStandupModal);
   $("standup-backdrop").addEventListener("click", closeStandupModal);
   $("standup-refresh-btn").addEventListener("click", () => fetchStandup(state.standupWindow));
@@ -6795,9 +8238,9 @@ async function main() {
     if (!id || !note) return;
     runTaskAction(
       () => fmt(t("actions.reworkOk"), { id }),
-      async () => {
-        const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`), { note });
-        if (state.detail?.id === id && $("rework-note-input").value.trim() === note) {
+      async (repo) => {
+        const result = await postJSON(apiUrl(`/api/v1/tasks/${encodeURIComponent(id)}/rework`, null, repo), { note });
+        if (repo === activeRepoKey() && state.detail?.id === id && $("rework-note-input").value.trim() === note) {
           $("rework-box").hidden = true;
           $("rework-note-input").value = "";
         }

@@ -22,7 +22,7 @@ PLACEHOLDER = "REPO_WT_PLACEHOLDER"
 ANTIGRAVITY_ID = "a1b2c3d4-0000-4000-8000-000000000044"
 
 
-def _copy_fixture(source: Path, target: Path, worktree: str) -> None:
+def _copy_fixture(source: Path, target: Path, worktree: str, *, repo: Path | None = None) -> None:
     """Copy a fixture tree, rewriting the worktree placeholder.
 
     The path is written with forward slashes: on Windows a backslash path
@@ -36,6 +36,9 @@ def _copy_fixture(source: Path, target: Path, worktree: str) -> None:
         destination = target / path.relative_to(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         text = path.read_text(encoding="utf-8")
+        if repo is not None:
+            # Exercise branch fallback from the coordinator, outside task worktrees.
+            text = text.replace("/scratch/unmapped-place", repo.resolve().as_posix())
         destination.write_text(
             text.replace(PLACEHOLDER, posix_worktree), encoding="utf-8"
         )
@@ -44,34 +47,36 @@ def _copy_fixture(source: Path, target: Path, worktree: str) -> None:
 def _build_db(path: Path, directory: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
-    connection.executescript(
-        f"""
-        CREATE TABLE session_v2 (
-            id TEXT, directory TEXT, title TEXT, model TEXT,
-            time_created INTEGER, time_updated INTEGER,
-            time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
-            tokens_input INTEGER, tokens_output INTEGER,
-            tokens_cache_read INTEGER, tokens_cache_write INTEGER
-        );
-        CREATE TABLE session_message (
-            id TEXT, session_id TEXT, type TEXT, seq INTEGER,
-            time_created INTEGER, time_updated INTEGER, data TEXT
-        );
-        INSERT INTO session_v2 VALUES (
-            'ses_demo1', '{directory}', 'demo task',
-            '{{"id":"glm-5.3","providerID":"opencode-go"}}',
-            1795000000000, 1795000600000,
-            1795000600000, 1795000000000, NULL,
-            11223, 2537, 99000, 4000
-        );
-        INSERT INTO session_message VALUES (
-            'msg2', 'ses_demo1', 'assistant', 2, 1795000600000, 1795000600000,
-            '{{"content":[{{"type":"text","text":"Skeleton in place."}}]}}'
-        );
-        """
-    )
-    connection.commit()
-    connection.close()
+    try:
+        connection.executescript(
+            f"""
+            CREATE TABLE session_v2 (
+                id TEXT, directory TEXT, title TEXT, model TEXT,
+                time_created INTEGER, time_updated INTEGER,
+                time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
+                tokens_input INTEGER, tokens_output INTEGER,
+                tokens_cache_read INTEGER, tokens_cache_write INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT
+            );
+            INSERT INTO session_v2 VALUES (
+                'ses_demo1', '{directory}', 'demo task',
+                '{{"id":"glm-5.3","providerID":"opencode-go"}}',
+                1795000000000, 1795000600000,
+                1795000600000, 1795000000000, NULL,
+                11223, 2537, 99000, 4000
+            );
+            INSERT INTO session_message VALUES (
+                'msg2', 'ses_demo1', 'assistant', 2, 1795000600000, 1795000600000,
+                '{{"content":[{{"type":"text","text":"Skeleton in place."}}]}}'
+            );
+            """
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 class SessionsTests(unittest.TestCase):
@@ -141,7 +146,7 @@ class SessionsTests(unittest.TestCase):
         _copy_fixture(
             FIXTURES / "claude_code" / "projects",
             base / "claude-home" / "projects",
-            str(worktree),
+            str(worktree), repo=repo,
         )
         _copy_fixture(
             FIXTURES / "codex" / "sessions",
@@ -286,7 +291,7 @@ class SessionsTests(unittest.TestCase):
             base = Path(tmp)
             repo = self._setup(base)
 
-            zh = self._atb(repo, "sessions", "--since", "2026-01-01")
+            zh = self._atb(repo, "sessions", "--since", "2026-01-01", "--lang", "zh")
             self.assertEqual(zh.returncode, 0, zh.stderr)
             self.assertIn("Agent 会话", zh.stdout)
             self.assertIn("自由会话", zh.stdout)
@@ -347,7 +352,7 @@ class SessionsTests(unittest.TestCase):
             self.assertEqual(by_adapter["opencode"]["count"], 1)
             self.assertEqual(len(payload["sessions"]), 5)
 
-            text = self._atb(repo, "sessions", "--since", "2026-01-01")
+            text = self._atb(repo, "sessions", "--since", "2026-01-01", "--lang", "zh")
             self.assertEqual(text.returncode, 0, text.stderr)
             self.assertIn("gemini-cli 报错", text.stdout)
 
@@ -369,7 +374,7 @@ class SessionsTests(unittest.TestCase):
             self.assertFalse(by_adapter["gemini-cli"]["available"])
             self.assertEqual(len(payload["sessions"]), 3)
 
-            text = self._atb(repo, "sessions", "--since", "2026-01-01")
+            text = self._atb(repo, "sessions", "--since", "2026-01-01", "--lang", "zh")
             self.assertIn("未检测到存储", text.stdout)
 
     def test_invalid_since_is_a_usage_error(self):

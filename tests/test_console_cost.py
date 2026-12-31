@@ -54,19 +54,25 @@ class ConsoleAssetsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "app.js"
             script.write_bytes(b"alpha" * 512)
-            tag, zipped = store.get(script.name, script, True, "")
+            tag, zipped, encoded = store.get(script.name, script, True, "")
+            self.assertTrue(encoded)
             self.assertEqual(gzip.decompress(zipped), script.read_bytes())
-            self.assertEqual(store.get(script.name, script, False, ""), (tag, script.read_bytes()))
+            raw, data, encoded = store.get(script.name, script, False, tag)
+            self.assertNotEqual(raw, tag)
+            self.assertEqual((data, encoded), (script.read_bytes(), False))
             with patch.object(Path, "read_bytes", side_effect=AssertionError("reread")):
-                self.assertIs(store.get(script.name, script, True, "")[1], zipped)
-                for value in (tag, tag[2:], "*", '"old", ' + tag):
-                    self.assertEqual(store.get(script.name, script, False, value), (tag, None))
+                self.assertIs(store.get(script.name, script, True, raw)[1], zipped)
+                for compressed, marker in ((True, tag), (False, raw)):
+                    for value in (marker, "W/" + marker, "*", '"old", ' + marker):
+                        self.assertEqual(store.get(script.name, script, compressed, value),
+                                         (marker, None, compressed))
             replacement = Path(tmp) / "temp"
             replacement.write_bytes(b"bravo" * 512)
             st = script.stat()
             os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
             replacement.replace(script)
-            changed, data = store.get(script.name, script, True, tag)
+            changed, data, encoded = store.get(script.name, script, True, tag)
+            self.assertTrue(encoded)
             self.assertNotEqual(tag, changed)
             self.assertEqual(gzip.decompress(data), script.read_bytes())
             script.unlink()

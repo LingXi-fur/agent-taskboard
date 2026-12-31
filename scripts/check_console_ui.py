@@ -33,6 +33,10 @@ def palette_check(page):
     expect(page.locator(".cmd-group")).to_have_count(2)
     expect(page.locator('.cmdk-item[aria-selected="true"]')).to_have_count(1)
     capture(page, "commands")
+    for query in ("> inbox", "> radar", "> doctor", "> table"):
+        field.fill(query)
+        expect(page.locator(".cmdk-item")).to_have_count(1)
+    field.fill("")
     field.press("Tab")
     expect(page.locator("#cmdk-close")).to_be_focused()
     page.keyboard.press("Shift+Tab")
@@ -308,7 +312,9 @@ def motion_check(page):
     assert page.evaluate("""() => {
       for (const view of ['table', 'board', 'list', 'board']) setViewMode(view);
       const lens = document.querySelector('.view-lens');
-      return lens.parentElement.id === 'view-board-btn' &&
+      syncAllSegmentedThumbs(true);
+      return !document.querySelector("#view-modes .seg-thumb") &&
+        lens.parentElement.id === 'view-board-btn' &&
         lens.getAnimations().length === 1 && document.querySelectorAll('.view-lens').length === 1;
     }""")
     page.locator("#task-list-sec").scroll_into_view_if_needed()
@@ -319,6 +325,7 @@ def motion_check(page):
       testDrag('.kanban-col[data-status="rework"]', 'dragover');
     }""")
     slot = page.locator(".drop-slot")
+    expect(page.locator(".drop-slot, .kanban-drop-slot")).to_have_count(1)
     expect(slot).to_contain_text("T003")
     expect(page.locator('.drop-slot + .card-shell [data-id="T006"]')).to_have_count(1)
     handle = slot.element_handle()

@@ -160,12 +160,21 @@ class PerfStatusTests(unittest.TestCase):
             )
             self.assertEqual(html_batched, html_legacy)
 
+    def _supports_counts(self, cfg, repo):
+        try:
+            gitops.branch_snapshot(cfg.target, cwd=repo, ahead_behind=True)
+        except gitops.GitError as exc:
+            self.assertIn("ahead-behind", str(exc))
+            return False
+        return True
+
     def test_snapshot_matches_per_task_calls(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             repo, _ = self._setup(base)
             cfg, sheets = self._context(repo)
             branches = cli._branch_snapshot(cfg, repo, ahead_behind=True)
+            supports_counts = self._supports_counts(cfg, repo)
 
             for sheet in sheets:
                 if not sheet.branch:
@@ -175,10 +184,14 @@ class PerfStatusTests(unittest.TestCase):
                 self.assertEqual(
                     entry["committer_time"], gitops.commit_time(sheet.branch, cwd=repo)
                 )
-                self.assertEqual(
-                    (entry["ahead"], entry["behind"]),
-                    gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo),
-                )
+                if supports_counts:
+                    counts = entry["ahead"], entry["behind"]
+                else:
+                    self.assertNotIn("ahead", entry)
+                    self.assertNotIn("behind", entry)
+                    row = cli._task_board_row(sheet, cfg, repo, branches=branches)
+                    counts = row["ahead"], row["behind"]
+                self.assertEqual(counts, gitops.rev_list_count(cfg.target, sheet.branch, cwd=repo))
 
     def test_status_git_calls_at_least_halved(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -196,10 +209,16 @@ class PerfStatusTests(unittest.TestCase):
                     cli._task_board_row(sheet, cfg, repo, branches=branches)
 
             n_legacy = self._count_calls(legacy)
-            n_batched = self._count_calls(batched)
+            with mock.patch.object(gitops, "rev_list_count", wraps=gitops.rev_list_count) as count:
+                n_batched = self._count_calls(batched)
+            # Older Git incurs one rejected format and a count per active branch.
+            fallback = not self._supports_counts(cfg, repo)
+            self.assertEqual(count.call_count, 4 if fallback else 0)
+            overhead = 1 + count.call_count if fallback else 0
             self.assertGreater(n_legacy, 0)
+            self.assertLess(n_batched, n_legacy)
             self.assertLessEqual(
-                n_batched * 2, n_legacy, f"batched={n_batched} legacy={n_legacy}"
+                (n_batched - overhead) * 2, n_legacy, f"batched={n_batched} legacy={n_legacy}"
             )
 
     def test_watch_git_calls_at_least_halved(self):

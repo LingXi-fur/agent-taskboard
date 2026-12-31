@@ -23,6 +23,7 @@ SRC = ROOT / "src"
 class WatchTests(unittest.TestCase):
     def _env(self, base: Path) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = "zh"  # Event wording is asserted in Chinese.
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -632,6 +633,7 @@ class WatchNotifyTests(unittest.TestCase):
         self.assertIn("\\slash\\", cmd[5])
         self.assertIn(tricky_commit, cmd[5])
 
+    @mock.patch.dict(os.environ, ATB_LANG="zh")
     def test_cmd_watch_notify_cli_wiring_mocked(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

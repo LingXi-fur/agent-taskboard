@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from agent_taskboard import review_verdict
@@ -454,7 +455,7 @@ class DoneReviewedCliTests(unittest.TestCase):
         runs = repo / ".taskboard" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         record = {
-            "timestamp": "2026-12-13T00:00:00+00:00",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "exit_code": exit_code,
             "duration": 0.1,
             "command": "python3 -c 'pass'",

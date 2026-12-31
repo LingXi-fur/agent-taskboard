@@ -2,27 +2,81 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import re
 import threading
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 
-def accepts_gzip(header: str) -> bool:
-    """Explicit gzip preferences override a wildcard, including q=0."""
-    wildcard = False
-    for part in header.lower().split(","):
-        name, sep, quality = part.strip().partition(";")
-        name = name.strip()
-        if name not in {"gzip", "*"}:
+_QVALUE_RE = re.compile(r"^(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$")
+_ETAG_TOKEN_RE = re.compile(r'(?:W/)?"(?:[^"\\]|\\.)*"')
+
+
+def accepts_gzip(header: str | None) -> bool:
+    """Return True when Accept-Encoding permits gzip per RFC 9110 §12.4.2/12.5.3."""
+    if not header:
+        return False
+    gzip_q: float | None = None
+    star_q: float | None = None
+    for raw_item in header.split(","):
+        parts = [p.strip() for p in raw_item.split(";") if p.strip()]
+        if not parts:
             continue
-        weight = re.fullmatch(r"\s*q\s*=\s*([01](?:\.[0-9]{0,3})?)\s*", quality)
-        allowed = not sep or (weight is not None and 0 < float(weight[1]) <= 1)
-        if name == "gzip":
-            return allowed
-        wildcard = allowed
-    return wildcard
+        coding = parts[0].lower()
+        if coding not in ("gzip", "x-gzip", "*"):
+            continue
+        q = 1.0
+        valid = True
+        for param in parts[1:]:
+            if "=" in param:
+                k, v = param.split("=", 1)
+                if k.strip().lower() == "q":
+                    q_str = v.strip()
+                    if not _QVALUE_RE.fullmatch(q_str):
+                        valid = False
+                    else:
+                        q = float(q_str)
+                    break
+        if not valid:
+            continue
+        if coding in ("gzip", "x-gzip"):
+            if q <= 0.0:
+                gzip_q = 0.0
+            elif gzip_q is None:
+                gzip_q = q
+            elif gzip_q > 0.0:
+                gzip_q = max(gzip_q, q)
+        elif coding == "*":
+            if q <= 0.0:
+                star_q = 0.0
+            elif star_q is None:
+                star_q = q
+            elif star_q > 0.0:
+                star_q = max(star_q, q)
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    if star_q is not None:
+        return star_q > 0.0
+    return False
+
+
+def etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """RFC 9110 weak comparison for If-None-Match on safe GET/HEAD requests."""
+    if not if_none_match:
+        return False
+    stripped = if_none_match.strip()
+    if stripped == "*":
+        return True
+    for match in _ETAG_TOKEN_RE.finditer(stripped):
+        tag = match.group(0)
+        if tag.startswith("W/"):
+            tag = tag[2:]
+        if tag == etag:
+            return True
+    return False
 
 
 def _version(source):
@@ -35,43 +89,49 @@ def _version(source):
     return object()  # Unknown resource loader. Always re-read.
 
 
-def _matches(header: str, tag: str) -> bool:
-    # GET uses weak comparison (RFC 9110, section 13.1.2). Ours are hex.
-    return header.strip() == "*" or any(
-        item.strip().removeprefix("W/") == tag[2:] for item in header.split(",")
-    )
+@dataclass(frozen=True)
+class _Entry:
+    version: object
+    raw_tag: str
+    gzip_tag: str | None = None
+    zipped: bytes | None = None
 
 
 class AssetStore:
-    """One slot per whitelisted filename. Never retain an HTML page or API data."""
+    """One slot per packaged asset. Never retain HTML, API data or uncompressed bytes."""
 
     def __init__(self):
-        self._cache: dict[str, tuple[object, str, bytes | None]] = {}
+        self._cache: dict[str, _Entry] = {}
         self._lock = threading.Lock()
 
-    def get(self, filename: str, source, compress: bool, validators: str) -> tuple[str, bytes | None]:
+    def get(
+        self, filename: str, source, compress: bool, validators: str | None,
+    ) -> tuple[str, bytes | None, bool]:
+        """Select the representation before validation. None means send 304."""
         with self._lock:
             version = _version(source)
-            cached = self._cache.get(filename)
-            if cached and version == cached[0]:
-                _, tag, zipped = cached
-                if _matches(validators, tag):
-                    return tag, None
-                if compress and zipped is not None:
-                    return tag, zipped
-            raw = source.read_bytes()
-            tag = 'W/"' + hashlib.sha256(raw).hexdigest() + '"'
-            # A plain request, e.g. from the launcher, must not evict gzip.
-            zipped = cached[2] if cached and cached[1] == tag else None
-            self._cache[filename] = version, tag, zipped
-            if _matches(validators, tag):
-                return tag, None
-            if not compress:
-                return tag, raw
-            if zipped is None:
-                import gzip
+            entry = self._cache.get(filename)
+            if entry and entry.version == version:
+                if compress and entry.gzip_tag:
+                    if etag_matches(validators, entry.gzip_tag):
+                        return entry.gzip_tag, None, True
+                    if entry.zipped is not None:
+                        return entry.gzip_tag, entry.zipped, True
+                elif not compress and etag_matches(validators, entry.raw_tag):
+                    return entry.raw_tag, None, False
 
+            raw = source.read_bytes()
+            tag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+            # A plain request must not evict an unchanged compressed copy.
+            if not entry or entry.version != version or entry.raw_tag != tag:
+                entry = _Entry(version, tag)
+                self._cache[filename] = entry
+            if compress:
                 zipped = gzip.compress(raw, compresslevel=5, mtime=0)
-                if len(zipped) <= 256 * 1024:
-                    self._cache[filename] = version, tag, zipped
-            return tag, zipped
+                if len(zipped) < len(raw):
+                    tag = '"' + hashlib.sha256(zipped).hexdigest() + '-gzip"'
+                    self._cache[filename] = _Entry(
+                        version, entry.raw_tag, tag, zipped if len(zipped) <= 256 * 1024 else None,
+                    )
+                    return tag, None if etag_matches(validators, tag) else zipped, True
+            return tag, None if etag_matches(validators, tag) else raw, False

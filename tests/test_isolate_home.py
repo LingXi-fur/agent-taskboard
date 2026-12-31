@@ -24,6 +24,7 @@ WRITE_HOME = (
 class IsolateHomeTests(unittest.TestCase):
     def _env(self, base: Path) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = "zh"
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull

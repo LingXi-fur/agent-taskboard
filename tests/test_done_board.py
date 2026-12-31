@@ -7,14 +7,36 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 
+from agent_taskboard import render
 from agent_taskboard import sheet as sheet_mod
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 
 BASE_CONTENT = "line1\nline2\nline3\n"
+
+
+class ScriptParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
+        self.in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.scripts.append((attrs, []))
+            self.in_script = True
+
+    def handle_data(self, data):
+        if self.in_script:
+            self.scripts[-1][1].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.in_script = False
 
 
 class DoneBoardTests(unittest.TestCase):
@@ -75,10 +97,20 @@ class DoneBoardTests(unittest.TestCase):
         )
 
     def _write_run(self, repo: Path, tid: str, exit_code: int) -> None:
+        from datetime import datetime, timezone
+
+        sheet = self._read_sheet(repo, tid)
+        head_sha = (
+            self._git(repo, "rev-parse", sheet.branch).stdout.strip()
+            if sheet.branch
+            else ""
+        )
         runs = repo / ".taskboard" / "runs"
         runs.mkdir(parents=True, exist_ok=True)
         record = {
-            "timestamp": "2026-11-14T00:00:00+00:00",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "head_sha": head_sha,
+            "dirty": False,
             "exit_code": exit_code,
             "duration": 0.1,
             "command": "python3 -c 'pass'",
@@ -255,7 +287,16 @@ class DoneBoardTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             content = out.read_text(encoding="utf-8")
             self.assertIn("&lt;script&gt;", content)
-            self.assertNotIn("<script>", content)
+            self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", content)
+            parser = ScriptParser()
+            parser.feed(content)
+            parser.close()
+            self.assertEqual(len(parser.scripts), 1)
+            attrs, parts = parser.scripts[0]
+            self.assertEqual(attrs, [])
+            self.assertEqual("".join(parts), render._BOARD_JS)
+            self.assertNotIn("alert(1)", render._BOARD_JS)
+            self.assertNotIn(branch, content)
             self.assertNotIn("http://", content)
             self.assertNotIn("https://", content)
             self.assertIn("missing", content)
@@ -287,7 +328,7 @@ class DoneBoardTests(unittest.TestCase):
         # forces, and nothing else in the package spells the subcommand.
         gitops_src = (pkg / "gitops.py").read_text(encoding="utf-8")
         self.assertEqual(sources.count('"push"'), 1)
-        self.assertIn('_run(["push", remote, ref], cwd=cwd, check=False)', gitops_src)
+        self.assertIn('["push", "--no-follow-tags", "--", ephemeral, ref]', gitops_src)
         self.assertNotIn("'push'", sources)
         for flag in ("--force", "--force-with-lease", '"-f"', "+refs"):
             self.assertNotIn(flag, gitops_src.split("def push(", 1)[1].split("\ndef ", 1)[0])

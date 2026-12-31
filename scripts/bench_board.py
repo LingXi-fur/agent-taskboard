@@ -132,7 +132,9 @@ def measure_transfer(server, baseline: bool) -> dict:
         zipped = meta.get("Content-Encoding") == "gzip"
         assert code == 200 and (gzip.decompress(wire) if zipped else wire) == body
         if path == "/":
-            assert meta["Cache-Control"] == "no-store" and not zipped and "ETag" not in meta
+            assert meta["Cache-Control"] == "no-store" and "ETag" not in meta
+            if not baseline:
+                assert zipped and len(wire) < len(body)
         if "ETag" in meta:
             headers["If-None-Match"] = meta["ETag"]
         status, _, data = read(path, headers)
@@ -148,7 +150,7 @@ def measure_transfer(server, baseline: bool) -> dict:
     def zh(files):
         return sum(files[path] for path, _ in assets if path != "/locales/en.json")
 
-    return {"asset_bytes": raw, "console_zh_bytes": zh(raw),
+    return {"asset_bytes": raw, "html_wire_bytes": cold["/"], "console_zh_bytes": zh(raw),
             "first_zh_bytes": zh(cold), "reload_zh_bytes": zh(repeat),
             "not_modified": sum(repeat[path] == 0 for path, _ in assets),
             "inbox_zh_bytes": sum(cold[path] for path, _ in optional),
@@ -409,7 +411,7 @@ def main():
     assert report["checkout"]["900"]["git"] == 7
     assert report["checkout"]["900"]["scandir"] == 0
     assert report["history"]["git_median"] == 0
-    assert report["reload_zh_bytes"] == report["asset_bytes"]["/"]
+    assert 0 < report["reload_zh_bytes"] == report["html_wire_bytes"] < report["asset_bytes"]["/"]
     assert report["first_zh_bytes"] < report["console_zh_bytes"] // 2
     assert report["inbox_not_modified"] == 2
     assert 0 < report["inbox_zh_bytes"] <= 7 * 1024

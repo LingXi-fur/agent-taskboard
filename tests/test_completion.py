@@ -130,7 +130,7 @@ class CompletionGenerationTests(unittest.TestCase):
 
     def test_unsupported_shell_raises(self):
         with self.assertRaises(ValueError):
-            completion.generate_completion("powershell", cli.build_parser())
+            completion.generate_completion("unknown", cli.build_parser())
 
 
 class ShellSyntaxTests(unittest.TestCase):
@@ -381,7 +381,7 @@ class CompleteIdsTests(unittest.TestCase):
             self.assertEqual(
                 set(lines["show"].split()), {"T001", "T002", "T003", "T004"}
             )
-            self.assertEqual(set(lines["comp"].split()), {"zsh", "bash", "fish"})
+            self.assertEqual(set(lines["comp"].split()), {"zsh", "bash", "fish", "powershell"})
 
     def test_complete_ids_silent_on_getcwd_oserror(self):
         buf = io.StringIO()

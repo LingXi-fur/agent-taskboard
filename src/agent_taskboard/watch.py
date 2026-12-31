@@ -47,17 +47,19 @@ def commit_subject(rev: str, cwd: Path) -> str:
         return ""
     try:
         proc = subprocess.run(
-            ["git", "--no-optional-locks", "log", "-1", "--format=%s", rev],
+            ["git", "--no-optional-locks", "log", "-1", "--format=%s", "--end-of-options", rev, "--"],
             cwd=str(cwd),
             env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=5,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return ""
     if proc.returncode != 0:
         return ""
@@ -197,6 +199,7 @@ def run_notify_command(cmd: list[str]) -> bool:
         proc = subprocess.run(
             cmd,
             shell=False,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -233,6 +236,7 @@ def notify_changes(
     platform: str | None = None,
     which: Callable[[str], str | None] | None = None,
     runner: Callable[[list[str]], bool] | None = None,
+    subjects: dict[str, str] | None = None,
 ) -> int:
     """Send notifications for all ``changes`` matching ``notify_on``."""
     allowed = {DEFAULT_NOTIFY_ON} if notify_on is None else notify_on
@@ -247,7 +251,13 @@ def notify_changes(
             task_title = str(snapshot[task_id].get("title", "") or "")
         subject = ""
         if kind == "ready" and repo_root is not None and change.get("to"):
-            subject = commit_subject(str(change["to"]), repo_root)
+            rev = str(change["to"])
+            if subjects is not None and rev in subjects:
+                subject = subjects[rev]
+            else:
+                subject = commit_subject(rev, repo_root)
+                if subjects is not None:
+                    subjects[rev] = subject
         title, body = format_notification(
             change, task_title=task_title, commit_first_line=subject, lang=lang
         )

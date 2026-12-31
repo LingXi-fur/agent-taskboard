@@ -50,6 +50,96 @@ def _validate_file_path(file_path: str | None) -> str | None:
     return cleaned
 
 
+_C_ESCAPES: dict[str, int] = {
+    "a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, '"': 34,
+}
+
+
+def _unquote_git_path(token: str) -> str:
+    """Decode a Git C-quoted path token; pass unquoted tokens through unchanged."""
+    if not (len(token) >= 2 and token[0] == '"' and token[-1] == '"'):
+        return token
+    inner = token[1:-1]
+    out = bytearray()
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in _C_ESCAPES:
+                out.append(_C_ESCAPES[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                out.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                i += 4
+                continue
+            out.extend(nxt.encode("utf-8"))
+            i += 2
+            continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def _scan_quoted_end(text: str, start: int) -> int:
+    """Return index of closing quote starting at ``start``, or -1."""
+    i = start + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == '"':
+            return i
+        i += 1
+    return -1
+
+
+def _parse_diff_git_header(rest: str) -> tuple[str, str]:
+    """Extract ``(old_path, new_path)`` from the remainder of a ``diff --git `` line."""
+    # Exact unquoted non-rename fast path (safe even when path contains " b/").
+    if not rest.startswith('"') and not rest.endswith('"'):
+        mid = len(rest) // 2
+        if (
+            len(rest) >= 5
+            and len(rest) % 2 == 1
+            and rest[mid] == " "
+            and rest.startswith("a/")
+            and rest[mid + 1 :].startswith("b/")
+            and rest[2:mid] == rest[mid + 3 :]
+        ):
+            path = rest[2:mid]
+            return path, path
+
+    if rest.startswith('"'):
+        end = _scan_quoted_end(rest, 0)
+        if end != -1 and end + 2 < len(rest) and rest[end + 1] == " ":
+            old_tok = _unquote_git_path(rest[: end + 1])
+            new_tok = _unquote_git_path(rest[end + 2 :])
+            old_p = old_tok[2:] if old_tok.startswith("a/") else old_tok
+            new_p = new_tok[2:] if new_tok.startswith("b/") else new_tok
+            return old_p, new_p
+
+    if rest.endswith('"'):
+        idx = rest.find(' "b/')
+        while idx != -1:
+            if _scan_quoted_end(rest, idx + 1) == len(rest) - 1:
+                old_tok = rest[:idx]
+                new_tok = _unquote_git_path(rest[idx + 1 :])
+                old_p = old_tok[2:] if old_tok.startswith("a/") else old_tok
+                new_p = new_tok[2:] if new_tok.startswith("b/") else new_tok
+                return old_p, new_p
+            idx = rest.find(' "b/', idx + 1)
+
+    parts = rest.split(" b/", 1)
+    old_p = parts[0][2:] if parts[0].startswith("a/") else parts[0]
+    new_p = parts[1] if len(parts) == 2 else old_p
+    return old_p, new_p
+
+
 def parse_unified_diff(
     raw: str, *, max_lines_per_file: int = _MAX_LINES_PER_FILE
 ) -> list[dict[str, Any]]:
@@ -65,9 +155,7 @@ def parse_unified_diff(
         if line.startswith("diff --git "):
             # diff --git a/foo b/bar
             rest = line[len("diff --git "):]
-            parts = rest.split(" b/", 1)
-            old_p = parts[0][2:] if parts[0].startswith("a/") else parts[0]
-            new_p = parts[1] if len(parts) == 2 else old_p
+            old_p, new_p = _parse_diff_git_header(rest)
             current = {
                 "path": new_p,
                 "old_path": old_p,
@@ -94,11 +182,19 @@ def parse_unified_diff(
             continue
         if line.startswith("rename from "):
             current["status"] = "R"
-            current["old_path"] = line[len("rename from "):]
+            current["old_path"] = _unquote_git_path(line[len("rename from "):])
             continue
         if line.startswith("rename to "):
             current["status"] = "R"
-            current["path"] = line[len("rename to "):]
+            current["path"] = _unquote_git_path(line[len("rename to "):])
+            continue
+        if line.startswith("copy from "):
+            current["status"] = "C"
+            current["old_path"] = _unquote_git_path(line[len("copy from "):])
+            continue
+        if line.startswith("copy to "):
+            current["status"] = "C"
+            current["path"] = _unquote_git_path(line[len("copy to "):])
             continue
         if line.startswith("Binary files ") or line == "GIT binary patch":
             current["binary"] = True
@@ -166,20 +262,65 @@ def parse_unified_diff(
 def _run_diff(
     argv: list[str], cwd: Path, max_bytes: int
 ) -> tuple[str, bool]:
-    proc = subprocess.run(
-        ["git", *argv],
+    cap = max(0, int(max_bytes))
+    read_cap = cap + 4096
+    env = gitops.git_env()
+    for key in (
+        "GIT_DIFF_OPTS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ):
+        env.pop(key, None)
+    proc = subprocess.Popen(
+        ["git", "-c", "core.quotePath=false", *argv],
         cwd=str(cwd),
-        env=gitops.git_env(),
+        env=env,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
+        stderr=subprocess.DEVNULL,
     )
-    if proc.returncode not in (0, 1):
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    try:
+        assert proc.stdout is not None
+        while total < read_cap:
+            to_read = min(65536, read_cap - total)
+            chunk = proc.stdout.read(to_read)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > cap:
+                truncated = True
+                break
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if truncated:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                proc.wait()
+        else:
+            proc.wait()
+
+    if not truncated and proc.returncode not in (0, 1):
         return "", False
-    raw = proc.stdout or b""
-    truncated = len(raw) > max_bytes
-    if truncated:
-        raw = raw[:max_bytes]
+    raw = b"".join(chunks)
+    if len(raw) > cap:
+        truncated = True
+        raw = raw[:cap]
     return raw.decode("utf-8", errors="replace"), truncated
 
 
@@ -221,6 +362,8 @@ def task_diff(
     file_path: str | None = None,
     max_bytes: int = _MAX_TOTAL_BYTES,
     max_lines_per_file: int = _MAX_LINES_PER_FILE,
+    include_committed: bool = True,
+    include_uncommitted: bool = True,
 ) -> dict[str, Any]:
     """Return structured committed (and optional uncommitted) diff for ``sheet``."""
     safe_file = _validate_file_path(file_path)
@@ -236,33 +379,61 @@ def task_diff(
             "uncommitted_files": [],
         }
 
-    base_ref = checks.task_base_rev(sheet, cfg, repo_root)
-    argv = ["diff", "--no-color", "--unified=3", "-M", f"{base_ref}...{sheet.branch}"]
-    if safe_file:
-        argv.extend(["--", safe_file])
-    raw_committed, trunc_committed = _run_diff(argv, repo_root, max_bytes)
-    committed_files = _annotate_scope(
-        parse_unified_diff(raw_committed, max_lines_per_file=max_lines_per_file),
-        sheet,
-    )
+    target_ref = checks.base_ref(cfg, repo_root)
+    committed_files: list[dict[str, Any]] = []
+    trunc_committed = False
+    if include_committed:
+        base_ref = target_ref or gitops.local_branch_ref(sheet.base, repo_root)
+        argv = [
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--unified=3",
+            "-M",
+            f"{base_ref}...refs/heads/{sheet.branch}",
+            "--",
+        ]
+        if safe_file:
+            argv.append(safe_file)
+        raw_committed, trunc_committed = _run_diff(argv, repo_root, max_bytes)
+        committed_files = _annotate_scope(
+            parse_unified_diff(raw_committed, max_lines_per_file=max_lines_per_file),
+            sheet,
+        )
 
     uncommitted_files: list[dict[str, Any]] = []
     trunc_uncommitted = False
-    worktree = checks.resolve_worktree(cfg, sheet)
-    if worktree.is_dir():
-        wt_argv = ["diff", "--no-color", "--unified=3", "-M", "HEAD"]
-        if safe_file:
-            wt_argv.extend(["--", safe_file])
-        raw_wt, trunc_uncommitted = _run_diff(wt_argv, worktree, max_bytes // 2)
-        if raw_wt.strip():
-            uncommitted_files = _annotate_scope(
-                parse_unified_diff(raw_wt, max_lines_per_file=max_lines_per_file),
-                sheet,
-            )
+    if include_uncommitted:
+        worktree = checks.resolve_worktree(cfg, sheet)
+        if worktree.is_dir():
+            wt_argv = [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=3",
+                "-M",
+                "HEAD",
+            ]
+            if safe_file:
+                wt_argv.extend(["--", safe_file])
+            raw_wt, trunc_uncommitted = _run_diff(wt_argv, worktree, max_bytes // 2)
+            if raw_wt.strip():
+                uncommitted_files = _annotate_scope(
+                    parse_unified_diff(raw_wt, max_lines_per_file=max_lines_per_file),
+                    sheet,
+                )
 
     return {
         "id": sheet.id,
-        "base": base_ref,
+        "base": cfg.target if target_ref else sheet.base,
         "branch": sheet.branch,
         "truncated": bool(trunc_committed or trunc_uncommitted),
         "files": committed_files,

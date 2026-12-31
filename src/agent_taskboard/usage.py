@@ -30,7 +30,17 @@ def usage_window() -> timedelta:
         days = int(raw) if raw else DEFAULT_WINDOW_DAYS
     except ValueError:
         days = DEFAULT_WINDOW_DAYS
-    return timedelta(days=max(1, days))
+    return timedelta(days=min(max(1, days), 36500))
+
+
+def _nonneg_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+        return None
+    if value < 0:
+        return None
+    return int(value)
 
 
 def summarize_usage(mapped_sessions) -> dict:
@@ -49,15 +59,19 @@ def summarize_usage(mapped_sessions) -> dict:
         count += 1
         resolver = getattr(session, "resolved_usage", None)
         usage = resolver() if callable(resolver) else getattr(session, "usage", None)
-        if not usage:
+        if not usage or not isinstance(usage, dict):
             missing += 1
             continue
+        has_valid = False
         for key in USAGE_KEYS:
-            value = usage.get(key)
-            if value is None:
+            num = _nonneg_int(usage.get(key))
+            if num is None:
                 continue
-            totals[key] = totals.get(key, 0) + int(value)
+            totals[key] = totals.get(key, 0) + num
             present.add(key)
+            has_valid = True
+        if not has_valid:
+            missing += 1
     result: dict = {
         "sessions": count,
         "with_usage": count - missing,
@@ -97,6 +111,8 @@ def task_usage(
     console collects them once for the whole page); otherwise the adapters
     are scanned with ``since`` (or the task's lifetime).
     """
+    if not config.sessions_enabled(cfg):
+        return summarize_usage(()) if task_id is not None else {}
     sheets = list(sheets)
     reference = next(
         (sheet for sheet in sheets if sheet.id == task_id), None
@@ -109,7 +125,7 @@ def task_usage(
     worktrees, branches = sessions.session_task_maps(cfg, sheets)
     groups: dict[str, list] = {}
     for session in collected:
-        mapped = sessions.map_session_to_task(session, worktrees, branches)
+        mapped = sessions.map_session_to_task(session, worktrees, branches, repo_root=repo_root)
         if mapped is None:
             continue
         groups.setdefault(mapped, []).append(session)

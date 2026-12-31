@@ -50,7 +50,8 @@ const BoardUI = (() => {
   function feedbackEnabled() {
     // A retained Firefox MediaQueryList can lag its new value until the
     // change event. Read the current setting before starting each effect.
-    return motion !== "off" && !document.hidden && !window.matchMedia(reduceQuery).matches;
+    return motion !== "off" && !document.hidden &&
+      document.documentElement.dataset.theme !== "contrast" && !window.matchMedia(reduceQuery).matches;
   }
 
   function canAnimate() {
@@ -928,6 +929,22 @@ const BoardUI = (() => {
     }, { passive: true });
   }
 
+  // Reuse the same bounded FLIP transform for explicit filtering and sorting.
+  // A background update should not measure all cards or animate every row.
+  function filterPositions(box) {
+    const rects = new Map();
+    if (!canAnimate() || state.viewMode === "table") return rects;
+    const active = document.activeElement;
+    if (!active?.closest("#summary, #task-filter-bar, #task-search, #task-list-sec .task-head-right")) return rects;
+    let sampled = 0;
+    for (const item of box.querySelectorAll(".task-item[data-id], .kanban-card[data-id]")) {
+      const rect = position(item);
+      if (rect) rects.set(item.dataset.id, rect);
+      if (++sampled === 12) break;
+    }
+    return rects;
+  }
+
   function beforeRender(box) {
     const active = document.activeElement;
     const menu = $("move-menu");
@@ -936,6 +953,7 @@ const BoardUI = (() => {
       ? ["sort", "move", "id", "status", "page"].find(key => focus.dataset[key]) : null;
     const saved = {
       selected, value: selected && focus.dataset[selected],
+      positions: filterPositions(box),
       x: box.querySelector(".table-frame")?.scrollLeft || 0,
     };
     hidePopups();
@@ -949,6 +967,13 @@ const BoardUI = (() => {
   }
 
   function afterRender(box, saved) {
+    if (saved.positions.size) {
+      let sampled = 0;
+      for (const item of box.querySelectorAll(".task-item[data-id], .kanban-card[data-id]")) {
+        shift(item, saved.positions.get(item.dataset.id));
+        if (++sampled === 12) break;
+      }
+    }
     if (saved.x) {
       const frame = box.querySelector(".table-frame");
       if (frame) frame.scrollLeft = saved.x;

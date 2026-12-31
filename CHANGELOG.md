@@ -26,6 +26,100 @@ All notable changes to `atb` are documented in this file.
 - **Latest note** opens the most recently annotated active task. The console patches note previews and the open history without replacing a draft. / 「最新备注」直达最近有备注的活跃任务，局部更新卡片和详情历史，保留草稿。
 - The optional `delta=notes` stream sends only changed previews between full snapshots. Read-only and redacted boards omit previews and reject history requests. / 增量推送只传变更的备注预览。只读和脱敏看板关闭预览和备注历史接口。
 
+### Waves 1–4 · Iterations 26–29 / 第 26–29 轮汇总
+
+- **26–27** · Linked checkouts share one board. Bilingual handoffs, 15+ stack detection, plain-docs mode, Windows runners, strict CI coverage and generic MCP support broaden project setup.
+- **28–29** · Human-only mode now covers live activity. Missing working directories and same-name Git tags no longer override repository evidence. Export and standup recognize custom merge subjects and unambiguous squash IDs.
+- **29** · `init --lang` saves a board preference. Dispatch carries language overrides into prompt commands. First setup warns about a different remote default. MCP accepts `--command PATH`. CI formatters use core task IDs and add line numbers to GitHub annotations and SARIF regions only when findings provide valid source lines. They never invent line numbers. Task enumeration skips completion imports, Git logs stream and large test logs retain up to 1 MiB split between the start and end.
+
+第 26–27 轮统一关联工作树的看板，加入双语交接、15+ 种技术栈识别、纯文档模式、Windows 运行器、CI 严格覆盖检查与通用 MCP。第 28–29 轮将纯人工模式扩展到实时活动，修复跨仓会话和同名标签误判，识别自定义合并消息和带任务号的 squash 提交。第 29 轮还支持保存语言、提示目标分支差异、指定 MCP 可执行文件。仅当检查结果提供有效行号时，CI 格式化器才会在 GitHub 注解和 SARIF 区域中标注行号，不会推测行号。任务枚举跳过补全模块，Git 历史按行读取，测试输出保留首尾，合计最多 1 MiB。
+
+### Iteration 28 · Human-only boards and portable Git workflows / 第 28 轮 · 纯人工看板与跨平台 Git 工作流
+
+- Set `sessions = false` or `ATB_NO_SESSIONS=1` to skip CLI session scans. Budgets recognize adapter aliases and standup uses completion times. / 可关闭命令行会话扫描。预算识别代理别名，站会按完成时间统计交付。
+- Push preflight checks the target’s remote and respects its upstream branch. Scan and adopt work offline with portable paths. PR hints follow the hosting provider. / 推送前校验远端并使用实际的上游分支。扫描与接管支持离线操作和相对路径，合并请求提示适配不同托管平台。
+- Added compact status tables, legacy test output decoding, Linux process checks without `ps`, and consistent strict CI errors. / 支持窄屏状态表、旧编码测试输出和无 `ps` 的 Linux 容器，严格模式下 CI 错误等级保持一致。
+
+### Iteration 27 · Portable boards and runners / 第 27 轮 · 跨平台看板与执行器
+
+- Batch checks report incomplete coverage and fail it under `--strict`. Runners validate commands before start and verify the checkout before launch. Windows presets support stdin. / 批量检查报告漏检项，严格模式下漏检即失败。执行器在开工前校验命令，启动前核实工作树与分支，Windows 预设支持标准输入。
+- Init detects more stacks and detached targets. An empty test command disables the test gate. Task IDs sort naturally, agent names produce safe branch slugs, and generic MCP installs accept `--config`. / 初始化支持更多技术栈和分离 HEAD，空测试命令可关闭测试门槛。任务编号按数字排序，分支名安全处理代理名称，通用 MCP 安装支持 `--config`。
+
+### Iteration 26 · Shared boards and bilingual handoffs / 第 26 轮 · 共享看板与双语交接
+
+- Linked worktrees and shell completion use the coordinator’s board, including notes and test evidence, even with a committed config. / 配置已提交时，关联工作树和命令补全也使用主工作树的看板，共享备注与测试记录。
+- `--lang` overrides `ATB_LANG` and then `config.toml` `lang`. Commands retain their original defaults. Reviews recognize English and Chinese headings, and handoffs use `atb` and quoted paths. / 语言按命令参数、环境变量、仓库配置的顺序选择，未配置时保留各命令原有默认值。审查识别中英文标题，交接命令使用 `atb` 并为路径加引号。
+- Session matching checks repository and path boundaries. Missing home directories and closed output pipes are handled gracefully. / 会话归属检查仓库与路径边界，无法定位主目录或输出管道提前关闭时不再崩溃。
+
+### Iteration 25 · Faster boards and standups / 第 25 轮 · 加速看板与站会摘要
+
+- Session scans now save lazily loaded events and usage without pruning older exports. Codex and Claude Code skip unrelated JSONL lines before decoding. / 会话扫描会保存按需读取的事件和用量，保留旧导出缓存。Codex 和 Claude Code 在解码前跳过无关行。
+- `atb standup` and `atb next` take one branch snapshot and read status and the live branch together once per distinct active checkout. Exact branch matches need no `show-ref`. A case-only target miss needs one Git check. Git 2.38–2.40 retries without `%(ahead-behind)` and counts commits once per distinct base/tip pair. / 站会和任务分流各取一次分支快照，每个活跃工作树只查一次状态和当前分支。精确匹配无需 `show-ref`，目标仅大小写不同时向 Git 核实一次。Git 2.38–2.40 会重试获取不带计数的快照，再按不同的基线和分支提交组合计数。
+- Each view shares committed diffs by base/tip pair. Standup reuses status and diffs for conflicts, checks drift once per distinct relevant baseline, and batches merge checks in groups of up to 128 pairs where supported. The number of task pairs can grow quadratically. / 两个视图都按基线和分支提交组合复用差异。站会冲突检查复用已查的状态和差异，每个相关基线查一次漂移。支持批处理时，每批最多检查 128 对提交，任务配对数可能按平方增长。
+
+### Iteration 24 · Faster session reads and doctor checks / 第 24 轮 · 加速会话读取与诊断
+
+- Antigravity skips unused protobuf data and tracks WAL changes through symlinks. `atb doctor` samples conversation schemas and reads the parse cache without updating it. / Antigravity 跳过无关字段并跟踪符号链接目标的 WAL 变化。诊断时抽查会话表结构，只读解析缓存。
+- Gemini CLI and Claude Code skip unrelated directories. Codex keeps distinct rollouts on filesystems that report zero inodes. / Gemini CLI 和 Claude Code 跳过无关目录，Codex 在 inode 为零时也能区分不同会话。
+
+### Iteration 23 · Interactive offline board / 第 23 轮 · 离线交互看板
+
+- `atb board --out board.html` (also `--html`) adds task and conflict counts, search, filters, sortable columns and a theme switcher to the standalone snapshot. / 单文件快照新增任务与冲突统计、搜索、筛选、列排序和主题切换，原有的 `--html` 仍可使用。
+
+### Iteration 22 · Faster OpenCode reads / 第 22 轮 · 加速读取 OpenCode 会话
+
+- OpenCode reads the newest messages first and uses indexed part order for events. / OpenCode 优先读取最新消息，并按索引顺序读取事件片段。
+- `atb sessions`, `atb stats` and `atb export` share a per-session OpenCode cache. / 三个命令按会话共享 OpenCode 解析缓存。
+
+### Iteration 21 · Batched Git queries / 第 21 轮 · 批量查询 Git
+
+- `atb doctor`, `atb gc` and `atb export` batch branch lookups and consult Git directly for case-only mismatches or invalid UTF-8. / 三个命令批量查询分支，遇到仅大小写不同或无法按 UTF-8 解码的分支名时，直接向 Git 核实。
+- GC prefers local target branches over same-named tags. Apply rechecks ancestry and worktree status before cleanup, including foreign worktrees. / GC 优先使用与标签同名的本地目标分支。执行清理前会重新检查合并关系和工作树状态，外部工作树也适用。
+- `atb export` and `atb scan` batch commit counts on Git 2.41+ using verified commit IDs. Export refreshes test evidence after Git query failures. Scan caches merge bases by ordered commit pair. / 两个命令在 Git 2.41 及以上版本使用已验证的提交 ID 批量统计提交数。导出在 Git 查询失败后重新核实测试依据。扫描按有序提交对缓存合并基点。
+
+### Iteration 20 · Lazy session adapters / 第 20 轮 · 按需加载会话适配器
+
+- Built-in adapters check store paths before loading parsers. `atb sessions --adapter codex` skips plugin discovery. / 内置适配器先检查存储路径，再按需加载解析器。`atb sessions --adapter codex` 会跳过插件扫描。
+- `atb doctor --perf` reports the adapter loader's module count and whether it deferred `sqlite3`. / `atb doctor --perf` 显示加载适配器列表时导入的模块数，以及是否延迟加载了 `sqlite3`。
+
+### Iteration 19 · MCP setup and test detection / 第 19 轮 · MCP 配置与测试命令识别
+
+- `atb mcp --install` and `--uninstall` preview six client formats. Use `--scope`, `--target` or `--json` to inspect the plan and `--apply` to back up and atomically replace existing settings. / 支持六种客户端配置，默认预览安装或移除操作。可指定范围和路径、输出 JSON，显式加上 `--apply` 才会备份并原子替换已有配置。
+- `atb init` bounds manifest reads and detects uv + pytest, Vitest, Jest, Gradle, Maven, .NET, RSpec, Elixir and PHPUnit. / 初始化时限制清单读取大小，新增九种测试环境识别。
+- Loose-ref fingerprints include the target to detect same-timestamp updates on Windows. / Git 松散引用指纹包含引用目标，能识别 Windows 上时间戳相同的更新。
+
+### Iteration 18 · GitHub Actions annotations and SARIF / 第 18 轮 · GitHub Actions 注解与 SARIF
+
+- `atb lint` and `atb check` now emit GitHub Actions annotations with `--format github` and SARIF 2.1.0 with `--format sarif`. The PR guard uses annotations by default. / `atb lint` 和 `atb check` 新增 `--format github` 输出 GitHub Actions 注解，`--format sarif` 输出 SARIF 2.1.0 报告。PR 检查模板默认使用注解。
+- Text output, `--json` and exit codes remain compatible. Bash, zsh and fish complete all four formats. / 保留默认文本输出、`--json` 和原有退出码。Bash、zsh 和 fish 可补全四种格式。
+
+### Iteration 17 · Idle polling and runtime audit / 第 17 轮 · 空闲轮询与运行开销检查
+
+- `atb watch` skips Git on unchanged idle polls between full scans. Stall checks verify live edits, and `--activity` checks every poll. / `atb watch` 在两次完整扫描之间，空闲且元数据未变时跳过 Git 调用。停滞告警前会复查工作区，`--activity` 仍逐轮检查。
+- `atb doctor --perf` adds a read-only audit of dependencies, web assets, startup imports, idle polling and peak RSS. Use `--json` for `runtime_budget`. / `atb doctor --perf` 只读检查依赖、Web 资源、启动导入、空闲轮询和峰值 RSS。配合 `--json` 可读取 `runtime_budget`。
+
+### Iteration 16 · CLI, MCP and terminal dashboard / 第 16 轮 · 命令行、MCP 和终端看板
+
+- The CLI parser defers the runner. `atb mcp --scan-only` handles discovery without importing scan or handoff code. / CLI 解析参数时不加载运行器。`atb mcp --scan-only` 初始化及列出工具、资源和提示词时不加载扫描和交接模块。
+- `atb top` loads radar and standup on demand, skips Git on unchanged ticks between full refreshes and avoids repainting identical frames. Press `p` to pause or resume and `R` or `Space` to refresh once. / `atb top` 按需加载雷达和站会模块。两次完整刷新之间，元数据不变就跳过 Git 调用，画面和尺寸不变就不重绘。按 `p` 暂停或恢复，按 `R` 或 `Space` 刷新一次。
+
+### Iteration 15 · Lightweight runtime / 第 15 轮 · 轻量化运行时
+
+- Standard-library gzip cuts the initial console transfer by about 79% (515 KB to 108 KB). Strong `ETag` validation returns `304` for unchanged assets. / 标准库 gzip 将控制台首次传输量减少约 79%（515 KB 降至 108 KB），未变更的静态资源通过强 `ETag` 校验后返回 `304`。
+- Liquid Glass orbs and status dots no longer trigger idle GPU repaints (0 fps). Only floating panels and the top bar use backdrop blur. / 液态玻璃光斑和状态指示点空闲时不再触发 GPU 重绘（0 fps），仅浮层和顶栏使用背景模糊。
+- `GET /api/v1/doctor` checks configuration and task sheets in one pass. The CLI loads the 37 KB `completion` module on demand. / `GET /api/v1/doctor` 一次扫描即可检查配置和任务单，CLI 按需加载 37 KB 的 `completion` 模块。
+
+### Web Console, terminal and CI / Web 控制台、终端与 CI
+
+- **Health & MCP Setup Studio** (`d`) shows diagnostics and eight session adapters (`GET /api/v1/doctor`) and copies client settings (`GET /api/v1/mcp-config`). / 在 Web 控制台按 `d` 查看仓库诊断和 8 个会话适配器的状态，一键复制 MCP 客户端配置。
+- Press `r` in `atb top` for live **Worktree Radar** with conflicts, overlapping lines and adoptable worktrees. / 在 `atb top` 按 `r` 打开工作树雷达，实时查看冲突、重叠行和可接管的工作树。
+- [`examples/github-action-atb-ci.yml`](examples/github-action-atb-ci.yml) checks health, sheets, scope and review readiness on PRs or manual runs. / 新增 GitHub Actions 模板，可在 PR 或手动触发时检查仓库健康、任务单、修改范围和合并条件。
+
+### Web Console and architecture / Web 控制台与架构图
+
+- **Worktree Radar & Handoff Studio** lets you inspect overlapping lines (`GET /api/v1/scan`), copy a revalidated brief (`GET /api/v1/handoff`) and preview or adopt a worktree (`POST /api/v1/adopt`). / **工作树雷达与交接工作台**支持查看重叠行、复制重新核验的双语交接简报，以及预览和一键接管工作树。
+- Updated the description and label in `architecture.svg` to reflect **24 Native MCP Tools** and added a regression assertion. / 同步 `architecture.svg` 的说明和标签，标明 24 个原生 MCP 工具，并新增回归断言。
+
 ### Resource saver / 低占用模式
 
 - Revalidate static resources and compact JSON while keeping HTML and task data out of the asset cache. / 脚本和样式经校验后复用，首页与任务接口保持不缓存。
@@ -33,21 +127,36 @@ All notable changes to `atb` are documented in this file.
 - `atb serve --low-resource` pauses automatic session and analytics reads while keeping tasks, notes and conflicts live. The switch beside the task count applies to one tab. / 在任务总数旁切换低占用模式，可暂停会话和统计的自动读取，保留任务、备注和冲突更新。
 - Hidden tabs release their event stream. Visible tabs share concurrent reads and back off unchanged Git checks. A reconnect checks for new saves immediately. / 页面隐藏时释放实时连接，前台标签共享并发读取，空闲时减少 Git 调用，重连后立即检查最新保存。
 - Task details check only related pairs and read a bounded log tail. / 任务详情只比对相关任务，并按需读取日志末尾。
+- `scripts/bench_board.py` measures the console on a synthetic 80-task board. / 新增包含 80 个模拟任务的看板性能测试。
 
 ### Live progress and Antigravity / 实时进度与 Antigravity
 
 - The console shows total and completed counts, sync health, unlinked worktrees and latest notes. Consecutive saves refresh an open diff. / 分开展示总数和完成数，显示同步状态、未关联工作树与进度备注，同一文件反复保存也能更新差异。
 - Live activity matches worktrees or branches in the background. Task history remains available after branch cleanup. / 看板在后台按工作树或分支关联会话。清理分支后仍可查阅历史任务。
-- Use `atb run --preset antigravity` for a single handoff or `atb serve --enable-antigravity` for one local board. / 可在命令行单次交接，也可为单个本地看板启用 Antigravity 中的 Gemini。
+- Use `atb run ID --preset antigravity` for a single handoff or `atb serve --enable-antigravity` for one local board. / 可在命令行单次交接，也可为单个本地看板启用 Antigravity 中的 Gemini。
 
 ### Line review and MCP handoffs / 行级复核与 MCP 交接
 
 - `atb scan --lines` compares edits against their common ancestor. Use `--file` before editing, `--current` to focus on your checkout and `--watch` for changes. / `atb scan --lines` 标出共同基准上的改动范围，支持改动前查文件、筛选当前工作树和持续监听。
 - `--handoff` rechecks a finding before producing a bilingual draft. Optional task scopes constrain lead choices. The offline report previews the same drafts. / `--handoff` 复核后起草中英文交接说明，可按任务范围限制负责人选项，也能在离线报告中预览。
 - `atb mcp --scan-only` exposes `atb_scan`, `atb_handoff` and `atb://scan` without board access. Both `atb mcp --demo` and `atb scan --demo` use five disposable worktrees. / MCP 提供仅扫描模式和统计资源。命令行与 MCP 均可使用 5 个临时工作树试用，无需初始化看板。
-- The `atb_review_file` MCP prompt walks through one file in English or Chinese. Both tools accept `current_only` to keep focused handoffs within the same review budget. / 新增双语文件复核模板。扫描和交接都能限定到当前工作树。
-- `--print-config opencode` now uses the OpenCode 2 `mcp.servers` layout. Select `opencode-v1` for the previous format. / OpenCode 默认输出新版配置，旧版使用 `--print-config opencode-v1`。
-- Cancelling a task edit closes the form immediately and keeps any unsent progress note, even if Git is unavailable. / 取消任务编辑时即刻关闭表单，保留未发送的进度备注，无需等待 Git 返回。
+- The board exposes 24 MCP tools (15 read-only and 9 write, including `atb_edit`), five fixed resources and one resource per task. / 看板提供 24 个 MCP 工具（15 个只读、9 个写入，含 `atb_edit`）、5 个固定资源和每张任务单对应的资源。
+- One bilingual MCP prompt, `atb_review_file`, guides a file review. Both scan tools accept `current_only` to focus on the same checkout. / 新增 1 个双语文件复核提示词 `atb_review_file`，扫描和交接均可限定到当前工作树。
+- `atb mcp-config --format v2` and `atb mcp --print-config opencode` default to OpenCode 2’s `mcp.servers` layout. Use `--format v1` or `--print-config opencode-v1` for OpenCode 1. / 默认输出 OpenCode 2 配置，旧版可用 `--format v1` 或 `--print-config opencode-v1`。
+
+### Task storage and runners / 任务存储与运行器
+
+- `atb adopt` registers a linked checkout without disturbing local edits. / 可接管已有的关联工作树，保留本地修改。
+- `storage.py` coordinates concurrent task creation and updates. A stale `expected_revision` on HTTP edit returns `409 Conflict`. / 并发创建和更新任务时会加锁，HTTP 编辑时若任务单版本已过期则返回 409。
+- Runner previews leave files untouched. Use `atb run ID --status`, `--tail` or `--cancel` to inspect or stop a run. The console supports `POST /api/v1/tasks/{id}/run/cancel`. / 运行预演不写文件，可查看运行状态、读取日志末尾或取消运行，控制台也支持取消。
+- Tests record `head_sha` and the worktree’s dirty state. A passing run on an older commit or with uncommitted changes cannot certify the current commit. / 测试记录包含提交和工作树状态，旧提交或带未提交改动的测试结果不能用于当前提交的合并检查。
+- An empty archive selection moves nothing. Cancelling a task edit preserves unsent notes even when Git is unavailable. / 空选集不归档。即使 Git 不可用，取消任务编辑也会保留未发送的备注。
+
+### Security and releases / 安全与发布
+
+- The deprecated `push_after_done` setting is ignored. Only `atb done --merge --push` pushes. HTTP and MCP reject custom `test` fields on create and edit. The console enforces a strict CSP and runners reject quoted placeholders. / 旧配置 `push_after_done` 已弃用并被忽略，仅显式指定 `--push` 才推送。HTTP 和 MCP 创建、编辑任务时拒绝自定义 `test` 字段，控制台执行严格的内容安全策略，运行器拒绝带引号的占位符。
+- `release.yml` checks that a `vX.Y.Z` tag matches the package version before publishing to PyPI. Tagged releases include a Homebrew formula. / 发布到 PyPI 前会校验版本标签与包版本一致，带标签的发布附带 Homebrew 配方。
+- Added a [15-second walkthrough](docs/assets/demo-walkthrough.gif) and [PNG social preview](docs/assets/social-preview.png). / 新增 15 秒看板演示动图与 PNG 社交预览图。
 
 ### Worktree scans and live overlap warnings / 工作树扫描和实时重叠提醒
 
@@ -56,7 +165,6 @@ All notable changes to `atb` are documented in this file.
 - Batched merge probes and shared status snapshots reduce repeated Git calls. Worktree and conflict paths preserve spaces and non-ASCII names. / 批量合并预检与复用状态快照减少重复 Git 调用，正确处理带空格和非 ASCII 字符的路径。
 - Pending notes and edits survive delayed session updates. A failed note or rework request keeps its text for retry. / 会话延迟刷新时保留未保存的备注和编辑内容，备注或返工提交失败后可直接重试。
 - Scans use each checkout’s own Git index. The temporary demo ignores inherited Git repository and configuration overrides during setup and use. / 扫描使用各工作树自己的索引，临时演示在创建和运行期间会隔离继承的 Git 仓库及配置变量。
-
 - Demo cleanup handles read-only Git files on Windows, including interrupted setup. / Windows 退出演示或中断初始化时也会处理只读 Git 文件。
 
 ### Added / 新增
@@ -76,11 +184,11 @@ All notable changes to `atb` are documented in this file.
 
 - **Web Console Linear/Raycast Keyboard-First Navigation (`j`/`k`/`Enter`, `a`, `p`) & `?` Help Refresh**: Added `j`/`k` + `Enter` keyboard task focus & drawer launch across both List and Kanban views, `a` to open the Archive Manager modal, `p` to copy the PR Markdown description inside the detail drawer, and live re-rendering of the `?` keyboard shortcuts modal on English/中文 language toggle (alongside `⌘K`, `/`, `v`, `n`, `s`, `c`, `t`, and `Esc`). / **Web 控制台 Linear/Raycast 键盘优先导航（`j`/`k`/`Enter`、`a`、`p`）与 `?` 帮助动态刷新**：列表与看板视图均新增 `j`/`k` + `Enter` 任务聚焦与打开详情抽屉、按 `a` 打开归档管理弹窗、详情抽屉内按 `p` 一键复制 PR 描述，并让 `?` 快捷键帮助弹窗在切换中英文时实时刷新（与 `⌘K`、`/`、`v`、`n`、`s`、`c`、`t`、`Esc` 协同工作）。
 
-- **Interactive `atb top` Task Detail Inspector (`d`/`Enter`) & Live Daily Standup Overlay (`u`)**: Upgraded `atb top` (strictly read-only) with a full **Task Detail Inspector** overlay toggled via `d`/`Enter` (showing `allow`/`deny` scopes, `depends`, linked `issue` ref, test status/duration/command, blockers/warnings/stale reason, and up to 3 latest progress notes while allowing `↑/↓`/`j/k` task cycling) and a live **24h Daily Standup Digest** overlay toggled via `u` (refreshable with `r`, switchable between English/中文 with `l`), plus `Esc` dismissal for all overlays. / **终端实时看板 `atb top` 任务详情面板（`d`/`Enter`）与每日站会摘要浮层（`u`）**：为严格只读的 `atb top` 新增 `d`/`Enter` **任务详情面板**（展示 `allow`/`deny` 范围、前置依赖 `depends`、关联 Issue、测试状态/耗时/命令、阻塞项/提醒/卡住原因与最近最多 3 条进度备注，打开期间仍支持 `↑/↓`/`j/k` 切换任务）及 `u` 键 **24h 每日站会摘要**浮层（支持按 `r` 刷新、按 `l` 切换中英文），所有浮层均支持按 `Esc` 关闭。
+- **Interactive `atb top` Task Detail Inspector (`d`/`Enter`) & Live Daily Standup Overlay (`u`)**: Upgraded `atb top` (strictly read-only) with a full **Task Detail Inspector** overlay toggled via `d`/`Enter` (showing `allow`/`deny` scopes, `depends`, linked `issue` ref, test status/duration/command, blockers/warnings/stale reason, and up to 3 latest progress notes while allowing `↑/↓`/`j/k` task cycling) and a live **24h Daily Standup Digest** overlay toggled via `u` (switchable between English/中文 with `l`), plus `Esc` dismissal for all overlays. / **终端实时看板 `atb top` 任务详情面板（`d`/`Enter`）与每日站会摘要浮层（`u`）**：为严格只读的 `atb top` 新增 `d`/`Enter` **任务详情面板**（展示 `allow`/`deny` 范围、前置依赖 `depends`、关联 Issue、测试状态/耗时/命令、阻塞项/提醒/卡住原因与最近最多 3 条进度备注，打开期间仍支持 `↑/↓`/`j/k` 切换任务）及 `u` 键 **24h 每日站会摘要**浮层（按 `l` 切换中英文），所有浮层均支持按 `Esc` 关闭。
 
 - **Multi-Agent Cookbook (`docs/recipes.md`)**: Added 6 copy-pasteable engineering workflow recipes (*GitHub Issue → Evidence-Backed PR in 60s*, *3 Parallel Agents Without Merge Chaos*, *Native MCP Across 6 Clients*, *Opt-In Headless `[runners.<agent>]`*, *Multi-Repo Microservices Command Center*, and *Daily Standups, Safe Archiving & PR CI Hygiene*), validated automatically by `tests/test_recipes_doc.py` (verifying all relative/anchor links, every CLI invocation against `build_parser()`, and every cited MCP tool against `McpServer`). / **多 Agent 实战菜谱（`docs/recipes.md`）**：新增 6 个可直接复制运行的端到端工程工作流（60 秒 GitHub Issue → 带证据 PR、3 个并行 Agent 无冲突协作、6 大客户端原生 MCP 接入、可选无头 `[runners.<agent>]` 自动化、多仓库微服务指挥中心、每日站会 + 安全归档 + PR CI 巡检），并由 `tests/test_recipes_doc.py` 自动校验所有相对/锚点链接、全部 CLI 命令解析及 MCP 工具名。
 
-- **Native MCP server expanded to 21 tools (13 read-only + 8 write) & 5 resources**: Added read-only tool `atb_archive_list` (`{before?, older_than_days?, keep_recent?}`, always enabled including under `--read-only`), write tool `atb_archive_apply` (`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`, disabled under `--read-only`), and upgraded `atb_new` to accept optional `from_issue` and `issue_repo` (making `title` optional when `from_issue` is provided), importing GitHub Issues via read-only `gh issue view` and persisting `issue` / `issue_url` so `atb_pr` emits `Closes #N`. / **原生 MCP 服务扩充至 21 个工具（13 只读 + 8 写）与 5 个资源**：新增只读工具 `atb_archive_list`（`{before?, older_than_days?, keep_recent?}`，在 `--read-only` 下同样可用）、写工具 `atb_archive_apply`（`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`，`--read-only` 下禁用），并升级 `atb_new` 支持可选 `from_issue` 与 `issue_repo`（传 `from_issue` 时可省略 `title`），通过只读 `gh issue view` 导入 GitHub Issue 并持久化 `issue` / `issue_url` 以衔接 `atb_pr` 自动生成 `Closes #N`。
+- **MCP archive tools and Issue import**: Added read-only tool `atb_archive_list` (`{before?, older_than_days?, keep_recent?}`, always enabled including under `--read-only`), write tool `atb_archive_apply` (`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`, disabled under `--read-only`), and upgraded `atb_new` to accept optional `from_issue` and `issue_repo` (making `title` optional when `from_issue` is provided), importing GitHub Issues via read-only `gh issue view` and persisting `issue` / `issue_url` so `atb_pr` emits `Closes #N`. / **MCP 归档工具和 Issue 导入**：新增只读工具 `atb_archive_list`（`{before?, older_than_days?, keep_recent?}`，在 `--read-only` 下同样可用）、写工具 `atb_archive_apply`（`{ids?, before?, older_than_days?, keep_recent?, restore_id?}`，`--read-only` 下禁用），并升级 `atb_new` 支持可选 `from_issue` 与 `issue_repo`（传 `from_issue` 时可省略 `title`），通过只读 `gh issue view` 导入 GitHub Issue 并持久化 `issue` / `issue_url` 以衔接 `atb_pr` 自动生成 `Closes #N`。
 
 - **Web Console & HTTP API upgrades — Graceful Empty State, Safe In-Drawer Runner Controls & Sanitized GitHub Issue Tile**:
   - **Graceful zero-active / all-done empty state**: When a repository has 0 active tasks (all tasks completed, or a brand-new empty board), renders a centered Apple Liquid Glass hero card with one-click `+ New task`, `Show completed (N)`, and `Archive manager` buttons (or `+ Create first task` + copyable `atb new --from-issue` CLI tip on empty boards).
@@ -105,7 +213,7 @@ All notable changes to `atb` are documented in this file.
 
 - **100% dynamic JSON contract coverage & scale/archive benchmark**: Expanded `tests/fixtures/json_contracts/*.json` to cover all **31** CLI `--json` commands with **0 exempt** (`EXEMPT_COMMANDS = frozenset()`), and added `tests/test_perf_archive_and_top.py` verifying archive, status, `atb top`, and multi-repo workspace performance at scale. / **100% 动态 JSON 契约覆盖与规模/归档性能基准测试**：将 `tests/fixtures/json_contracts/*.json` 扩充至覆盖全部 **31** 个 CLI `--json` 命令且 **0 豁免**，并新增 `tests/test_perf_archive_and_top.py` 验证归档、状态看板、`atb top` 与多仓库工作区在多任务规模下的性能。
 
-- **Live interactive terminal dashboard (`atb top`)**: Added a zero-dependency pure-Python stdlib interactive TUI (`atb top [--interval SECONDS] [--lang en|zh] [--once] [--stale-only] [--no-color]`, using ANSI escapes + POSIX `termios` / Windows `msvcrt`). Strictly read-only, with keyboard navigation (`↑/↓`/`j/k`, `s` stale-only filter, `r` force refresh, `l` zh/en toggle, `?` help overlay, `q`/`Ctrl-C` clean restore and exit) and graceful single-frame snapshot fallback under `--once` or non-TTY stdout. / **终端实时交互看板（`atb top`）**：新增零依赖纯标准库终端交互看板（`atb top [--interval SECONDS] [--lang en|zh] [--once] [--stale-only] [--no-color]`，基于 ANSI 转义序列 + POSIX `termios` / Windows `msvcrt`）。严格只读，支持快捷键导航（`↑/↓`/`j/k` 选任务、`s` 切换仅卡住、`r` 强制刷新、`l` 切换中英文、`?` 帮助浮层、`q`/`Ctrl-C` 还原终端退出），并在 `--once` 或非 TTY 环境下优雅降级输出单帧快照。
+- **Live interactive terminal dashboard (`atb top`)**: Added a zero-dependency pure-Python stdlib interactive TUI (`atb top [--interval SECONDS] [--lang en|zh] [--once] [--stale-only] [--no-color]`, using ANSI escapes + POSIX `termios` / Windows `msvcrt`). Strictly read-only, with keyboard navigation (`↑/↓`/`j/k`, `s` stale-only filter, `r` Worktree Radar, `l` zh/en toggle, `?` help overlay, `q`/`Ctrl-C` clean restore and exit) and graceful single-frame snapshot fallback under `--once` or non-TTY stdout. / **终端实时交互看板（`atb top`）**：新增零依赖纯标准库终端交互看板（`atb top [--interval SECONDS] [--lang en|zh] [--once] [--stale-only] [--no-color]`，基于 ANSI 转义序列 + POSIX `termios` / Windows `msvcrt`）。严格只读，支持快捷键导航（`↑/↓`/`j/k` 选任务、`s` 切换仅卡住、`r` 工作树雷达、`l` 切换中英文、`?` 帮助浮层、`q`/`Ctrl-C` 还原终端退出），并在 `--once` 或非 TTY 环境下优雅降级输出单帧快照。
 
 - **Safe task archiving (`atb archive`)**: Added `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en|zh] [--json]` (dry-run by default). Safely moves eligible `done`/`dropped` sheets from `.taskboard/tasks/` into `.taskboard/archive/`, refuses active tasks, tasks with leftover worktrees or local git branches, and tasks referenced by any active task's `depends`, and never auto-commits or pushes. `atb new` (`next_id`) now scans `.taskboard/archive/` as well so restored tasks never collide with newly assigned IDs. / **安全任务归档（`atb archive`）**：新增 `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en|zh] [--json]`（默认 dry-run 预览）。将符合条件的 `done`/`dropped` 任务单安全移入 `.taskboard/archive/`，拒绝归档活跃任务、仍有残留 worktree/分支的任务以及仍被活跃任务 `depends` 引用的任务，且绝不自动 commit 或 push；`atb new`（`next_id`）同步扫描 `.taskboard/archive/` 以确保恢复任务永不撞号。
 
@@ -129,13 +237,13 @@ All notable changes to `atb` are documented in this file.
 
 - **Guarded Kanban Drag-and-Drop in Web Console**: Enabled workflow-guarded drag-and-drop across Kanban columns in `atb serve` (`todo → doing` start, `rework → doing` resume, `doing`/`rework → review`, `→ rework` modal with required feedback note, and `review → done` confirmation modal with live readiness/blocker check and local-only `--no-ff` merge reminder; invalid transitions are blocked with explanatory toasts). / **Web 控制台门禁看板拖拽**：在 `atb serve` 看板视图中支持受工程门禁保护的卡片拖拽流转（`todo → doing` 开工、`rework → doing` 恢复、`doing`/`rework → review`、`→ rework` 必填返工意见弹窗、`review → done` 实时就绪校验与本地合并确认弹窗；非法跳转自动拦停并弹出原因提示）。
 
-- **Release & distribution tooling**: Added `.github/workflows/release.yml` (tag/version check, dual-timezone tests, wheel smoke test, `SHA256SUMS.txt`, PyPI OIDC Trusted Publishing, and GitHub Release creation from `CHANGELOG.md` on `v*.*.*` tags or manual `workflow_dispatch`) and `scripts/gen_homebrew_formula.py` (zero-dependency Homebrew formula generator reading `pyproject.toml`). / **发布与分发自动化工具**：新增 `.github/workflows/release.yml`（打 `v*.*.*` 标签或手动触发时校验版本号一致、双时区单测、wheel 安装冒烟、生成 `SHA256SUMS.txt`、PyPI OIDC Trusted Publishing 发布与基于 `CHANGELOG.md` 创建 GitHub Release）以及零依赖 Homebrew Formula 生成脚本 `scripts/gen_homebrew_formula.py`。
+- **Release & distribution tooling**: Added `.github/workflows/release.yml` (tag/version check, dual-timezone tests, wheel smoke test, `SHA256SUMS.txt`, PyPI OIDC Trusted Publishing, and GitHub Release creation from `CHANGELOG.md` on verified version tags, with publishing opt-in for `workflow_dispatch`) and `scripts/gen_homebrew_formula.py` (zero-dependency Homebrew formula generator reading `pyproject.toml`). / **发布与分发自动化工具**：新增 `.github/workflows/release.yml`（发布时校验版本标签，手动触发默认只构建和验证、双时区单测、wheel 安装冒烟、生成 `SHA256SUMS.txt`、PyPI OIDC Trusted Publishing 发布与基于 `CHANGELOG.md` 创建 GitHub Release）以及零依赖 Homebrew Formula 生成脚本 `scripts/gen_homebrew_formula.py`。
 
 - **Web Console Iteration 2 — Inline Git Diff Viewer, Dependency DAG, Live Agent Analytics, Sheet Editing, Branch Sync, Spotlight Palette & Shortcuts**: Upgraded `atb serve` with an inline clickable unified git diff viewer in the task drawer (`GET /api/v1/tasks/{id}/diff[?file=PATH]`, showing structured `+`/`−` hunks with line numbers across committed + uncommitted changes, with binary and truncation guards), a pure-SVG Dependency Graph (DAG) card with topological columns and clickable status-colored nodes whenever tasks declare `depends`, an async non-blocking Live Agent Performance Analytics card (`GET /api/v1/stats`: Done, Active, Rework rate, Median/P90 cycle time, Test failure rate), in-drawer task sheet editing (`POST /api/v1/tasks/{id}/edit` for title/agent/allow/deny/depends/body with cycle checks), branch sync preview (`dry_run: true`) and safe sync with automatic conflict abort (`POST /api/v1/tasks/{id}/sync`), clickable upstream `depends` / downstream `blocks` chips, an expandable last agent run log (`GET /api/v1/tasks/{id}/run-log`), a `⌘K` / `Ctrl+K` Spotlight Command Palette, `?` keyboard shortcuts help, and floating toast notifications. / **Web 控制台迭代 2（内联 Git Diff、依赖 DAG、实时 Agent 效能分析、抽屉内编辑、分支同步、Spotlight 命令面板与快捷键）**：为 `atb serve` 新增任务抽屉内可点击展开的结构化 unified git diff 阅读器（`GET /api/v1/tasks/{id}/diff[?file=PATH]`，带行号与 `+`/`−` 高亮，覆盖已提交 + 未提交改动并带二进制与截断保护）、在任务声明 `depends` 时自动呈现的纯 SVG 依赖关系图（DAG，拓扑分列与按状态着色的可点击节点）、异步非阻塞 Agent 效能分析卡（`GET /api/v1/stats`：完成数、进行中、返工率、周期中位/P90 与测试失败率）、抽屉内编辑任务单（`POST /api/v1/tasks/{id}/edit`，支持标题/Agent/`allow`/`deny`/`depends`/正文及环路校验）、落后分支同步预演（`dry_run: true`）与安全同步（`POST /api/v1/tasks/{id}/sync`，遇冲突自动撤回）、可点击上下游 `depends` / `blocks` 芯片、可展开的最近一次 Agent 运行日志（`GET /api/v1/tasks/{id}/run-log`）、`⌘K` / `Ctrl+K` 命令面板、`?` 快捷键帮助及浮动 Toast 通知。
 
 - **Opt-in Headless Agent Runner (`atb run`)**: Added `atb run` for users who opt into running an agent CLI headlessly inside a task's isolated git worktree while keeping `atb prompt` manual by default. `atb run --list-presets` prints ready-to-paste `[runners.<agent>]` configs for Claude Code, Codex, OpenCode, Gemini CLI, and Aider; `atb run ID [--start] [--check] [--cmd TEMPLATE] [--lang zh|en] [--timeout SECONDS] [--dry-run] [--json]` renders shell-quoted placeholders (`{prompt_file}`, `{worktree}`, `{branch}`, `{id}`, `{title}`), logs prompts and output under `.taskboard/agent-runs/` (gitignored), and optionally runs scope + test verification automatically after exit. / **可选无头 Agent 启动器（`atb run`）**：保持 `atb prompt` 默认手动交接的同时，新增可选的 `atb run` 在任务独立 worktree 中无头启动本机 Agent CLI。`atb run --list-presets` 输出 Claude Code、Codex、OpenCode、Gemini CLI 与 Aider 的 `[runners.<agent>]` 预设模板；`atb run ID [--start] [--check] [--cmd TEMPLATE] [--lang zh|en] [--timeout SECONDS] [--dry-run] [--json]` 支持安全转义占位符（`{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}`），自动将交接提示词与日志写入 `.taskboard/agent-runs/`（已 gitignore），并可在退出后自动运行范围与测试校验。
 
-- **MCP Server upgrades (`atb mcp`)**: Added `atb mcp --print-config [claude|cursor|codex|antigravity|opencode|all]` to output ready-to-paste MCP client configuration snippets and exit, and expanded the stdio MCP server to **17 tools** (added read-only `atb_diff`, `atb_stats` and write tool `atb_sync` defaulting to `dry_run: true`) and **4 resources** (added `atb://stats`). / **MCP 服务升级（`atb mcp`）**：新增 `atb mcp --print-config [claude|cursor|codex|antigravity|opencode|all]` 一键输出各客户端可直接粘贴的配置片段并退出；stdio MCP 服务扩充至 **17 个工具**（新增只读工具 `atb_diff`、`atb_stats` 及默认 `dry_run: true` 的写工具 `atb_sync`）与 **4 个资源**（新增 `atb://stats`）。
+- Added `atb mcp --print-config`, read-only `atb_diff` and `atb_stats`, the `atb://stats` resource and `atb_sync` with `dry_run: true` by default. / 新增 MCP 客户端配置输出、只读差异与统计工具、统计资源和默认预演的同步工具。
 
 - **Interactive Web Console, Kanban View, Conflicts Banner, `--open`, `--demo`, and `--workspace`**: Upgraded `atb serve` with CSRF-protected (`X-ATB-Token`) interactive task actions on loopback (create task, start worktree, run `check --test`, add progress notes, move to review, request rework, and local `done --merge`; `--read-only` disables writes and non-loopback `--host` forces `--read-only`), a 5-column Kanban Board / List switcher, search & agent/stale/ready quick filters, parallel `git merge-tree` conflict alerts, changed-file diffstat breakdown in the detail drawer, `--open` browser auto-launch, `--demo` zero-setup showcase repository, and `--workspace FILE` multi-repository switching (`GET /api/v1/conflicts`, `GET /api/v1/workspace`). / **交互式 Web 控制台、看板视图、冲突横幅与 `--open`/`--demo`/`--workspace`**：为 `atb serve` 增加本机回环 CSRF 防护（`X-ATB-Token`）交互操作（新建任务、开工建 worktree、运行 `check --test`、追加备注、提交审查、打回返工与本地 `done --merge`；`--read-only` 可关闭写接口，非本机 `--host` 强制只读），新增 5 列看板/列表切换、搜索与多维筛选、并行 `git merge-tree` 冲突告警卡、详情抽屉逐文件改动统计、`--open` 自动打开浏览器、`--demo` 零配置演示仓库与 `--workspace FILE` 多仓库切换。
 
@@ -149,7 +257,7 @@ All notable changes to `atb` are documented in this file.
 
 - **Instant console first paint & shared session parse cache**: `sessions.collect_sessions()` now reuses the shared per-file parse cache (flushing dirty records without pruning), `atb serve` adds an env-aware short-TTL session cache, and the Web Console hydrates `/api/v1/sessions` asynchronously without blocking initial render — cutting real-world session load from ~49s to <0.5s. / **控制台秒开与共享会话解析缓存**：`sessions.collect_sessions()` 默认复用共享按文件解析缓存（只刷盘不裁剪），`atb serve` 增加感知环境变量的短期内存缓存，前端异步加载 `/api/v1/sessions` 不再阻塞首屏渲染，真实环境会话加载由约 49 秒降至 0.5 秒以内。
 
-- Added JSON output contracts and tests for all 23 `--json` commands (including `lint` on `start`/`dispatch`); removing a key or changing a value type now fails with the offending key path, and `docs/api.md` documents every command's keys (T074). / 为全部 23 个支持 `--json` 的命令新增输出契约与测试（含 `start`/`dispatch` 的 `lint` 字段）：删键或改类型会失败并指出键路径，`docs/api.md` 补齐每个命令的键说明（T074）。
+- Added JSON output contracts and tests for all 33 `--json` commands (including `lint` on `start`/`dispatch`); removing a key or changing a value type now fails with the offending key path, and `docs/api.md` documents every command's keys (T074). / 为全部 33 个支持 `--json` 的命令新增输出契约与测试（含 `start`/`dispatch` 的 `lint` 字段）：删键或改类型会失败并指出键路径，`docs/api.md` 补齐每个命令的键说明（T074）。
 
 - Flag `doing` tasks that look stuck by combining file/commit activity with the latest agent session activity (`stale_hours`, default `3`): `atb status` prefixes `⚠` with an evidence-based reason, `atb status --stale` shows only stuck tasks, and `status --json`, `export --json`, and `atb serve` add `file_activity_at`, `session_activity_at`, `stale`, and `stale_reason` (T050). / 结合文件/提交活动与最近 agent 会话活动识别疑似卡住的 `doing` 任务（可在配置中设 `stale_hours`，默认 `3` 小时）：`atb status` 在空闲时长前加 `⚠` 并附带明确证据原因，新增 `atb status --stale` 仅列出卡住任务，`status --json`、`export --json` 与 `atb serve` 同步新增 `file_activity_at`、`session_activity_at`、`stale` 与 `stale_reason` 字段（T050）。
 
@@ -193,7 +301,7 @@ All notable changes to `atb` are documented in this file.
 
 - Refreshed bilingual READMEs (`README.md`, `README.zh-CN.md`), workflow guides (`docs/guide.md`, `docs/guide.zh-CN.md`), and API reference (`docs/api.md`) for Iteration 9: linked the Simplified Chinese Multi-Agent Cookbook (`docs/recipes.zh-CN.md`, using absolute GitHub URLs in `README.md`/`README.zh-CN.md` and relative links inside `docs/`), documented `POST /api/v1/issues/preview` and validated `issue`/`issue_url` on `POST /api/v1/tasks` plus the `+ New task` quick-import bar, updated Web Console Linear/Raycast keyboard navigation (`j`/`k`/`Enter`, `a`, `p`, refreshed `?`), updated `atb top` docs for `d`/`Enter` detail inspector & `u` daily standup overlay, and documented the upgraded `--demo` showcase (`[runners.*]` preview, `T002` `#42` → `Closes #42`, archivable `T007` vs dependency-protected `T001`). / 同步更新中英文 README（`README.md`、`README.zh-CN.md`）、协作指南（`docs/guide.md`、`docs/guide.zh-CN.md`）与 `docs/api.md` 以覆盖迭代 9：醒目接入简体中文多 Agent 实战菜谱（`docs/recipes.zh-CN.md`，`README.md`/`README.zh-CN.md` 严格使用绝对 GitHub URL，`docs/` 内使用相对链接），补齐 `POST /api/v1/issues/preview`、`POST /api/v1/tasks` 严格校验的 `issue`/`issue_url` 及 `+ 新建任务` 快速导入栏文档，更新 Web 控制台 Linear/Raycast 键盘导航（`j`/`k`/`Enter`、`a`、`p` 与动态刷新 `?`）、`atb top` 任务详情面板（`d`/`Enter`）与每日站会浮层（`u`），并补充升级版 `--demo` 演示仓库说明（`[runners.*]` 预演、`T002` `#42` → `Closes #42`、可归档 `T007` 与受依赖保护的 `T001`）。
 
-- Refreshed bilingual READMEs (`README.md`, `README.zh-CN.md`), workflow guides (`docs/guide.md`, `docs/guide.zh-CN.md`), and API reference (`docs/api.md`) for Iteration 8: added prominent links to the [Multi-Agent Cookbook](docs/recipes.md) (using absolute GitHub URLs in `README.md` for PyPI compatibility), updated all MCP tool counts to **21 tools** (13 read-only + 8 write, adding `atb_archive_list`, `atb_archive_apply`, and `atb_new` `from_issue`/`issue_repo`), and documented the Web Console zero-active/all-done hero empty state, `POST /api/v1/tasks/{id}/run` + `GET /api/v1/tasks/{id}/run-log` (`running`), and sanitized `issue`/`issue_url` metadata & clickable Issue tile. / 同步更新中英文 README（`README.md`、`README.zh-CN.md`）、协作指南（`docs/guide.md`、`docs/guide.zh-CN.md`）与 `docs/api.md` 以覆盖迭代 8：新增[多 Agent 实战菜谱（`docs/recipes.md`）](docs/recipes.md)醒目入口（`README.md` 严格使用绝对 GitHub URL 兼容 PyPI），全面更新原生 MCP 为 **21 个工具**（13 只读 + 8 写，新增 `atb_archive_list`、`atb_archive_apply` 与 `atb_new` 的 `from_issue`/`issue_repo`），并补齐 Web 控制台零活跃/全完成液态玻璃空态主卡、`POST /api/v1/tasks/{id}/run` 与 `GET /api/v1/tasks/{id}/run-log`（`running` 字段）及严格清洗的 `issue`/`issue_url` 与可点击 Issue 卡片文档。
+- Refreshed bilingual READMEs (`README.md`, `README.zh-CN.md`), workflow guides (`docs/guide.md`, `docs/guide.zh-CN.md`), and API reference (`docs/api.md`) for Iteration 8: added prominent links to the [Multi-Agent Cookbook](docs/recipes.md) (using absolute GitHub URLs in `README.md` for PyPI compatibility), and documented the Web Console zero-active/all-done hero empty state, `POST /api/v1/tasks/{id}/run` + `GET /api/v1/tasks/{id}/run-log` (`running`), and sanitized `issue`/`issue_url` metadata & clickable Issue tile. / 同步更新中英文 README（`README.md`、`README.zh-CN.md`）、协作指南（`docs/guide.md`、`docs/guide.zh-CN.md`）与 `docs/api.md` 以覆盖迭代 8：新增[多 Agent 实战菜谱（`docs/recipes.md`）](docs/recipes.md)醒目入口（`README.md` 严格使用绝对 GitHub URL 兼容 PyPI），并补齐 Web 控制台零活跃/全完成液态玻璃空态主卡、`POST /api/v1/tasks/{id}/run` 与 `GET /api/v1/tasks/{id}/run-log`（`running` 字段）及严格清洗的 `issue`/`issue_url` 与可点击 Issue 卡片文档。
 
 - Refreshed bilingual guides (`docs/guide.md`, `docs/guide.zh-CN.md`), API reference (`docs/api.md`), and GitHub showcase READMEs (`README.md`, `README.zh-CN.md`) for Iteration 7: documented `atb new --from-issue` / `--issue-repo` and automatic `Closes #N` in `atb pr` (`closes` field), the 6 new archive/batch/runner HTTP APIs, Web Console Live SSE pill, Archive Manager modal, batch Check/Sync preview, and `v` view toggle, embedded the pure-SVG architecture diagram (`docs/assets/architecture.svg`) via absolute GitHub raw URL, and upgraded the factual comparison matrix. / 同步更新中英文指南（`docs/guide.md`、`docs/guide.zh-CN.md`）、`docs/api.md` 与中英文 GitHub 展示页 README（`README.md`、`README.zh-CN.md`），完整覆盖迭代 7 新特性：`atb new --from-issue` / `--issue-repo` 与 `atb pr` 自动追加 `Closes #N`（含 `closes` 字段）、6 个新增归档/批量/Runner HTTP API、Web 控制台 SSE 实时胶囊、归档管理弹窗、一键批量检查/同步预演与 `v` 键切换视图，以绝对 raw URL 嵌入纯 SVG 架构图（`docs/assets/architecture.svg`）并升级客观方案对比表。
 
@@ -215,9 +323,9 @@ All notable changes to `atb` are documented in this file.
 
 - **Review readiness in `atb status` and `board --html`**: `atb status` and `board --html` add a `READY` column for tasks in `review` (`✓`, or `✗` with the first blocker code; HTML hover lists all blockers; other statuses show “—”), and `status --json` rows include `ready` and `blockers`. `status`, `board`, and `review --json` share one readiness check; a missing branch or worktree reports `missing_branch`. / **`atb status` 与 `board --html` 新增 `READY` 列**：为 `review` 状态任务显示 `✓` 或 `✗` 加第一个 blocker 代码（HTML 悬停显示全部 blocker；非 `review` 任务显示“—”），`status --json` 每行附带 `ready` 和 `blockers`。`status`、`board` 与 `review --json` 共用同一套就绪判断，分支或 worktree 缺失时报 `missing_branch`。
 
-- **Push workflow and unpushed-commit visibility**: `atb done --merge --push` pushes the target branch after merging (never uses `--force`; a rejected push keeps the merge and explains how to resolve it). Setting `push_after_done = true` in `.taskboard/config.toml` enables it by default, and `--no-push` overrides it. `atb status`, `board --html`, and `atb doctor` (WARN) show how many target commits are unpushed from local refs only. / **合并后推送与未推送提交数**：`atb done --merge --push` 在合并后推送目标分支（从不 `--force`；推送被拒时保留合并并给出处理提示），在 `.taskboard/config.toml` 设置 `push_after_done = true` 可设为默认，`--no-push` 可覆盖。`atb status`、`board --html` 和 `atb doctor`（WARN）仅凭本地引用显示目标分支未推送提交数。
+- **Push workflow and unpushed-commit visibility**: `atb done --merge --push` pushes the target branch after merging (never uses `--force`; a rejected push keeps the merge and explains how to resolve it). `atb status`, `board --html`, and `atb doctor` (WARN) show how many target commits are unpushed from local refs only. / **合并后推送与未推送提交数**：`atb done --merge --push` 在合并后推送目标分支（从不 `--force`；推送被拒时保留合并并给出处理提示）。`atb status`、`board --html` 和 `atb doctor`（WARN）仅凭本地引用显示目标分支未推送提交数。
 
-- **Windows support and CI matrix**: CI runs on Windows, macOS, and Ubuntu (Python 3.11–3.13). All subprocess and console I/O uses UTF-8 (Chinese titles no longer fail on cp1252 consoles), `--isolate-home` also redirects `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`, and recorded paths are normalized to `/`. / **支持 Windows 与跨平台 CI**：CI 覆盖 Windows、macOS、Ubuntu（Python 3.11–3.13）。所有子进程与终端输出统一 UTF-8（中文标题在 cp1252 终端不再报错），`--isolate-home` 同时重定向 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`，记录的路径统一使用 `/`。
+- **Windows support and CI matrix**: CI runs on Ubuntu (Python 3.11–3.14), macOS and Windows (Python 3.13). All subprocess and console I/O uses UTF-8 (Chinese titles no longer fail on cp1252 consoles), `--isolate-home` also redirects `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`, and recorded paths are normalized to `/`. / **支持 Windows 与跨平台 CI**：CI 覆盖 Ubuntu（Python 3.11–3.14）、macOS 和 Windows（Python 3.13）。所有子进程与终端输出统一 UTF-8（中文标题在 cp1252 终端不再报错），`--isolate-home` 同时重定向 `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`，记录的路径统一使用 `/`。
 
 - **Documentation refresh**: English and Chinese guides (`docs/guide.md`, `docs/guide.zh-CN.md`) and READMEs cover the full coordinator workflow (`doctor`, `log`, `gc`, `watch`, enriched `review`, `review --json`, `done --merge --push`, and the `READY` column), and document GitHub installation via `pipx install git+https://github.com/LingXi-fur/agent-taskboard`. / **文档补齐**：中英文指南（`docs/guide.md`、`docs/guide.zh-CN.md`）与 README 补全完整协调者工作流（`doctor`、`log`、`gc`、`watch`、增强后的 `review`、`review --json`、`done --merge --push` 与 `READY` 列），并说明通过 `pipx install git+https://github.com/LingXi-fur/agent-taskboard` 从 GitHub 安装。
 
@@ -279,7 +387,7 @@ All notable changes to `atb` are documented in this file.
 
 - The web console (`atb serve`) dark theme now uses an Apple-style neutral greyscale with a single `#0A84FF` accent, WCAG AA contrast and no card shadows (T058). / Web 控制台（`atb serve`）暗色主题改为苹果风中性灰阶，单一 `#0A84FF` 主色，满足 WCAG AA 对比度，去掉卡片阴影（T058）。
 
-- CI runs Python 3.11–3.13 on Ubuntu and Python 3.13 on `macos-15` and Windows, with 30-minute job timeouts; superseded pull-request runs are cancelled, pushes to `main` never are. A small workflow reruns a failed run once when every non-successful job was cancelled before a runner picked it up, and never when a step failed. CONTRIBUTING.md explains how to tell infrastructure failures from real ones (T046). / CI 在 Ubuntu 上跑 Python 3.11–3.13，在 `macos-15` 和 Windows 上各跑 Python 3.13，单 job 超时 30 分钟；PR 有新提交时取消旧运行，推送到 `main` 的运行从不取消。新增一个小 workflow：只有当所有未成功的 job 都是还没分到 runner 就被取消、且没有步骤失败时，才自动重跑一次。CONTRIBUTING.md 说明了怎样区分基础设施问题和真实失败（T046）。
+- CI runs Python 3.11–3.14 on Ubuntu and Python 3.13 on `macos-15` and Windows, with 30-minute job timeouts; superseded pull-request runs are cancelled, pushes to `main` never are. A small workflow reruns a failed run once when every non-successful job was cancelled before a runner picked it up, and never when a step failed. CONTRIBUTING.md explains how to tell infrastructure failures from real ones (T046). / CI 在 Ubuntu 上跑 Python 3.11–3.14，在 `macos-15` 和 Windows 上各跑 Python 3.13，单 job 超时 30 分钟；PR 有新提交时取消旧运行，推送到 `main` 的运行从不取消。新增一个小 workflow：只有当所有未成功的 job 都是还没分到 runner 就被取消、且没有步骤失败时，才自动重跑一次。CONTRIBUTING.md 说明了怎样区分基础设施问题和真实失败（T046）。
 
 ### Performance / 性能
 

@@ -99,7 +99,7 @@ class CorruptSheetTests(unittest.TestCase):
             repo = self._setup(Path(tmp))
             self._write_bad(repo, "T002")
 
-            result = self._atb(repo, "watch", "--interval", "0.1", "--timeout", "6")
+            result = self._atb(repo, "watch", "--interval", "0.1", "--timeout", "6", "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertIn("T002 任务单无法解析", result.stdout)

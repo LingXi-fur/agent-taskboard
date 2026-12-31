@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_pypi:
-        description: "Publish built distributions to PyPI via Trusted Publishing"
+        description: "Publish a matching version tag to PyPI and GitHub Releases"
         type: boolean
         required: false
         default: false
@@ -29,10 +29,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -42,18 +44,22 @@ jobs:
           git config --global user.email "release@example.com"
 
       - name: Verify tag matches package version
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' || inputs.publish_pypi == true
         run: |
           python - <<'PY'
           import os
+          import re
           import sys
           import tomllib
+
+          ref = os.environ["GITHUB_REF"]
+          if not re.fullmatch(r"refs/tags/v[0-9]+\.[0-9]+\.[0-9]+", ref):
+              raise SystemExit("Publishing requires a vX.Y.Z tag")
 
           sys.path.insert(0, "src")
           from agent_taskboard import __version__
 
-          tag = os.environ["GITHUB_REF_NAME"]
-          tag_version = tag.removeprefix("v")
+          tag_version = ref.removeprefix("refs/tags/v")
           pyproject_version = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
           if pyproject_version != __version__ or pyproject_version != tag_version:
               print(
@@ -106,6 +112,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-dist
+          overwrite: true
           path: dist/*
           if-no-files-found: error
 
@@ -114,8 +121,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     if: >-
-      startsWith(github.ref, 'refs/tags/v') ||
-      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true)
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' || inputs.publish_pypi == true)
     environment:
       name: pypi
       url: https://pypi.org/p/agent-taskboard
@@ -136,12 +143,15 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist/
+          skip-existing: true
 
   github-release:
     needs: verify-and-build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' || inputs.publish_pypi == true)
     permissions:
       contents: write
     defaults:
@@ -150,13 +160,31 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Download distribution artifacts
         uses: actions/download-artifact@v4
         with:
           name: release-dist
           path: dist
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Generate Homebrew formula for the attached sdist
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          sdists=(dist/*.tar.gz)
+          test "${#sdists[@]}" -eq 1
+          sdist="${sdists[0]}"
+          python scripts/gen_homebrew_formula.py \
+            --url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/${sdist##*/}" \
+            --sha256 "$(sha256sum "$sdist" | cut -d' ' -f1)" \
+            --output dist/agent-taskboard.rb
 
       - name: Extract release notes from CHANGELOG.md
         run: |
@@ -184,13 +212,14 @@ jobs:
           Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
           PY
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/*.whl \
-            dist/*.tar.gz \
-            dist/SHA256SUMS.txt \
-            --title "${GITHUB_REF_NAME}" \
-            --notes-file release-notes.md
+          assets=(dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt dist/agent-taskboard.rb)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md
+          fi

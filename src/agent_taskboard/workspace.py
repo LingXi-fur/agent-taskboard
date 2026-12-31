@@ -32,6 +32,7 @@ from . import sheet as sheet_mod
 from .errors import AtbError, ConfigError
 
 _ATTENTION_PRIORITY: dict[str, int] = {
+    "conflict_error": 0,
     "conflict": 0,
     "stale": 1,
     "blocked": 2,
@@ -58,19 +59,50 @@ class WorkspaceRepo:
     error: str | None = None
 
 
+def expand_path(path: str | os.PathLike) -> Path:
+    try:
+        return Path(path).expanduser()
+    except RuntimeError as exc:
+        raise ConfigError(f"Cannot expand {path!s}. Use an absolute path without '~'.") from exc
+
+
 def default_workspace_path() -> Path:
     """Return the default workspace config path (``~/.config/atb/workspace.toml``)."""
     xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else Path(os.environ.get("HOME") or Path.home()) / ".config"
+    try:
+        base = Path(xdg) if xdg else Path(os.environ.get("HOME") or Path.home()) / ".config"
+    except (RuntimeError, OSError) as exc:
+        raise ConfigError(
+            "Cannot locate HOME. Pass --file <path> to workspace status "
+            "or --out <path> to workspace init."
+        ) from exc
     return base / "atb" / "workspace.toml"
 
 
 def _inspect_repo(name: str, raw_path: str, base_dir: Path) -> WorkspaceRepo:
-    expanded = Path(raw_path).expanduser()
+    expanded = expand_path(raw_path)
     resolved = (base_dir / expanded).resolve() if not expanded.is_absolute() else expanded.resolve()
     if not resolved.is_dir():
         return WorkspaceRepo(name=name, path=resolved, available=False, error="directory not found")
-    if not (resolved / ".taskboard" / "config.toml").is_file():
+    if ((resolved / "HEAD").is_file() and (resolved / "objects").is_dir()
+            and not (resolved / ".git").exists()):
+        with gitops.per_worktree():
+            bare = gitops._run(["rev-parse", "--is-bare-repository"], cwd=resolved, check=False)
+        if bare.stdout.strip() == "true":
+            return WorkspaceRepo(name, resolved, False, "bare Git storage has no checkout")
+    kind = config.checkout_kind(resolved)
+    if kind == "invalid":
+        return WorkspaceRepo(name, resolved, False, "invalid Git checkout metadata")
+    if kind == "linked":
+        coordinator = config.linked_coordinator_root(resolved)
+        if coordinator is not None and _is_initialized_repo(coordinator):
+            resolved = coordinator
+        else:
+            try:
+                resolved = config.find_board_root(resolved)
+            except (AtbError, OSError, RuntimeError):
+                return WorkspaceRepo(name, resolved, False, "cannot resolve coordinator board")
+    if not _is_initialized_repo(resolved):
         return WorkspaceRepo(
             name=name,
             path=resolved,
@@ -82,7 +114,7 @@ def _inspect_repo(name: str, raw_path: str, base_dir: Path) -> WorkspaceRepo:
 
 def load_workspace(path: str | os.PathLike) -> list[WorkspaceRepo]:
     """Parse a workspace TOML file and validate each declared repository."""
-    ws_path = Path(path).expanduser().resolve()
+    ws_path = expand_path(path).resolve()
     if not ws_path.is_file():
         raise ConfigError(f"workspace file not found: {ws_path}")
     try:
@@ -106,7 +138,7 @@ def load_workspace(path: str | os.PathLike) -> list[WorkspaceRepo]:
             name = (
                 raw_name.strip()
                 if isinstance(raw_name, str) and raw_name.strip()
-                else Path(raw_path).expanduser().name
+                else expand_path(raw_path).name
             )
             entries.append((name, raw_path.strip()))
     elif isinstance(raw_repos, dict):
@@ -126,13 +158,19 @@ def load_workspace(path: str | os.PathLike) -> list[WorkspaceRepo]:
     if not entries:
         raise ConfigError(f"workspace file {ws_path} defines 0 repositories")
 
-    seen: set[str] = set()
+    seen: dict[str, Path] = {}
+    boards: set[Path] = set()
     repos: list[WorkspaceRepo] = []
     for name, raw_path in entries:
-        if not name or name in seen:
+        repo = _inspect_repo(name, raw_path, ws_path.parent)
+        if not name or (name in seen and (not repo.available or seen[name] != repo.path)):
             raise ConfigError(f"duplicate or empty workspace repo name: {name!r}")
-        seen.add(name)
-        repos.append(_inspect_repo(name, raw_path, ws_path.parent))
+        seen[name] = repo.path
+        if repo.available:
+            if repo.path in boards:
+                continue  # Keep the first configured name for this coordinator.
+            boards.add(repo.path)
+        repos.append(repo)
     return repos
 
 
@@ -199,21 +237,7 @@ def render_workspace_toml(entries: list[tuple[str, Path]]) -> str:
 
 
 def _is_linked_worktree(directory: Path) -> bool:
-    """Return True when ``directory`` is a linked git worktree, not a main repo."""
-    dot_git = directory / ".git"
-    if not dot_git.is_file():
-        return False
-    try:
-        lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return False
-    if not lines:
-        return False
-    first = lines[0].strip()
-    if not first.startswith("gitdir:"):
-        return False
-    gitdir = first[len("gitdir:"):].strip().replace("\\", "/")
-    return "/worktrees/" in gitdir
+    return config.checkout_kind(directory) == "linked"
 
 
 def _is_initialized_repo(directory: Path) -> bool:
@@ -242,7 +266,7 @@ def discover_repos(
 
     for raw_root in roots:
         try:
-            root = Path(raw_root).expanduser().resolve()
+            root = expand_path(raw_root).resolve()
         except OSError:
             continue
         if not root.is_dir():
@@ -256,7 +280,7 @@ def discover_repos(
                 continue
             visited_min_depth[current] = depth
 
-            if _is_linked_worktree(current):
+            if config.checkout_kind(current) in ("linked", "invalid"):
                 continue
 
             if _is_initialized_repo(current):
@@ -377,7 +401,7 @@ def _file_activity_timestamp(
 ) -> float | None:
     if commit_ts is None:
         try:
-            commit_ts = gitops.commit_time(branch, cwd=repo_root)
+            commit_ts = gitops.commit_time(f"refs/heads/{branch}", cwd=repo_root)
         except (gitops.GitError, OSError):
             commit_ts = None
     activity = commit_ts
@@ -447,11 +471,65 @@ def _inspect_repo_summary(
     if not active_sheets:
         return entry, []
 
-    repo_attention: list[dict[str, Any]] = []
-    branches = _branch_snapshot(cfg, repo.path)
+    for attempt in range(2):
+        branches = _branch_snapshot(cfg, repo.path)
+        snapshot = checks.snapshot_target_merges(
+            cfg, branches, repo.path, active_sheets, live_reviews_only=True,
+        )
+        # Discard all counters and attention entries from a superseded pass.
+        summary = entry.copy()
+        attention, reviews = _inspect_active_tasks(
+            repo, cfg, active_sheets, summary, now, snapshot.branches, snapshot.target_tip, snapshot.merges,
+        )
+        if not reviews:
+            break
+        target_changed, moved = snapshot.changed_refs(cfg.target, repo.path, reviewed=reviews)
+        if snapshot.target_tip and not target_changed and not moved:
+            break
+        if not attempt and (target_changed or moved):
+            continue
+        invalid_target = target_changed or not snapshot.target_tip
+        moved_ids = {s.id for s in active_sheets if s.branch in moved}
+        affected = reviews.keys() if invalid_target else reviews.keys() & moved_ids
+        message = ("target" if invalid_target else "task") + " branch moved or unavailable while checking review"
+        summary["target_merge_error"] = message
+        attention = [
+            a for a in attention if a["kind"] != "conflict" or (
+                a["task"] not in moved_ids and a["peer"] not in moved_ids
+                and (a["peer"] or not invalid_target)
+            )
+        ]
+        summary["conflicts"] = sum(a["kind"] == "conflict" for a in attention)
+        for item in attention:
+            if item["task"] in affected and item["kind"] in ("ready", "blocked"):
+                if item["kind"] == "ready":
+                    summary["ready"] -= 1
+                    summary["blocked"] += 1
+                item.update(kind="blocked", detail="doctor_fail")
+        for name in ([cfg.target] if invalid_target else sorted(affected)):
+            attention.append({
+                "repo": repo.name, "kind": "conflict_error", "task": name,
+                "peer": None, "title": "", "agent": "", "detail": message,
+            })
+        break
+    return summary, attention
 
+
+def _inspect_active_tasks(
+    repo: WorkspaceRepo, cfg: config.Config, active_sheets: list[sheet_mod.Sheet],
+    entry: dict[str, Any], now: float, branches: dict, target_tip: str,
+    target_merges: dict[str, list[str] | gitops.GitError],
+) -> tuple[list[dict[str, Any]], checks.ReviewedCheckouts]:
+    repo_attention: list[dict[str, Any]] = []
+    reviews = {}
+    changes: dict[str, tuple[list[str], list[str]]] = {}
     for item in active_sheets:
-        test_result = checks.last_test_result(repo.path, item.id)
+        branch_entry = branches.get(item.branch) if item.branch else None
+        evidence = checks.evaluate_test_evidence(
+            repo.path, cfg, item, current_head=branch_entry["tip"] if branch_entry else None,
+            head_resolved=True,
+        )
+        test_result = checks.test_status(evidence)
 
         if not item.branch:
             if item.status == "review":
@@ -474,7 +552,6 @@ def _inspect_repo_summary(
             continue
 
         worktree = checks.resolve_worktree(cfg, item)
-        branch_entry = branches.get(item.branch)
         if branch_entry is None or not worktree.exists():
             if item.status == "review":
                 _, blockers, _ = render.evaluate_readiness(
@@ -496,16 +573,16 @@ def _inspect_repo_summary(
             continue
 
         try:
-            if "ahead" in branch_entry:
-                ahead = int(branch_entry["ahead"])
-            else:
-                ahead, _behind = checks.task_ahead_behind(item, cfg, repo.path)
+            ahead, _behind = checks.snapshot_counts(
+                branch_entry, target_tip, item.base, repo.path, gitops.rev_list_count,
+            )
 
-            uncommitted_entries = gitops.uncommitted_entries(worktree)
+            uncommitted_entries, actual_branch, initial = checks.board_checkout(worktree, item, branch_entry, repo.path)
             uncommitted_paths = [
                 path for _st, paths in uncommitted_entries for path in paths
             ]
-            committed = checks.task_committed(item, cfg, repo.path)
+            committed = checks.snapshot_committed(branch_entry, target_tip, item.base, ahead, repo.path)
+            changes[item.id] = (committed, uncommitted_paths)
             all_paths = list(dict.fromkeys(committed + uncommitted_paths))
             denied, outside = checks.classify_violations(
                 all_paths, item.allow, item.deny
@@ -549,25 +626,11 @@ def _inspect_repo_summary(
                 })
 
             if item.status == "review":
-                target_conflicts: list[str] = []
-                target_merge_error: str | None = None
-                doctor_fails: list[str] = []
-                try:
-                    target_conflicts = gitops.merge_tree_conflicts(
-                        cfg.target, item.branch, cwd=repo.path
-                    )
-                except gitops.GitError as exc:
-                    target_merge_error = str(exc)
-                try:
-                    actual_branch = gitops.current_branch(cwd=worktree)
-                    if actual_branch != item.branch:
-                        doctor_fails.append(
-                            f"[active] {item.id} worktree is on {actual_branch!r} "
-                            f"instead of {item.branch!r}"
-                        )
-                except gitops.GitError as exc:
-                    doctor_fails.append(f"[active] {item.id} worktree error: {exc}")
-
+                reviews[item.id] = (item.branch, worktree if actual_branch == item.branch else None, initial)
+                target_conflicts, target_merge_error, doctor_fails = checks.review_checks(
+                    item, cfg, repo.path, actual_branch, target_merges.get(item.branch),
+                    target_tip=target_tip, task_tip=branch_entry["tip"],
+                )
                 ready, blockers, _warnings = render.evaluate_readiness(
                     task_id=item.id,
                     denied=denied,
@@ -616,11 +679,13 @@ def _inspect_repo_summary(
                     "detail": "missing_branch",
                 })
 
-    conflict_info = checks.compute_conflicts(active_sheets, cfg, repo.path)
+    conflict_info = checks.compute_conflicts(
+        active_sheets, cfg, repo.path, changes=changes, branches=branches, target_tip=target_tip,
+    )
     real_conflicts = conflict_info["conflicts"]
     drift_entries = conflict_info["drift"]
     entry["conflicts"] = len(real_conflicts) + len(drift_entries)
-    sheets_by_id = {s.id: s for s in sheets}
+    sheets_by_id = {s.id: s for s in active_sheets}
 
     for conflict in real_conflicts:
         task_id = conflict["a"]
@@ -651,7 +716,7 @@ def _inspect_repo_summary(
             "detail": f"target drift: {files_text}" if files_text else "target drift",
         })
 
-    return entry, repo_attention
+    return repo_attention, reviews
 
 
 def collect_workspace_summary(
@@ -667,6 +732,7 @@ def collect_workspace_summary(
     items: list[dict[str, Any]] = []
     attention: list[dict[str, Any]] = []
 
+    boards: set[Path] = set()
     for repo in repos:
         if not repo.available:
             items.append(
@@ -674,6 +740,14 @@ def collect_workspace_summary(
             )
             continue
         try:
+            # Callers may supply WorkspaceRepo directly, bypassing load_workspace.
+            repo = _inspect_repo(repo.name, str(repo.path), Path.cwd())
+            if not repo.available:
+                items.append(_empty_repo_summary(repo.name, available=False, error=repo.error))
+                continue
+            if repo.path in boards:
+                continue
+            boards.add(repo.path)
             entry, repo_attention = _inspect_repo_summary(repo, now=now)
         except Exception as exc:  # noqa: BLE001 — isolate broken repos cleanly
             msg = (
@@ -711,6 +785,8 @@ def collect_workspace_summary(
         "conflicts": sum(item["conflicts"] for item in items if item["available"]),
         "total": sum(item["total"] for item in items if item["available"]),
     }
+    if any(item.get("target_merge_error") for item in items):
+        totals["conflicts_incomplete"] = True
 
     return {
         "enabled": bool(repos),
@@ -750,6 +826,9 @@ def render_workspace_status(
             f" · stale {totals.get('stale', 0)} · conflicts {totals.get('conflicts', 0)}"
         )
 
+    if totals.get("conflicts_incomplete"):
+        lines[-1] += "（目标冲突未核实）" if zh else " (target conflicts unverified)"
+
     for repo in repos:
         name = repo.get("name", "?")
         if not repo.get("available"):
@@ -757,6 +836,8 @@ def render_workspace_status(
             lines.append(f"  [!] {name}: {err}")
             continue
         flags: list[str] = []
+        if repo.get("target_merge_error"):
+            flags.append("目标冲突未核实" if zh else "target conflicts unverified")
         if repo.get("conflicts"):
             flags.append(f"conflicts={repo['conflicts']}")
         if repo.get("stale"):

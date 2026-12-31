@@ -15,24 +15,34 @@ rather than zeroed. Override the data directory with ``ATB_OPENCODE_HOME``.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import math
 import os
 import sqlite3
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
+from ..cache import CacheRecord, ParseCache, encode_meta, is_disabled
+from . import _paths
+from ._sqlite import sqlite_uri as _sqlite_uri
 from .base import (
     AdapterError,
     Session,
     SessionEvent,
+    adapter_home as home,
     add_usage,
     classify_state,
     epoch_ms,
     evidence_text,
     finish_usage,
-    home,
     usage_bucket,
     pretty_model,
     summarize,
@@ -68,6 +78,167 @@ def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
 def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(row[1]) for row in rows}
+
+
+@contextmanager
+def _reader(path: Path) -> Iterator[sqlite3.Connection]:
+    connection = sqlite3.connect(_sqlite_uri(path), uri=True, timeout=5.0)
+    try:
+        connection.execute("PRAGMA query_only = 1")
+        connection.execute("BEGIN")  # One read snapshot across summaries and parts.
+        yield connection
+    finally:
+        connection.close()
+
+
+def _generation(path: Path) -> list | None:
+    """File identity and change indicators, including uncheckpointed commits."""
+    try:
+        st = path.stat()
+        try:
+            wal = path.with_name(path.name + "-wal").stat()
+        except FileNotFoundError:
+            wal = None
+    except OSError:
+        return None
+    if not st.st_ino or (wal and wal.st_size and not wal.st_ino):
+        # Replacement can preserve every timestamp and size. Bypass reuse.
+        return None
+    return [
+        [st.st_dev, st.st_ino], st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+        # A first reader can create a zero-byte WAL without a commit.
+        [wal.st_ino, wal.st_size, wal.st_mtime_ns, wal.st_ctime_ns]
+        if wal and wal.st_size else None,
+    ]
+
+
+def _utf8_text(value: str) -> str:
+    return value.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _stamp_value(value: Any) -> Any:
+    """Encode exceptional SQLite scalars without conflating them with text."""
+    if isinstance(value, (bytes, bytearray)):
+        return ["bytes", base64.b64encode(value).decode("ascii")]
+    if isinstance(value, float) and not math.isfinite(value):
+        return ["float", str(value)]
+    if isinstance(value, str) and not value.isascii():
+        escaped = _utf8_text(value)
+        if escaped != value:
+            return ["surrogate", ascii(value)]
+    return value
+
+
+def _session_stamps(
+    connection: sqlite3.Connection, rows: list[tuple], identity: list, columns: set[str],
+) -> dict[str, list]:
+    # Exclude title (unused). Include the raw model and all session counters.
+    stamps = {
+        str(row[0]): [identity, _stamp_value(row[1]), *map(_stamp_value, row[3:])]
+        for row in rows
+    }
+    ids = list(stamps)
+    ordinal = "MAX(ordinal)" if "ordinal" in columns else "NULL"
+    for table, maxima in (
+        ("session_message", "MAX(time_created), MAX(id)"),
+        ("session_part", f"MAX(message_id), {ordinal}"),
+    ):
+        if table == "session_part" and not {"session_id", "message_id"} <= columns:
+            continue
+        # Both GROUP BYs use covering indexes. time_updated and data would
+        # require visiting every table row, including large overflow pages.
+        for start in range(0, len(ids), 900):
+            chunk = ids[start:start + 900]
+            query = f"""SELECT session_id, COUNT(*), {maxima} FROM {table}
+                        WHERE session_id IN ({','.join('?' * len(chunk))})
+                        GROUP BY session_id"""
+            for sid, count, latest, last in connection.execute(query, chunk):
+                stamps[str(sid)].append([table, count, _stamp_value(latest), _stamp_value(last)])
+    return stamps
+
+
+def _part_rows(
+    connection: sqlite3.Connection, columns: set[str], where: str, args,
+    *, descending: bool = False,
+) -> sqlite3.Cursor:
+    ordinal = "ordinal" if "ordinal" in columns else "NULL"
+    created = "time_created" if "time_created" in columns else "NULL"
+    direction = "DESC" if descending else "ASC"
+    order = f"message_id {direction}"
+    if "ordinal" in columns:
+        order += f", ordinal {direction}"
+    return connection.execute(
+        f"""SELECT message_id, {ordinal}, {created}, data FROM session_part
+            WHERE {where} ORDER BY {order}""", args,
+    )
+
+
+def _sqlite_sort_key(value: Any) -> tuple:
+    """SQLite's storage class order, including loosely typed legacy columns."""
+    if value is None:
+        return (0, 0)
+    if isinstance(value, (int, float)):
+        return (0, 1) if isinstance(value, float) and math.isnan(value) else (1, value)
+    if isinstance(value, str):
+        return (2, value)
+    if isinstance(value, (bytes, bytearray)):
+        return (3, bytes(value))
+    return (4, str(value))
+
+
+def _part_order(row: tuple) -> tuple:
+    _, ordinal, created, _ = row
+    return _sqlite_sort_key(ordinal), _sqlite_sort_key(created)
+
+
+def _event_rows(connection: sqlite3.Connection, sid: str):
+    messages = connection.execute(
+        """SELECT id, type, time_created, data FROM session_message
+           WHERE session_id = ? ORDER BY time_created ASC, id ASC""", (sid,),
+    )
+    columns = _table_columns(connection, "session_part")
+    parts = ()
+    if {"session_id", "message_id", "data"} <= columns:
+        parts = _part_rows(connection, columns, "session_id = ?", (sid,))
+    return messages, parts
+
+
+def _hashed_rows(rows, digest):
+    """Fingerprint the same input used to build events, without a second query."""
+    if digest is None:
+        yield from rows
+        return
+    digest.update(b"table")
+    for row in rows:
+        raw = row[-1]
+        if isinstance(raw, str):
+            tag, payload = b"S", raw.encode("utf-8", errors="surrogatepass")
+        elif isinstance(raw, (bytes, bytearray)):
+            tag, payload = b"B", bytes(raw)
+        else:
+            tag, payload = b"O", repr(raw).encode("utf-8", errors="surrogatepass")
+        digest.update(repr((*row[:-1], tag, len(payload))).encode("utf-8", errors="surrogatepass"))
+        digest.update(payload)
+        yield row
+
+
+def _safe_int(value: Any) -> int | None:
+    if value is None or isinstance(value, (bool, bytes, bytearray)):
+        return None
+    try:
+        return int(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _json_dict(raw) -> dict | None:
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _usage_from_tokens(tokens: Any) -> dict[str, int] | None:
@@ -145,184 +316,247 @@ class OpenCodeAdapter:
         self._root = root
 
     def db_path(self) -> Path:
-        if self._root is not None:
-            return Path(self._root) / "opencode.db"
-        override = os.environ.get("ATB_OPENCODE_HOME")
-        if override:
-            return Path(override) / "opencode.db"
-        data_home = os.environ.get("XDG_DATA_HOME")
-        if data_home:
-            return Path(data_home) / "opencode" / "opencode.db"
-        local_appdata = os.environ.get("LOCALAPPDATA")
-        if local_appdata:
-            return Path(local_appdata) / "opencode" / "opencode.db"
-        return home() / ".local" / "share" / "opencode" / "opencode.db"
+        return _paths.opencode_db_path(self._root, get_home=home)
 
     def available(self) -> bool:
-        return self.db_path().is_file()
+        return _paths.opencode_available(self.db_path())
 
-    def sessions(self, since: datetime) -> Iterator[Session]:
-        db_path = self.db_path()
-        if not db_path.is_file():
+    def sessions(
+        self, since: datetime, *, cache: ParseCache | None = None
+    ) -> Iterator[Session]:
+        real_path = Path(os.path.realpath(self.db_path()))
+        if not real_path.is_file():
             return
         since_ms = int(since.timestamp() * 1000)
-        uri = f"file:{db_path.as_posix()}?mode=ro"
+        if cache is not None and is_disabled():
+            cache = None
+        before = _generation(real_path) if cache is not None else None
         try:
-            # mode=ro: no journal, no write lock, WAL readers coexist with the
-            # running app's writer.
-            connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+            with _reader(real_path) as connection:
+                columns = _table_columns(connection, "session_v2")
+                reasoning = "tokens_reasoning" if "tokens_reasoning" in columns else "NULL"
+                rows = connection.execute(
+                    f"""
+                    SELECT id, directory, title, model, time_created, time_updated,
+                           time_busy, time_idle, time_archived,
+                           tokens_input, tokens_output, {reasoning},
+                           tokens_cache_read, tokens_cache_write
+                    FROM session_v2
+                    WHERE time_updated >= ?
+                    ORDER BY time_updated DESC
+                    """,
+                    (since_ms,),
+                ).fetchall()
+                now = utcnow()
+                sessions = [
+                    session for row in rows
+                    if (session := self._session_from_row(row, now, real_path)) is not None
+                ]
+                if cache is None:
+                    self._attach_last_messages(connection, sessions)
+                else:
+                    # Don't label an older read snapshot with a newer file identity.
+                    generation = _generation(real_path)
+                    if generation is None or generation != before:
+                        self._attach_last_messages(connection, sessions)
+                        for session in sessions:
+                            cache.mark_seen(NAME, real_path, member=session.id)
+                    else:
+                        self._cached_sessions(connection, real_path, rows, sessions, cache, generation)
+                    if since_ms > 0:
+                        # Windowed exports finish (and prune) the shared cache.
+                        for (sid,) in connection.execute(
+                            "SELECT id FROM session_v2 WHERE time_updated < ?", (since_ms,)
+                        ):
+                            cache.mark_seen(NAME, real_path, member=str(sid))
         except sqlite3.Error as exc:
-            raise AdapterError(f"cannot open {db_path.name}: {exc}") from exc
-        try:
-            connection.execute("PRAGMA query_only = 1")
-            columns = _table_columns(connection, "session_v2")
-            reasoning_expr = (
-                "tokens_reasoning" if "tokens_reasoning" in columns else "NULL"
-            )
-            rows = connection.execute(
-                f"""
-                SELECT id, directory, title, model, time_created, time_updated,
-                       time_busy, time_idle, time_archived,
-                       tokens_input, tokens_output, {reasoning_expr},
-                       tokens_cache_read, tokens_cache_write
-                FROM session_v2
-                WHERE time_updated >= ?
-                ORDER BY time_updated DESC
-                """,
-                (since_ms,),
-            ).fetchall()
-        except sqlite3.Error as exc:
-            # close before raising: on Windows an open handle keeps the file
-            # locked, which would break test cleanup (and any external tool)
-            connection.close()
             raise AdapterError(f"cannot read sessions: {exc}") from exc
-
-        now = utcnow()
-        sessions = [
-            self._session_from_row(row, now) for row in rows
-        ]
-        sessions = [item for item in sessions if item is not None]
-        try:
-            self._attach_last_messages(connection, sessions)
-        finally:
-            connection.close()
+        if cache is not None and since_ms <= 0:
+            cache.mark_adapter_complete(NAME)
         yield from sessions
+
+    def _cached_sessions(
+        self, connection: sqlite3.Connection, real_path: Path, rows: list[tuple],
+        sessions: list[Session], cache: ParseCache, generation: list,
+    ) -> None:
+        columns = _table_columns(connection, "session_part")
+        stamps = _session_stamps(connection, rows, generation[0], columns)
+        misses = []
+        changed = []
+        records = {}
+        for session in sessions:
+            sid = session.id
+            record = cache.get(NAME, real_path, None, member=sid, stamp=stamps[sid])
+            if record is None or record.meta["id"] != sid:
+                misses.append(session)
+                continue
+            extra = record.meta["extra"]
+            role = extra.get("last_message_role")
+            if role not in ("", "assistant", "user"):
+                misses.append(session)
+                continue
+            # An edit in place can leave every covering-index value unchanged.
+            # Only recheck the bounded message tail when the DB or WAL changed.
+            if extra.get("generation") != generation:
+                current = self._last_message(connection, sid, columns)
+                if current != (record.meta["last_message"], role):
+                    session.last_message, session.last_message_role = current
+                    changed.append(session)
+                    continue
+                extra["generation"] = generation
+                cache.mark_dirty(record)
+            session.last_message = record.meta["last_message"]
+            session.last_message_role = role
+            records[sid] = record
+
+        if misses:
+            self._attach_last_messages(connection, misses)
+        for session in misses + changed:
+            sid = session.id
+            meta = encode_meta(
+                session_id=sid, last_message=session.last_message,
+                extra={"last_message_role": session.last_message_role, "generation": generation},
+            )
+            records[sid] = cache.put(NAME, real_path, None, meta, member=sid, stamp=stamps[sid])
+
+        for session in sessions:
+            session.events_loader = partial(self._cached_events, real_path, cache, records[session.id])
 
     def _attach_last_messages(
         self, connection: sqlite3.Connection, sessions: list[Session]
     ) -> None:
-        """Fill ``last_message`` for every session with grouped queries."""
-        by_id = {session.id: session for session in sessions}
-        remaining = set(by_id)
-        has_parts = _table_exists(connection, "session_part")
-        while remaining:
-            chunk = sorted(remaining)[:100]
-            placeholders = ",".join("?" * len(chunk))
-            part_texts: dict[str, str] = {}
-            if has_parts:
-                try:
-                    part_cursor = connection.execute(
-                        """
-                        SELECT message_id, data FROM session_part
-                        WHERE session_id IN (%s) AND type = 'text'
-                        ORDER BY ordinal DESC, time_created DESC
-                        """ % placeholders,
-                        chunk,
-                    )
-                    for message_id, raw_part in part_cursor:
-                        mid = str(message_id)
-                        if mid in part_texts:
-                            continue
-                        text = self._part_text(raw_part)
-                        if text:
-                            part_texts[mid] = text
-                except sqlite3.Error:
-                    part_texts = {}
-            try:
-                cursor = connection.execute(
-                    """
-                    SELECT id, session_id, type, data FROM session_message
-                    WHERE session_id IN (%s)
-                    ORDER BY time_created DESC
-                    """ % placeholders,
-                    chunk,
+        columns = _table_columns(connection, "session_part")
+        for session in sessions:
+            if not session.last_message:
+                session.last_message, session.last_message_role = self._last_message(
+                    connection, session.id, columns
                 )
-                pending = set(chunk)
-                for message_id, session_id, msg_type, raw in cursor:
-                    sid = str(session_id)
-                    if sid not in pending:
-                        continue
-                    if str(msg_type or "") in _NON_CONVERSATION_TYPES:
-                        continue
-                    session = by_id.get(sid)
-                    if session is None or session.last_message:
-                        pending.discard(sid)
-                        continue
-                    text = self._message_text(raw)
-                    if not text and part_texts:
-                        text = part_texts.get(str(message_id), "")
-                    if text:
-                        session.last_message = text
-                        role = str(msg_type or "")
-                        session.last_message_role = (
-                            "assistant" if role == "assistant" else
-                            "user" if role == "user" else "")
-                        pending.discard(sid)
-                        if not pending:
-                            break
-                remaining -= set(chunk)
-            except sqlite3.Error as exc:
-                raise AdapterError(f"cannot read messages: {exc}") from exc
 
-    def _events_for(self, session_id: str) -> list[SessionEvent]:
-        """Timestamped, body-free events for one session (read-only)."""
-        db_path = self.db_path()
-        uri = f"file:{db_path.as_posix()}?mode=ro"
+    def _last_message(
+        self, connection: sqlite3.Connection, sid: str, columns: set[str],
+    ) -> tuple[str, str]:
+        cursor = connection.execute(
+            """SELECT id, type, data FROM session_message
+               WHERE session_id = ? ORDER BY time_created DESC, id DESC""",
+            (sid,),
+        )
         try:
-            connection = sqlite3.connect(uri, uri=True, timeout=5.0)
-        except sqlite3.Error:
-            return []
-        parts_by_message: dict[str, list[dict[str, Any]]] = {}
-        try:
-            connection.execute("PRAGMA query_only = 1")
-            rows = connection.execute(
-                """
-                SELECT id, type, time_created, data FROM session_message
-                WHERE session_id = ? ORDER BY time_created ASC
-                """,
-                (session_id,),
-            ).fetchall()
-            if _table_exists(connection, "session_part"):
-                part_rows = connection.execute(
-                    """
-                    SELECT message_id, data FROM session_part
-                    WHERE session_id = ?
-                    ORDER BY ordinal ASC, time_created ASC
-                    """,
-                    (session_id,),
-                ).fetchall()
-                for message_id, raw_part in part_rows:
-                    if not raw_part:
+            while page := cursor.fetchmany(8):
+                candidates = []
+                inline = None
+                for mid, kind, raw in page:
+                    if kind in _NON_CONVERSATION_TYPES:
                         continue
-                    try:
-                        parsed = json.loads(raw_part)
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-                    if isinstance(parsed, dict):
-                        parts_by_message.setdefault(str(message_id), []).append(parsed)
-        except sqlite3.Error:
-            return []
+                    role = kind if kind in ("assistant", "user") else ""
+                    text = self._message_text(raw)
+                    if text:
+                        inline = (text, role)
+                        break
+                    candidates.append((mid, role))
+
+                if candidates and {"message_id", "data"} <= columns:
+                    texts = self._candidate_texts(connection, sid, columns, candidates)
+                    for mid, role in candidates:
+                        if mid in texts:
+                            return texts[mid], role
+                if inline:
+                    return inline
+            return "", ""
         finally:
-            connection.close()
+            cursor.close()
+
+    def _candidate_texts(
+        self, connection: sqlite3.Connection, sid: str, columns: set[str],
+        candidates: list[tuple[str, str]],
+    ) -> dict[str, str]:
+        ids = [mid for mid, _ in candidates]
+        where = f"message_id IN ({','.join('?' * len(ids))})"
+        if "type" in columns:
+            where += " AND type = 'text'"
+        if "session_id" in columns:
+            where += " AND session_id = ?"
+            ids.append(sid)
+        # Walk the PK backwards. Mixing ASC and DESC forces a temporary
+        # sort for multi-ID lookups. Message priority comes from the page.
+        rows = _part_rows(connection, columns, where, ids, descending=True)
+        texts = {}
+        best = {}
+        for row in rows:
+            mid, _, _, raw = row
+            key = _part_order(row)
+            if mid in best and key <= best[mid]:
+                continue
+            text = self._part_text(raw, require_type="type" not in columns)
+            if text:
+                best[mid] = key
+                texts[mid] = text
+        return texts
+
+    def _cached_events(
+        self, real_path: Path, cache: ParseCache, record: CacheRecord,
+    ) -> list[SessionEvent]:
+        # Direct adapter callers can explicitly flush metadata before reading
+        # events. A clean disk hit alone must not interrupt an export batch.
+        events = self._load_events(real_path, cache, record)
+        if record.flushed and record.dirty and not cache.auto_flush_late:
+            cache.flush(only=record)
+        return events
+
+    def _load_events(
+        self, real_path: Path, cache: ParseCache, record: CacheRecord,
+    ) -> list[SessionEvent]:
+        sid = record.meta["id"]
+        extra = record.meta["extra"]
+        generation = extra["generation"]
+        if record.has_events:
+            valid = extra.get("event_generation") == generation
+            if not valid:
+                # Validate same-count edits lazily, without parsing historical JSON.
+                try:
+                    with _reader(real_path) as connection:
+                        digest = hashlib.sha256()
+                        for rows in _event_rows(connection, sid):
+                            for _ in _hashed_rows(rows, digest):
+                                pass
+                    valid = digest.hexdigest() == extra.get("event_digest")
+                except sqlite3.Error:
+                    return []
+            if valid:
+                events = cache.decode_events(record)
+                if events is not None:
+                    if extra.get("event_generation") != generation:
+                        extra["event_generation"] = generation
+                        cache.mark_dirty(record)
+                    return events
+        return self._events_for(sid, real_path=real_path, cache=cache, record=record)
+
+    def _events_for(
+        self, session_id: str, *, real_path: Path | None = None, cache: ParseCache | None = None,
+        record: CacheRecord | None = None,
+    ) -> list[SessionEvent]:
+        """Timestamped, body-free events for one session (read-only)."""
+        if real_path is None:
+            real_path = Path(os.path.realpath(self.db_path()))
+        digest = hashlib.sha256() if record is not None else None
+        parts_by_message: dict[str, list[str]] = {}
+        try:
+            with _reader(real_path) as connection:
+                messages, parts = _event_rows(connection, session_id)
+                rows = list(_hashed_rows(messages, digest))
+                for mid, group in groupby(_hashed_rows(parts, digest), itemgetter(0)):
+                    items = []
+                    for _, _, _, raw in sorted(group, key=_part_order):
+                        parsed = _json_dict(raw)
+                        if parsed is not None:
+                            items.append(parsed)
+                    if items:
+                        parts_by_message[str(mid)] = _evidence_from_parts(items)
+        except sqlite3.Error:
+            return []
         events: list[SessionEvent] = []
         for message_id, msg_type, created_ms, raw in rows:
-            if not raw:
-                continue
-            try:
-                data = json.loads(raw)
-            except (json.JSONDecodeError, TypeError):
-                continue
-            if not isinstance(data, dict):
+            data = _json_dict(raw)
+            if data is None:
                 continue
             time_block = data.get("time") or {}
             stamp = epoch_ms(
@@ -336,7 +570,7 @@ class OpenCodeAdapter:
             if isinstance(content, list) and content:
                 parts.extend(_evidence_from_parts(content))
             elif str(message_id) in parts_by_message:
-                parts.extend(_evidence_from_parts(parts_by_message[str(message_id)]))
+                parts.extend(parts_by_message[str(message_id)])
             elif kind not in _NON_CONVERSATION_TYPES:
                 text = data.get("text")
                 if isinstance(text, str) and text:
@@ -344,37 +578,46 @@ class OpenCodeAdapter:
             usage = _usage_from_tokens(data.get("tokens"))
             if parts or usage is not None:
                 events.append(
-                    SessionEvent(stamp, " ".join(part for part in parts if part), usage)
+                    SessionEvent(stamp, _utf8_text(" ".join(filter(None, parts))), usage)
                 )
+        if cache is not None and record is not None and digest is not None:
+            extra = record.meta["extra"]
+            if _generation(real_path) == extra["generation"]:
+                extra["event_digest"] = digest.hexdigest()
+                extra["event_generation"] = extra["generation"]
+                cache.set_events(record, events)
         return events
 
-    def _part_text(self, raw) -> str:
-        if not raw:
+    def _part_text(self, raw, *, require_type: bool = False) -> str:
+        data = _json_dict(raw)
+        if data is None:
             return ""
-        try:
-            data = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
-            return ""
-        if not isinstance(data, dict):
+        kind = data.get("type")
+        if (require_type or isinstance(kind, str)) and kind != "text":
             return ""
         text = data.get("text")
-        return summarize(text) if isinstance(text, str) else ""
+        return summarize(_utf8_text(text)) if isinstance(text, str) else ""
 
     def _message_text(self, raw) -> str:
-        if not raw:
+        data = _json_dict(raw)
+        if data is None:
             return ""
-        try:
-            data = json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
-            return ""
-        if not isinstance(data, dict):
-            return ""
-        text = text_from_content(data.get("content"))
+        content = data.get("content")
+        if isinstance(content, list):
+            content = [
+                item for item in content
+                if not (
+                    isinstance(item, dict)
+                    and isinstance(item.get("type"), str)
+                    and item.get("type") not in ("text", "output_text", "input_text")
+                )
+            ]
+        text = text_from_content(content)
         if not text and isinstance(data.get("text"), str):
             text = data["text"]
-        return summarize(text)
+        return summarize(_utf8_text(text))
 
-    def _session_from_row(self, row, now: datetime) -> Session | None:
+    def _session_from_row(self, row, now: datetime, real_path: Path) -> Session | None:
         (
             session_id,
             directory,
@@ -405,20 +648,22 @@ class OpenCodeAdapter:
                     )
                 elif isinstance(parsed, str):
                     model = pretty_model(parsed)
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError, RecursionError):
                 model = pretty_model(str(model_raw))
 
         busy: bool | None = None
-        if time_busy is not None and time_idle is not None:
-            busy = int(time_busy) > int(time_idle)
+        busy_ms = _safe_int(time_busy)
+        idle_ms = _safe_int(time_idle)
+        if busy_ms is not None and idle_ms is not None:
+            busy = busy_ms > idle_ms
         # the session row carries cumulative token counters; include reasoning
         # tokens in output so generation-side tokens match the per-message ledger
         totals, present = usage_bucket()
-        add_usage(totals, present, "input", tokens_input)
-        add_usage(totals, present, "output", tokens_output)
-        add_usage(totals, present, "output", tokens_reasoning)
-        add_usage(totals, present, "cache_read", tokens_cache_read)
-        add_usage(totals, present, "cache_write", tokens_cache_write)
+        add_usage(totals, present, "input", _safe_int(tokens_input))
+        add_usage(totals, present, "output", _safe_int(tokens_output))
+        add_usage(totals, present, "output", _safe_int(tokens_reasoning))
+        add_usage(totals, present, "cache_read", _safe_int(tokens_cache_read))
+        add_usage(totals, present, "cache_write", _safe_int(tokens_cache_write))
         usage = finish_usage(totals, present)
 
         session = Session(
@@ -428,12 +673,10 @@ class OpenCodeAdapter:
             started_at=started,
             last_active_at=last_active,
             state=classify_state(busy=busy, last_active=last_active, now=now),
-            model=model,
+            model=_utf8_text(model),
             last_message="",
             usage=usage,
-            events_loader=(
-                lambda sid=str(session_id): self._events_for(sid)
-            ),
+            events_loader=partial(self._events_for, str(session_id), real_path=real_path),
         )
         if time_archived is not None:
             session.extra["archived"] = True

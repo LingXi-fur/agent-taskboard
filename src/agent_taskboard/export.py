@@ -12,14 +12,10 @@ sets.
 
 from __future__ import annotations
 
-import json
-import re
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import cache as cache_mod
 from . import checks, config, gitops, history, sessions, stale
 from .adapters.base import USAGE_KEYS
 from .sheet import Sheet
@@ -35,13 +31,16 @@ def _iso(value: Any) -> str | None:
     """Render a datetime / epoch seconds as a UTC ISO-8601 string."""
     if value is None:
         return None
-    if isinstance(value, (int, float)):
-        value = datetime.fromtimestamp(float(value), tz=timezone.utc)
-    if not isinstance(value, datetime):
-        return str(value)
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        if isinstance(value, (int, float)):
+            value = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        if not isinstance(value, datetime):
+            return str(value)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def _created(sheet: Sheet) -> str | None:
@@ -52,7 +51,7 @@ def _created(sheet: Sheet) -> str | None:
         raw = value[:-1] + "+00:00" if value.endswith("Z") else value
         try:
             return _iso(datetime.fromisoformat(raw))
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             return None
     return None
 
@@ -60,68 +59,37 @@ def _created(sheet: Sheet) -> str | None:
 def _created_ts(sheet: Sheet) -> float | None:
     value = sheet.created
     if isinstance(value, datetime):
-        moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return moment.timestamp()
+        try:
+            moment = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            return moment.timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
     if isinstance(value, str) and value:
         raw = value[:-1] + "+00:00" if value.endswith("Z") else value
         try:
             moment = datetime.fromisoformat(raw)
-        except ValueError:
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            return moment.timestamp()
+        except (ValueError, OverflowError, OSError):
             return None
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-        return moment.timestamp()
     return None
 
 
-def _merge_map(repo_root: Path, cfg: config.Config) -> dict[str, str]:
-    """Map task id -> merge commit sha on the target (one git log pass)."""
-    try:
-        proc = subprocess.run(
-            ["git", "log", "--format=%H%x09%s", cfg.target],
-            cwd=str(repo_root),
-            env=gitops.git_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except OSError:
-        return {}
-    if proc.returncode != 0:
-        return {}
-    pattern = re.compile(
-        rf"^Merge \S+ \((?P<id>{re.escape(cfg.id_prefix)}\d{{3,}}): "
-    )
-    merges: dict[str, str] = {}
-    for line in proc.stdout.splitlines():
-        sha, _, subject = line.partition("\t")
-        match = pattern.match(subject)
-        if match:
-            task_id = match.group("id")
-            # git log is newest first: keep the first (latest) merge
-            merges.setdefault(task_id, sha)
-    return merges
+def _merge_map(
+    repo_root: Path, cfg: config.Config, sheets: list[Sheet] | None = None,
+    *, branches: dict | None = None,
+) -> dict[str, str]:
+    if sheets is None:
+        from .cli import _load_tasks
+
+        sheets = _load_tasks(repo_root)
+    merges = history.target_merges(repo_root, cfg, sheets, branches=branches)
+    return {tid: sha for tid, (sha, _) in merges.items()}
 
 
 def _run_last_ts(repo_root: Path, task_id: str) -> float | None:
-    path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
-    if not path.exists():
-        return None
-    last: dict | None = None
-    try:
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                last = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-    except OSError:
-        return None
+    last = checks.last_test_record(repo_root, task_id)
     if not last:
         return None
     stamp = str(last.get("timestamp") or "")
@@ -193,6 +161,18 @@ def _segment_usage(segments: list) -> dict[str, int] | None:
     return tokens or None
 
 
+def _branch_heads(repo_root: Path, base: str | None) -> dict[str, dict] | None:
+    if base is not None:
+        try:
+            return gitops.branch_snapshot(base, cwd=repo_root, ahead_behind=True)
+        except (gitops.GitError, OSError, ValueError):
+            pass  # Git before 2.41 lacks %(ahead-behind). Try just the tips.
+    try:
+        return gitops.branch_snapshot(cwd=repo_root)
+    except (gitops.GitError, OSError, ValueError):
+        return None
+
+
 def build_export(
     repo_root: Path,
     cfg: config.Config,
@@ -203,40 +183,61 @@ def build_export(
     use_cache: bool = True,
 ) -> dict:
     """Build the schema-1 export payload (read-only over repo and stores)."""
+    from . import cache as cache_mod
+
     repo_root = Path(repo_root)
-    main_root = gitops.main_worktree_root(repo_root)
     transitions, _committed = _transitions(repo_root)
-    merges = _merge_map(repo_root, cfg)
 
     scan_since = _ALL_HISTORY
     if max_days is not None and max_days > 0:
         from datetime import timedelta
+        from .errors import AtbError
 
-        scan_since = datetime.now(timezone.utc) - timedelta(days=max_days)
-    parse_cache = cache_mod.open_cache(enabled=use_cache)
-    try:
-        collected, _entries = sessions.collect_sessions(
-            scan_since, None, cache=parse_cache
-        )
-        worktrees, branches = sessions.session_task_maps(cfg, sheets)
-        windows = _windows(transitions, sheets)
-        known_ids = {sheet.id for sheet in sheets}
-        allowed_roots = sessions.evidence_roots(
-            [repo_root, main_root] + [path for path, _id in worktrees]
-        )
-        evidence_cache: dict[str, bool | None] = {}
-        by_task = sessions.task_segments(
-            collected, worktrees, branches, windows, known_ids,
-            allowed_roots=allowed_roots,
-            path_cache=evidence_cache,
-        )
-        excluded = sessions.off_repo_time_window_exclusions(
-            collected, worktrees, windows, known_ids, allowed_roots,
-            path_cache=evidence_cache,
-        )
-    finally:
-        if parse_cache is not None:
-            parse_cache.finish()
+        try:
+            scan_since = datetime.now(timezone.utc) - timedelta(days=max_days)
+        except (OverflowError, ValueError) as exc:
+            raise AtbError(f"invalid --max-days {max_days!r}: out of range") from exc
+    if not config.sessions_enabled(cfg):
+        by_task = {}
+        excluded = {"sessions": 0, "segments": 0, "usage": None}
+    else:
+        parse_cache = cache_mod.open_cache(enabled=use_cache)
+        try:
+            collected, _entries = sessions.collect_sessions(
+                scan_since, None, cache=parse_cache
+            )
+            worktrees, branches = sessions.session_task_maps(cfg, sheets)
+            windows = _windows(transitions, sheets)
+            known_ids = {sheet.id for sheet in sheets}
+            allowed_roots = sessions.evidence_roots(
+                [repo_root] + [path for path, _id in worktrees]
+            )
+            evidence_cache: dict[str, bool | None] = {}
+            by_task = sessions.task_segments(
+                collected, worktrees, branches, windows, known_ids,
+                repo_root=repo_root, allowed_roots=allowed_roots,
+                path_cache=evidence_cache,
+            )
+            excluded = sessions.off_repo_time_window_exclusions(
+                collected, worktrees, windows, known_ids, allowed_roots,
+                path_cache=evidence_cache,
+            )
+        finally:
+            if parse_cache is not None:
+                if scan_since == _ALL_HISTORY:
+                    parse_cache.finish()
+                else:
+                    parse_cache.flush()
+
+    base = None
+    if any(s.status == "doing" and s.branch for s in sheets):
+        try:
+            base = checks.base_ref(cfg, repo_root)
+        except (gitops.GitError, OSError):
+            pass  # Use each sheet's recorded base.
+    branch_heads = _branch_heads(repo_root, base)
+    merges = _merge_map(repo_root, cfg, sheets, branches=branch_heads or None)
+    lower_branches = {name.lower() for name in branch_heads} if branch_heads is not None else None
 
     tasks: list[dict] = []
     for sheet in sorted(sheets, key=lambda item: item.id):
@@ -281,30 +282,74 @@ def build_export(
         ]
         merged = sheet.id in merges
         session_info = _segment_session_info(segments)
+        branch_entry = branch_heads.get(sheet.branch) if branch_heads is not None else None
+        uncommitted_paths: list[str] | None = None
+        if sheet.status in checks.ACTIVE_STATUSES and sheet.branch:
+            worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+            if worktree.exists():
+                uncommitted_paths = (
+                    list(dict.fromkeys(
+                        path
+                        for _status, paths in stale.uncommitted_entries(
+                            sheet, cfg, repo_root=repo_root
+                        )
+                        for path in paths
+                    ))
+                    if (worktree / ".git").exists()
+                    else []
+                )
         file_ts = (
-            stale.file_activity_at(sheet, cfg, repo_root)
+            stale.file_activity_at(
+                sheet, cfg, repo_root,
+                commit_ts=branch_entry.get("committer_time") if branch_entry else None,
+                uncommitted_paths=uncommitted_paths,
+            )
             if sheet.status in checks.ACTIVE_STATUSES
             else None
         )
         all_paths: list[str] = []
         ahead: int | None = None
-        if sheet.status == "doing" and sheet.branch:
+        head_resolved = branch_heads is not None
+        if sheet.branch:
             try:
-                if gitops.branch_exists(sheet.branch, cwd=repo_root):
-                    all_paths = checks.task_changed_paths(sheet, cfg, repo_root)
-                    ahead, _behind = checks.task_ahead_behind(
-                        sheet, cfg, repo_root
+                if branch_heads is not None:
+                    has_branch, case_match = gitops.branch_in_snapshot(
+                        sheet.branch, branch_heads, repo_root, _lower=lower_branches,
                     )
+                    head_resolved = not case_match
+                else:
+                    has_branch = sheet.status == "doing" and gitops.branch_exists(sheet.branch, cwd=repo_root)
+                if sheet.status == "doing" and has_branch:
+                    start = base if base is not None else sheet.base
+                    all_paths = checks.task_changed_paths(
+                        sheet, cfg, repo_root, base=start, uncommitted=uncommitted_paths,
+                    )
+                    if base is not None and branch_entry is not None and "ahead" in branch_entry:
+                        ahead = branch_entry["ahead"]
+                    else:
+                        ahead, _ = checks.task_ahead_behind(sheet, cfg, repo_root, base=start)
             except (gitops.GitError, OSError):
+                # A branch may have disappeared since for-each-ref. Verify evidence live.
+                branch_entry = None
+                head_resolved = False
                 all_paths = []
                 ahead = None
+        test_result: str | None = None
+        if sheet.status in checks.ACTIVE_STATUSES:
+            evidence = checks.evaluate_test_evidence(
+                repo_root, cfg, sheet,
+                current_head=branch_entry["tip"] if branch_entry is not None else None,
+                head_resolved=head_resolved,
+            )
+            test_result = checks.test_status(evidence)
         activity_fields = stale.stale_fields(
             sheet, cfg, repo_root,
             file_ts=file_ts,
             session_info=session_info,
             ahead=ahead,
-            test_result=checks.last_test_result(repo_root, sheet.id),
+            test_result=test_result,
             all_paths=all_paths,
+            uncommitted_paths=uncommitted_paths,
         )
         tasks.append({
             "id": sheet.id,
@@ -325,7 +370,7 @@ def build_export(
     return {
         "schema": SCHEMA_VERSION,
         "generated": _iso(datetime.now(timezone.utc)),
-        "repo": str(main_root),
+        "repo": str(repo_root),
         "target": cfg.target,
         "tasks": tasks,
         "excluded": {"off_repo_time_window": excluded},

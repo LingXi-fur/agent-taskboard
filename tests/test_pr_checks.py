@@ -321,7 +321,7 @@ class ConsoleTest(unittest.TestCase):
         before = self.path.read_bytes()
         self.assertEqual(serve._progress_rows([self.task], None)[0]["review_head"], RECORDED)
         with self.server() as server, patch.object(serve.gitops, "resolve_commit", return_value="a"*40) as get:
-            with server._write_lock:
+            with server.repo_lock(self.root):
                 code, report = self.post(server)
             self.assertEqual(code, 200)
             self.assertTrue(report["linked"])

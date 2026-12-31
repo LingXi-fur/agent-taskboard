@@ -24,6 +24,16 @@ class ParseTests(unittest.TestCase):
         with self.assertRaises(sheet.SheetError):
             sheet.parse('+++\ntitle = "x"\nstatus = "todo"\n+++\n')
 
+    def test_rejects_invalid_ids_and_dependencies(self):
+        for bad in ("", "..", "../T1", "a/b", "a\\b", "a.b", "a:b", "_a", "-a", "a\n", "汉"):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(sheet.SheetError, "invalid task id"):
+                    sheet.parse(sheet.dump(sheet.Sheet(bad, "x", "todo")))
+                with self.assertRaisesRegex(sheet.SheetError, "invalid task id"):
+                    sheet.parse(sheet.dump(sheet.Sheet("T1", "x", "todo", depends=[bad])))
+        valid = sheet.Sheet("3_Test-A", "x", "todo", depends=["B-01"])
+        self.assertEqual(sheet.parse(sheet.dump(valid)), valid)
+
     def test_missing_status(self):
         with self.assertRaises(sheet.SheetError):
             sheet.parse('+++\nid = "T001"\ntitle = "x"\n+++\n')

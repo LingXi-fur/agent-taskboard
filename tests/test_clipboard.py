@@ -242,6 +242,7 @@ class PromptDispatchCopyCliTests(unittest.TestCase):
         stdout = io.StringIO()
         stderr = io.StringIO()
         clean_env = {k: v for k, v in os.environ.items() if k != "SSH_CONNECTION"}
+        clean_env["ATB_LANG"] = "zh"
         if extra_env:
             clean_env.update(extra_env)
 

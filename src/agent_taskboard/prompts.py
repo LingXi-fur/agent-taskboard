@@ -2,55 +2,113 @@
 
 The prompt is self-contained: it gives the agent the worktree location, the
 allow/deny scope, the ground rules (never push/merge, run the tests before
-committing), the report format and the task body verbatim.  A ``## 返工``
+committing), the report format and the task body verbatim.  A ``## 返工`` or ``## Rework``
 section, when present, is moved to the very top with a prominent marker.
 """
 
 from __future__ import annotations
 
-from .sheet import Sheet
+import os
+import re
+import shlex
+
+from .errors import AtbError
+from .sheet import Sheet, section_ranges
+
+
+def shell_name() -> str:
+    return "powershell" if os.name == "nt" else "bash"
+
+
+def _single_line(value: str) -> str:
+    if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value):
+        raise AtbError("unsupported control character in handoff")
+    return value
+
+
+def inline_code(value: str) -> str:
+    """Choose a Markdown delimiter independently of the shell syntax."""
+    runs = re.findall(r"`+", _single_line(value))
+    fence = "`" * (1 + max(map(len, runs), default=0))
+    if value.startswith(("`", " ")) or value.endswith(("`", " ")):
+        value = " " + value + " "
+    return fence + value + fence
+
+
+def quote_path(path: str) -> str:
+    _single_line(path)
+    if shell_name() == "powershell":
+        # PowerShell also treats typographic quotes as string delimiters.
+        if any(c in path for c in "‘’‚‛"):
+            raise AtbError("unsupported smart quote in PowerShell argument")
+        return "'" + path.replace("'", "''") + "'"
+    return shlex.quote(path)
+
+
+def location(path: str) -> str:
+    command = "Set-Location -LiteralPath " if shell_name() == "powershell" else "cd "
+    return command + quote_path(path)
+
+
+def test_command(command: str) -> str:
+    """Use the same argv as check --test, with no additional shell expansion."""
+    from .cli import _WINDOWS_WRAPPERS, _split_test_command
+
+    windows = shell_name() == "powershell"
+    try:
+        argv = _split_test_command(_single_line(command), is_windows=windows)
+    except ValueError as exc:
+        raise AtbError(f"invalid test command: {exc}") from exc
+    if not argv:
+        return ""
+    if windows and argv[0].lower() in _WINDOWS_WRAPPERS:
+        argv[0] = ".\\" + argv[0]
+    return ("& " if windows else "") + " ".join(quote_path(arg) for arg in argv)
+
+
+def command_block(*commands: str) -> list[str]:
+    runs = re.findall(r"`+", "\n".join(commands))
+    fence = "`" * max(3, 1 + max(map(len, runs), default=0))
+    return [fence + shell_name(), *commands, fence]
 
 
 def split_rework(body: str) -> tuple[str, str]:
     """Split ``body`` into ``(rework_section, rest)``.
 
-    The ``## 返工`` section (from that heading up to the next ``## `` heading)
+    The ``## 返工`` or ``## Rework`` section (from that heading up to the next ``## `` heading)
     is separated out so the prompt can place it up front.  Returns
     ``("", body)`` when there is no rework section.
     """
-    lines = body.split("\n")
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     rework: list[str] = []
     rest: list[str] = []
-    in_rework = False
-    for line in lines:
-        if line == "## 返工" or line.startswith("## 返工 "):
-            in_rework = True
-        elif line.startswith("## ") and in_rework:
-            in_rework = False
-        if in_rework:
-            rework.append(line)
-        else:
-            rest.append(line)
+    previous = 0
+    for start, end in section_ranges(lines, "## Rework"):
+        rest.extend(lines[previous:start])
+        rework.extend(lines[start:end])
+        previous = end
+    rest.extend(lines[previous:])
     return "\n".join(rework), "\n".join(rest)
 
 
-def _bullet(items: list[str]) -> str:
+def _bullet(items: list[str], empty: str = "（无）") -> str:
     if not items:
-        return "（无）"
+        return empty
     return "\n".join(f"- {item}" for item in items)
 
 
-def _rework_hint(sheet: Sheet, lang: str) -> str:
+def _rework_hint(sheet: Sheet, lang: str, test_cmd: str) -> str:
     """Fixed follow-up hint appended to the rework block while status is rework."""
     if sheet.status != "rework":
         return ""
+    check = f"atb check {sheet.id}" + (" --test" if test_cmd else "")
     if lang == "en":
         return (
             f"After fixing, append commits on the original branch, then run "
-            f"`atb check {sheet.id} --test` and report the results."
+            f"`{check}` and report the results."
         )
     return (
-        f"在原分支追加提交，完成后运行 `atb check {sheet.id} --test` 并回报结果。"
+        f"在原分支追加提交，完成后运行 `{check}` 并回报结果。"
     )
 
 
@@ -81,7 +139,7 @@ def _render_zh(
     if rework.strip():
         parts.append("## ⚠️⚠️ 返工内容（请优先处理）⚠️⚠️\n")
         parts.append(rework.strip())
-        hint = _rework_hint(sheet, "zh")
+        hint = _rework_hint(sheet, "zh", test_cmd)
         if hint:
             parts.append("")
             parts.append(hint)
@@ -91,12 +149,10 @@ def _render_zh(
     parts.append("")
     parts.append("## 工作位置")
     parts.append("")
-    parts.append(f"- worktree（绝对路径）：{worktree}")
-    parts.append(f"- 分支：{branch}")
+    parts.append(f"- worktree（绝对路径）：{inline_code(worktree)}")
+    parts.append(f"- 分支：{inline_code(branch)}")
     parts.append("")
-    parts.append("```bash")
-    parts.append(f"cd {worktree}")
-    parts.append("```")
+    parts.extend(command_block(location(worktree)))
     parts.append("")
     if sync_hint:
         parts.append(sync_hint)
@@ -113,7 +169,8 @@ def _render_zh(
     parts.append("")
     parts.append("- 不要 push，不要合并。")
     parts.append("- 不要修改 allow 范围之外的文件。")
-    parts.append(f"- 提交前先运行测试：`{test_cmd}`。")
+    if test_cmd:
+        parts.append(f"- 提交前先运行测试：{inline_code(test_command(test_cmd))}。")
     parts.append("")
     parts.append("## 进度备注")
     parts.append("")
@@ -124,13 +181,14 @@ def _render_zh(
     parts.append("")
     parts.append(f"- 开工：`atb note {sheet.id} \"开工：…\"`")
     parts.append(f"- 阻塞：`atb note {sheet.id} \"卡在…，需要…\"`")
-    parts.append(f"- 提交评审前：`atb note {sheet.id} \"测试通过，请评审\"`")
+    milestone = "测试通过，请评审" if test_cmd else "改动已完成，请评审"
+    parts.append(f"- 提交评审前：`atb note {sheet.id} \"{milestone}\"`")
     parts.append("")
     parts.append("## 回报格式")
     parts.append("")
     parts.append("请回报以下内容：")
     parts.append("- 改了哪些文件")
-    parts.append("- 测试结果（通过/失败的用例数）")
+    parts.append("- 测试结果（通过/失败的用例数）" if test_cmd else "- 未配置测试命令，请说明实际做过的检查")
     parts.append("- 分支名")
     parts.append("- 遇到的问题")
     parts.append("")
@@ -148,7 +206,7 @@ def _render_en(
     if rework.strip():
         parts.append("## ⚠️⚠️ REWORK (handle first) ⚠️⚠️\n")
         parts.append(rework.strip())
-        hint = _rework_hint(sheet, "en")
+        hint = _rework_hint(sheet, "en", test_cmd)
         if hint:
             parts.append("")
             parts.append(hint)
@@ -158,29 +216,28 @@ def _render_en(
     parts.append("")
     parts.append("## Worktree")
     parts.append("")
-    parts.append(f"- worktree (absolute path): {worktree}")
-    parts.append(f"- branch: {branch}")
+    parts.append(f"- worktree (absolute path): {inline_code(worktree)}")
+    parts.append(f"- branch: {inline_code(branch)}")
     parts.append("")
-    parts.append("```bash")
-    parts.append(f"cd {worktree}")
-    parts.append("```")
+    parts.extend(command_block(location(worktree)))
     parts.append("")
     if sync_hint:
         parts.append(sync_hint)
         parts.append("")
     parts.append("## Allowed (allow)")
     parts.append("")
-    parts.append(_bullet(sheet.allow))
+    parts.append(_bullet(sheet.allow, "(no restrictions)"))
     parts.append("")
     parts.append("## Forbidden (deny)")
     parts.append("")
-    parts.append(_bullet(sheet.deny))
+    parts.append(_bullet(sheet.deny, "(none)"))
     parts.append("")
     parts.append("## Rules")
     parts.append("")
     parts.append("- Do NOT push. Do NOT merge.")
     parts.append("- Do NOT modify files outside the allow list.")
-    parts.append(f"- Run the tests before committing: `{test_cmd}`.")
+    if test_cmd:
+        parts.append(f"- Run the tests before committing: {inline_code(test_command(test_cmd))}.")
     parts.append("")
     parts.append("## Progress notes")
     parts.append("")
@@ -193,13 +250,14 @@ def _render_en(
     parts.append("")
     parts.append(f"- start: `atb note {sheet.id} \"starting: …\"`")
     parts.append(f"- blocked: `atb note {sheet.id} \"blocked on …; need …\"`")
-    parts.append(f"- before review: `atb note {sheet.id} \"tests pass, ready for review\"`")
+    milestone = "tests pass, ready for review" if test_cmd else "changes ready for review"
+    parts.append(f"- before review: `atb note {sheet.id} \"{milestone}\"`")
     parts.append("")
     parts.append("## Report format")
     parts.append("")
     parts.append("Report the following:")
     parts.append("- which files you changed")
-    parts.append("- test results (passed/failed counts)")
+    parts.append("- test results (passed/failed counts)" if test_cmd else "- any checks performed (no test command configured)")
     parts.append("- the branch name")
     parts.append("- any problems you hit")
     parts.append("")

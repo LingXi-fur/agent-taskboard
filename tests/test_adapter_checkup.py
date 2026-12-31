@@ -65,71 +65,73 @@ class OpenCodeModernFormatTests(unittest.TestCase):
         db_path.parent.mkdir(parents=True, exist_ok=True)
         now_ms = int(FIXED_NOW.timestamp() * 1000)
         con = sqlite3.connect(db_path)
-        con.executescript(
-            f"""
-            CREATE TABLE session_v2 (
-                id TEXT, directory TEXT, title TEXT, model TEXT,
-                time_created INTEGER, time_updated INTEGER,
-                time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
-                tokens_input INTEGER, tokens_output INTEGER,
-                tokens_reasoning INTEGER,
-                tokens_cache_read INTEGER, tokens_cache_write INTEGER
-            );
-            CREATE TABLE session_message (
-                id TEXT, session_id TEXT, type TEXT, seq INTEGER,
-                time_created INTEGER, time_updated INTEGER, data TEXT
-            );
-            CREATE TABLE session_part (
-                message_id TEXT, session_id TEXT, ordinal INTEGER,
-                type TEXT, call_id TEXT,
-                time_created INTEGER, time_updated INTEGER, data TEXT
-            );
-            INSERT INTO session_v2 VALUES (
-                'ses_mod1', '/repo', 'modern task',
-                '{{"id":"glm-5.3","providerID":"opencode-go"}}',
-                {now_ms - 60000}, {now_ms},
-                {now_ms - 10000}, {now_ms - 5000}, NULL,
-                1000, 200, 350, 9000, 400
-            );
-            INSERT INTO session_message VALUES (
-                'm_user', 'ses_mod1', 'user', 1,
-                {now_ms - 50000}, {now_ms - 50000},
-                '{{"text":"Please run atb check T061","time":{{"created":{now_ms - 50000}}}}}'
-            );
-            INSERT INTO session_message VALUES (
-                'm_asst', 'ses_mod1', 'assistant', 2,
-                {now_ms - 30000}, {now_ms - 30000},
-                '{{"content":[],"time":{{"created":{now_ms - 30000}}},"tokens":{{"input":800,"output":150,"reasoning":300,"cache":{{"read":8000,"write":300}}}}}}'
-            );
-            INSERT INTO session_message VALUES (
-                'm_comp', 'ses_mod1', 'compaction', 3,
-                {now_ms - 20000}, {now_ms - 20000},
-                '{{"time":{{"created":{now_ms - 20000}}},"tokens":{{"input":200,"output":50,"reasoning":50,"cache":{{"read":1000,"write":100}}}}}}'
-            );
-            INSERT INTO session_message VALUES (
-                'm_idle', 'ses_mod1', 'idle', 4,
-                {now_ms - 5000}, {now_ms - 5000},
-                '{{"outcome":"completed","time":{{"created":{now_ms - 5000}}}}}'
-            );
-            INSERT INTO session_part VALUES (
-                'm_asst', 'ses_mod1', 0, 'reasoning', NULL,
-                {now_ms - 29000}, {now_ms - 29000},
-                '{{"type":"reasoning","text":"SECRET_REASONING_TEXT"}}'
-            );
-            INSERT INTO session_part VALUES (
-                'm_asst', 'ses_mod1', 1, 'tool', 'call_1',
-                {now_ms - 28000}, {now_ms - 28000},
-                '{{"type":"tool","name":"edit_file","state":{{"input":{{"file_path":"/wts/T061/src/a.py"}}}}}}'
-            );
-            INSERT INTO session_part VALUES (
-                'm_asst', 'ses_mod1', 2, 'text', NULL,
-                {now_ms - 27000}, {now_ms - 27000},
-                '{{"type":"text","text":"All fixes applied."}}'
-            );
-            """
-        )
-        con.commit()
-        con.close()
+        try:
+            con.executescript(
+                f"""
+                CREATE TABLE session_v2 (
+                    id TEXT, directory TEXT, title TEXT, model TEXT,
+                    time_created INTEGER, time_updated INTEGER,
+                    time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
+                    tokens_input INTEGER, tokens_output INTEGER,
+                    tokens_reasoning INTEGER,
+                    tokens_cache_read INTEGER, tokens_cache_write INTEGER
+                );
+                CREATE TABLE session_message (
+                    id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                    time_created INTEGER, time_updated INTEGER, data TEXT
+                );
+                CREATE TABLE session_part (
+                    message_id TEXT, session_id TEXT, ordinal INTEGER,
+                    type TEXT, call_id TEXT,
+                    time_created INTEGER, time_updated INTEGER, data TEXT
+                );
+                INSERT INTO session_v2 VALUES (
+                    'ses_mod1', '/repo', 'modern task',
+                    '{{"id":"glm-5.3","providerID":"opencode-go"}}',
+                    {now_ms - 60000}, {now_ms},
+                    {now_ms - 10000}, {now_ms - 5000}, NULL,
+                    1000, 200, 350, 9000, 400
+                );
+                INSERT INTO session_message VALUES (
+                    'm_user', 'ses_mod1', 'user', 1,
+                    {now_ms - 50000}, {now_ms - 50000},
+                    '{{"text":"Please run atb check T061","time":{{"created":{now_ms - 50000}}}}}'
+                );
+                INSERT INTO session_message VALUES (
+                    'm_asst', 'ses_mod1', 'assistant', 2,
+                    {now_ms - 30000}, {now_ms - 30000},
+                    '{{"content":[],"time":{{"created":{now_ms - 30000}}},"tokens":{{"input":800,"output":150,"reasoning":300,"cache":{{"read":8000,"write":300}}}}}}'
+                );
+                INSERT INTO session_message VALUES (
+                    'm_comp', 'ses_mod1', 'compaction', 3,
+                    {now_ms - 20000}, {now_ms - 20000},
+                    '{{"time":{{"created":{now_ms - 20000}}},"tokens":{{"input":200,"output":50,"reasoning":50,"cache":{{"read":1000,"write":100}}}}}}'
+                );
+                INSERT INTO session_message VALUES (
+                    'm_idle', 'ses_mod1', 'idle', 4,
+                    {now_ms - 5000}, {now_ms - 5000},
+                    '{{"outcome":"completed","time":{{"created":{now_ms - 5000}}}}}'
+                );
+                INSERT INTO session_part VALUES (
+                    'm_asst', 'ses_mod1', 0, 'reasoning', NULL,
+                    {now_ms - 29000}, {now_ms - 29000},
+                    '{{"type":"reasoning","text":"SECRET_REASONING_TEXT"}}'
+                );
+                INSERT INTO session_part VALUES (
+                    'm_asst', 'ses_mod1', 1, 'tool', 'call_1',
+                    {now_ms - 28000}, {now_ms - 28000},
+                    '{{"type":"tool","name":"edit_file","state":{{"input":{{"file_path":"/wts/T061/src/a.py"}}}}}}'
+                );
+                INSERT INTO session_part VALUES (
+                    'm_asst', 'ses_mod1', 2, 'text', NULL,
+                    {now_ms - 27000}, {now_ms - 27000},
+                    '{{"type":"text","text":"All fixes applied."}}'
+                );
+                """
+            )
+            con.commit()
+        finally:
+            con.close()
 
     def test_session_includes_tokens_reasoning_and_session_part_last_message(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -200,36 +202,38 @@ class OpenCodeModernFormatTests(unittest.TestCase):
             db_path.parent.mkdir(parents=True, exist_ok=True)
             now_ms = int(FIXED_NOW.timestamp() * 1000)
             con = sqlite3.connect(db_path)
-            con.executescript(
-                f"""
-                CREATE TABLE session_v2 (
-                    id TEXT, directory TEXT, title TEXT, model TEXT,
-                    time_created INTEGER, time_updated INTEGER,
-                    time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
-                    tokens_input INTEGER, tokens_output INTEGER,
-                    tokens_cache_read INTEGER, tokens_cache_write INTEGER
-                );
-                CREATE TABLE session_message (
-                    id TEXT, session_id TEXT, type TEXT, seq INTEGER,
-                    time_created INTEGER, time_updated INTEGER, data TEXT
-                );
-                INSERT INTO session_v2 VALUES (
-                    'ses_u1', '/repo', 'u', '{{"id":"glm-5.3"}}',
-                    {now_ms - 5000}, {now_ms}, NULL, NULL, NULL,
-                    10, 5, 0, 0
-                );
-                INSERT INTO session_message VALUES (
-                    'm1', 'ses_u1', 'user', 1, {now_ms - 2000}, {now_ms - 2000},
-                    '{{"text":"Follow-up prompt"}}'
-                );
-                INSERT INTO session_message VALUES (
-                    'm2', 'ses_u1', 'system', 2, {now_ms - 1000}, {now_ms - 1000},
-                    '{{"text":"Internal system notice"}}'
-                );
-                """
-            )
-            con.commit()
-            con.close()
+            try:
+                con.executescript(
+                    f"""
+                    CREATE TABLE session_v2 (
+                        id TEXT, directory TEXT, title TEXT, model TEXT,
+                        time_created INTEGER, time_updated INTEGER,
+                        time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
+                        tokens_input INTEGER, tokens_output INTEGER,
+                        tokens_cache_read INTEGER, tokens_cache_write INTEGER
+                    );
+                    CREATE TABLE session_message (
+                        id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                        time_created INTEGER, time_updated INTEGER, data TEXT
+                    );
+                    INSERT INTO session_v2 VALUES (
+                        'ses_u1', '/repo', 'u', '{{"id":"glm-5.3"}}',
+                        {now_ms - 5000}, {now_ms}, NULL, NULL, NULL,
+                        10, 5, 0, 0
+                    );
+                    INSERT INTO session_message VALUES (
+                        'm1', 'ses_u1', 'user', 1, {now_ms - 2000}, {now_ms - 2000},
+                        '{{"text":"Follow-up prompt"}}'
+                    );
+                    INSERT INTO session_message VALUES (
+                        'm2', 'ses_u1', 'system', 2, {now_ms - 1000}, {now_ms - 1000},
+                        '{{"text":"Internal system notice"}}'
+                    );
+                    """
+                )
+                con.commit()
+            finally:
+                con.close()
             session = next(OpenCodeAdapter(root=root).sessions(SINCE))
             self.assertEqual(session.last_message, "Follow-up prompt")
 
@@ -603,32 +607,34 @@ class AdapterCheckupScriptTests(unittest.TestCase):
             oc_db = fake_home / ".local" / "share" / "opencode" / "opencode.db"
             oc_db.parent.mkdir(parents=True)
             con = sqlite3.connect(oc_db)
-            con.executescript(
-                f"""
-                CREATE TABLE session_v2 (
-                    id TEXT, directory TEXT, title TEXT, model TEXT,
-                    time_created INTEGER, time_updated INTEGER,
-                    time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
-                    tokens_input INTEGER, tokens_output INTEGER,
-                    tokens_reasoning INTEGER,
-                    tokens_cache_read INTEGER, tokens_cache_write INTEGER
-                );
-                CREATE TABLE session_message (
-                    id TEXT, session_id TEXT, type TEXT, seq INTEGER,
-                    time_created INTEGER, time_updated INTEGER, data TEXT
-                );
-                INSERT INTO session_v2 VALUES (
-                    'oc-1', '/repo', '{secret}', '{{"id":"glm-5.3"}}',
-                    {now_ms}, {now_ms}, NULL, NULL, NULL, 10, 5, 2, 3, 1
-                );
-                INSERT INTO session_message VALUES (
-                    'm1', 'oc-1', 'assistant', 1, {now_ms}, {now_ms},
-                    '{{"content":[{{"type":"text","text":"{secret}"}}],"customKey":1,"time":{{"created":{now_ms}}},"tokens":{{"input":10,"output":5,"reasoning":2,"cache":{{"read":3,"write":1}}}}}}'
-                );
-                """
-            )
-            con.commit()
-            con.close()
+            try:
+                con.executescript(
+                    f"""
+                    CREATE TABLE session_v2 (
+                        id TEXT, directory TEXT, title TEXT, model TEXT,
+                        time_created INTEGER, time_updated INTEGER,
+                        time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
+                        tokens_input INTEGER, tokens_output INTEGER,
+                        tokens_reasoning INTEGER,
+                        tokens_cache_read INTEGER, tokens_cache_write INTEGER
+                    );
+                    CREATE TABLE session_message (
+                        id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                        time_created INTEGER, time_updated INTEGER, data TEXT
+                    );
+                    INSERT INTO session_v2 VALUES (
+                        'oc-1', '/repo', '{secret}', '{{"id":"glm-5.3"}}',
+                        {now_ms}, {now_ms}, NULL, NULL, NULL, 10, 5, 2, 3, 1
+                    );
+                    INSERT INTO session_message VALUES (
+                        'm1', 'oc-1', 'assistant', 1, {now_ms}, {now_ms},
+                        '{{"content":[{{"type":"text","text":"{secret}"}}],"customKey":1,"time":{{"created":{now_ms}}},"tokens":{{"input":10,"output":5,"reasoning":2,"cache":{{"read":3,"write":1}}}}}}'
+                    );
+                    """
+                )
+                con.commit()
+            finally:
+                con.close()
 
             # 4. Claude Code
             cc_file = fake_home / ".claude" / "projects" / "demo" / "cc-1.jsonl"

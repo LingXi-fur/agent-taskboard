@@ -27,22 +27,30 @@ def _match_segment(segment: str, pattern: str) -> bool:
 
 
 def _match_parts(path_parts: list[str], pattern_parts: list[str]) -> bool:
-    """Recursively match path segments against pattern segments."""
-    if not pattern_parts:
-        return not path_parts
-    head, *tail = pattern_parts
-    if head == "**":
-        # ``**`` matches zero or more directory levels.
-        if _match_parts(path_parts, tail):
-            return True
-        if path_parts and _match_parts(path_parts[1:], pattern_parts):
-            return True
-        return False
-    if not path_parts:
-        return False
-    if _match_segment(path_parts[0], head):
-        return _match_parts(path_parts[1:], tail)
-    return False
+    """Match path segments against pattern segments in O(|path| * |pattern|)."""
+    n, m = len(path_parts), len(pattern_parts)
+    memo: dict[tuple[int, int], bool] = {}
+
+    def _go(i: int, j: int) -> bool:
+        if j == m:
+            return i == n
+        key = (i, j)
+        cached = memo.get(key)
+        if cached is not None:
+            return cached
+        head = pattern_parts[j]
+        if head == "**":
+            res = _go(i, j + 1) or (i < n and _go(i + 1, j))
+        elif i >= n:
+            res = False
+        elif _match_segment(path_parts[i], head):
+            res = _go(i + 1, j + 1)
+        else:
+            res = False
+        memo[key] = res
+        return res
+
+    return _go(0, 0)
 
 
 def match(path: str, pattern: str) -> bool:

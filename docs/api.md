@@ -9,8 +9,7 @@ the CLI prints is what the API returns. The web UI under `/` is a client of
 this API and the extension point for other tools.
 
 All timestamps are ISO-8601 with offset (`...+00:00`); `time_local` fields are
-rendered in the server's local timezone. Every response is `application/json;
-charset=utf-8`.
+rendered in the server's local timezone. JSON responses use `application/json; charset=utf-8`. The live stream uses `text/event-stream`.
 
 ## Conventions
 
@@ -30,6 +29,37 @@ charset=utf-8`.
   hostname rather than `0.0.0.0` so remote clients' `Host` headers are in the
   allow-list.
 
+### HTTP compression and cache validation
+
+Send `Accept-Encoding: gzip` to request compression. Successful (`200 OK`)
+responses that benefit from compression carry `Content-Encoding: gzip`, and
+all compressible `200 OK` responses (including static assets, console HTML, and
+JSON API responses regardless of size) include `Vary: Accept-Encoding`. Error
+responses are never compressed.
+
+- **Static assets.** Packaged scripts, styles and translations use
+  `Cache-Control: private, no-cache`. Identity and gzip representations carry
+  distinct strong SHA-256 `ETag` values. The server selects a representation
+  before comparing `If-None-Match`. A match returns `304 Not Modified` without
+  a body. The server retains at most one compressed copy per file up to
+  256 KiB and never caches task data or the token-bearing page in this store.
+- **Console HTML.** `GET /` supports gzip when smaller but always sends
+  `Cache-Control: no-store` with no `ETag` because the page embeds the current
+  server run’s CSRF token.
+- **JSON API.** The server compresses `200 OK` JSON bodies of 1024 bytes or
+  more when the client advertises gzip and compression reduces size. Smaller
+  bodies stay uncompressed (still carrying `Vary: Accept-Encoding`).
+
+### Console security headers
+
+The console sends a strict Content-Security-Policy (CSP). Only same-origin
+scripts and connections are allowed. Inline styles and data images are the
+exceptions. Objects, base URLs and framing are disabled.
+
+```text
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'
+```
+
 ## Observe mode
 
 `atb serve --observe` (or `atb serve` outside an atb repository, which falls
@@ -43,11 +73,12 @@ repository and no `.taskboard/` are needed.
 - Every task endpoint (`/api/v1/tasks`, `/api/v1/tasks/{id}`,
   `/api/v1/tasks/{id}/prompt`, `/api/v1/tasks/{id}/diff`,
   `/api/v1/tasks/{id}/pr`, `/api/v1/tasks/{id}/run-log`,
-  `/api/v1/tasks/{id}/run`, `/api/v1/tasks/{id}/pr-checks`,
-  `/api/v1/issues/preview`, `/api/v1/conflicts`,
+  `/api/v1/tasks/{id}/run`, `/api/v1/tasks/{id}/run/cancel`,
+  `/api/v1/tasks/{id}/pr-checks`, `/api/v1/issues/preview`, `/api/v1/conflicts`,
   `/api/v1/templates`, `/api/v1/standup`, `/api/v1/stats`, `/api/v1/events`,
   `/api/v1/archive`, `/api/v1/archive/restore`, `/api/v1/batch/check`,
-  `/api/v1/batch/sync-preview`, `/api/v1/runners` —
+  `/api/v1/batch/sync-preview`, `/api/v1/runners`, `/api/v1/scan`,
+  `/api/v1/handoff`, `/api/v1/adopt`, `/api/v1/doctor`, `/api/v1/mcp-config` —
   both `GET` and `POST`) returns `404` with
   `{"error": "task endpoints are unavailable in observe mode ..."}`.
 - `GET /api/v1/stream` keeps sending `refresh` events; in observe mode the
@@ -78,16 +109,52 @@ The summary strip: `{"mode", "target", "repo_root", "upstream", "summary",
   `status` is one of `ok`, `near` (>= 80%), `over` (>= 100%), `no_data`.
   Tokens only — atb does not price anything.
 
+## `GET /api/v1/doctor`
+
+The Web Console’s **Health & MCP Setup Studio** reads repository health from
+this endpoint. It is strictly read-only in normal, `--read-only` and `--demo`
+modes and returns `404` in `--observe` mode. In a workspace, use `?repo=<name>`
+to select a configured repository. Each request inspects the configuration
+and task sheets in one pass to avoid duplicate disk reads and Git subprocesses.
+
+Returns `{status, exit_code, demo, counts: {ok, info, warn, fail, total}, checks, adapters, generated_at}`.
+`checks` contains the core `atb doctor` repository diagnostics (even when
+`.taskboard/config.toml` has invalid TOML, returning HTTP `200` with a structured
+`config: FAIL` diagnostic). `adapters` reports the eight AI session adapters
+separately (inactive adapters have status `INFO` and are counted in `counts.info`).
+The server sanitizes local host paths before returning diagnostics and refuses
+symlinked or non-regular taskboard files.
+
+## `GET /api/v1/mcp-config`
+
+Generate a portable MCP client configuration without writing any client
+files. This endpoint is strictly read-only in normal, `--read-only` and
+`--demo` modes and returns `404` in `--observe` mode. In a workspace,
+`?repo=<name>` selects a configured repository.
+
+| Parameter | Accepted values | Default |
+|---|---|---|
+| `client` | `claude`, `codex`, `cursor`, `opencode` (v2), `opencode-v1`, `antigravity` | `claude` |
+| `read_only` | `0` or `1`. Set to `1` for a read-only MCP server. | `0` |
+| `scan_only` | `0` or `1`. Set to `1` for worktree scanning and handoffs only. | `0` |
+
+Invalid, blank, or duplicate client or flag parameters (such as `read_only=` or
+`read_only=0&read_only=1`) return `400`. For example,
+`GET /api/v1/mcp-config?client=codex&read_only=1` returns
+`{client, clients, read_only, scan_only, demo, tool_count, prompt_count, snippet, generated_at}`.
+Copy `snippet` into the selected client’s configuration. It contains no raw
+host paths. The flags configure the MCP server described by the snippet.
+
 ## `GET /api/v1/tasks`
 
-`{"tasks": [...], "summary": {...}, "upstream": {...}, "generated_at"}` —
+`{"tasks": [...], "summary": {...}, "conflicts": {...}, "upstream": {...}, "generated_at"}` —
 one row per task, the same shape `atb status --json` uses: `id`, `status`,
 `agent`, `title`, `branch`, `missing`, `ahead`, `behind`, `changed_files`,
-`violations`, `dirty`, `idle_seconds`, `last_test`, `depends`, `issue`,
+`violations`, `dirty`, `idle_seconds`, `test`, `depends`, `issue`,
 `issue_url`, `ready` (`true`/`false`/
 `null` outside review), `blockers` (`[{code, message}]`, stable codes:
 `missing_branch`, `scope_violation`, `uncommitted`, `test_not_passed`,
-`merge_conflict`, `doctor_fail`), plus `status_history` for review tasks.
+`merge_conflict`, `doctor_fail`), plus advisory `warnings`.
 `issue` is the optional linked GitHub issue reference (or `null`);
 `issue_url` is strictly sanitized to `https://github.com/<owner>/<repo>/issues/<n>`
 only — any invalid or unsafe URL is sanitized to `null`.
@@ -96,6 +163,11 @@ The console adds `created_at` to task rows and the SSE `progress` snapshot.
 It contains the recorded ISO calendar date or timestamp, or `null` for missing
 or invalid metadata. Date filtering and sorting run in the browser and do not
 change the CLI output or the compact `notes` event.
+
+For active tasks, `test` summarizes the latest evidence as `ok`, `fail`,
+`stale` or null. The separate row flag `stale` refers to inactivity.
+The server shares concurrent live list reads across tabs with the same
+repository, activity mode and board state. Writes bypass this sharing.
 
 Resource saver uses `?activity=paused` on the overview, task list and task
 detail reads. The overview omits automatic budget calculations and returns an
@@ -128,7 +200,7 @@ snapshot only for a canonical HTTPS GitHub pull request URL. The link
 records a local association. The server does not contact GitHub or infer a
 merge from it.
 
-The response extends `atb review --json` with the event list.
+The response adds events, sheet fields and runner details to [`atb review --json`](#atb-review---json).
 
 `{id, title, agent, status, branch, base, body, allow, deny, depends, blocks,
 has_runner, last_agent_run, issue, issue_url, scope{denied, outside,
@@ -143,9 +215,8 @@ agent sessions mapped to this task: `{sessions, with_usage, missing}` plus
 any of `input`, `output`, `cache_read`, `cache_write`, `total` that were
 recorded (tokens only — atb does not price them; for Codex `input`
 already includes `cache_read`, so `total` does not add it again). `blockers` are the reasons a merge is
-refused (only target-branch conflicts do that); `warnings` are advisory —
-overlaps with other active tasks (`code: task_conflict`) that do not stop
-the merge.
+refused, including a conflict with the target or stale test evidence.
+Overlaps with other active tasks appear in `warnings` and are advisory.
 
 `events` is the chronological `atb log` event list (`status`, `test`,
 `rework`, `merge`), each `{kind, timestamp, time_local, text, ...}`.
@@ -162,7 +233,7 @@ The day's timeline for the swimlanes: `{"events": [{task, title, agent,
 kind, timestamp, time_local, text, from, to, exit_code, commit, by, note}],
 "count", "range"}`. `kind` is `status`, `test`, `rework`, `merge` or
 `note`; `note` events carry the author in `by` and the full text in
-`note`. `kind` is `status`, `test`, `rework` or `merge`. With `day`,
+`note`. With `day`,
 events are filtered to the server's local calendar day; with `days=N`, to
 the last N local days (`range` says which). With `task`, to one task.
 Without any window, all events are returned (this walks each task's
@@ -181,19 +252,6 @@ by the adapters; starting the server with `atb serve --redact` sets
 `"redacted": true` and replaces every session row's `last_message` with
 `null` (matching `atb sessions --redact`). Without `--redact`, `"redacted"`
 is `false` and the API returns the truncated summaries as before.
-
-## Console transfers
-
-The HTML entry page can contain an action token. It and JSON API responses use
-`Cache-Control: no-store`. API JSON uses compact separators, with the same fields.
-The stream keeps its separate event framing and cache policy.
-
-Only packaged scripts, styles and translations use private revalidation. With
-gzip enabled, the server keeps one compressed copy per file up to 256 KiB.
-The [weak validator](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2)
-identifies the decoded bytes. A matching `If-None-Match` produces HTTP 304
-without a body. Changed assets receive a new validator. The server retains
-neither the page nor task responses in this asset cache.
 
 ## `GET /api/v1/stream`
 
@@ -267,6 +325,50 @@ boards return HTTP 403 and omit note content from the stream.
 Cross-task conflicts and baseline drift across active tasks (same payload as
 `atb conflicts --json` plus `generated_at`): `{"conflicts", "mergeable",
 "pending", "drift", "errors", "generated_at"}`.
+
+## `GET /api/v1/scan`
+
+Worktree Radar scans the selected repository, including worktrees without
+task sheets. Both this endpoint and `GET /api/v1/handoff` work in
+`--read-only` and `--demo` modes and return `404` in `--observe` mode.
+
+| Optional query parameter | Meaning |
+|---|---|
+| `repo` | Workspace repository name. Use the same name for handoff and adoption. |
+| `file` | Exact repository-relative Git path, such as `src/cart.ts`. |
+| `lines` | `lines=1` (default) requests line reviews. `lines=0` turns off the explicit request. Task matching can still produce reviews. Other values return `400`. |
+
+For example, `GET /api/v1/scan?file=src%2Fcart.ts&lines=1` returns a
+snapshot without server-resolved host worktree root paths (only safe checkout
+basenames are returned; repository-relative file names, branch names, and
+stored task metadata can still be private).
+
+- `worktrees[]` includes each worktree's scan-local `id` (such as `W2`),
+  `branch`, linked `task_id` (null if unmanaged) and eligibility flag
+  `adoptable`. When false, `adopt_reason` explains why, for example
+  `main`, `tracked`, `detached` or `target_branch`.
+- `counts.tracked` and `counts.adoptable` count worktrees already linked to
+  tasks and those eligible for adoption, respectively.
+- `reviews[]` adds English and Chinese locations (`location_en` and
+  `location_zh`) to the [line reviews](#atb-scan---lines---json). Only
+  findings with an `id` can produce a draft. Pass that `id` and the same
+  record's `file` to Handoff Studio.
+- Check `errors`, `exit_code` and `unreviewed` before treating an empty
+  list of reviews as a clean scan.
+
+## `GET /api/v1/handoff`
+
+Supply `finding` (the 20-hex-digit lowercase review ID) and `file` (the exact
+repository-relative Git path). Optional parameters are `repo` (workspace
+name), `owner` (an eligible `W<n>` worktree ID, omitted for joint review)
+and `lang` (`en` by default, or `zh`). Invalid arguments return `400`.
+
+The server revalidates the finding against the live repository and returns
+a private, copy-ready draft (`200` with `id`, `file`, `lang`, `action`,
+`owner`, `recipient`, `draft` and `sent: false`). It neither changes Git
+state nor sends a message. If the worktrees have changed and the finding
+is stale, the response is `409` with `{"stale": true}` and an `error`
+message. Scan again and select a fresh finding before requesting another draft.
 
 ## `GET /api/v1/templates`
 
@@ -387,7 +489,7 @@ GitHub `> [!WARNING]` block. Defaults to `lang=en`.
 
 Read-only metadata, live execution status, and captured log tail of the most
 recent `atb run` execution for a task: `{"id", "has_run", "last_run",
-"log_tail", "running"}`. `"running"` is a boolean indicating whether a
+"log_tail", "running", "run_id", "elapsed"}`. `"running"` is a boolean indicating whether a
 background runner launched via `POST /api/v1/tasks/{id}/run` is currently
 active for this task (the Web Console polls this endpoint every 2.5s while
 `"running": true` and displays a pulsing `Running…` badge until completion).
@@ -411,7 +513,7 @@ Server capabilities and multi-repository workspace command-center summary:
 - `generated_at` — ISO-8601 UTC timestamp when the summary was collected.
 
 When `atb serve --workspace FILE` is active, any task/overview/events/
-conflicts/templates/standup/stats/archive/batch/runners/issues or write endpoint
+conflicts/templates/standup/stats/archive/batch/runners/issues/doctor/mcp-config or write endpoint
 accepts `?repo=<name>` to select one configured repository by name (unknown
 names return `404`; arbitrary filesystem paths are rejected).
 
@@ -426,6 +528,30 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
 
 - `POST /api/v1/tasks/{id}/pr-checks` — [read a PR snapshot](#pr-checks) using local
   `gh`. Requires the current action token. No task write or workflow operation.
+- `POST /api/v1/adopt` — preview or register an unmanaged worktree from
+  Worktree Radar. Both actions require the `X-ATB-Token` CSRF header and
+  return `501` under `--read-only` or `404` in `--observe` mode.
+  Send JSON `{worktree_id, expected_branch, expected_head?, agent?, title?, allow?, deny?, depends?, dry_run?}`.
+  Copy `worktree_id` (matching `^W[1-9][0-9]*$`) and `expected_branch` from
+  the same scan row's `id` and `branch`. The server revalidates the branch (and
+  optional `expected_head` commit SHA) both before and inside adoption so a
+  concurrent checkout or commit cannot silently select a different branch or
+  revision. A changed branch or HEAD returns `409` (`{"stale": true}`) and a
+  missing worktree returns `404`.
+  Rescan in either case. Arbitrary filesystem paths are never accepted.
+  Providing `worktree`, `path` or `test` returns `400`.
+
+  ```json
+  {"worktree_id":"W2","expected_branch":"feature/cart","agent":"codex","dry_run":true}
+  ```
+
+  **Omitting `dry_run` creates a task.** Use a strict JSON boolean
+  (`dry_run: true`) for a preview (`200`, `id` and `sheet_path` are null).
+  After reviewing the scope, send the previewed `allow` globs and `expected_head`
+  with `dry_run: false` to pin the confirmed scope and revision (`201`). Both
+  responses use a sanitized `worktree_name` (basename only) rather than the
+  server-resolved host worktree root. The new task's `sheet_path` is
+  repository-relative, for example `.taskboard/tasks/T002.md`.
 - `POST /api/v1/issues/preview` — fetch a strictly read-only GitHub Issue
   preview via local `gh issue view` for the `+ New task` quick-import bar
   (CSRF-protected, loopback-only, returns `404` in observe mode, `501` under
@@ -439,16 +565,26 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
   errors return `400 {"error": "..."}`).
 - `POST /api/v1/tasks` — create a task sheet (`title`, optional `template`
   referencing `[templates.<name>]`, `agent` required unless supplied by
-  `template`, optional `allow`, `deny`, `depends`, `test`, `body`, plus
+  `template`, optional `allow`, `deny`, `depends`, `body`, plus
   optional `issue` — string up to 120 chars with no control characters — and
   optional `issue_url`, which is strictly validated against
   `https://github.com/<owner>/<repo>/issues/<n>` only; invalid or non-GitHub
   URLs return `400`). Persisted `issue` / `issue_url` metadata automatically
   enables `Closes #N` in `atb pr` / `GET /api/v1/tasks/{id}/pr`. Returns
-  `201 {"task", "lint"}`.
+  `201 {"task", "lint"}`. A `test` field returns `400`, even if empty or null.
 - `POST /api/v1/tasks/{id}/edit` — edit an unfinished task sheet (`title?`,
   `agent?`, `allow?`, `deny?`, `depends?`, `body?`; refuses `done`/`dropped`
-  and rejects dependency cycles); returns `200 {"task", "lint"}`.
+  and rejects dependency cycles). Returns `200 {"task", "lint"}`.
+  Optionally send `expected_revision`, the SHA-256 hex digest of the exact
+  task sheet bytes you read from `.taskboard/tasks/<ID>.md`. If omitted or
+  null, the server uses the revision it loaded at the start of this edit.
+  Blank strings and values other than strings or null return `400`. The server checks the revision
+  under the storage lock before atomically replacing the sheet. A mismatch
+  returns `409 Conflict` with an `error` and leaves the newer sheet intact.
+  Reload it and reconcile your edits before retrying.
+  As on create, the presence of `test` returns `400`.
+  Configure test commands in `.taskboard/config.toml` or select a trusted
+  `[templates.<name>]` when creating a task. `run_tests` on check is a switch.
 - `POST /api/v1/tasks/{id}/start` — start/resume worktree (`force?`).
 - `POST /api/v1/tasks/{id}/sync` — preview (`dry_run: true`, read-only
   `git merge-tree`) or sync a task branch onto target (`mode: "rebase"|"merge"`;
@@ -470,9 +606,9 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
   `400`. Optional JSON body: `{dry_run?: bool, start?: bool, lang?: "en"|"zh"}`:
   - `dry_run` defaults to `true`: previews the shell-quoted command, prompt
     path, log path, timeout, and worktree (`worktree_exists: bool`) without
-    launching a runner or mutating Git state (`200`). For `protocol = "agy"`
-    the response includes a local `prompt_preview` and the server leaves
-    the prompt file untouched. The launch request re-reads the task.
+    creating a worktree, writing files or launching a runner (`200`).
+    For `protocol = "agy"` the response includes a local `prompt_preview`.
+    The launch request re-reads the task.
   - `dry_run: false`: starts the configured runner asynchronously in the task's
     worktree (`200 {"id", "agent", "dry_run": false, "started": true,
     "running": true, "worktree_started": bool}`). Passing `start: true`
@@ -480,11 +616,19 @@ requires the per-run CSRF token from `<meta name="atb-token">` in header
     `400` in `--demo` mode, `400` if no `[runners.<agent>]` is configured or
     the task is not started (when `start` is false), and `409` if a run is
     already active for that task.
+- `POST /api/v1/tasks/{id}/run/cancel` — send `{}` with the same CSRF header
+  to stop the active runner process group. Success returns `200` with `id`,
+  `cancelled: true`, `was_running` and `pid`. An idle task or a failed
+  cancellation returns `409`.
+  Read the final log with `GET /api/v1/tasks/{id}/run-log`.
 - `POST /api/v1/archive` — apply safe archiving of eligible `done`/`dropped`
   sheets into `.taskboard/archive/` (never auto-commits or pushes). Optional
   JSON body: `{ids?: string[], older_than_days?: int >= 0, keep_recent?: int >= 0}`
   (invalid IDs or field types return `400`). Returns `200 {"applied": true,
   "moved", "candidates", "skipped", "errors"}`.
+  An explicit empty selection (`ids=[]`, JSON `{"ids":[]}`) moves nothing
+  and returns four empty arrays. Omitting `ids` or passing `null` considers
+  all eligible tasks subject to the filters.
 - `POST /api/v1/archive/restore` — restore one archived task sheet back to
   `.taskboard/tasks/`. JSON body: `{"id": "T001"}` (malformed or traversal IDs
   return `400 {"error": "invalid task id"}`; missing archived sheet returns
@@ -528,7 +672,9 @@ the same tools, and includes `demo: true` in successful results. A host can
 use `--print-config CLIENT` with either mode. It does not edit host settings.
 `--print-config opencode` emits JSON with `mcp.servers.agent-taskboard` for
 OpenCode 2. `--print-config opencode-v1` retains `mcp.agent-taskboard`.
-Both use an argv array. `all` shows the current format for each client.
+The equivalent OpenCode commands are `atb mcp-config --format v2` (default)
+and `atb mcp-config --format v1`. Both use an argv array. `--print-config all`
+shows the current format for each client.
 
 | Call | Arguments | Result |
 |---|---|---|
@@ -561,33 +707,38 @@ names and scope matches. A scan never returns task bodies or session records.
 
 ### Board tools
 
-With a board and no `--scan-only` flag, the server exposes up to 23 tools.
+With an initialized board, `atb mcp` exposes **24 tools** by default.
+The single bilingual [file review prompt](#file-review-prompt) is listed separately.
 
-- **15 read-only tools** available with `--read-only`, including `atb_scan` and `atb_handoff`,
+- **15 read-only tools** include the [scan tools](#scan-tools) `atb_scan` and `atb_handoff`,
   `atb_status`, `atb_next`, `atb_show`, `atb_prompt`, `atb_conflicts`,
   `atb_lint`, `atb_doctor`, `atb_log`, `atb_diff`, `atb_stats`, `atb_pr`
   (`{id, lang?, include_notes?}`), `atb_standup` (`{since?, agent?, lang?}`),
-  `atb_archive_list` (`{before?, older_than_days?, keep_recent?}` — previews
+  and `atb_archive_list` (`{before?, older_than_days?, keep_recent?}` — previews
   eligible/skipped archive candidates and lists archived sheets under
   `.taskboard/archive/`).
-- **8 write tools** (disabled under `--read-only`): `atb_new` (accepts
+- **9 write tools** (disabled under `--read-only`): `atb_new` (accepts
   `{title?, agent?, template?, from_issue?, issue_repo?, allow?, deny?,
   depends?, body?}` — `title` is optional when `from_issue` is provided,
   importing a GitHub Issue via read-only `gh issue view` and persisting
   `issue`/`issue_url` so `atb_pr` emits `Closes #N`; `agent` is optional when
-  `template` defines one), `atb_start`, `atb_check`, `atb_note`
+  `template` defines one), `atb_edit` (`{id, title?, agent?, allow?, deny?,
+  depends?, body?}` on an unfinished task), `atb_start`, `atb_check`, `atb_note`
   (omitting `text` lists notes), `atb_review`, `atb_rework`, `atb_sync`
   (defaults to `dry_run: true`), `atb_archive_apply` (`{ids?, before?,
   older_than_days?, keep_recent?, restore_id?}` — moves eligible
   `done`/`dropped` sheets into `.taskboard/archive/`, or restores an archived
   sheet back to `.taskboard/tasks/` when `restore_id` is provided).
+  For archive moves, `ids=[]` selects nothing, just as in HTTP.
+- `atb_new` and `atb_edit` reject any `test` key (including `null`) with
+  `isError: true`. Only locally configured tests can run via `atb_check`.
 - **5 fixed resources** include `atb://scan`, `atb://status`, `atb://conflicts`, `atb://stats` and
   `atb://standup` (24h standup digest with `markdown` and `text`).
   Each task also exposes `atb://tasks/<ID>`.
 
 # CLI `--json` output contracts
 
-Every command that accepts `--json` (all 31 CLI `--json` commands, 0 exempt)
+Every command that accepts `--json` (33 commands)
 has a machine-readable contract fixture in
 `tests/fixtures/json_contracts/<command>.json`. `tests/test_json_contracts.py`
 runs each command in a temporary repository and checks that the output contains
@@ -619,6 +770,15 @@ alongside `id`, `path`, `title` (and optional `like`/`template`/`issue`/
 `issue_url`). With `--list-templates --json`, returns
 `{"templates": [{name, agent, allow, deny, test, body}], "errors": [...]}`.
 
+## `atb adopt --json`
+
+`atb adopt WORKTREE --agent AGENT --json` returns `worktree`, `branch`,
+`base`, `head`, `agent`, `title`, `allow`, `deny`, `depends`, `dirty`,
+`committed_files`, `uncommitted_files`, their union `changed_files` and
+`warnings`. With `--dry-run`, `dry_run` is true, `adopted` is false and
+`id` and `path` are null. A successful write returns `dry_run: false`,
+`adopted: true` and the new task ID and sheet path.
+
 ## `atb list --json`
 
 Array of `{id, status, agent, title}`.
@@ -645,8 +805,9 @@ prompt may also be copied to the clipboard without changing the JSON on stdout.
 Single-task object: `id`, `ahead`, `behind` (task branch vs target),
 `changed_files`, `denied` (paths), `outside` (paths), `uncommitted` (paths),
 `ok` (no scope violation and, with `--test`, a passing test). With `--test`,
-`test` is `{exit_code, duration, output}`; optional `home_writes` lists paths
-written into `$HOME` by the test command.
+`test` includes `exit_code`, `duration`, `output`, `head_sha` and `dirty`.
+With home isolation, `home_writes` flags writes to the temporary home.
+`test.home_files` lists up to 20 paths and `test.home_files_more` counts the rest.
 
 Batch mode (`atb check --all [--test] [--strict] --json`):
 `{"tasks": [...], "ok": bool}` where each item in `tasks` is a single-task
@@ -736,7 +897,7 @@ Keep any `--with-tasks`, `--current` and `--target` options consistent.
 
 ### `atb scan --summary --json`
 
-A counts-only alternative for sharing results. It preserves the exit policy and excludes names, paths, issues, commit IDs, and timestamps. It cannot be combined with `--html`. Example output for a scan of five worktrees follows.
+Use `--summary` or its alias `--share` for counts only. It preserves the exit policy and excludes names, paths, issues, commit IDs, and timestamps. It cannot be combined with `--html`. Example output for a scan of five worktrees follows.
 
 ```json
 {"worktrees": 5, "conflicting_pairs": 1, "pending_pairs": 1, "mergeable_pairs": 1, "unmerged_worktrees": 0, "errors": 0}
@@ -767,8 +928,15 @@ The full review payload used by `GET /api/v1/tasks/{id}` (minus the server's
 status_history}`), `scope` (`{denied, outside, uncommitted}`), `test`
 (`{result, last_run}` with `last_run: {timestamp, time_local, duration,
 exit_code}`), `diffstat` (`{files: [{path, insertions, deletions, binary}],
-totals: {files, insertions, deletions}}`), `conflicts`, `mergeable`, `drift`,
+totals: {files, insertions, deletions}}`), `conflicts`, `pending`, `mergeable`, `drift`,
 `usage` (`{sessions, with_usage, missing}` plus recorded token fields).
+
+For a task with a branch, `test` also reports `state` (`passed`, `failed`,
+`stale` or `missing`), `passed`, `stale`, `reason`, `next_step`, `tested_head`,
+`current_head`, `commits_since` and `home_writes`. The test record captures
+`head_sha` and `dirty` before execution. A passing run on another commit
+or with uncommitted edits is stale. Rerun `atb check ID --test` on a clean
+task checkout. Legacy records without a SHA use a timestamp check.
 
 ## `atb dispatch --json`
 
@@ -943,10 +1111,18 @@ last_run}`), `merge` (`{target, clean, conflicts, error}`),
 ## `atb run --json`
 
 With `--list-presets --json`: `{"presets": {<agent>: {command, note}}}`.
-For a task run (`atb run ID [--start] [--check] [--dry-run] --json`):
+For a task run (`atb run ID [--cmd TEMPLATE | --preset NAME] [--start] [--check] [--dry-run] --json`):
 `id`, `agent`, `worktree`, `branch`, `prompt_file`, `command`, `timeout`,
 `dry_run`, `started`, plus (when executed) `exit_code`, `duration`, `log_file`,
 `output_tail`, and optional `check` (same shape as `atb check --json`).
+
+`--dry-run` is a read-only plan, including when combined with `--start`.
+The prompt path is a preview. Choose a single control instead of starting a run.
+
+- `atb run ID --status --json` includes `running`, `pid` and `elapsed`.
+- `atb run ID --tail --json` includes `has_run`, `running`, `last_run` and `log_tail`.
+- `atb run ID --cancel --json` returns `id`, `cancelled`, `was_running` and `pid`.
+  When idle, `cancelled` is false.
 
 ## `atb archive --json`
 

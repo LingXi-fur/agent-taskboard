@@ -17,25 +17,25 @@ editor never breaks ``atb sessions`` or ``atb serve``.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import unquote, urlparse
 
+from . import _paths
 from .base import (
     AdapterError,
     Session,
+    adapter_home as home,
     add_usage,
     classify_state,
     epoch_ms,
     finish_usage,
-    home,
     parse_iso,
     pretty_model,
+    sqlite_mtime,
     summarize,
     usage_bucket,
 )
@@ -45,30 +45,6 @@ NAME = "cursor"
 _COMPOSER_KEY = "composer.composerData"
 _AICHAT_KEY = "workbench.panel.aichat.view.aichat.chatdata"
 _BUSY_STATUSES = frozenset({"running", "generating", "streaming", "in_progress", "active"})
-
-
-def _default_store() -> Path:
-    override = os.environ.get("ATB_CURSOR_HOME")
-    if override:
-        base = Path(override)
-        for candidate in (
-            base / "User" / "workspaceStorage",
-            base / "workspaceStorage",
-            base,
-        ):
-            if candidate.is_dir():
-                return candidate
-        return base / "workspaceStorage"
-
-    if sys.platform == "darwin":
-        return home() / "Library" / "Application Support" / "Cursor" / "User" / "workspaceStorage"
-    if os.name == "nt":
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else home() / "AppData" / "Roaming"
-        return base / "Cursor" / "User" / "workspaceStorage"
-    xdg = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg) if xdg else home() / ".config"
-    return base / "Cursor" / "User" / "workspaceStorage"
 
 
 def _file_uri_to_path(uri: str) -> str:
@@ -143,8 +119,13 @@ def _extract_usage(entry: dict[str, Any]) -> dict[str, int] | None:
 
 
 def _connect_ro(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
-    conn.execute("PRAGMA query_only = ON")
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+    try:
+        conn.execute("PRAGMA query_only = 1")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -264,19 +245,10 @@ class CursorAdapter:
         self._root = Path(root) if root is not None else None
 
     def store(self) -> Path:
-        if self._root is not None:
-            for candidate in (
-                self._root / "User" / "workspaceStorage",
-                self._root / "workspaceStorage",
-                self._root,
-            ):
-                if candidate.is_dir():
-                    return candidate
-            return self._root
-        return _default_store()
+        return _paths.cursor_store(self._root, get_home=home)
 
     def available(self) -> bool:
-        return self.store().is_dir()
+        return _paths.cursor_available(self.store())
 
     def sessions(self, since: datetime) -> Iterator[Session]:
         root = self.store()
@@ -292,10 +264,9 @@ class CursorAdapter:
             if not db_path.is_file():
                 continue
             try:
-                stat = db_path.stat()
+                mtime = sqlite_mtime(db_path)
             except OSError:
                 continue
-            mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
             if mtime < since:
                 continue
             cwd = _workspace_cwd(ws_dir)

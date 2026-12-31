@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 from datetime import datetime, timezone
 from functools import lru_cache
 from itertools import combinations
@@ -17,16 +19,28 @@ from .errors import AtbError, GitError
 def _target(root: Path, entries: list[dict], ref: str | None) -> tuple[str, str]:
     if ref:
         return ref, gitops.resolve_commit(ref, root)
-    for branch in ("main", "master"):
-        if gitops.branch_exists(branch, cwd=root):
-            return branch, gitops.resolve_commit(f"refs/heads/{branch}", root)
     first = entries[0]
+    if (
+        not first.get("prunable")
+        and not first.get("detached")
+        and first.get("branch")
+        and first.get("head")
+        and first["head"].strip("0")
+    ):
+        return first["branch"], first["head"]
+    # A linked checkout's current topic is not the coordinator's default.
+    branch = config.detect_target_branch(Path(first["path"]))
+    if gitops.branch_exists(branch, cwd=root):
+        return branch, gitops.resolve_commit(f"refs/heads/{branch}", root)
     if not first.get("head") or not first["head"].strip("0"):
         raise GitError("no commits in the primary checkout. Specify --target or make a commit first.")
     return first.get("branch") or first["head"][:12], first["head"]
 
 
-def _collect_row(root: Path, entry: dict, key: str, base: str, statuses: dict | None) -> dict:
+def _collect_row(
+    root: Path, entry: dict, key: str, base: str, statuses: dict | None,
+    branches: dict[str, dict] | None = None,
+) -> dict:
     path = Path(entry["path"])
     head = entry.get("head")
     row = {
@@ -51,7 +65,14 @@ def _collect_row(root: Path, entry: dict, key: str, base: str, statuses: dict | 
             if head == base:
                 row["ahead"] = row["behind"] = 0
             else:
-                row["ahead"], row["behind"] = gitops.rev_list_count(base, head, cwd=root)
+                # Worktree enumeration pins the tip even if the branch moves.
+                info = None
+                if branches and entry.get("branch") and not entry.get("detached"):
+                    info = branches.get(entry["branch"])
+                if info and info.get("tip") == head and "ahead" in info and "behind" in info:
+                    row["ahead"], row["behind"] = info["ahead"], info["behind"]
+                else:
+                    row["ahead"], row["behind"] = gitops.rev_list_count(base, head, cwd=root)
                 if row["ahead"]:
                     row["committed"] = sorted(gitops.changed_files(base, head, cwd=root))
         except (GitError, OSError):
@@ -73,11 +94,14 @@ def collect_scan(
     root: Path | None = None, target: str | None = None, *,
     lines: bool = False, file: str | None = None, current_only: bool = False,
     with_tasks: bool = False, sample: bool = False,
+    worktree_paths: dict[str, str] | None = None, board_root: Path | None = None,
 ) -> dict:
     """Compare pinned tips and flag overlaps with local changes separately.
 
     A target without its own checkout gets a synthetic BASE endpoint. A
     checkout at that ref contributes its dirty paths to the same comparison.
+    Evaluate history lazily. Local-only overlaps, empty intersections and
+    a fork equal to a tip need no further Git queries for those paths.
     """
     if root is None:
         root = config.find_repo_root()
@@ -88,7 +112,16 @@ def collect_scan(
         raise GitError("no Git working trees found")
     ref, base = _target(root, entries, target)
     statuses = {} if lines or with_tasks else None
-    rows = [_collect_row(root, e, f"W{i}", base, statuses) for i, e in enumerate(entries, 1)]
+    branches = None
+    if any(e.get("branch") and e.get("head") != base for e in entries):
+        try:
+            branches = gitops.branch_snapshot(base, cwd=root, ahead_behind=True)
+        except (GitError, OSError, ValueError):
+            pass  # Older Git lacks %(ahead-behind). Count pinned tips individually.
+    rows = [
+        _collect_row(root, e, f"W{i}", base, statuses, branches)
+        for i, e in enumerate(entries, 1)
+    ]
     active = [r for r in rows if not r["error"]]
     baseline = next((
         r for r in active
@@ -109,16 +142,38 @@ def collect_scan(
     if sample:
         result["demo"] = True
     workers = [r for r in active if r is not baseline]
-    pairs = [(baseline, w) for w in workers] + list(combinations(workers, 2))
     if current_only:
-        pairs = [(a, b) for a, b in pairs if a.get("current") or b.get("current")]
         if not any(row["current"] for row in rows):
             raise AtbError("cannot identify the current worktree")
         result["current_only"] = True
+
+    def _iter_pairs():
+        if current_only:
+            base_current = bool(baseline.get("current"))
+            for w in workers:
+                if base_current or w.get("current"):
+                    yield baseline, w
+            current_indices = [idx for idx, w in enumerate(workers) if w.get("current")]
+            if len(current_indices) == 1:
+                cur_idx = current_indices[0]
+                cur_row = workers[cur_idx]
+                for idx in range(cur_idx):
+                    yield workers[idx], cur_row
+                for idx in range(cur_idx + 1, len(workers)):
+                    yield cur_row, workers[idx]
+            elif len(current_indices) > 1:
+                for a, b in combinations(workers, 2):
+                    if a.get("current") or b.get("current"):
+                        yield a, b
+            return
+        for w in workers:
+            yield baseline, w
+        yield from combinations(workers, 2)
+
     # Do not prefilter on path intersection. File/directory conflicts and
     # renames can affect disjoint sets of paths. Deduplicate detached tips.
     probes: set[tuple[str, str]] = set()
-    for left, right in pairs:
+    for left, right in _iter_pairs():
         if left["head"] == right["head"]:
             continue
         if left is baseline and (not right["ahead"] or not right["behind"]):
@@ -127,17 +182,33 @@ def collect_scan(
     verdicts = gitops.merge_tree_pairs(sorted(probes), root)
 
     @lru_cache(maxsize=256)
-    def paths_since(other: str, tip: str) -> set[str]:
-        return set(gitops.changed_files(other, tip, cwd=root))
+    def paths_since(other: str, tip: str) -> frozenset[str]:
+        if other == tip:
+            return frozenset()
+        return frozenset(gitops.changed_files(other, tip, cwd=root))
 
-    for left, right in pairs:
+    # Preserve argument order. Criss-cross histories can have multiple best bases.
+    @lru_cache(maxsize=None)
+    def merge_base(a: str, b: str) -> str:
+        return gitops.merge_base(a, b, cwd=root)
+
+    local_sets: dict[str, frozenset[str]] = {
+        row["id"]: frozenset(row["uncommitted"]) for row in active
+    }
+    committed_sets: dict[str, frozenset[str]] = {
+        row["id"]: frozenset(row["committed"]) for row in active
+    }
+    local_sets.setdefault(baseline["id"], frozenset(baseline["uncommitted"]))
+    committed_sets.setdefault(baseline["id"], frozenset(baseline["committed"]))
+
+    for left, right in _iter_pairs():
         a, b = left["id"], right["id"]
         verdict = verdicts.get((left["head"], right["head"]), [])
         if isinstance(verdict, GitError):
             result["errors"].append({"tasks": [a, b], "code": "merge_check_failed"})
             continue
-        local_a, local_b = set(left["uncommitted"]), set(right["uncommitted"])
-        paths_a, paths_b = set(left["committed"]), set(right["committed"])
+        local_a, local_b = local_sets[a], local_sets[b]
+        paths_a, paths_b = committed_sets[a], committed_sets[b]
         if left is baseline and right["behind"] and (paths_b or local_b):
             # Target changes since the worker forked can collide with its WIP.
             try:
@@ -146,18 +217,23 @@ def collect_scan(
                 result["errors"].append({"tasks": [a, b], "code": "diff_failed"})
         elif left["head"] == right["head"]:
             # Same tip (common for Codex): only local edits can overlap.
-            paths_a, paths_b = set(), set()
-        common = (paths_a | local_a) & (paths_b | local_b)
-        # Stacked branches may inherit the same commit. Count only edits
-        # made on both sides after the two tips diverged, not shared history.
-        if common and left is not baseline and left["head"] != right["head"] and (
-            left["ahead"] > 1 or right["ahead"] > 1
+            paths_a, paths_b = frozenset(), frozenset()
+        common = set((paths_a | local_a) & (paths_b | local_b))
+        # Stacked branches may inherit the same commit. Skip history for local
+        # overlaps and stop diffing at an identical tip or empty intersection.
+        if (
+            common and left is not baseline and left["head"] != right["head"]
+            and (left["ahead"] > 1 or right["ahead"] > 1)
+            and not common <= (local_a & local_b)
         ):
             try:
-                fork = gitops.merge_base(left["head"], right["head"], cwd=root)
+                fork = merge_base(left["head"], right["head"])
                 if fork != base:
-                    common &= paths_since(fork, left["head"]) | local_a
-                    common &= paths_since(fork, right["head"]) | local_b
+                    # Local edits survive the intersection regardless of history.
+                    if not common <= local_a:
+                        common &= paths_since(fork, left["head"]) | local_a
+                    if common and not common <= local_b:
+                        common &= paths_since(fork, right["head"]) | local_b
             except GitError:
                 result["errors"].append({"tasks": [a, b], "code": "diff_failed"})
                 common.clear()
@@ -181,7 +257,10 @@ def collect_scan(
     if statuses is not None:
         from .handoff import add_reviews
 
-        add_reviews(result, root, entries, statuses, blocked, unresolved, with_tasks=with_tasks)
+        if with_tasks and board_root is None:
+            board_root = config.find_board_root(root)
+        add_reviews(result, root, entries, statuses, blocked, unresolved,
+                    with_tasks=with_tasks, board_root=board_root)
 
     # Don't report a green snapshot across a concurrent commit or checkout.
     current = [e for e in gitops.worktree_list(cwd=root) if not e.get("bare")]
@@ -193,6 +272,9 @@ def collect_scan(
             item.pop("id", None)
             item.pop("suggested_owner", None)
             item["owners"] = []
+    elif worktree_paths is not None:
+        # Keep local paths out of the scan payload, including JSON and HTML.
+        worktree_paths.update((row["id"], entry["path"]) for row, entry in zip(rows, entries))
     return result
 
 
@@ -208,7 +290,35 @@ def _display(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)[1:-1]
 
 
-def render_text(data: dict, lang: str) -> str:
+def _adopt_hint(data: dict, paths: dict[str, str], zh: bool) -> str | None:
+    rows = data["worktrees"]
+    conflicts = {pair[key] for pair in data["conflicts"] for key in ("a", "b")}
+    for row in rows[1:]:  # Git lists the primary checkout first.
+        branch = row["branch"]
+        if (row["error"] or not branch or row["id"] == data["target"]["id"]
+                or branch == data["target"]["ref"].removeprefix("refs/heads/")):
+            continue
+        if not (row["committed"] or row["uncommitted"] or row["unmerged"] or row["id"] in conflicts):
+            continue
+        # adopt interprets relative paths from the board root, even in a subdirectory.
+        path = paths[row["id"]]
+        try:
+            path = os.path.relpath(path, paths[rows[0]["id"]])
+        except ValueError:  # Different Windows drives.
+            pass
+        path = Path(path).as_posix()
+        if not path.isprintable():
+            continue
+        if path.startswith("-"):
+            path = "./" + path
+        prefix = branch.partition("/")[0]
+        agent = prefix if prefix in {"codex", "claude"} else "agent"
+        label = "下一步：" if zh else "Next: "
+        return f"{label}atb adopt {shlex.quote(path)} --agent {agent} --dry-run"
+    return None
+
+
+def render_text(data: dict, lang: str, *, worktree_paths: dict[str, str] | None = None) -> str:
     zh = lang == "zh"
     rows = data["worktrees"]
     target = data["target"]
@@ -269,6 +379,8 @@ def render_text(data: dict, lang: str) -> str:
     else:
         lines.append("未发现已提交冲突。合并前请运行测试。" if zh else
                      "No committed conflicts detected. Run tests before merging.")
+    if worktree_paths and (hint := _adopt_hint(data, worktree_paths, zh)):
+        lines.append(hint)
     return "\n".join(lines)
 
 
@@ -333,8 +445,10 @@ def _watch_key(data: dict, summary: bool) -> str:
     return json.dumps(result, sort_keys=True)
 
 
-def _emit(args: argparse.Namespace, data: dict) -> None:
-    if args.summary:
+def _emit(
+    args: argparse.Namespace, data: dict, *, summary: bool, worktree_paths: dict[str, str] | None,
+) -> None:
+    if summary:
         counts = summary_counts(data)
         print(json.dumps(counts) if args.json else render_summary(counts, args.lang), flush=True)
         return
@@ -351,18 +465,19 @@ def _emit(args: argparse.Namespace, data: dict) -> None:
     if args.json:
         print(json.dumps(data, indent=None if args.watch else 2, ensure_ascii=False), flush=True)
     else:
-        print(render_text(data, args.lang), flush=True)
+        print(render_text(data, args.lang, worktree_paths=worktree_paths), flush=True)
         if args.html:
             print(("已保存报告 " if args.lang == "zh" else "Report saved to ") + _display(args.html))
 
 
 def run_scan(args: argparse.Namespace, *, sample_root: Path | None = None) -> int:
-    if args.summary and args.html:
+    summary = args.summary or getattr(args, "share", False)
+    if summary and args.html:
         raise AtbError(
             "HTML 报告包含名称和路径，--summary 不能与 --html 同用。" if args.lang == "zh" else
             "--summary cannot be combined with --html because reports contain names and paths."
         )
-    if args.handoff is not None and (args.file is None or args.summary or args.html or args.watch is not None):
+    if args.handoff is not None and (args.file is None or summary or args.html or args.watch is not None):
         raise AtbError("--handoff requires --file and cannot be combined with --summary, --html or --watch.")
     if args.owner is not None and args.handoff is None:
         raise AtbError("--owner requires --handoff.")
@@ -370,21 +485,23 @@ def run_scan(args: argparse.Namespace, *, sample_root: Path | None = None) -> in
         raise AtbError("--watch requires 2 to 300 seconds and cannot be combined with --html.")
     if args.cycles is not None and (args.watch is None or args.cycles < 1):
         raise AtbError("--cycles requires --watch and a positive integer.")
-    if args.summary and args.with_tasks:
+    if summary and args.with_tasks:
         raise AtbError("--with-tasks cannot be combined with --summary.")
+    show_hint = not (summary or args.json or args.handoff is not None or sample_root is not None)
     previous = None
     count = 0
     try:
         while True:
+            paths = {} if show_hint else None
             data = collect_scan(
                 root=sample_root, sample=sample_root is not None,
                 target=args.target, file=args.file, current_only=args.current,
                 lines=args.lines or args.file is not None or args.watch is not None or sample_root is not None,
-                with_tasks=args.with_tasks,
+                with_tasks=args.with_tasks, worktree_paths=paths,
             )
-            current = _watch_key(data, args.summary) if args.watch else ""
+            current = _watch_key(data, summary) if args.watch else ""
             if current != previous:
-                _emit(args, data)
+                _emit(args, data, summary=summary, worktree_paths=paths)
                 previous = current
             count += 1
             if not args.watch or (args.cycles and count >= args.cycles):
@@ -394,7 +511,7 @@ def run_scan(args: argparse.Namespace, *, sample_root: Path | None = None) -> in
         return 130
     except (AtbError, OSError) as exc:
         # Git errors can contain a local path, branch or commit ID.
-        if args.summary:
+        if summary:
             raise AtbError(
                 "扫描未完成。请检查仓库、目标分支和 Git 安装。" if args.lang == "zh" else
                 "Scan unavailable. Check the repository, target and Git installation."
