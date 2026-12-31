@@ -640,7 +640,7 @@ atb ci --pr https://github.com/OWNER/REPO/pull/42 --limit 5 --json
 
 Each row is one workflow run on the PR head SHA. Multiple attempts of that run share a row. Another event on the same commit can produce a separate run. A successful retry does not erase a different workflow's failure. Open the run to verify job details. This view does not evaluate branch protection, external checks, test merge commits or approvals.
 
-The default is 10 runs, with a range of 1–20. The reader looks up job history for at most two runs, prioritizing failures. A limited history or an empty list is not evidence of a pass. The final PR read checks that the head and state still match. Use `--pr` separately from `--repo` and `--branch`.
+The default is 10 runs, with a range of 1–20. The reader looks up job history for at most two runs. Failures come first, followed by retries. Spare slots go to single-attempt cancellations, which can still contain failed jobs. The run remains cancelled and any visible failure is called out separately. A limited history or an empty list is not evidence of a pass. The final PR read checks that the head and state still match. Use `--pr` separately from `--repo` and `--branch`.
 
 In a task sheet, optional `pr_url` and `review_head` (40 lowercase hex digits) in the TOML header identify a review. The [console](console-interactions.md#checking-a-pull-request) can also look up a URL without saving it. The query makes no edits and never reruns a workflow.
 

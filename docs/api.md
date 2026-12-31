@@ -898,7 +898,10 @@ ref is resolved locally, without uploading any task content.
 - The reader makes at most five `gh api` GET calls with a shared 20-second
   subprocess budget. Two PR reads bracket a [run listing filtered by head SHA](https://docs.github.com/en/rest/actions/workflow-runs#list-workflow-runs-for-a-repository)
   and up to two [job listings across attempts](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run)
-  (one page of 100 jobs per run). It displays up to eight attempts per run.
+  (one page of 100 jobs per run). Failures take precedence over retries.
+  Remaining slots cover single-attempt cancellations. A cancelled run can
+  include a failing `job` and `step` while retaining `outcome: "cancelled"`.
+  The reader displays up to eight attempts per run.
   `partial` flags omitted runs. `limited` flags missing or truncated job details
   for a run selected for inspection. No logs, automatic retries or polling.
   Comparing an optional notification commit ID happens entirely in the browser.
