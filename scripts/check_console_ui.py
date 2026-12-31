@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
+from browser_wait import wait_for_state
 from check_inbox import assert_inbox_contrast, inbox_check
 from check_pr_checks import lookup_check, sample_check
 from playwright.sync_api import expect
@@ -188,7 +190,7 @@ def move_check(page):
     assert_fits(page, "#move-menu")
     # Pending scroll events after focus must not dismiss the menu.
     page.evaluate("window.scrollBy(0, 85)")
-    page.wait_for_function("""() => {
+    wait_for_state(page, """() => {
         const menu = document.getElementById("move-menu");
         const button = document.querySelector('[data-move="T003"]');
         const pop = menu.getBoundingClientRect(), anchor = button.getBoundingClientRect();
@@ -271,7 +273,7 @@ def import_check(page):
       });
     }""")
     file.set_input_files({"name": "late.md", "mimeType": "text/plain", "buffer": b"x"})
-    page.wait_for_function("typeof window.finishRead === 'function'")
+    wait_for_state(page, "typeof window.finishRead === 'function'")
     page.keyboard.press("Escape")
     page.locator("#new-task-btn").click()
     page.evaluate("window.finishRead()")
@@ -331,7 +333,7 @@ def motion_check(page):
     handle = slot.element_handle()
     page.evaluate("""testDrag('.kanban-col[data-status="rework"]', 'dragover')""")
     assert handle.evaluate("node => node.isConnected")
-    page.wait_for_function("document.getAnimations().length === 0")
+    wait_for_state(page, "document.getAnimations().length === 0")
     capture(page, "drop")
     page.evaluate("""testDrag('.kanban-col[data-status="todo"]', 'dragover')""")
     expect(slot).to_have_count(0)
@@ -358,13 +360,13 @@ def motion_check(page):
       return success && stable && from.textContent === "2" && !!from.querySelector('.digit-down');
     }""")
     page.emulate_media(reduced_motion="reduce")
-    page.wait_for_function("!BoardUI.canAnimate() && !document.getAnimations().length")
+    wait_for_state(page, "!BoardUI.canAnimate() && !document.getAnimations().length")
     expect(picker).to_have_value("full")
     page.locator("#view-table-btn").click()
     expect(page.locator("#view-table-btn .view-lens")).to_have_count(1)
     assert page.evaluate("!document.getAnimations().length")
     page.emulate_media(reduced_motion="no-preference")
-    page.wait_for_function("BoardUI.canAnimate()")
+    wait_for_state(page, "BoardUI.canAnimate()")
     picker.select_option("off")
     page.locator("#view-board-btn").click()
     assert page.evaluate("!BoardUI.canAnimate() && !document.getAnimations().length")
@@ -452,7 +454,7 @@ def copy_check(page):
     btn.focus()
     width = btn.bounding_box()["width"]
     btn.press("Enter")
-    page.wait_for_function("samples.length === 1")
+    wait_for_state(page, "samples.length === 1")
     expect(btn).to_have_attribute("aria-busy", "true")
     expect(btn).to_have_attribute("data-copy-state", "busy")
     btn.press("Enter")
@@ -461,7 +463,7 @@ def copy_check(page):
     expect(page.locator("#copy-result")).to_contain_text("clipboard denied")
     assert page.evaluate("samples.length === 1 && samples[0].length > 0")
     btn.press("Enter")
-    page.wait_for_function("samples.length === 2")
+    wait_for_state(page, "samples.length === 2")
     page.evaluate("finishCopy()")
     expect(btn).to_have_attribute("data-copy-state", "ok")
     expect(btn).to_have_attribute("aria-busy", "false")
@@ -470,7 +472,7 @@ def copy_check(page):
     assert page.evaluate("samples[0] === samples[1]")
     expect(page.locator("#copy-result")).not_to_contain_text("denied")
     expect(page.locator(".toast")).to_have_count(0)
-    page.wait_for_function('!document.querySelector("#copy-handoff svg").getAnimations().length')
+    wait_for_state(page, '!document.querySelector("#copy-handoff svg").getAnimations().length')
     capture(page, "copy")
     # Closing the drawer before a handoff resolves must not copy old text.
     page.evaluate("""() => {
@@ -548,7 +550,7 @@ def restricted_storage_check(page, port):
     suffix = "**/inbox.css"
     page.route(suffix, lambda route: route.abort())
     page.goto(f"http://127.0.0.1:{port}/?lang=zh&live=0&inbox=1")
-    page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+    wait_for_state(page, "state.tasks.length === 8 && !state.syncBatch")
     expect(page.locator("#inbox-status")).to_contain_text("协作台未能加载")
     expect(page.locator("#inbox-view")).to_be_hidden()
     page.unroute(suffix)
@@ -578,7 +580,7 @@ def restricted_storage_check(page, port):
     for param in ("lang=en", "theme=contrast", "view=table", "motion=full", "live=0"):
         assert param in page.url, page.url
     page.reload()
-    page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+    wait_for_state(page, "state.tasks.length === 8 && !state.syncBatch")
     expect(root).to_have_attribute("lang", "en")
     expect(page.locator("#motion-mode")).to_have_value("full")
     expect(root).to_have_attribute("data-theme", "contrast")
@@ -597,7 +599,7 @@ def restricted_storage_check(page, port):
     assert reads() == []
     for _ in range(2):
         page.locator("#new-task-btn").click()
-        page.wait_for_function("state.runners && !state.panels.has(fetchTemplatesAsync)")
+        wait_for_state(page, "state.runners && !state.panels.has(fetchTemplatesAsync)")
         expect(page.locator("#agent-presets button").first).to_be_visible()
         page.locator("#create-cancel").click()
         assert reads() == ["runners", "templates"]
@@ -614,7 +616,7 @@ def interaction_check(browser, port):
     try:
         # Stable demo fixture. The dedicated live checks use real SSE and writes.
         page.goto(f"http://127.0.0.1:{port}/?lang=zh&view=list&theme=light&live=0")
-        page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+        wait_for_state(page, "state.tasks.length === 8 && !state.syncBatch")
         inbox_check(page, capture, assert_fits)
         page.locator("#inbox-toggle").click()
         page.locator('#inbox [data-key="wait"]').click()
@@ -624,7 +626,7 @@ def interaction_check(browser, port):
         lookup_check(page, capture, assert_fits)
         # Reload discards the intercepted response and the transient lookup.
         page.reload()
-        page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+        wait_for_state(page, "state.tasks.length === 8 && !state.syncBatch")
         expect(page.locator("#pr-checks")).to_be_empty()
         palette_check(page)
         table_check(page)
@@ -638,7 +640,7 @@ def interaction_check(browser, port):
         page.set_viewport_size({"width": 320, "height": 740})
         page.emulate_media(reduced_motion="reduce")
         page.goto(f"http://127.0.0.1:{port}/?lang=en&theme=dark&view=board&live=0&inbox=1")
-        page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+        wait_for_state(page, "state.tasks.length === 8 && !state.syncBatch")
         expect(page.locator("html")).to_have_attribute("data-theme", "dark")
         for theme in ("light", "auto", "contrast"):
             page.locator("#theme-toggle").click()
@@ -678,7 +680,7 @@ def interaction_check(browser, port):
         if browser.browser_type.name == "chromium":
             page.set_viewport_size({"width": 1320, "height": 920})
             page.goto(f"http://127.0.0.1:{port}/?lang=en&theme=light&view=table&live=0")
-            page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+            wait_for_state(page, "state.tasks.length === 8 && !state.syncBatch")
             page.locator('[data-sort="status"]').click()
             page.locator("#last-week").click()
             capture(page, "table-en")
@@ -707,9 +709,24 @@ def touch_check(browser, port):
     page.on("request", lambda req: writes.append(req.url) if req.method != "GET" else None)
     try:
         page.goto(f"http://127.0.0.1:{port}/?lang=zh&view=board&live=0")
-        page.wait_for_function("state.tasks.length === 8 && !state.syncBatch")
+        wait_for_state(page, "state.tasks.length === 8 && !state.syncBatch")
         expect(page.locator("#resource-toggle")).to_have_attribute("aria-checked", "true")
         assert_fits(page, "#motion-mode")
+        motion = page.locator("#motion-mode")
+        assert motion.evaluate("""el => {
+            const style = getComputedStyle(el);
+            return style.appearance === "none" && style.color !== style.backgroundColor &&
+              el.selectedOptions[0].label.trim().length > 0;
+        }""")
+        # Icon-only controls retain names and share one row with New task.
+        controls = page.locator(".topbar-controls button:visible")
+        assert controls.evaluate_all("""buttons => {
+            const tops = buttons.map(button => button.getBoundingClientRect().top);
+            return buttons.length >= 6 && Math.max(...tops) - Math.min(...tops) < 2;
+        }""")
+        for control in controls.all():
+            expect(control).to_have_accessible_name(re.compile(r"\S"))
+        capture(page, "touch-board")
         page.locator("#inbox-toggle").tap()
         owner = page.locator(".inbox-owner")
         expect(owner).to_be_visible()

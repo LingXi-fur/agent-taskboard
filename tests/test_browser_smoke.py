@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from agent_taskboard import serve
 
@@ -85,6 +85,17 @@ class BrowserSmokeUnitTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "Playwright is required"):
             mod.main(["chromium"])
+
+    def test_wait_for_state_pumps_events_and_keeps_failures_visible(self) -> None:
+        mod = _load_browser_smoke_without_playwright()
+        page = Mock(spec=["evaluate", "wait_for_timeout"])
+        page.evaluate.side_effect = [False, True, False, ValueError("bad selector")]
+        mod.wait_for_state(page, "() => ready")
+        page.wait_for_timeout.assert_called_once_with(25)
+        with self.assertRaisesRegex(AssertionError, "ready"):
+            mod.wait_for_state(page, "ready", timeout_ms=0)
+        with self.assertRaisesRegex(ValueError, "bad selector"):
+            mod.wait_for_state(page, "bad")
 
     def test_strict_csp_header_validation_matches_serve_policy(self) -> None:
         mod = _load_browser_smoke_without_playwright()

@@ -356,6 +356,34 @@ class ConsoleTest(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertIsNone(report["local_head"])
 
+    def test_invalid_sheet_is_not_a_selection_mismatch(self):
+        self.path.write_text("not a sheet", encoding="utf8")
+        with self.server() as server:
+            self.assertEqual(self.post(server), (400, {"error": "invalid task sheet"}))
+        self.inspect.assert_not_called()
+
+    def test_discard_if_task_is_replaced_or_removed_during_lookup(self):
+        original = self.path.read_bytes()
+
+        def replace(_):
+            self.task.id = "T022"
+            self.path.write_text(sheet.dump(self.task), encoding="utf8")
+            return self.report
+
+        def remove(_):
+            self.path.unlink()
+            return self.report
+
+        with self.server() as server:
+            for change in (replace, remove):
+                with self.subTest(change=change.__name__):
+                    self.inspect.side_effect = change
+                    self.assertEqual(self.post(server), (409, {"error": "changed"}))
+                    self.path.write_bytes(original)
+            self.inspect.side_effect = None
+            self.assertEqual(self.post(server)[0], 200)
+        self.assertEqual(self.inspect.call_count, 3)
+
     def test_discard_if_task_relinked_while_github_is_read(self):
         def move(_):
             self.task.extra["pr_url"] = URL + "1"

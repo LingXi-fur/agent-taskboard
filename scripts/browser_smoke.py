@@ -9,12 +9,11 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import urllib.parse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Iterator, Sequence
 from unittest.mock import patch
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -30,6 +29,7 @@ except ImportError:  # pragma: no cover - Playwright is optional/test-only
     expect = None  # type: ignore[assignment]
     sync_playwright = None  # type: ignore[assignment]
 
+from browser_wait import wait_for_state, wait_until  # noqa: E402
 from build_scan_demo import build, sample  # noqa: E402
 from agent_taskboard import config, demo, gitops, notes, scan_report, serve, sheet, workspace  # noqa: E402
 
@@ -210,21 +210,6 @@ def assert_zero_horizontal_overflow(page: Any, *, context: str = "") -> None:
             f"clientWidth={metrics['clientWidth']}, "
             f"innerWidth={metrics['innerWidth']}"
         )
-
-
-def _wait_until(
-    page: Any,
-    predicate: Callable[[], bool],
-    *,
-    timeout_ms: int = 10000,
-    description: str = "condition",
-) -> None:
-    """Pump Playwright's sync loop until ``predicate()`` becomes truthy."""
-    deadline = time.monotonic() + (timeout_ms / 1000.0)
-    while not predicate():
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"Timed out waiting for {description}")
-        page.wait_for_timeout(25)
 
 
 def handoff_check(page, zh: bool) -> None:
@@ -489,7 +474,7 @@ def run_console(browser: Any, port: int, root: Path, repo: Path | None = None) -
       };
     }""")
     note.press("Enter")
-    page.wait_for_function("() => Boolean(window.stored)")
+    wait_for_state(page, "() => Boolean(window.stored)")
     note.fill("next draft")
     page.evaluate("window.releaseNote()")
     expect(page.locator("#copy-result")).to_have_text("Note saved.", timeout=20000)
@@ -713,7 +698,7 @@ def resource_check(browser, port: int, repo: Path) -> None:
         expect(toggle).to_have_attribute("aria-checked", "true")
         expect(live).to_have_attribute("data-state", "live")
         expect(page.locator(".liquid-stage")).to_be_hidden()
-        page.wait_for_function('() => !state.syncBatch && state.overview.activityState === "paused"')
+        wait_for_state(page, '() => !state.syncBatch && state.overview.activityState === "paused"')
         for width, height in ((1320, 840), (390, 844), (320, 740)):
             page.set_viewport_size({"width": width, "height": height})
             assert_zero_horizontal_overflow(page, context=f"low-resource {width}px zh-CN")
@@ -742,7 +727,7 @@ def resource_check(browser, port: int, repo: Path) -> None:
         card.click()
         draft = page.locator("#detail-note-input")
         draft.wait_for(state="visible")
-        page.wait_for_function("() => !state.detailRefresh && !state.syncBatch")
+        wait_for_state(page, "() => !state.detailRefresh && !state.syncBatch")
         # Hold only the automatic drawer refresh. Backgrounding should abort
         # this GET without changing the editor or the agent.
         page.evaluate("""() => {
@@ -786,20 +771,20 @@ def resource_check(browser, port: int, repo: Path) -> None:
         }""")
         assert not [u for u in requests[before:] if u.startswith(("stream", "tasks?", "overview"))]
         page.evaluate("window.changeVisibility(false)")
-        page.wait_for_function('() => state.tasks.some(t => t.title === "Changed while the reader was away")')
+        wait_for_state(page, '() => state.tasks.some(t => t.title === "Changed while the reader was away")')
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
         expect(draft).to_have_value("unsent while hidden")
         assert page.evaluate("state.stream !== window.oldStream && !state.suspended")
         page.locator("#detail-close").click()
         expect(card).to_contain_text(updated.title)
-        note_update_check(page, repo, card, draft, requests)
+        note_update_check(page, repo, card, draft, requests, diag)
         toggle.click()
         expect(toggle).to_have_attribute("aria-checked", "false")
-        page.wait_for_function('() => state.sessions !== null && !state.sessionsLoading && !state.syncBatch')
+        wait_for_state(page, '() => state.sessions !== null && !state.sessionsLoading && !state.syncBatch')
         assert any(url.startswith("sessions") for url in requests)
         toggle.click()
         expect(toggle).to_have_attribute("aria-checked", "true")
-        page.wait_for_function('() => state.sessions === null && state.overview.activityState === "paused"')
+        wait_for_state(page, '() => state.sessions === null && state.overview.activityState === "paused"')
         diag.assert_clean(page, context="low-resource console")
         page.reload(wait_until="domcontentloaded")
         expect(toggle).to_have_attribute("aria-checked", "true")
@@ -810,9 +795,9 @@ def resource_check(browser, port: int, repo: Path) -> None:
         path.write_text(original, encoding="utf-8")
 
 
-def note_update_check(page, repo: Path, card, draft, requests) -> None:
+def note_update_check(page, repo: Path, card, draft, requests, diag: PageDiagnostics) -> None:
     """Use real note writes, and hold responses to force both race orderings."""
-    page.wait_for_function("state.noteUpdates && !state.syncBatch && state.liveState === 'live'")
+    wait_for_state(page, "state.noteUpdates && !state.syncBatch && state.liveState === 'live'")
     page.evaluate("""() => {
       window.originalCard = document.querySelector('#task-rows [data-id="T005"]');
     }""")
@@ -829,14 +814,15 @@ def note_update_check(page, repo: Path, card, draft, requests) -> None:
     history = page.locator("#detail-note-history")
     expect(history).to_contain_text(marker, timeout=20000)
     draft.fill("save while hidden")
-    page.wait_for_function("!state.noteRead && !state.detailRefresh && !state.syncBatch")
+    wait_for_state(page, "!state.noteRead && !state.detailRefresh && !state.syncBatch")
     # A history error offers a targeted retry. The editor and cards survive.
     begin = len(requests)
-    page.route("**/api/v1/tasks/T005/notes*", lambda r: r.fulfill(status=503, json={"error": "busy"}), times=1)
-    notes.append_note(repo, "T005", "retry the drawer only", "demo")
-    expect(card.locator(".latest-note")).to_contain_text("retry the drawer only")
-    retry = history.locator("button")
-    expect(retry).to_be_visible()
+    with diag.allow_synthetic_503("/api/v1/tasks/T005/notes"):
+        page.route("**/api/v1/tasks/T005/notes*", lambda r: r.fulfill(status=503, json={"error": "busy"}), times=1)
+        notes.append_note(repo, "T005", "retry the drawer only", "demo")
+        expect(card.locator(".latest-note")).to_contain_text("retry the drawer only")
+        retry = history.locator("button")
+        expect(retry).to_be_visible()
     retry.click()
     expect(history).to_contain_text("retry the drawer only")
     expect(draft).to_have_value("save while hidden")
@@ -857,12 +843,12 @@ def note_update_check(page, repo: Path, card, draft, requests) -> None:
       };
       fetchAll();
     }""")
-    page.wait_for_function("window.snapshotReady")
+    wait_for_state(page, "window.snapshotReady")
     notes.append_note(repo, "T005", "newer than snapshot", "demo")
     expect(card.locator(".latest-note")).to_contain_text("newer than snapshot")
     expect(history).to_contain_text("newer than snapshot")
     page.evaluate("window.releaseSnapshot()")
-    page.wait_for_function("!state.syncBatch && !state.noteRead")
+    wait_for_state(page, "!state.syncBatch && !state.noteRead")
     expect(card.locator(".latest-note")).to_contain_text("newer than snapshot")
     expect(draft).to_have_value("save while hidden")
     # An ordinary save should refresh neither the list nor the Git detail.
@@ -871,7 +857,7 @@ def note_update_check(page, repo: Path, card, draft, requests) -> None:
     draft.press("Enter")
     expect(draft).to_have_value("")
     expect(card.locator(".latest-note")).to_contain_text("visible save")
-    page.wait_for_function("!state.actionBusy && !state.noteRead")
+    wait_for_state(page, "!state.actionBusy && !state.noteRead")
     expect(history.locator("li").filter(has_text="visible save")).to_have_count(1)
     assert not [u for u in requests[begin:] if u.startswith(("tasks?", "tasks/T005?", "overview"))]
     draft.fill("save while hidden")
@@ -891,17 +877,17 @@ def note_update_check(page, repo: Path, card, draft, requests) -> None:
       };
     }""")
     draft.press("Enter")
-    page.wait_for_function("window.writeStored")
+    wait_for_state(page, "window.writeStored")
     expect(history).to_contain_text("save while hidden")
     draft.fill("next draft survives")
     page.evaluate("window.changeVisibility(true); window.releaseWrite()")
-    page.wait_for_function("!state.actionBusy")
+    wait_for_state(page, "!state.actionBusy")
     expect(page.locator("#copy-result")).to_have_text("备注已保存。")
     expect(draft).to_have_value("next draft survives")
     expect(history.locator("li").filter(has_text="save while hidden")).to_have_count(1)
     notes.append_note(repo, "T005", "written while away", "demo")
     page.evaluate("window.changeVisibility(false)")
-    page.wait_for_function("state.noteUpdates && !state.syncBatch && state.liveState === 'live'")
+    wait_for_state(page, "state.noteUpdates && !state.syncBatch && state.liveState === 'live'")
     expect(history).to_contain_text("written while away")
     expect(draft).to_have_value("next draft survives")
     expect(history.locator("li")).to_have_count(3)
@@ -992,7 +978,7 @@ def cross_window(browser, port: int) -> None:
         expect(done.locator(".percent")).to_have_text("100")
         expect(done).to_contain_text("共 75 项任务")
         expect(live).to_have_attribute("data-state", "live", timeout=20000)
-        reader.wait_for_function("() => Boolean(window.oldPending) && !state.syncBatch")
+        wait_for_state(reader, "() => Boolean(window.oldPending) && !state.syncBatch")
         reader.evaluate("window.initialBoard = document")
         large_board_check(reader)
         response = writer.goto(url + "&live=0", wait_until="domcontentloaded")
@@ -1011,7 +997,7 @@ def cross_window(browser, port: int) -> None:
         # Keep the previous 75-task Git response in flight during the edit.
         reader.evaluate("window.holdTasks = true")
         live.click()
-        reader.wait_for_function("() => typeof window.releaseTasks === 'function'")
+        wait_for_state(reader, "() => typeof window.releaseTasks === 'function'")
         writer.locator("#create-submit").click()
         expect(reader.locator('#task-rows .table-task[data-id="T076"]')).to_be_visible(timeout=20000)
         expect(reader.locator(".table-task")).to_have_count(25)
@@ -1030,7 +1016,7 @@ def cross_window(browser, port: int) -> None:
         inbox = reader.locator("#inbox-view")
         expect(inbox).to_be_hidden()
         reader.evaluate("window.releaseTasks()")
-        reader.wait_for_function("() => !state.syncBatch")
+        wait_for_state(reader, "() => !state.syncBatch")
         expect(done).to_contain_text("共 76 项任务")
         expect(inbox.locator(".inbox-info")).to_have_attribute("data-task", "T076")
         inbox.locator('[data-key="preview"]').click()
@@ -1076,7 +1062,7 @@ def cross_window(browser, port: int) -> None:
         reader.locator("#detail-close").click()
         inbox.locator('[data-key="preview"]').click()
         reader.locator("#workspace-select").select_option("beta")
-        reader.wait_for_function('() => state.activeRepo === "beta" && state.tasks.length === 1')
+        wait_for_state(reader, '() => state.activeRepo === "beta" && state.tasks.length === 1')
         expect(inbox.locator(".inbox-brief")).to_have_count(0)
         expect(inbox).not_to_contain_text("T076")
         reader.evaluate("""() => {
@@ -1100,7 +1086,7 @@ def cross_window(browser, port: int) -> None:
         draft = reader.locator("#detail-note-input")
         draft.fill("keep this draft")
         reader.evaluate("window.releaseOld()")
-        reader.wait_for_function("() => state.sessions !== null && !state.sessionsLoading && !state.syncBatch")
+        wait_for_state(reader, "() => state.sessions !== null && !state.sessionsLoading && !state.syncBatch")
         expect(draft).to_have_value("keep this draft")
         expect(reader.locator("#detail-heading")).to_have_text("beta ticket 1")
         assert reader.evaluate('state.activeRepo === "beta" && !state.sessions.old')
@@ -1332,7 +1318,7 @@ def run_workspace_race(browser: Any, port: int, repo_a: Path, repo_b: Path) -> N
     page.route(tasks_url, intercept_tasks)
     try:
         page.locator("#workspace-repos .workspace-repo-btn").filter(has_text="repo-a").click()
-        _wait_until(
+        wait_until(
             page,
             lambda: len(held_tasks) >= 1,
             timeout_ms=_UI_TIMEOUT_MS,
@@ -1400,7 +1386,7 @@ def run_workspace_race(browser: Any, port: int, repo_a: Path, repo_b: Path) -> N
     try:
         ws_select.select_option("repo-a")
         expect(page.locator("#task-rows")).to_contain_text("Alpha auth token migration", timeout=_UI_TIMEOUT_MS)
-        _wait_until(
+        wait_until(
             page,
             lambda: len(held_sessions) >= 1,
             timeout_ms=_UI_TIMEOUT_MS,
@@ -1492,11 +1478,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         preview.write_text(build(), encoding="utf-8")
         restricted = Path(tmp) / "report.html"
         restricted.write_text(restricted_report(), encoding="utf-8")
+        failures: list[Exception] = []
         desktop = [value for value in engines if value != "--touch-webkit"]
         if "--touch-webkit" in engines:
             mobile = pw.webkit.launch(timeout=30000)
             try:
                 console_check(mobile, touch_only=True)
+            except Exception as exc:
+                exc.add_note("WebKit touch")
+                failures.append(exc)
             finally:
                 mobile.close()
         for engine in desktop:
@@ -1512,8 +1502,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "cross-window and workspace race checks passed",
                     flush=True,
                 )
+            except Exception as exc:
+                exc.add_note(f"Desktop engine: {engine}")
+                failures.append(exc)
             finally:
                 browser.close()
+        if failures:
+            raise ExceptionGroup("Console checks failed", failures)
     return 0
 
 

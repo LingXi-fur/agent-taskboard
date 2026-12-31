@@ -207,6 +207,10 @@ class _InvalidTaskSheet(SheetError):
         self.line = line
 
 
+class _TaskIdMismatch(_InvalidTaskSheet):
+    """A readable sheet no longer describes the requested task."""
+
+
 def _load_task_with_revision(
     repo_root: Path, task_id: str, *, sources: dict[int, tuple[str, str]] | None = None,
 ) -> tuple[Sheet, str]:
@@ -243,7 +247,7 @@ def _load_task_with_revision(
         raise SheetError(f"{path.name}: cannot read task sheet") from exc
     if sheet.id != task_id:
         line = lint.header_line(text, "id") if sources is not None else None
-        raise _InvalidTaskSheet(task_id, f"task id mismatch: expected {task_id!r}, found {sheet.id!r}", line)
+        raise _TaskIdMismatch(task_id, f"task id mismatch: expected {task_id!r}, found {sheet.id!r}", line)
     if sources is not None:
         sources[id(sheet)] = (path.name, text)
     return sheet, hashlib.sha256(raw).hexdigest()

@@ -1241,12 +1241,17 @@ _atb_complete_ids
     def test_protected_files(self):
         paths = ["src/agent_taskboard/serve.py", "src/agent_taskboard/web",
                  ".github/workflows", "pyproject.toml", "tests/test_board_theme.py"]
-        # Neither optional path exists in this baseline. Also check untracked
-        # creation, which a plain git diff would miss.
+        # Compare paths, not just counts. The offline scan page is packaged
+        # alongside the console but is intentionally absent from STATIC_FILES.
+        expected = {
+            "src/agent_taskboard/serve.py", "pyproject.toml", "tests/test_board_theme.py",
+            ".github/workflows/ci-retry-infra.yml", ".github/workflows/ci.yml",
+            ".github/workflows/release.yml", "src/agent_taskboard/web/scan.html",
+            *("src/agent_taskboard/web/" + name for name, _ in serve.STATIC_FILES.values()),
+        }
+        files = subprocess.check_output(["git", "ls-files", "-z", "--", *paths], cwd=ROOT)
+        self.assertEqual(set(files.decode().rstrip("\0").split("\0")), expected)
         for path in ("src/agent_taskboard/web/tokens.css", ".github/workflows/pages.yml"):
-            if subprocess.run(["git", "cat-file", "-e", "HEAD:" + path],
-                              cwd=ROOT, capture_output=True).returncode:
+            if path not in expected:
                 self.assertFalse(os.path.lexists(ROOT / path))
-        files = subprocess.check_output(["git", "ls-files", "--", *paths], cwd=ROOT)
-        self.assertEqual(len(files.splitlines()), 12)
         subprocess.run(["git", "diff", "--exit-code", "HEAD", "--", *paths], cwd=ROOT, check=True)

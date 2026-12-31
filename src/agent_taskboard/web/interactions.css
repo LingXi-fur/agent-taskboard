@@ -218,6 +218,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
   }
 }
 .motion-picker {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -225,14 +226,16 @@ body.low-resource #topbar { background: var(--ui-panel); }
   white-space: nowrap;
 }
 #motion-mode {
-  appearance: auto;
+  appearance: none;
+  -webkit-appearance: none;
+  -webkit-text-fill-color: currentColor;
   font: inherit;
   font-weight: 550;
   color: var(--text-primary);
-  background: var(--ui-panel);
+  background: var(--bg-surface-alt);
   min-height: 29px;
   border: 1px solid var(--ui-line);
-  padding: 2px 5px;
+  padding: 2px 25px 2px 9px;
   border-radius: 8px;
   cursor: pointer;
 }
@@ -300,7 +303,7 @@ body.low-resource #topbar { background: var(--ui-panel); }
   color: var(--text-primary);
   -webkit-text-fill-color: currentColor;
 }
-.agent-picker-wrap::after {
+.agent-picker-wrap::after, .motion-picker::after {
   content: "";
   position: absolute;
   right: 13px;
@@ -318,8 +321,12 @@ body.low-resource #topbar { background: var(--ui-panel); }
   .agent-picker-wrap { flex: 1 1 124px; }
 }
 @media (forced-colors: active) {
-  :is(#agent-picker, .inbox-owner) { appearance: auto; }
-  .agent-picker-wrap::after { display: none; }
+  :is(#agent-picker, .inbox-owner, #motion-mode) {
+    appearance: auto;
+    -webkit-appearance: auto;
+    -webkit-text-fill-color: currentColor;
+  }
+  .agent-picker-wrap::after, .motion-picker::after { display: none; }
 }
 @media (min-width: 721px) {
   .page { padding-inline: clamp(14px, 2vw, 24px); }
@@ -359,6 +366,40 @@ body.low-resource #topbar { background: var(--ui-panel); }
   .page .conflicts-card .conflict-item-left { flex: 1; }
   .page .conflicts-card .conflict-task-btn { padding-inline: 7px; }
   #task-list-sec .filter-bar { width: 100%; justify-content: space-between; }
+}
+/* Seven controls fit in one row even at 320px. Keep text available to AT. */
+@media (max-width: 560px) {
+  .topbar-controls :is(#standup-btn, #radar-btn, #doctor-btn) span,
+  .topbar-controls #new-task-btn span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  .topbar-controls :is(#standup-btn, #new-task-btn, #radar-btn, #doctor-btn) svg {
+    display: block;
+    flex: none;
+  }
+  .topbar .topbar-controls { flex-wrap: nowrap; }
+  .topbar .topbar-controls .ctrl-btn {
+    width: 36px;
+    min-width: 0;
+    flex: 1 1 36px;
+    padding-inline: 0;
+    justify-content: center;
+  }
+  .topbar .topbar-controls #new-task-btn { width: auto; flex: 2 0 auto; padding-inline: 8px; }
+}
+@media (min-width: 375px) and (max-width: 560px) {
+  .topbar-controls #new-task-btn span {
+    position: static;
+    width: auto;
+    height: auto;
+    clip-path: none;
+    overflow: visible;
+  }
 }
 @media (max-width: 460px) {
   .board-source { gap: 2px 8px; align-items: center; }

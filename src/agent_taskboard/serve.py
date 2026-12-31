@@ -184,14 +184,22 @@ def _pr_inspection(server: _ServeServer, root: Path, task_id: str, data: dict) -
     if not server._checks_slot.acquire(blocking=False):
         return 429, {"error": "busy"}
     try:
-        sheet = _cli()._load_task(root, task_id)
+        try:
+            sheet = _cli()._load_task(root, task_id)
+        except _cli()._TaskIdMismatch:
+            # The selection is stale. Leave malformed and missing input as 400/404.
+            return 409, {"error": "changed"}
         linked = _pull_request_url(sheet)
         recorded = _review_head(sheet)
         if (sheet.id != task_id or data.get("linked") is not bool(linked) or (linked and linked != url)
                 or data.get("review_head") != recorded):
             return 409, {"error": "changed"}
         report = pr_checks.inspect_pr(url)
-        latest = _cli()._load_task(root, task_id)
+        try:
+            latest = _cli()._load_task(root, task_id)
+        except AtbError:
+            # The task disappeared or became invalid while the network read ran.
+            return 409, {"error": "changed"}
         if (latest.id != task_id or _pull_request_url(latest) != linked or _review_head(latest) != recorded
                 or (latest.branch, latest.status) != (sheet.branch, sheet.status)):
             return 409, {"error": "changed"}
