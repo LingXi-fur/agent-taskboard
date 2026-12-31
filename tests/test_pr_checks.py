@@ -80,6 +80,42 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(row["unassigned"], 1)
         self.assertIn("Win / Run tests", checks.render(report, "zh"))
 
+    def test_cancelled_run_keeps_failure_and_unassigned_evidence(self):
+        jobs = history(
+            job("cancelled"),
+            job("failure", name="Linux", runner_id=8,
+                steps=[dict(name="Run tests", conclusion="failure")]),
+        )
+        report = checks.inspect_pr(URL, read=lookup([run("cancelled")], jobs))
+        row, = report["runs"]
+        self.assertEqual((row["outcome"], row["conclusion"]), ("cancelled", "cancelled"))
+        self.assertEqual((row["job"], row["step"], row["unassigned"]), ("Linux", "Run tests", 1))
+        self.assertEqual(row["history"][0]["outcome"], "cancelled")
+        self.assertIn("cancelled · failure recorded · Linux / Run tests", checks.render(report, "en"))
+        self.assertIn("取消 · 有失败记录 · Linux / Run tests", checks.render(report, "zh"))
+
+    def test_ordinary_cancellation_and_inaccessible_jobs_remain_distinct(self):
+        stopped = job("cancelled", runner_id=8, steps=[dict(name="Build", conclusion="cancelled")])
+        advisory = job(steps=[dict(name="Optional", conclusion="failure")])
+        for detail, limited in [(history(stopped, advisory), False), (checks.Unavailable("login"), True)]:
+            with self.subTest(limited=limited):
+                report = checks.inspect_pr(URL, read=lookup([run("cancelled")], detail))
+                row, = report["runs"]
+                self.assertEqual((row["outcome"], row["limited"]), ("cancelled", limited))
+                self.assertNotIn("job", row)
+                self.assertNotIn("failure recorded", checks.render(report, "en"))
+
+    def test_cancellations_only_take_spare_job_lookups(self):
+        runs = [run("cancelled"), run(attempt=2, number=2), run("failure", number=3)]
+        get = lookup(runs, history(job("failure", run_id=3)),
+                     history(job("cancelled", run_id=2), job(attempt=2, run_id=2)))
+        rows = checks.inspect_pr(URL, read=get)["runs"]
+        self.assertEqual(get.call_count, 5)
+        self.assertIn("/3/jobs?", get.call_args_list[2].args[0])
+        self.assertIn("/2/jobs?", get.call_args_list[3].args[0])
+        self.assertEqual([r["outcome"] for r in rows], ["cancelled", "passed", "failed"])
+        self.assertEqual([r["limited"] for r in rows], [True, False, False])
+
     def test_incomplete_evidence_cannot_reclassify_a_failure(self):
         cancelled = job("cancelled")
         samples = [
@@ -100,7 +136,7 @@ class SnapshotTest(unittest.TestCase):
     def test_live_attempt_and_other_conclusions_remain_distinct(self):
         runs = [run(None, status="queued"), run("action_required", number=2), run("neutral", number=3),
                 run("skipped", number=4), run("cancelled", number=5), run("future", number=6)]
-        data = checks.inspect_pr(URL, read=lookup(runs, total=12))
+        data = checks.inspect_pr(URL, read=lookup(runs, history(job("cancelled", run_id=5)), total=12))
         self.assertEqual([r["outcome"] for r in data["runs"]],
                          ["running", "action", "neutral", "skipped", "cancelled", "unknown"])
         self.assertTrue(data["partial"])

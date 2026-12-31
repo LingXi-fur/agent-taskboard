@@ -60,11 +60,9 @@ export function mountChecks(host, { lang, demo, link, recorded, read, signal, co
   const label = value => pair(results[value] || results.unknown);
   const attempt = n => tr(`第 ${n} 次`, `Attempt ${n}`);
   const short = sha => sha.slice(0, 8);
-  const badge = value => {
-    const tag = node("span", "checks-badge", label(value));
-    tag.dataset.outcome = value;
-    return tag;
-  };
+  const cancelledWithFailure = run => run.outcome === "cancelled" && Boolean(run.job);
+  const runLabel = run => cancelledWithFailure(run)
+    ? tr("取消 · 有失败记录", "Cancelled · failure recorded") : label(run.outcome);
 
   function evidence(source, card) {
     if (source.job) {
@@ -110,7 +108,7 @@ export function mountChecks(host, { lang, demo, link, recorded, read, signal, co
     if (data.partial) lines.push(tr("只显示部分运行", "Partial list") + ` (${data.runs.length}/${data.total})`);
     for (const run of data.runs) {
       const name = JSON.stringify(run.name);
-      lines.push(`• ${name} · ${attempt(run.attempt)} · ${label(run.outcome)}`);
+      lines.push(`• ${name} · ${attempt(run.attempt)} · ${runLabel(run)}`);
       if (run.job) lines.push("  " + [run.job, run.step].filter(Boolean).map(v => JSON.stringify(v)).join(" / "));
       if (run.unassigned) lines.push("  " + label("unassigned") + " ×" + run.unassigned);
       const prior = run.history.filter(h => h.attempt < run.attempt);
@@ -138,7 +136,8 @@ export function mountChecks(host, { lang, demo, link, recorded, read, signal, co
     const card = node("article", "checks-run");
     card.dataset.outcome = run.outcome;
     const header = line();
-    const status = badge(run.outcome);
+    const status = node("span", "checks-badge", runLabel(run));
+    status.dataset.outcome = run.outcome;
     if (run.outcome === "unassigned") status.prepend(label("failed") + " · ");
     header.append(node("h4", "", run.name), status);
     const meta = line();
@@ -159,7 +158,7 @@ export function mountChecks(host, { lang, demo, link, recorded, read, signal, co
       for (const item of history) {
         const step = node("li");
         const slot = line();
-        slot.append(node("span", "", attempt(item.attempt)), node("strong", "", label(item.outcome)));
+        slot.append(node("span", "", attempt(item.attempt)), node("strong", "", runLabel(item)));
         step.append(slot);
         if (item.attempt !== run.attempt) evidence(item, step);
         timeline.append(step);
@@ -246,7 +245,8 @@ export function mountChecks(host, { lang, demo, link, recorded, read, signal, co
     }
     const count = data.runs.length;
     const retries = data.runs.reduce((sum, r) => sum + r.attempt - 1, 0);
-    const problems = data.runs.filter(r => ["failed", "action", "unassigned", "unknown"].includes(r.outcome)).length;
+    const problems = data.runs.filter(r =>
+      cancelledWithFailure(r) || ["failed", "action", "unassigned", "unknown"].includes(r.outcome)).length;
     let summary = tr(`${count} 次运行 · ${retries} 次重试`, `${count} ${count === 1 ? "run" : "runs"} · ${retries} ${retries === 1 ? "retry" : "retries"}`);
     if (problems) summary += tr(` · ${problems} 项需核对`, ` · ${problems} ${problems === 1 ? "needs" : "need"} review`);
     if (!count) summary = tr("这个提交暂无可见的 Actions 记录。", "No Actions runs are visible for this commit.");

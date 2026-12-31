@@ -220,6 +220,9 @@ def inspect_pr(url: str, *, limit: int = 10, read: Read | None = None) -> dict:
     # is a detail gap, not a reason to discard a valid run-level conclusion.
     needs = [r for r in runs if r["outcome"] == "failed" or r["attempt"] > 1]
     needs.sort(key=lambda r: r["outcome"] != "failed")
+    # A cancelled workflow may still have a failed job. Only use lookup
+    # slots left after failures and retries, preserving their existing order.
+    needs.extend(r for r in runs if r["attempt"] == 1 and r["outcome"] == "cancelled")
     for i, run in enumerate(needs):
         if i >= MAX_HISTORY:
             run["limited"] = True
@@ -271,6 +274,8 @@ def render(report: dict, lang: str) -> str:
         if item["outcome"] == "unassigned" and item.get("conclusion"):
             text = item["conclusion"] + " · " + text
         if item.get("job"):
+            if item["outcome"] == "cancelled":
+                text += tr(" · 有失败记录", " · failure recorded")
             text += " · " + " / ".join(filter(None, [item["job"], item["step"]]))
         if item.get("unassigned"):
             text += f" · {item['runner_job']} " + tr("未获运行机", "unassigned jobs") + f" ×{item['unassigned']}"

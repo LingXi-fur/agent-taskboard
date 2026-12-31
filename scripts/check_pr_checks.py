@@ -124,13 +124,23 @@ def lookup_check(page, capture, assert_fits):
              step="Keyboard focus", limited=True, history=[
                  dict(attempt=1, outcome="unassigned", unassigned=1, runner_job="macOS"),
                  dict(attempt=2, outcome="failed")]),
+        dict(id=124, name="Build", event="push", attempt=1, outcome="cancelled",
+             job="Linux", step="Check package", history=[]),
+        dict(id=125, name="Obsolete", event="push", attempt=1, outcome="cancelled", history=[]),
     ])
     page.evaluate("value => reply(value)", data)
     expect(feedback).to_contain_text("1 次重试")
     expect(page.locator(".checks-warning")).to_contain_text("cccccccc")
-    expect(page.locator(".checks-run h4")).to_have_text("CI <img src=x>")
+    cards = page.locator(".checks-run")
+    expect(feedback).to_contain_text("2 项需核对")
+    expect(cards.first.locator("h4")).to_have_text("CI <img src=x>")
+    expect(cards.nth(1)).to_have_attribute("data-outcome", "cancelled")
+    expect(cards.nth(1).locator(".checks-badge")).to_have_text("取消 · 有失败记录")
+    expect(cards.nth(1).locator(".checks-evidence")).to_contain_text("Check package")
+    expect(cards.nth(2).locator(".checks-badge")).to_have_text("取消")
+    expect(cards.nth(2).locator(".checks-evidence")).to_have_count(0)
     expect(page.locator("#pr-checks img")).to_have_count(0)
-    expect(page.locator(".checks-run a")).to_have_attribute("href", "https://github.com/org/project/actions/runs/123")
+    expect(cards.first.locator("a")).to_have_attribute("href", "https://github.com/org/project/actions/runs/123")
     assert_fits(page, ".checks-warning")
     capture(page, "checks-snapshot")
     compare = page.locator(".checks-brief").first
@@ -143,7 +153,8 @@ def lookup_check(page, capture, assert_fits):
     compare.locator("summary").press("Enter")
     page.locator(".checks-brief").last.locator("summary").press("Enter")
     preview = page.locator(".checks-brief pre").text_content()
-    assert "1/12" in preview and "Keyboard focus" in preview and "a"*40 in preview
+    assert "取消 · 有失败记录" in preview and "Check package" in preview
+    assert "3/12" in preview and "Keyboard focus" in preview and "a"*40 in preview
     assert "do not lose" not in preview and "未核对" in preview and "未分配" in preview
     page.locator(".checks-brief button").click()
     expect(page.locator(".checks-brief").last.locator("[role=status]")).to_have_text("已复制")
