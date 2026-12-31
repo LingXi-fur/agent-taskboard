@@ -1,0 +1,108 @@
+/* Styles for the lazy, explicit Actions snapshot. */
+#pr-checks {
+  --check-quiet: color-mix(in srgb, var(--text-primary) 42%, var(--text-secondary));
+  --check-color: color-mix(in srgb, var(--text-primary) 55%, var(--accent));
+  background: var(--bg-page);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  gap: 14px;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+#pr-checks > * { flex-shrink: 0; min-width: 0; }
+#pr-checks :is(p,h3,h4) { margin: 0; }
+.checks-source, .checks-report, .checks-run, .checks-field { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.checks-source, .checks-run {
+  padding: 16px;
+  border-radius: 16px;
+  border: 1px solid var(--ui-line);
+  background: var(--ui-panel);
+}
+.checks-source h3 { font-size: 17px; letter-spacing: -.02em; }
+.checks-field input { width: 100%; min-width: 0; font-size: 16px; }
+.checks-line { display: flex; gap: 6px 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+.checks-line > * { min-width: 0; }
+.checks-meta { color: var(--check-quiet); font-size: 13px; }
+.checks-line h4 { font-size: 15px; flex: 1 1 110px; }
+.checks-example, .checks-link { color: var(--check-color); font-size: 13px; font-weight: 600; }
+.checks-link { text-decoration: underline; text-underline-offset: 3px; padding: 4px 0; }
+.checks-link:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+.checks-report > a { justify-self: start; max-width: 100%; }
+#pr-checks .checks-read {
+  background: var(--text-primary);
+  color: var(--bg-page);
+  height: auto;
+  min-height: 38px;
+  min-width: min(10em, 100%);
+  white-space: normal;
+  justify-content: center;
+}
+#pr-checks .checks-read[aria-disabled=true] { cursor: progress; background: var(--ui-layer); color: var(--text-primary); }
+.checks-feedback { font-weight: 600; }
+#pr-checks :empty:is(.checks-feedback,.checks-report) { display: none; }
+.checks-feedback.error, .checks-warning {
+  border-inline-start: 3px solid var(--status-warning);
+  background: var(--ui-subtle);
+  padding: 8px 12px;
+}
+.checks-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-weight: 650;
+  border-radius: 12px;
+  background: var(--ui-subtle);
+  color: var(--text-primary);
+}
+.checks-badge::before { content: ""; width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--mark, var(--text-secondary)); }
+.checks-badge[data-outcome=passed] { --mark: var(--status-success); }
+.checks-badge[data-outcome=failed] { --mark: var(--status-error); }
+.checks-badge[data-outcome=running] { --mark: var(--accent); }
+.checks-badge:is([data-outcome=unassigned],[data-outcome=action]) { --mark: var(--status-warning); }
+.checks-evidence { display: grid; gap: 3px; font-size: 13px; padding: 10px 12px; border-radius: 9px; background: var(--ui-subtle); }
+.checks-brief pre {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  margin: 0 0 10px;
+  font: inherit;
+  line-height: 1.55;
+}
+.checks-history, .checks-brief { border-top: 1px solid var(--ui-line); font-size: 13px; }
+:is(.checks-history, .checks-brief) summary { padding: 10px 0 4px; color: var(--check-color); font-weight: 600; cursor: pointer; }
+.checks-history ol { list-style: none; margin: 10px 0 0 6px; padding: 0; }
+.checks-history li { position: relative; padding: 0 0 15px 19px; border-inline-start: 1px solid var(--separator-strong); }
+.checks-history li:last-child { padding-bottom: 0; border-color: transparent; }
+.checks-history li::before {
+  position: absolute;
+  content: "";
+  inset: 5px auto auto -5px;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--text-secondary);
+  box-shadow: 0 0 0 3px var(--ui-panel);
+  border-radius: 50%;
+  background: var(--ui-panel);
+}
+.checks-history li:last-child::before { border-color: var(--check-color); background: var(--check-color); }
+.checks-history .checks-meta, .checks-history .checks-evidence { margin-top: 5px; }
+@media (max-width: 480px) {
+  #pr-checks { padding: 14px; gap: 12px; }
+  .checks-source, .checks-run { padding: 13px; }
+  #pr-checks .checks-read { min-height: 42px; width: 100%; }
+  :is(.checks-history, .checks-brief) summary { padding: 12px 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  body:is([data-motion="full"], [data-motion="auto"]:not(.low-resource)) #pr-checks .checks-run {
+    animation: checks-in 165ms cubic-bezier(.2,0,0,1);
+  }
+}
+@keyframes checks-in {
+  from { opacity: .55; transform: translateY(3px); }
+  to { opacity: 1; transform: none; }
+}

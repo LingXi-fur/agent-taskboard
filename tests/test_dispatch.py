@@ -68,7 +68,7 @@ class DispatchTests(unittest.TestCase):
             self._write(repo, "T003", "Fix bug", agent="opencode", status="rework")
             self._write(repo, "T004", "Finished", agent="gemini", status="done")
 
-            result = self._atb(repo, "dispatch")
+            result = self._atb(repo, "dispatch", "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
             out = result.stdout
             self.assertTrue(out.startswith("## 项目：myproj"), out)
@@ -92,7 +92,7 @@ class DispatchTests(unittest.TestCase):
             self._write(repo, "T001", "Todo task", status="todo")
             self._write(repo, "T002", "Doing task", status="doing")
 
-            out = self._atb(repo, "dispatch").stdout
+            out = self._atb(repo, "dispatch", "--lang", "zh").stdout
             self.assertIn("start T001", out)
             self.assertIn("prompt T001", out)
             self.assertIn("prompt T002", out)
@@ -141,7 +141,7 @@ class DispatchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._setup(Path(tmp))
             self._write(repo, "T001", "Finished", status="done")
-            result = self._atb(repo, "dispatch")
+            result = self._atb(repo, "dispatch", "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("（没有活跃任务）", result.stdout)
 

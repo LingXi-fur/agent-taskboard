@@ -11,12 +11,11 @@ This module is strictly dry-run by default: files are moved only when
 
 from __future__ import annotations
 
-import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from . import config, gitops, sheet as sheet_mod
+from . import checks, config, gitops, sheet as sheet_mod, storage
 from .errors import AtbError
 from .sheet import Sheet
 
@@ -24,13 +23,14 @@ from .sheet import Sheet
 ARCHIVABLE_STATUSES: tuple[str, ...] = ("done", "dropped")
 
 #: Strict task-id validation regex (alphanumeric, hyphen, underscore; no dots/separators).
-_TASK_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+_TASK_ID_RE = sheet_mod.TASK_ID_RE
 
 REASON_LEFTOVER_WORKTREE_OR_BRANCH = (
     "has leftover worktree or branch; run atb gc --apply first"
 )
 REASON_ACTIVE_DEPENDENCY = "referenced by active dependency"
 REASON_KEPT_BY_KEEP_RECENT = "kept by --keep-recent"
+REASON_UNKNOWN_BRANCHES = "unable to verify local branches"
 
 
 def archive_dir(repo_root: Path) -> Path:
@@ -44,9 +44,7 @@ def _tasks_dir(repo_root: Path) -> Path:
 
 def _validate_task_id(task_id: str) -> str:
     """Validate a task ID against path traversal and unexpected characters."""
-    if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
-        raise AtbError(f"invalid task id: {task_id!r}")
-    return task_id
+    return sheet_mod.validate_task_id(task_id)
 
 
 def _is_zh(lang: str) -> bool:
@@ -75,17 +73,20 @@ def parse_before_date(value: str) -> datetime:
         raw = raw[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(raw)
-    except ValueError as exc:
+        return _normalize_utc(parsed)
+    except (ValueError, OverflowError, OSError) as exc:
         raise AtbError(
             f"invalid --before date/timestamp {value!r}; expected YYYY-MM-DD or ISO-8601"
         ) from exc
-    return _normalize_utc(parsed)
 
 
 def _parse_created_value(value: Any) -> datetime | None:
     """Parse ``sheet.created`` into a UTC-aware ``datetime``, or ``None``."""
     if isinstance(value, datetime):
-        return _normalize_utc(value)
+        try:
+            return _normalize_utc(value)
+        except (ValueError, OverflowError, OSError):
+            return None
     if isinstance(value, date):
         return datetime(value.year, value.month, value.day, tzinfo=timezone.utc)
     if isinstance(value, str):
@@ -96,9 +97,9 @@ def _parse_created_value(value: Any) -> datetime | None:
             raw = raw[:-1] + "+00:00"
         try:
             parsed = datetime.fromisoformat(raw)
-        except ValueError:
+            return _normalize_utc(parsed)
+        except (ValueError, OverflowError, OSError):
             return None
-        return _normalize_utc(parsed)
     return None
 
 
@@ -119,12 +120,9 @@ def _sheet_reference_timestamp(repo_root: Path, sheet: Sheet) -> datetime | None
     return datetime.fromtimestamp(mtime, tz=timezone.utc)
 
 
-def _local_branches(repo_root: Path) -> set[str]:
-    """Return all local branch names in a single git call, or empty set if unavailable."""
-    try:
-        return set(gitops.branch_snapshot(cwd=repo_root))
-    except (gitops.GitError, OSError):
-        return set()
+def _local_branches(repo_root: Path) -> set[str] | None:
+    """Distinguish a successful empty snapshot from an unavailable one."""
+    return gitops.local_branch_names(cwd=repo_root)
 
 
 def _check_safe_board_dirs(repo_root: Path, *, require_archive_dir: bool = False) -> tuple[Path, Path, Path]:
@@ -206,11 +204,14 @@ def collect_archive_candidates(
     else:
         raise AtbError(f"now must be a datetime, got {type(now).__name__}")
 
-    older_dt: datetime | None = (
-        now_dt - timedelta(days=older_than_days)
-        if older_than_days is not None
-        else None
-    )
+    older_dt: datetime | None = None
+    if older_than_days is not None:
+        try:
+            older_dt = now_dt - timedelta(days=older_than_days)
+        except (OverflowError, ValueError) as exc:
+            raise AtbError(
+                f"invalid older_than_days {older_than_days!r}: out of range"
+            ) from exc
 
     # Guardrail #3 lookup: any non-archived (non-done/dropped) task's depends.
     active_depended_ids: set[str] = set()
@@ -221,7 +222,7 @@ def collect_archive_candidates(
     skipped: list[dict[str, Any]] = []
     finished_targets: list[Sheet] = []
 
-    if ids:
+    if ids is not None:
         by_id = {sheet.id: sheet for sheet in sheets}
         seen: set[str] = set()
         for raw_id in ids:
@@ -265,8 +266,10 @@ def collect_archive_candidates(
         filtered.append((sheet, ref_dt))
 
     # Evaluate safety guardrails #2 and #3 on filtered finished sheets.
-    worktree_root = config.resolve_worktree_root(cfg, repo_root=root)
-    local_branches = _local_branches(root) if filtered else set()
+    local_branches = _local_branches(root) if any(s.branch for s, _ in filtered) else set()
+    lower_branches = (
+        {name.lower() for name in local_branches} if local_branches is not None else None
+    )
 
     eligible: list[tuple[Sheet, datetime | None]] = []
     for sheet, ref_dt in filtered:
@@ -280,9 +283,19 @@ def collect_archive_candidates(
             )
             continue
 
-        worktree_path = worktree_root / sheet.id
+        worktree_path = checks.resolve_worktree(cfg, sheet, repo_root=root)
         has_worktree = worktree_path.exists()
-        has_branch = bool(sheet.branch and sheet.branch in local_branches)
+        if sheet.branch and local_branches is None:
+            skipped.append(
+                {"id": sheet.id, "status": sheet.status, "reason": REASON_UNKNOWN_BRANCHES}
+            )
+            continue
+        has_branch = bool(
+            sheet.branch
+            and gitops.branch_in_snapshot(
+                sheet.branch, local_branches, root, _lower=lower_branches
+            )[0]
+        )
         if has_worktree or has_branch:
             skipped.append(
                 {
@@ -440,7 +453,7 @@ def apply_archive(
                 continue
 
             try:
-                src.replace(dst)
+                storage.move_sheet_no_overwrite(src, dst)
             except OSError as exc:
                 errors.append({"id": task_id, "error": str(exc)})
                 continue
@@ -534,7 +547,7 @@ def restore_archived(repo_root: Path, task_id: str) -> dict[str, Any]:
         raise AtbError(f"destination escapes tasks directory: {dst}")
 
     try:
-        src.replace(dst)
+        storage.move_sheet_no_overwrite(src, dst)
     except OSError as exc:
         raise AtbError(f"failed to restore {validated_id!r}: {exc}") from exc
 

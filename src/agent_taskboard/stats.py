@@ -18,15 +18,13 @@ are. A missing metric prints ``—`` instead of failing.
 
 from __future__ import annotations
 
-import json
 import math
 import re
-import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import gitops, usage
+from . import checks, gitops, usage
 from .history import rework_count
 from .sheet import STATUSES, Sheet
 
@@ -35,6 +33,7 @@ ACTIVE_STATUSES = ("doing", "review", "rework")
 
 _COMMIT_LINE_RE = re.compile(r"^__COMMIT__(?P<ct>\d+)$")
 _DIFF_LINE_RE = re.compile(r"^diff --git a/(?P<a>\S+) b/(?P<b>\S+)$")
+_HUNK_LINE_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(?P<new_start>\d+)(?:,\d+)? @@")
 _TASK_PATH_RE = re.compile(r"^\.taskboard/tasks/(?P<task>.+)\.md$")
 _STATUS_LINE_RE = re.compile(r'^[+-]status = "(?P<status>[a-z]+)"$')
 
@@ -55,54 +54,83 @@ def _status_history(
     parent; because the "from" state is tracked separately, a repeated pair is
     detected and not recorded twice.
     """
-    proc = subprocess.run(
-        [
-            "git",
-            "log",
-            "--reverse",
-            "--unified=0",
-            "--format=__COMMIT__%ct",
-            "-p",
-            "--",
-            ".taskboard/tasks",
-        ],
-        cwd=str(repo_root),
-        env=gitops.git_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    lines = gitops.log_lines([
+        "--reverse", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--no-renames", "--no-relative", "--src-prefix=a/", "--dst-prefix=b/",
+        "-G", '^status = "', "--format=__COMMIT__%ct", "-p", "--", ".taskboard/tasks",
+    ], repo_root)
+    try:
+        return _parse_transitions(lines)
+    except gitops.GitError:
+        return {}, {}
+
+
+def _parse_transitions(lines):
     transitions: dict[str, list[tuple[float, str, str]]] = {}
     committed: dict[str, str] = {}
-    if proc.returncode != 0:
-        return transitions, committed
 
     timestamp: float | None = None
     task: str | None = None
-    for line in proc.stdout.splitlines():
+    new_file = False
+    new_fences = 0
+    hunk_removed_status = False
+    hunk_new_line = 0
+    for line in lines:
         commit = _COMMIT_LINE_RE.match(line)
         if commit is not None:
             timestamp = float(commit.group("ct"))
             task = None
+            new_file = False
+            new_fences = 0
+            hunk_removed_status = False
+            hunk_new_line = 0
             continue
         diff = _DIFF_LINE_RE.match(line)
         if diff is not None:
             path = _TASK_PATH_RE.match(diff.group("a"))
             task = path.group("task") if path is not None else None
+            new_file = False
+            new_fences = 0
+            hunk_removed_status = False
+            hunk_new_line = 0
+            continue
+        if task is None or timestamp is None:
+            continue
+        if line.startswith("new file mode "):
+            new_file = True
+            new_fences = 0
+            continue
+        hunk = _HUNK_LINE_RE.match(line)
+        if hunk is not None:
+            hunk_removed_status = False
+            hunk_new_line = int(hunk.group("new_start"))
+            continue
+        if new_file and line in ("++++", "+\ufeff+++"):
+            new_fences += 1
             continue
         status = _STATUS_LINE_RE.match(line)
-        if status is None or timestamp is None or task is None:
+        if status is None:
             continue
-        new = status.group("status")
-        if new not in STATUSES or line[0] != "+":
+        val = status.group("status")
+        if val not in STATUSES:
+            continue
+        if line[0] == "-":
+            hunk_removed_status = True
+            continue
+        # Only accept frontmatter status lines: inside a new file's +++ fence,
+        # paired with a removed -status line in the same hunk, or a first-seen
+        # frontmatter status near the top of an existing sheet.
+        if new_file:
+            if new_fences != 1:
+                continue
+        elif hunk_removed_status:
+            hunk_removed_status = False
+        elif not (committed.get(task) is None and 0 < hunk_new_line <= 25):
             continue
         previous = committed.get(task)
-        if previous is not None and previous != new:
-            transitions.setdefault(task, []).append((timestamp, previous, new))
-        committed[task] = new
+        if previous is not None and previous != val:
+            transitions.setdefault(task, []).append((timestamp, previous, val))
+        committed[task] = val
     return transitions, committed
 
 
@@ -129,18 +157,7 @@ def _created_ts(sheet: Sheet) -> float | None:
 
 def _last_test(repo_root: Path, task_id: str) -> tuple[float | None, int | None]:
     """Return ``(timestamp, exit_code)`` of the last recorded test run."""
-    path = repo_root / ".taskboard" / "runs" / f"{task_id}.jsonl"
-    if not path.exists():
-        return None, None
-    last: dict[str, Any] | None = None
-    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            last = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    last = checks.last_test_record(repo_root, task_id)
     if last is None:
         return None, None
     exit_code = last.get("exit_code")
@@ -229,6 +246,18 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 3) if values else None
 
 
+def _session_in_window(session: Any, since: datetime) -> bool:
+    """Match adapter ``since`` filtering when sharing a wider session scan."""
+    ts = getattr(session, "last_active_at", None)
+    if ts is None:
+        ts = getattr(session, "started_at", None)
+    if ts is None:
+        return True
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts >= since
+
+
 def summarize(
     repo_root: Path,
     sheets: list[Sheet],
@@ -236,6 +265,8 @@ def summarize(
     since: float | None = None,
     agent: str | None = None,
     cfg=None,
+    usage_sessions=None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-agent statistics; never raises on missing history.
 
@@ -263,10 +294,10 @@ def summarize(
         scan_since = (
             datetime.fromtimestamp(since, tz=timezone.utc)
             if since is not None
-            else usage.scan_since(None)
+            else usage.scan_since(None, now=now)
         )
         per_task_usage = usage.task_usage(
-            repo_root, cfg, sheets, since=scan_since
+            repo_root, cfg, sheets, since=scan_since, usage_sessions=usage_sessions
         )
 
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -341,6 +372,74 @@ def summarize(
     }
 
 
+def summarize_with_budgets(
+    repo_root: Path,
+    cfg,
+    sheets: list[Sheet],
+    *,
+    since: float | None = None,
+    agent: str | None = None,
+    include_tokens: bool = True,
+    now: datetime | None = None,
+    tz=None,
+) -> tuple[dict[str, Any], list[dict]]:
+    """Compute per-agent stats and token budgets sharing at most ONE session scan."""
+    from . import budgets, config, sessions
+
+    sessions_on = config.sessions_enabled(cfg)
+    want_tokens = bool(include_tokens and sessions_on)
+    configured, _budget_errors = config.configured_budgets(cfg)
+    want_budgets = bool(configured and sessions_on)
+
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+
+    if want_tokens and want_budgets:
+        stats_since = (
+            datetime.fromtimestamp(since, tz=timezone.utc)
+            if since is not None
+            else usage.scan_since(None, now=moment)
+        )
+        _day_start, week_start = budgets.window_bounds(moment, tz)
+        budget_since = week_start.astimezone(timezone.utc)
+        combined_since = min(stats_since, budget_since)
+        collected, _entries = sessions.collect_sessions(combined_since, None)
+        stats_sessions = (
+            collected
+            if combined_since == stats_since
+            else [s for s in collected if _session_in_window(s, stats_since)]
+        )
+        summary = summarize(
+            repo_root,
+            sheets,
+            since=since,
+            agent=agent,
+            cfg=cfg,
+            usage_sessions=stats_sessions,
+            now=moment,
+        )
+        budget_entries = budgets.compute(
+            cfg, now=moment, tz=tz, collected=collected
+        )
+        return summary, budget_entries
+
+    summary = summarize(
+        repo_root,
+        sheets,
+        since=since,
+        agent=agent,
+        cfg=cfg if want_tokens else None,
+        now=moment,
+    )
+    budget_entries = (
+        budgets.compute(cfg, now=moment, tz=tz)
+        if configured
+        else []
+    )
+    return summary, budget_entries
+
+
 # --------------------------------------------------------------------------- #
 # rendering
 # --------------------------------------------------------------------------- #
@@ -402,6 +501,7 @@ def render_budgets(entries: list[dict], *, lang: str = "zh") -> str:
         return ""
     texts = _BUDGET_TEXTS.get(lang, _BUDGET_TEXTS["zh"])
     lines = [f"## {texts['heading']}", ""]
+    separator = ": " if lang == "en" else "："
     for entry in entries:
         parts: list[str] = []
         for label, used_key, limit_key, ratio_key, status_key in (
@@ -432,7 +532,7 @@ def render_budgets(entries: list[dict], *, lang: str = "zh") -> str:
                 + " "
                 + texts.get(status, status)
             )
-        lines.append(f"- {entry['agent']}：" + " · ".join(parts))
+        lines.append(f"- {entry['agent']}{separator}" + " · ".join(parts))
     return "\n".join(lines)
 
 

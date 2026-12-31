@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
@@ -18,6 +19,16 @@ from typing import Any
 
 from . import gitops
 from .errors import ConfigError
+
+# Shared by the lightweight argument parser and the lazily imported stdio server.
+MCP_CLIENTS = ("claude", "cursor", "codex", "antigravity", "opencode")
+MCP_CONFIG_CHOICES = (*MCP_CLIENTS, "opencode-v1", "all")
+INSTALLABLE_CLIENTS = (*MCP_CLIENTS, "opencode-v1", "generic")
+
+
+def canonical_mcp_client(client: str) -> str:
+    return "claude" if client == "claude-code" else client
+
 
 #: Default values for the known configuration keys (DESIGN.md section 3).
 DEFAULTS: dict[str, Any] = {
@@ -31,6 +42,8 @@ DEFAULTS: dict[str, Any] = {
     "isolate_home": False,
     "require_ready_for_done": True,
     "stale_hours": 3,
+    "lang": "",
+    "sessions": True,
 }
 
 #: The known keys and the type each one must have.
@@ -45,6 +58,8 @@ TYPES: dict[str, type] = {
     "isolate_home": bool,
     "require_ready_for_done": bool,
     "stale_hours": int,
+    "lang": str,
+    "sessions": bool,
 }
 
 #: Text written by ``atb init`` when no config exists yet.
@@ -81,6 +96,8 @@ def render_config_toml(
     *,
     target: str = DEFAULTS["target"],
     test: str = DEFAULTS["test"],
+    sessions: bool = DEFAULTS["sessions"],
+    lang: str | None = None,
 ) -> str:
     """Render a starter ``.taskboard/config.toml`` with properly quoted values."""
     return (
@@ -94,100 +111,276 @@ def render_config_toml(
         'isolate_home = false\n'
         'require_ready_for_done = true\n'
         'stale_hours = 3\n'
+        + ('sessions = false\n' if sessions is False else '')
+        + (f'lang = {json.dumps(lang)}\n' if lang else '')
     )
 
 
+@gitops.per_worktree()
 def detect_target_branch(repo_root: str | os.PathLike) -> str:
     """Detect the repository's default/current branch, falling back to ``main``."""
     root = Path(repo_root)
     try:
-        proc = subprocess.run(
-            ["git", "symbolic-ref", "--short", "HEAD"],
-            cwd=str(root),
-            env=gitops.git_env(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        if proc.returncode == 0:
-            name = proc.stdout.strip()
-            if name:
-                return name
+        result = gitops._run(["symbolic-ref", "-q", "HEAD"], cwd=root, check=False)
+        if not result.returncode and result.stdout.startswith("refs/heads/"):
+            return result.stdout.strip().removeprefix("refs/heads/")
+        remote = remote_default(root)
     except OSError:
-        pass
-    for candidate in ("main", "master"):
-        if gitops.branch_exists(candidate, cwd=root):
-            return candidate
+        return DEFAULTS["target"]
+    branches = gitops.local_branch_names(root) or set()
+    conventional = next((b for b in ("main", "master", "trunk", "develop") if b in branches), None)
+    if remote and remote[1] in branches:
+        return remote[1]
+    if conventional:
+        return conventional
+    if len(branches) == 1:
+        return next(iter(branches))
+    if remote:
+        return remote[1]
     return DEFAULTS["target"]
 
 
-def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
-    """Infer a sensible test command and stack label from repository files.
+@gitops.per_worktree()
+def remote_default(repo_root: Path) -> tuple[str, str] | None:
+    """Use local symbolic remote HEADs only. Prefer origin, skip ambiguous remotes."""
+    refs = gitops._run(
+        ["for-each-ref", "--format=%(refname:strip=2)%09%(symref:strip=2)", "refs/remotes/*/HEAD"],
+        cwd=repo_root, check=False,
+    )
+    defaults = {}
+    for row in refs.stdout.splitlines():
+        ref, _, dest = row.partition("\t")
+        remote = ref.removesuffix("/HEAD")
+        if dest.startswith(remote + "/"):
+            defaults[ref] = dest[len(remote) + 1:]
+    if "origin/HEAD" in defaults:
+        return "origin/HEAD", defaults["origin/HEAD"]
+    if len(set(defaults.values())) == 1:
+        return next(iter(defaults.items()))
+    return None
 
-    Falls back to ``python3 -m unittest discover -s tests`` so bare/empty repos
-    keep the historical default.
-    """
+
+def _uses_pytest(text: str) -> bool:
+    try:
+        data = tomllib.loads(text)
+    except (ValueError, RecursionError):
+        return False
+
+    def table(value: Any) -> dict:
+        return value if isinstance(value, dict) else {}
+
+    tool = table(data.get("tool"))
+    if isinstance(tool.get("pytest"), dict):
+        return True
+    project = table(data.get("project"))
+    for dependencies in (
+        project.get("dependencies"),
+        *table(project.get("optional-dependencies")).values(),
+        *table(data.get("dependency-groups")).values(),
+    ):
+        if isinstance(dependencies, list) and any(
+            isinstance(dep, str) and re.match(r"^\s*pytest\s*(?:$|[\[(@;!<>=~])", dep, re.I)
+            for dep in dependencies
+        ):
+            return True
+    poetry = table(tool.get("poetry"))
+    for group in (poetry, *table(poetry.get("group")).values()):
+        dependencies = table(table(group).get("dependencies"))
+        if any(key.lower() == "pytest" and isinstance(spec, (str, dict)) for key, spec in dependencies.items()):
+            return True
+    return False
+
+
+def _go_work_patterns(root: Path, text: str) -> list[str]:
+    """Collect literal, repository-local use paths from a bounded go.work."""
+    patterns: dict[str, None] = {}
+    block = False
+    for line in text.splitlines():
+        line = line.partition("//")[0].strip()
+        if not line:
+            continue
+        if block:
+            if line == ")":
+                block = False
+                continue
+        else:
+            directive = line.split(None, 1)
+            if len(directive) != 2 or directive[0] != "use":
+                continue
+            line = directive[1]
+            if line == "(":
+                block = True
+                continue
+        if line.startswith(('"', "`")) and line.endswith(line[0]):
+            line = line[1:-1]
+        elif " " in line:
+            continue
+        name = line.removeprefix("./").rstrip("/")
+        if len(name) > 4096 or not re.fullmatch(r"[\w .@+-]+(?:/[\w .@+-]+)*", name):
+            continue
+        member = root
+        for part in name.split("/"):
+            member /= part
+            if part in (".", "..") or part != part.strip():
+                break
+            try:
+                info = member.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                break
+            if (not stat.S_ISDIR(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                break
+        else:
+            pattern = f"./{name}/..."
+            patterns[f'"{pattern}"' if " " in name else pattern] = None
+    return list(patterns)
+
+
+def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
+    """Return an empty command when no supported test setup is evident."""
     root = Path(repo_root)
 
-    if (root / "Cargo.toml").is_file():
+    from ._fingerprint import read_regular_file
+
+    def marker(name: str) -> bool:
+        try:
+            return stat.S_ISREG((root / name).lstat().st_mode)
+        except OSError:
+            return False
+
+    def manifest(name: str) -> str:
+        try:
+            return read_regular_file(root, name, max_bytes=64 * 1024).decode("utf-8")
+        except (OSError, ValueError):
+            return ""
+
+    def directory(name: str) -> bool:
+        path = root / name
+        return not path.is_symlink() and path.is_dir()
+
+    def json_manifest(name: str) -> dict:
+        try:
+            data = json.loads(manifest(name))
+        except (ValueError, RecursionError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def table(data: dict, key: str) -> dict:
+        value = data.get(key)
+        return value if isinstance(value, dict) else {}
+
+    if marker("Cargo.toml"):
         return ("cargo test", "rust")
-
-    if (root / "go.mod").is_file():
+    if marker("go.mod"):
         return ("go test ./...", "go")
+    if marker("go.work"):
+        patterns = _go_work_patterns(root, manifest("go.work"))
+        return ("go test " + " ".join(patterns or ["./..."]), "go")
+    if marker("deno.json") or marker("deno.jsonc"):
+        return ("deno test", "deno")
 
-    pkg_json = root / "package.json"
-    if pkg_json.is_file():
-        try:
-            data = json.loads(pkg_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
-        scripts = data.get("scripts") if isinstance(data, dict) else None
-        test_script = scripts.get("test") if isinstance(scripts, dict) else None
-        has_real_test = (
-            isinstance(test_script, str)
-            and test_script.strip()
-            and "no test specified" not in test_script.lower()
-        )
-        if (root / "bun.lock").is_file() or (root / "bun.lockb").is_file():
+    if marker("package.json"):
+        data = json_manifest("package.json")
+        manager = str(data.get("packageManager", "")).partition("@")[0]
+        if manager not in ("npm", "pnpm", "yarn", "bun"):
+            manager = next((name for lock, name in (
+                ("bun.lock", "bun"), ("bun.lockb", "bun"),
+                ("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"),
+            ) if marker(lock)), "npm")
+        test = table(data, "scripts").get("test")
+        if isinstance(test, str) and test.strip() and "no test specified" not in test.lower():
+            if manager == "bun":
+                return ("bun run test", "bun")
+            return (f"{manager} test", "node" if manager == "npm" else manager)
+        if manager == "bun":
             return ("bun test", "bun")
-        if has_real_test:
-            if (root / "pnpm-lock.yaml").is_file():
-                return ("pnpm test", "pnpm")
-            if (root / "yarn.lock").is_file():
-                return ("yarn test", "yarn")
-            return ("npm test", "node")
 
-    if (root / "pytest.ini").is_file() or (root / "conftest.py").is_file():
+        deps = table(data, "devDependencies") | table(data, "dependencies")
+        runner = {"pnpm": "pnpm exec", "yarn": "yarn"}.get(manager, "npx")
+        extensions = ("ts", "js", "mts", "mjs", "cts", "cjs")
+        if "vitest" in deps or any(marker(f"vitest.config.{ext}") for ext in extensions):
+            return (f"{runner} vitest run", "vitest")
+        if "jest" in deps or any(marker(f"jest.config.{ext}") for ext in (*extensions, "json")):
+            return (f"{runner} jest", "jest")
+
+    try:
+        with os.scandir(root) as files:
+            names = [f.name for f in files if f.name.endswith((".sln", ".csproj", ".txt"))
+                     and f.is_file(follow_symlinks=False)]
+    except OSError:
+        names = []
+    requirements = [name for name in names if name.startswith("requirements") and name.endswith(".txt")]
+    project = manifest("pyproject.toml")
+    if (marker("pytest.ini") or marker("conftest.py") or _uses_pytest(project)
+            or "[tool:pytest]" in manifest("setup.cfg")
+            or any(re.search(r"(?im)^\s*pytest(?:\s|$|[\[<>=!~;])", manifest(name))
+                   for name in requirements)):
+        if marker("uv.lock"):
+            return ("uv run pytest", "python-uv-pytest")
+        if marker("poetry.lock"):
+            return ("poetry run pytest", "python-poetry-pytest")
         return ("pytest", "python-pytest")
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            text = pyproject.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        if "[tool.pytest" in text or re.search(r'["\']pytest\b', text):
-            return ("pytest", "python-pytest")
-    setup_cfg = root / "setup.cfg"
-    if setup_cfg.is_file():
-        try:
-            if "[tool:pytest]" in setup_cfg.read_text(encoding="utf-8", errors="replace"):
-                return ("pytest", "python-pytest")
-        except OSError:
-            pass
+    if marker("tox.ini"):
+        return ("tox", "python-tox")
 
-    makefile = root / "Makefile"
-    if makefile.is_file() and not pyproject.is_file() and not (root / "setup.py").is_file():
-        try:
-            mk_text = makefile.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            mk_text = ""
-        if re.search(r"(?m)^test\s*:", mk_text):
-            return ("make test", "make")
+    windows = os.name == "nt"
 
-    return (DEFAULTS["test"], "python-unittest")
+    def wrapper(name: str) -> bool:
+        return marker(name) and (windows or os.access(root / name, os.X_OK))
+
+    if wrapper("gradlew.bat" if windows else "gradlew"):
+        return ("gradlew.bat test" if windows else "./gradlew test", "gradle")
+    if marker("build.gradle") or marker("build.gradle.kts") or (not windows and marker("gradlew")):
+        return ("gradle test", "gradle")
+    if wrapper("mvnw.cmd" if windows else "mvnw"):
+        return ("mvnw.cmd test" if windows else "./mvnw test", "maven")
+    if marker("pom.xml") or (not windows and marker("mvnw")):
+        return ("mvn test", "maven")
+    if any(name.endswith((".sln", ".csproj")) for name in names):
+        return ("dotnet test", "dotnet")
+    if marker("Package.swift"):
+        return ("swift test", "swift")
+    if marker("build.zig"):
+        return ("zig build test", "zig")
+    if marker("CMakeLists.txt"):
+        return ("ctest --output-on-failure", "cmake")
+    if marker("Gemfile"):
+        if directory("spec"):
+            return ("bundle exec rspec", "ruby-rspec")
+        if directory("test"):
+            return ("bundle exec rake test", "ruby-rake")
+    if marker("mix.exs"):
+        return ("mix test", "elixir")
+    composer = json_manifest("composer.json")
+    script = table(composer, "scripts").get("test")
+    if (isinstance(script, str) and script.strip()) or (isinstance(script, list) and script):
+        return ("composer test", "php-composer")
+    if ("pestphp/pest" in table(composer, "require-dev") or "pestphp/pest" in table(composer, "require")
+            or (directory("tests") and marker("tests/Pest.php"))
+            or (directory("vendor") and directory("vendor/bin") and marker("vendor/bin/pest"))):
+        return ("./vendor/bin/pest", "php-pest")
+    if marker("phpunit.xml") or marker("phpunit.xml.dist"):
+        return ("./vendor/bin/phpunit", "php-phpunit")
+    make_test = re.search(r"(?m)^test[ \t]*:", manifest("Makefile"))
+    if directory("tests"):
+        if marker("uv.lock"):
+            return ("uv run python -m unittest discover -s tests", "python-uv-unittest")
+        if marker("poetry.lock"):
+            return ("poetry run python -m unittest discover -s tests", "python-poetry-unittest")
+        if (not make_test and (requirements or marker("pyproject.toml") or marker("setup.py"))) or any(
+            not path.is_symlink() and path.is_file() for path in (root / "tests").rglob("*.py")
+        ):
+            return (DEFAULTS["test"], "python-unittest")
+    if make_test:
+        return ("make test", "make")
+    # Source-only Python layouts can use discovery from the project root.
+    if directory("src") and any(
+        not path.is_symlink() and path.is_file() for path in (root / "src").glob("*.py")
+    ):
+        return ("python3 -m unittest discover", "python-unittest")
+    return ("", "none")
 
 
 def write_agent_rules(repo_root: Path, filename: str = "AGENTS.md") -> tuple[Path, str]:
@@ -229,6 +422,7 @@ def write_agent_rules(repo_root: Path, filename: str = "AGENTS.md") -> tuple[Pat
     return target, "appended"
 
 
+@gitops.per_worktree()
 def find_repo_root(start: str | os.PathLike | None = None) -> Path:
     """Return the absolute path of the enclosing repository's root.
 
@@ -242,6 +436,7 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
             ["git", "rev-parse", "--show-toplevel"],
             cwd=str(start),
             env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -257,7 +452,170 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
         raise ConfigError(
             f"could not locate repository root: {detail or 'unknown error'}"
         )
-    return Path(proc.stdout.strip()).resolve()
+    # Preserve directory names with trailing spaces. Stripping them can
+    # redirect a scan or MCP server to a different, adjacent checkout.
+    return Path(proc.stdout.removesuffix("\n")).resolve()
+
+
+def _git_path_record(path: Path) -> str:
+    """Read one bounded path record without following metadata file symlinks."""
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return ""
+    with path.open("rb") as handle:
+        raw = handle.read(4097)
+    if len(raw) > 4096 or b"\0" in raw:
+        return ""
+    # A POSIX path can itself contain newlines, including in a backlink.
+    line = raw[:-2] if raw.endswith(b"\r\n") else raw.removesuffix(b"\n")
+    return line.decode("utf-8")
+
+
+def _git_ref_record(path: Path) -> str:
+    """Unlike a path, a loose ref must occupy exactly one line."""
+    record = _git_path_record(path)
+    return "" if "\n" in record or "\r" in record else record
+
+
+_GIT_HEAD_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_BAD_REF_CHARS = frozenset("~^:?*[\\")
+
+
+def _valid_git_ref_name(ref: str) -> bool:
+    """Validate symbolic HEAD ref syntax per git-check-ref-format(1)."""
+    if not ref.startswith("refs/") or ref.endswith(("/", ".")) or ".." in ref or "@{" in ref:
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in _BAD_REF_CHARS for ch in ref):
+        return False
+    parts = ref.split("/")
+    if len(parts) < 2:
+        return False
+    for part in parts:
+        if not part or part.startswith(".") or part.endswith(".lock"):
+            return False
+    return True
+
+
+def _valid_head_file(path: Path) -> bool:
+    try:
+        head = _git_ref_record(path)
+    except (OSError, ValueError):
+        return False
+    if not head:
+        return False
+    if head == "ref: refs/heads/.invalid":
+        # Reftable keeps the actual symbolic ref in its per-checkout table.
+        table = path.parent / "reftable"
+        return table.is_dir() and not table.is_symlink()
+    if head.startswith("ref: "):
+        return _valid_git_ref_name(head[5:].lstrip(" \t"))
+    return bool(_GIT_HEAD_OID_RE.fullmatch(head))
+
+
+def _checkout_info(directory: Path) -> tuple[str, Path | None, Path | None]:
+    """Return the checkout kind, validated common directory and per-checkout Git directory."""
+    marker = directory / ".git"
+    try:
+        info = marker.lstat()
+    except FileNotFoundError:
+        return "unversioned", None, None
+    except OSError:
+        return "invalid", None, None
+
+    def git_dir(path: Path) -> bool:
+        return (
+            _valid_head_file(path / "HEAD")
+            and (path / "objects").is_dir() and not (path / "objects").is_symlink()
+            and (path / "refs").is_dir() and not (path / "refs").is_symlink()
+        )
+
+    try:
+        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return "invalid", None, None
+        if stat.S_ISDIR(info.st_mode):
+            admin = marker.resolve(strict=True)
+            return ("main", admin, admin) if git_dir(admin) else ("invalid", None, None)
+        pointer = _git_path_record(marker)
+        if not pointer.startswith("gitdir: ") or not pointer[8:].strip():
+            return "invalid", None, None
+        target = directory / pointer[8:]
+        if target.is_symlink():
+            return "invalid", None, None
+        admin = target.resolve(strict=True)
+        if not admin.is_dir() or not _valid_head_file(admin / "HEAD"):
+            return "invalid", None, None
+        try:
+            record = _git_path_record(admin / "commondir")
+        except FileNotFoundError:
+            return ("separate", admin, admin) if git_dir(admin) else ("invalid", None, None)
+        backlink = _git_path_record(admin / "gitdir")
+        if not record.strip() or not backlink.strip():
+            return "invalid", None, None
+        if (admin / backlink).resolve(strict=True) != marker.resolve(strict=True):
+            return "invalid", None, None
+        common = (admin / record).resolve(strict=True)
+        return ("linked", common, admin) if git_dir(common) else ("invalid", None, None)
+    except (OSError, ValueError, RuntimeError):
+        return "invalid", None, None
+
+
+def checkout_kind(directory: Path) -> str:
+    """Classify checkout metadata without letting Git discover a parent repo."""
+    return _checkout_info(directory)[0]
+
+
+def linked_coordinator_root(directory: Path) -> Path | None:
+    """Return the main checkout root for a validated linked worktree with zero Git calls."""
+    kind, common, _ = _checkout_info(directory)
+    if kind != "linked" or common is None or common.name != ".git":
+        return None
+    candidate = common.parent
+    dot_git = candidate / ".git"
+    try:
+        if dot_git.is_dir() and not dot_git.is_symlink() and dot_git.resolve(strict=True) == common:
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
+@gitops.per_worktree()
+def find_board_root(start: str | os.PathLike | None = None) -> Path:
+    """Prefer the coordinator even if a linked checkout inherited its config."""
+    return find_board_and_worktrees(start)[0]
+
+
+@gitops.per_worktree()
+def find_board_and_worktrees(
+    start: str | os.PathLike | None = None,
+) -> tuple[Path, list[dict[str, str]]]:
+    """Share the registry used to locate the board with read-only callers."""
+    repo_root = find_repo_root(start)
+    kind = checkout_kind(repo_root)
+    if kind == "invalid":
+        raise ConfigError("invalid Git checkout metadata")
+    entries = []
+    try:
+        entries = gitops.worktree_list(cwd=repo_root)
+        main_root = gitops.coordinator_root(entries)
+    except gitops.GitError:
+        if (repo_root / ".git").is_file():
+            raise
+        main_root = None
+    if kind == "linked" and not any(
+        not entry.get("prunable") and not entry.get("bare") and Path(entry["path"]).resolve() == repo_root
+        for entry in entries
+    ):
+        raise ConfigError("unregistered Git worktree")
+    if kind == "separate":
+        return repo_root, entries
+    if (main_root is not None and main_root != repo_root
+            and read_board_config(main_root) is not None):
+        return main_root, entries
+    if read_board_config(repo_root) is not None:
+        return repo_root, entries
+    return main_root or repo_root, entries
 
 
 @dataclass
@@ -281,6 +639,41 @@ class Config:
     extra: dict[str, Any] = field(default_factory=dict)
     repo_root: Path = field(default_factory=Path)
     config_path: Path = field(default_factory=Path)
+    lang: str = ""
+    sessions: bool = DEFAULTS["sessions"]
+
+    def __post_init__(self) -> None:
+        if self.lang not in ("", "en", "zh"):
+            raise ConfigError("config key 'lang' must be 'en', 'zh' or empty")
+
+
+def sessions_enabled(cfg: Config | None = None) -> bool:
+    """The environment can opt out even without a loaded board."""
+    disabled = os.environ.get("ATB_NO_SESSIONS", "").strip().lower()
+    return disabled not in {"1", "true", "yes", "on"} and (cfg is None or cfg.sessions)
+
+
+def normalize_lang(value: str) -> str:
+    """Reduce locale-style language tags to a supported language code."""
+    match = re.fullmatch(
+        r"(en|zh)(?:[-_][a-z]{4})?(?:[-_](?:[a-z]{2}|[0-9]{3}))?(?:\.utf-?8)?",
+        value.strip(), re.ASCII | re.IGNORECASE,
+    )
+    return match[1].lower() if match else ""
+
+
+def resolve_lang(
+    explicit: str | None = None, cfg: Config | None = None, *, default: str = "zh"
+) -> str:
+    """Prefer explicit choices. An explicitly empty ATB_LANG keeps legacy defaults."""
+    for value in (explicit, os.environ.get("ATB_LANG"), cfg.lang if cfg else None):
+        if value and (code := normalize_lang(value)):
+            return code
+    if default != "en" and "ATB_LANG" not in os.environ:
+        locale = os.getenv("LC_ALL") or os.getenv("LC_MESSAGES") or os.getenv("LANG", "")
+        if normalize_lang(locale) == "en":
+            return "en"
+    return default
 
 
 #: Allowed keys under [budgets.<agent>]; both are optional, token-only.
@@ -470,25 +863,45 @@ def configured_templates(cfg: Config) -> tuple[dict[str, TaskTemplate], list[str
     return parse_templates(cfg.extra.get("templates"))
 
 
+def read_board_config(repo_root: Path, *, directory_ctx=None) -> bytes | None:
+    """Only a missing board or config may trigger uninitialized defaults."""
+    from ._fingerprint import board_directory
+
+    directory_ctx = directory_ctx or board_directory
+    try:
+        with directory_ctx(repo_root) as repo:
+            with directory_ctx(repo.path / ".taskboard", repo) as board:
+                return board.read_regular("config.toml", 256 * 1024)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"expected a regular .taskboard/config.toml of at most 256 KiB: {exc}") from exc
+
+
 def load_config(repo_root: str | os.PathLike) -> Config:
-    """Read ``<repo_root>/.taskboard/config.toml`` with defaults filled in."""
-    repo_root = Path(repo_root)
+    """Read the board configuration with defaults filled in."""
+    root = Path(repo_root)
+    return parse_config(root, read_board_config(root) or b"")
+
+
+def parse_config(repo_root: Path, raw: bytes) -> Config:
+    """Parse an already-read config without reopening its path."""
     config_path = repo_root / ".taskboard" / "config.toml"
+    try:
+        data = tomllib.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise ConfigError(f"invalid config file {config_path}: {exc}") from exc
 
-    data: dict[str, Any] = {}
-    if config_path.exists():
-        try:
-            with config_path.open("rb") as handle:
-                data = tomllib.load(handle)
-        except tomllib.TOMLDecodeError as exc:
-            raise ConfigError(f"invalid config file {config_path}: {exc}") from exc
-
+    if "test_command" in data:
+        if "test" in data and data["test"] != data["test_command"]:
+            raise ConfigError("conflicting values for 'test' and 'test_command'")
+        data["test"] = data.pop("test_command")
     merged: dict[str, Any] = dict(DEFAULTS)
     extra: dict[str, Any] = {}
     for key, value in data.items():
         if key in TYPES:
             expected = TYPES[key]
-            if not isinstance(value, expected):
+            if (expected is int and isinstance(value, bool)) or not isinstance(value, expected):
                 raise ConfigError(
                     f"config key {key!r} must be a {expected.__name__}, "
                     f"got {type(value).__name__}"
@@ -496,6 +909,11 @@ def load_config(repo_root: str | os.PathLike) -> Config:
             merged[key] = value
         else:
             extra[key] = value  # unknown keys are preserved, not rejected
+
+    if merged["test_timeout"] <= 0:
+        raise ConfigError("config key 'test_timeout' must be > 0")
+    if merged["stale_hours"] < 0:
+        raise ConfigError("config key 'stale_hours' must be >= 0")
 
     return Config(
         target=merged["target"],
@@ -508,6 +926,8 @@ def load_config(repo_root: str | os.PathLike) -> Config:
         isolate_home=merged["isolate_home"],
         require_ready_for_done=merged["require_ready_for_done"],
         stale_hours=merged["stale_hours"],
+        lang=merged["lang"],
+        sessions=merged["sessions"],
         extra=extra,
         repo_root=repo_root,
         config_path=config_path,
@@ -544,6 +964,7 @@ def git_version() -> tuple[int, int] | None:
         proc = subprocess.run(
             ["git", "--version"],
             env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

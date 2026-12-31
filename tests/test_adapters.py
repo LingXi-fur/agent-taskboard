@@ -35,38 +35,40 @@ SINCE = datetime(2026, 1, 1, tzinfo=timezone.utc)
 def _build_opencode_db(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
-    connection.executescript(
-        """
-        CREATE TABLE session_v2 (
-            id TEXT, directory TEXT, title TEXT, model TEXT,
-            time_created INTEGER, time_updated INTEGER,
-            time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
-            tokens_input INTEGER, tokens_output INTEGER,
-            tokens_cache_read INTEGER, tokens_cache_write INTEGER
-        );
-        CREATE TABLE session_message (
-            id TEXT, session_id TEXT, type TEXT, seq INTEGER,
-            time_created INTEGER, time_updated INTEGER, data TEXT
-        );
-        INSERT INTO session_v2 VALUES (
-            'ses_demo1', 'REPO_WT_PLACEHOLDER', 'demo task',
-            '{"id":"glm-5.3","providerID":"opencode-go"}',
-            1795000000000, 1795000600000,
-            1795000600000, 1795000000000, NULL,
-            11223, 2537, 99000, 4000
-        );
-        INSERT INTO session_message VALUES (
-            'msg2', 'ses_demo1', 'assistant', 2, 1795000600000, 1795000600000,
-            '{"content":[{"type":"text","text":"Skeleton in place."}]}'
-        );
-        INSERT INTO session_message VALUES (
-            'msg1', 'ses_demo1', 'user', 1, 1795000000000, 1795000000000,
-            '{"content":[{"type":"text","text":"Start the skeleton"}]}'
-        );
-        """
-    )
-    connection.commit()
-    connection.close()
+    try:
+        connection.executescript(
+            """
+            CREATE TABLE session_v2 (
+                id TEXT, directory TEXT, title TEXT, model TEXT,
+                time_created INTEGER, time_updated INTEGER,
+                time_busy INTEGER, time_idle INTEGER, time_archived INTEGER,
+                tokens_input INTEGER, tokens_output INTEGER,
+                tokens_cache_read INTEGER, tokens_cache_write INTEGER
+            );
+            CREATE TABLE session_message (
+                id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+                time_created INTEGER, time_updated INTEGER, data TEXT
+            );
+            INSERT INTO session_v2 VALUES (
+                'ses_demo1', 'REPO_WT_PLACEHOLDER', 'demo task',
+                '{"id":"glm-5.3","providerID":"opencode-go"}',
+                1795000000000, 1795000600000,
+                1795000600000, 1795000000000, NULL,
+                11223, 2537, 99000, 4000
+            );
+            INSERT INTO session_message VALUES (
+                'msg2', 'ses_demo1', 'assistant', 2, 1795000600000, 1795000600000,
+                '{"content":[{"type":"text","text":"Skeleton in place."}]}'
+            );
+            INSERT INTO session_message VALUES (
+                'msg1', 'ses_demo1', 'user', 1, 1795000000000, 1795000000000,
+                '{"content":[{"type":"text","text":"Start the skeleton"}]}'
+            );
+            """
+        )
+        connection.commit()
+    finally:
+        connection.close()
 
 
 class AdapterBaseTests(unittest.TestCase):
@@ -539,10 +541,13 @@ class AntigravityAdapterTests(unittest.TestCase):
 
             real_connect = antigravity._connect_ro
 
-            def connect(path):
-                if path.name == f"{self.SESSION_ID}.db":
+            def connect(path, *, immutable=False):
+                target = root / f"{self.SESSION_ID}.db"
+                if path == target.resolve() or (
+                    immutable and os.path.samestat(os.fstat(int(path.name)), target.stat())
+                ):
                     raise sqlite3.OperationalError("database is locked")
-                return real_connect(path)
+                return real_connect(path, immutable=immutable)
 
             with mock.patch.object(
                 antigravity, "_connect_ro", side_effect=connect

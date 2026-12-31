@@ -62,29 +62,31 @@ class WindsurfAdapterTests(unittest.TestCase):
                 encoding="utf-8",
             )
             conn = sqlite3.connect(ws_dir / "state.vscdb")
-            conn.execute(
-                "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"
-            )
-            conn.execute(
-                "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
-                (
-                    "windsurf.cascadeData",
-                    json.dumps(
-                        {
-                            "cascades": [
-                                {
-                                    "cascadeId": "ws-traj-3",
-                                    "name": "Fix Windows path handling",
-                                    "lastUpdatedAt": ts_end,
-                                    "modelName": "gpt-5",
-                                }
-                            ]
-                        }
+            try:
+                conn.execute(
+                    "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"
+                )
+                conn.execute(
+                    "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+                    (
+                        "windsurf.cascadeData",
+                        json.dumps(
+                            {
+                                "cascades": [
+                                    {
+                                        "cascadeId": "ws-traj-3",
+                                        "name": "Fix Windows path handling",
+                                        "lastUpdatedAt": ts_end,
+                                        "modelName": "gpt-5",
+                                    }
+                                ]
+                            }
+                        ),
                     ),
-                ),
-            )
-            conn.commit()
-            conn.close()
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
             with mock.patch.dict(os.environ, {"ATB_WINDSURF_HOME": str(root)}):
                 adapter = WindsurfAdapter()

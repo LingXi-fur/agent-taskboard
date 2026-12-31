@@ -54,7 +54,7 @@ class InitAutoDetectTests(unittest.TestCase):
             # Default fallback
             self.assertEqual(
                 config.detect_test_command(root),
-                ("python3 -m unittest discover -s tests", "python-unittest"),
+                ("", "none"),
             )
 
             # Rust

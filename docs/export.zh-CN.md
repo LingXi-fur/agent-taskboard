@@ -7,7 +7,7 @@
 atb export --json > export.json
 atb export --json --since 2026-11-01          # 只看该日期之后仍有活动的任务
 atb export --json --max-days 30               # 限制会话扫描范围
-atb export --json --no-cache                  # 跳过按文件的解析缓存
+atb export --json --no-cache                  # 跳过解析缓存
 ```
 
 不带 `--json` 时只打印一行用法说明、退出码 2——JSON 是唯一输出格式，stdout
@@ -96,11 +96,13 @@ Antigravity 会话没有工作目录（临时项目模式的会话只有 `outsid
 
 ## 解析缓存
 
-`atb export` 会维护按会话文件粒度的解析缓存，避免每次导出都重新解析、解压未变化的会话文件。
+`atb export` 通过 `ParseCache` 复用会话文件和 OpenCode 单个会话的解析结果。
 
-- **缓存位置**：优先 `$ATB_CACHE_DIR`；未设置时使用 `$XDG_CACHE_HOME/agent-taskboard/`；再没有则使用 `~/.cache/agent-taskboard/`。
-- **缓存键**：文件真实路径（`os.path.realpath`）+ 文件大小 + `st_mtime_ns` + adapter 名称 + 内部常量 `CACHE_VERSION`。文件发生改动或解析逻辑升级（`CACHE_VERSION` 加一）时缓存自动失效；缓存文件读不了、损坏或版本不匹配时静默忽略并重新解析，不报错。某 adapter 完整扫描结束后，磁盘上已不再见到的文件会从缓存里删除。
-- **缓存内容**：各基于文件的 adapter（`claude-code`、`codex`、`gemini-cli`、`antigravity`）从单个会话文件解析出的结果，包括会话元数据（`id`、`cwd`、`branch`、`started_at`、`last_active_at`、`model`、最长 120 字的 `last_message` 摘要、待回复标记、`extra`）、会话 token 用量，以及 `SessionEvent` 列表（时间戳、evidence 摘要、逐事件用量）。**注意**：evidence 摘要里可能包含文件路径、工具名、命令片段以及用于任务归属的短文本前缀（完整消息正文和工具返回内容不会被缓存）。OpenCode 直接只读查询 SQLite 数据库，不走文件缓存；Antigravity 的缓存键还包含 `<uuid>.db-wal` 的大小和 mtime，因为应用运行时可能只写 WAL、主数据库文件保持不变。
+- **缓存位置**优先使用 `$ATB_CACHE_DIR`，其次是 `$XDG_CACHE_HOME/agent-taskboard/`，默认使用 `~/.cache/agent-taskboard/`。
+- **文件型 adapter**（`claude-code`、`codex`、`gemini-cli`、`antigravity`）按文件真实路径、大小和 `st_mtime_ns` 校验会话元数据、token 用量和事件。Antigravity 还检查 `<uuid>.db-wal` 的大小和修改时间。
+- **OpenCode**（`opencode`）只读查询 SQLite，以数据库真实路径和会话 ID 为键，按会话缓存最后一条消息的摘要、角色和事件。每次扫描读取当前会话计数器，并通过索引检查消息和片段的汇总信息。数据库或 WAL 变化后会重新检查最后一条消息，在需要事件时校验源内容。文件标识不可靠时跳过缓存复用。
+- **缓存失效**规则适用于各 adapter。`CACHE_VERSION` 升级后旧记录失效。无法读取或损坏的记录会按需重建。完整扫描结束后可清理已删除文件或会话的缓存。
+- **敏感信息**可能包括文件路径、工具名、命令片段、用于任务归属的短文本前缀和最长 120 字的 `last_message` 摘要。缓存不保存完整消息正文或工具返回内容。
 - **写入与权限**：写入时先写同目录临时文件、再通过 `os.replace` 原子替换，文件权限为 `0600`（仅当前用户可读写）。
 - **如何关闭**：命令行加 `--no-cache`（`atb export --json --no-cache`），或设置环境变量 `ATB_NO_CACHE=1`。关闭后完全不读也不写缓存目录，行为与无缓存一致。
 

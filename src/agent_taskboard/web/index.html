@@ -5,8 +5,18 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>atb</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/interactions.css">
 </head>
 <body>
+  <svg class="liquid-optics-svg" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="atb-liquid-refract" x="-4%" y="-12%" width="108%" height="124%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.012 0.036" numOctaves="2" seed="7" result="noise"/>
+        <feGaussianBlur in="noise" stdDeviation="1.4" result="smooth"/>
+        <feDisplacementMap in="SourceGraphic" in2="smooth" scale="5" xChannelSelector="R" yChannelSelector="G"/>
+      </filter>
+    </defs>
+  </svg>
   <div class="liquid-stage" aria-hidden="true">
     <span class="liquid-orb orb-a"></span>
     <span class="liquid-orb orb-b"></span>
@@ -30,9 +40,9 @@
             <h1 class="brand-title">atb</h1>
             <span id="repo-badge" class="mode-pill" hidden></span>
             <select id="workspace-select" class="workspace-select" aria-label="Workspace repository" hidden></select>
-            <span id="demo-badge" class="mode-pill mode-pill-demo" hidden></span>
+            <button id="demo-badge" type="button" class="mode-pill mode-pill-demo" aria-expanded="false" aria-controls="demo-guide" hidden></button>
             <span id="readonly-badge" class="mode-pill mode-pill-muted" hidden></span>
-            <span id="live-indicator" class="mode-pill live-pill" role="status" aria-live="polite" hidden><span class="live-dot" aria-hidden="true"></span><span id="live-label" class="live-label"></span></span>
+            <button id="live-indicator" type="button" class="mode-pill live-pill" hidden><span class="live-dot" aria-hidden="true"></span><span id="live-label" class="live-label"></span></button>
             <span id="observe-notice" class="observe-notice" hidden></span>
           </div>
           <p id="upstream" class="brand-meta"></p>
@@ -42,6 +52,19 @@
       <div class="topbar-controls">
         <button id="cmdk-btn" class="ctrl-btn ctrl-btn-cmdk" type="button"></button>
         <button id="standup-btn" class="ctrl-btn" type="button" hidden></button>
+        <button id="radar-btn" class="ctrl-btn" type="button" aria-haspopup="dialog" aria-controls="radar-modal" aria-keyshortcuts="r" hidden>
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="8"/>
+            <path d="M14 10a4 4 0 1 1-4-4m0 4 6-6"/>
+          </svg>
+          <span></span>
+        </button>
+        <button id="doctor-btn" class="ctrl-btn" type="button" aria-haspopup="dialog" aria-controls="doctor-modal" aria-keyshortcuts="d" hidden>
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 10h4l2-6 4 12 2-6h4"/>
+          </svg>
+          <span></span>
+        </button>
         <button id="new-task-btn" class="ctrl-btn ctrl-btn-accent" type="button" hidden></button>
         <button id="theme-toggle" class="ctrl-btn" type="button"></button>
         <button id="lang-toggle" class="ctrl-btn" type="button"></button>
@@ -50,6 +73,21 @@
   </header>
 
   <main class="page">
+    <section id="demo-guide" class="card demo-guide" aria-labelledby="demo-title" hidden>
+      <div class="card-head">
+        <div>
+          <h2 id="demo-title" class="card-title"></h2>
+          <p id="demo-intro" class="card-sub"></p>
+        </div>
+        <button type="button" id="demo-close" class="text-action"></button>
+      </div>
+      <div class="demo-actions">
+        <button type="button" id="demo-conflict" class="ctrl-btn"></button>
+        <button type="button" id="demo-pr" class="ctrl-btn"></button>
+        <button type="button" id="demo-copy" class="ctrl-btn ctrl-btn-accent"></button>
+      </div>
+    </section>
+
     <section id="workspace-strip" class="card workspace-strip" aria-labelledby="workspace-heading" hidden>
       <div class="card-head">
         <div>
@@ -64,6 +102,45 @@
     <section id="summary-sec" class="summary-section" aria-labelledby="summary-heading">
       <h2 id="summary-heading" class="sr-only"></h2>
       <div id="summary" class="summary-grid" aria-live="polite"></div>
+      <div class="board-source">
+        <details id="task-source">
+          <summary id="task-source-label"></summary>
+          <p id="task-source-info"></p>
+          <p id="resource-help"></p>
+          <code>atb scan --lines</code>
+        </details>
+        <button type="button" id="inbox-toggle" aria-expanded="false" aria-controls="inbox" hidden></button>
+        <button type="button" id="latest-update" hidden></button>
+        <span class="resource-options">
+          <span id="activity-state" hidden></span>
+          <label class="motion-picker">
+            <span id="motion-label"></span>
+            <select id="motion-mode" aria-describedby="motion-help">
+              <option value="auto"></option>
+              <option value="full"></option>
+              <option value="off"></option>
+            </select>
+          </label>
+          <span id="motion-help" class="sr-only"></span>
+          <button id="resource-toggle" type="button" role="switch" aria-checked="false"
+                  aria-describedby="resource-help" hidden>
+            <span id="resource-label"></span>
+            <span class="resource-track" aria-hidden="true"></span>
+          </button>
+        </span>
+      </div>
+    </section>
+
+    <section id="inbox" class="card" aria-labelledby="inbox-title" hidden>
+      <div class="card-head">
+        <div>
+          <h2 id="inbox-title" class="card-title"></h2>
+          <p id="inbox-help" class="card-sub"></p>
+        </div>
+        <button type="button" id="inbox-close" class="plain-btn">×</button>
+      </div>
+      <div id="inbox-status" role="status" hidden></div>
+      <div id="inbox-view" hidden></div>
     </section>
 
     <section id="conflicts-sec" class="card conflicts-card" aria-labelledby="conflicts-heading" hidden>
@@ -82,6 +159,7 @@
             <p id="conflicts-sub" class="card-sub"></p>
           </div>
         </div>
+        <button id="conflicts-radar-btn" class="ctrl-btn ctrl-btn-compact" type="button" aria-haspopup="dialog" aria-controls="radar-modal" hidden></button>
       </div>
       <div id="conflicts-list" class="stale-list"></div>
     </section>
@@ -121,9 +199,10 @@
             <button id="batch-sync-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
             <button id="archive-btn" class="ctrl-btn ctrl-btn-compact" type="button" hidden></button>
           </div>
-          <div class="segmented" role="group" aria-label="View mode">
+          <div id="view-modes" class="segmented" role="group" aria-label="View mode">
             <button id="view-list-btn" class="seg-btn" type="button" aria-pressed="true"></button>
             <button id="view-board-btn" class="seg-btn" type="button" aria-pressed="false"></button>
+            <button id="view-table-btn" class="seg-btn" type="button" aria-pressed="false"></button>
           </div>
         </div>
       </div>
@@ -141,6 +220,20 @@
         <div id="quick-filters" class="quick-filters"></div>
       </div>
 
+      <div id="table-tools" hidden>
+        <span class="date-range">
+          <span id="range-label"></span>
+          <input id="date-from" type="date">
+          <span aria-hidden="true">–</span>
+          <input id="date-to" type="date">
+        </span>
+        <span class="range-buttons">
+          <button id="last-week" class="plain-btn" type="button"></button>
+          <button id="clear-dates" class="plain-btn" type="button"></button>
+        </span>
+        <p id="date-error" class="form-error" role="status" hidden></p>
+      </div>
+      <div id="board-lanes" hidden></div>
       <div id="task-rows" class="task-list" role="list"></div>
     </section>
 
@@ -202,17 +295,16 @@
           <div class="detail-head-meta">
             <span id="detail-id-badge" class="detail-id num"></span>
             <span id="detail-status-slot"></span>
+            <a id="detail-pr-link" class="text-action" target="_blank" rel="noopener noreferrer" hidden></a>
+            <button id="check-pr" class="text-action" type="button" aria-controls="pr-checks" aria-expanded="false" hidden></button>
           </div>
           <h2 id="detail-heading" class="detail-title"></h2>
         </div>
-        <button id="detail-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="detail-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
+      <section id="pr-checks" class="detail-body" hidden></section>
       <div id="detail" class="detail-body"></div>
-      <div class="detail-foot">
+      <div id="detail-foot" class="detail-foot">
         <div id="detail-actions" class="detail-actions"></div>
         <div id="rework-box" class="inline-form" hidden>
           <textarea id="rework-note-input" class="form-textarea" rows="2"></textarea>
@@ -235,11 +327,7 @@
     <div class="modal-card" tabindex="-1">
       <div class="detail-head">
         <h2 id="create-heading" class="detail-title"></h2>
-        <button id="create-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="create-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <form id="create-form" class="modal-body">
         <div id="issue-import-field" class="form-field issue-import-bar" hidden>
@@ -280,12 +368,25 @@
         </div>
         <label class="form-field">
           <span id="lbl-depends" class="form-label"></span>
-          <input id="inp-depends" class="form-input" type="text">
+          <input id="inp-depends" class="form-input" type="text" autocomplete="off" aria-describedby="dependency-help">
         </label>
+        <div id="dependency-help" class="field-hint"></div>
+        <div id="dependency-chips" hidden></div>
         <label class="form-field">
           <span id="lbl-body" class="form-label"></span>
           <textarea id="inp-body" class="form-textarea" rows="4"></textarea>
         </label>
+        <div id="body-drop">
+          <input type="file" id="body-file" accept=".txt,.md,.markdown" hidden>
+          <button type="button" id="choose-file" class="plain-btn" aria-describedby="file-hint"></button>
+          <span id="file-hint" class="field-hint"></span>
+          <p id="file-feedback" role="status" hidden></p>
+          <div id="file-review" hidden>
+            <pre id="file-excerpt"></pre>
+            <button type="button" class="ctrl-btn ctrl-btn-compact" id="file-append"></button>
+            <button type="button" class="plain-btn" id="file-discard"></button>
+          </div>
+        </div>
         <p id="create-error" class="form-error" hidden></p>
         <div class="modal-foot">
           <button id="create-cancel" class="ctrl-btn" type="button"></button>
@@ -306,9 +407,11 @@
           </svg>
         </span>
         <label id="cmdk-label" for="cmdk-input" class="sr-only"></label>
-        <input id="cmdk-input" class="cmdk-input" type="search" autocomplete="off">
-        <kbd class="kbd-hint">Esc</kbd>
+        <input id="cmdk-input" class="cmdk-input" type="search" role="combobox" autocomplete="off"
+               aria-autocomplete="list" aria-expanded="false" aria-controls="cmdk-results">
+        <button id="cmdk-close" type="button" class="icon-btn"><kbd class="kbd-hint">Esc</kbd></button>
       </div>
+      <div id="cmdk-scopes" role="group"></div>
       <div id="cmdk-results" class="cmdk-results" role="listbox"></div>
       <div id="cmdk-foot" class="cmdk-foot"></div>
     </div>
@@ -319,11 +422,7 @@
     <div class="modal-card help-card" tabindex="-1">
       <div class="detail-head">
         <h2 id="help-heading" class="detail-title"></h2>
-        <button id="help-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="help-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <div id="help-body" class="modal-body"></div>
     </div>
@@ -337,11 +436,7 @@
           <div id="dnd-meta" class="detail-head-meta"></div>
           <h2 id="dnd-heading" class="detail-title"></h2>
         </div>
-        <button id="dnd-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="dnd-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <div id="dnd-body" class="modal-body"></div>
     </div>
@@ -355,11 +450,7 @@
           <h2 id="standup-heading" class="detail-title"></h2>
           <p id="standup-sub" class="card-sub"></p>
         </div>
-        <button id="standup-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="standup-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <div class="modal-body standup-body">
         <div class="standup-controls">
@@ -382,6 +473,99 @@
     </div>
   </section>
 
+  <section id="radar-modal" class="modal-overlay standup-overlay" role="dialog" aria-modal="true" aria-labelledby="radar-heading" aria-describedby="radar-sub" hidden>
+    <div id="radar-backdrop" class="detail-backdrop"></div>
+    <div class="modal-card standup-card radar-card" tabindex="-1">
+      <div class="detail-head">
+        <div class="standup-head-copy">
+          <h2 id="radar-heading" class="detail-title"></h2>
+          <p id="radar-sub" class="card-sub"></p>
+        </div>
+        <button id="radar-refresh-btn" class="ctrl-btn ctrl-btn-compact" type="button"></button>
+        <button id="radar-close" class="icon-btn" type="button" aria-label="Close">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body standup-body">
+        <div id="radar-kpis" class="standup-kpi-grid" aria-live="polite"></div>
+        <p id="radar-status" class="card-sub" role="status"></p>
+        <p id="radar-error" class="form-error radar-note" role="alert" hidden></p>
+        <section aria-labelledby="radar-findings-heading">
+          <h3 id="radar-findings-heading" class="card-title"></h3>
+          <div id="radar-findings" class="radar-list"></div>
+        </section>
+        <section aria-labelledby="radar-worktrees-heading">
+          <h3 id="radar-worktrees-heading" class="card-title"></h3>
+          <p id="radar-readonly" class="card-sub" hidden></p>
+          <div id="radar-worktrees" class="radar-list"></div>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <section id="doctor-modal" class="modal-overlay standup-overlay" role="dialog" aria-modal="true" aria-labelledby="doctor-heading" aria-describedby="doctor-sub" hidden>
+    <div id="doctor-backdrop" class="detail-backdrop"></div>
+    <div class="modal-card standup-card radar-card doctor-card" tabindex="-1">
+      <div class="detail-head">
+        <div class="standup-head-copy">
+          <h2 id="doctor-heading" class="detail-title"></h2>
+          <p id="doctor-sub" class="card-sub"></p>
+        </div>
+        <button id="doctor-refresh-btn" class="ctrl-btn ctrl-btn-compact" type="button"></button>
+        <button id="doctor-close" class="icon-btn" type="button">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8"/>
+          </svg>
+        </button>
+      </div>
+      <div id="doctor-tabs" class="segmented" role="tablist" aria-labelledby="doctor-heading">
+        <button id="doctor-tab-health" class="seg-btn" type="button" role="tab" aria-selected="true" aria-controls="doctor-panel-health"></button>
+        <button id="doctor-tab-mcp" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="doctor-panel-mcp" tabindex="-1"></button>
+      </div>
+      <div id="doctor-panel-health" class="modal-body standup-body" role="tabpanel" aria-labelledby="doctor-tab-health" tabindex="0">
+        <div id="doctor-kpis" class="standup-kpi-grid" aria-live="polite"></div>
+        <p id="doctor-error" class="form-error radar-note" role="alert" hidden></p>
+        <section aria-labelledby="doctor-checks-heading">
+          <div class="standup-controls">
+            <h3 id="doctor-checks-heading" class="card-title"></h3>
+            <span id="doctor-status" class="radar-meta num" role="status"></span>
+          </div>
+          <div id="doctor-checks" class="radar-list"></div>
+        </section>
+        <section aria-labelledby="doctor-adapters-heading">
+          <h3 id="doctor-adapters-heading" class="card-title"></h3>
+          <div id="doctor-adapters" class="radar-list"></div>
+        </section>
+      </div>
+      <div id="doctor-panel-mcp" class="modal-body standup-body" role="tabpanel" aria-labelledby="doctor-tab-mcp" hidden>
+        <section aria-labelledby="mcp-client-heading">
+          <h3 id="mcp-client-heading" class="card-title"></h3>
+          <div id="mcp-client-pills" class="radar-line" role="group" aria-labelledby="mcp-client-heading"></div>
+        </section>
+        <div id="mcp-mode-controls" class="radar-line" role="group">
+          <label class="radar-pill mcp-switch">
+            <input id="mcp-opt-readonly" type="checkbox" role="switch">
+            <span id="mcp-readonly-label"></span>
+          </label>
+          <label class="radar-pill mcp-switch">
+            <input id="mcp-opt-scanonly" type="checkbox" role="switch">
+            <span id="mcp-scanonly-label"></span>
+          </label>
+          <span id="mcp-counts" class="radar-pill num" role="status"></span>
+        </div>
+        <p id="mcp-demo-note" class="card-sub" hidden></p>
+        <p id="mcp-error" class="form-error radar-note" role="alert" hidden></p>
+        <pre id="mcp-snippet-pre" class="radar-handoff-pre" tabindex="0"></pre>
+        <div class="modal-foot radar-line">
+          <span id="mcp-copy-status" class="radar-feedback" role="status"></span>
+          <button id="mcp-copy-btn" class="ctrl-btn ctrl-btn-accent" type="button" disabled></button>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <section id="archive-modal" class="modal-overlay archive-overlay" role="dialog" aria-modal="true" aria-labelledby="archive-heading" hidden>
     <div id="archive-backdrop" class="detail-backdrop"></div>
     <div class="modal-card archive-card" tabindex="-1">
@@ -390,11 +574,7 @@
           <h2 id="archive-heading" class="detail-title"></h2>
           <p id="archive-sub" class="card-sub"></p>
         </div>
-        <button id="archive-close" class="icon-btn" type="button" aria-label="Close">
-          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8"/>
-          </svg>
-        </button>
+        <button id="archive-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
       </div>
       <div class="modal-body archive-body">
         <p id="archive-error" class="form-error" hidden></p>
@@ -426,11 +606,7 @@
             <button id="pr-lang-en" class="seg-btn pr-lang-btn" type="button" aria-pressed="true">EN</button>
             <button id="pr-lang-zh" class="seg-btn pr-lang-btn" type="button" aria-pressed="false">中文</button>
           </div>
-          <button id="pr-close" class="icon-btn" type="button" aria-label="Close">
-            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-              <path d="M4 4l8 8M12 4l-8 8"/>
-            </svg>
-          </button>
+          <button id="pr-close" class="icon-btn dismiss" type="button" aria-label="Close"></button>
         </div>
       </div>
       <div id="pr-body" class="modal-body pr-body">
@@ -466,11 +642,14 @@
   </section>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+  <div id="move-menu" role="menu" hidden></div>
+  <div id="board-tip" role="tooltip" hidden></div>
 
   <footer class="site-footer">
     <span id="status-line"></span>
   </footer>
 
+  <script src="/interactions.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

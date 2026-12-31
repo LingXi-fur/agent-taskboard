@@ -117,6 +117,36 @@ class FetchIssueTests(unittest.TestCase):
         call_args, call_kwargs = mock_run.call_args
         self.assertEqual(call_args[0], ["gh", "issue", "view", "42"])
         self.assertEqual(call_kwargs["cwd"], str(Path("/tmp")))
+        self.assertIs(call_kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(call_kwargs["timeout"], 20)
+
+    def test_run_gh_custom_timeout_and_timeout_expired_raises_atb_error(self) -> None:
+        fake_proc = subprocess.CompletedProcess(
+            args=["gh", "issue", "view", "42"],
+            returncode=0,
+            stdout="{}",
+            stderr="",
+        )
+        with mock.patch("subprocess.run", return_value=fake_proc) as mock_run:
+            issues.run_gh(["issue", "view", "42"], timeout=7)
+        self.assertEqual(mock_run.call_args.kwargs["timeout"], 7)
+        self.assertIs(mock_run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+        with mock.patch(
+            "subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["gh", "issue", "view", "42"], timeout=5),
+        ):
+            with self.assertRaises(AtbError) as ctx:
+                issues.run_gh(["issue", "view", "42"], timeout=5)
+        self.assertEqual(str(ctx.exception), "gh command timed out after 5s")
+
+        with mock.patch(
+            "subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["gh", "issue", "view", "42"], timeout=20),
+        ):
+            with self.assertRaises(AtbError) as ctx2:
+                issues.fetch_issue("#42")
+        self.assertEqual(str(ctx2.exception), "gh command timed out after 20s")
 
     def test_fetch_issue_local_repo_normalizes_payload_and_labels(self) -> None:
         recorded: list[tuple[list[str], Path | None]] = []

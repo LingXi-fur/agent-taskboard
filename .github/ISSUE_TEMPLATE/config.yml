@@ -7,7 +7,7 @@ contact_links:
     url: https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.zh-CN.md
     about: 完整的中文工作流指南、CLI 命令参考、MCP 配置与常见问题排查。
   - name: Interactive Demo (`atb serve --demo`)
-    url: https://github.com/LingXi-fur/agent-taskboard#try-it-in-10-seconds
+    url: https://github.com/LingXi-fur/agent-taskboard#try-it
     about: Run `atb serve --demo --open` to explore a sample board in a throwaway temp repo (auto-cleaned on exit).
   - name: Report a Security Vulnerability
     url: https://github.com/LingXi-fur/agent-taskboard/security/advisories/new

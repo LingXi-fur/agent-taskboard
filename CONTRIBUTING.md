@@ -40,6 +40,8 @@ Useful targeted guardrail tests:
 
 ```bash
 PYTHONPATH=src python3 -m unittest \
+  tests/test_recipes_doc.py \
+  tests/test_release.py \
   tests/test_docs_commands.py \
   tests/test_web_theme.py \
   tests/test_web_locales.py \
@@ -47,24 +49,36 @@ PYTHONPATH=src python3 -m unittest \
   tests/test_packaging.py
 ```
 
+Optional end-to-end checks use test-only dependencies. Run these in a disposable virtual environment.
+
+```bash
+python -m pip install mcp==2.4.1 playwright==1.66.1
+python -m playwright install chromium firefox
+python scripts/mcp_smoke.py
+python scripts/browser_smoke.py chromium firefox
+```
+
+The MCP smoke check runs real stdio clients against temporary repositories using both negotiation modes. Add `--installed` to check the wheel in that environment. The browser check covers line review and copying drafts, including denied clipboard access.
+
 ## Architecture Overview (`src/agent_taskboard/`)
 
 | Area | Modules | Responsibility |
 |---|---|---|
-| **CLI & Task Sheets** | `cli.py`, `sheet.py`, `config.py`, `paths.py`, `errors.py`, `prompts.py`, `notes.py`, `history.py`, `lint.py`, `next_cmd.py`, `completion.py`, `clipboard.py` | Subcommand dispatch, `.taskboard/tasks/<ID>.md` TOML+Markdown parsing, `.taskboard/config.toml` defaults, handoff prompts, notes, preflight lint, and shell completion. |
-| **Git & Verification** | `gitops.py`, `scope.py`, `checks.py`, `diffview.py`, `review_verdict.py`, `peer_review.py`, `report.py`, `stale.py`, `watch.py`, `gc.py`, `doctor.py`, `ci.py` | Single `git` subprocess boundary (`GIT_OPTIONAL_LOCKS=0`), `allow`/`deny` scope glob matching, read-only `git merge-tree` conflict detection, structured diffs, readiness gates, stall watching, and cleanup. |
+| **CLI & Task Sheets** | `cli.py`, `adopt.py`, `storage.py`, `sheet.py`, `config.py`, `paths.py`, `errors.py`, `prompts.py`, `notes.py`, `history.py`, `lint.py`, `next_cmd.py`, `completion.py`, `clipboard.py` | Subcommand dispatch, worktree adoption, revision-checked writes, `.taskboard/tasks/<ID>.md` TOML+Markdown parsing, `.taskboard/config.toml` defaults, handoff prompts, notes, preflight lint, and shell completion. |
+| **Git & Verification** | `gitops.py`, `scope.py`, `checks.py`, `diffview.py`, `review_verdict.py`, `peer_review.py`, `report.py`, `stale.py`, `watch.py`, `gc.py`, `doctor.py`, `ci.py`, `issues.py` | Single `git` subprocess boundary (`GIT_OPTIONAL_LOCKS=0`), `allow`/`deny` scope glob matching, read-only `git merge-tree` conflict detection, structured diffs, readiness gates, stall watching, and cleanup. |
 | **Web Console & API** | `serve.py`, `demo.py`, `workspace.py`, `render.py`, `web/` (`index.html`, `app.js`, `style.css`, `locales/*.json`) | Stdlib `ThreadingHTTPServer`, JSON API v1 + SSE `/api/v1/stream`, CSRF-protected local actions, multi-repo workspaces, `--demo` sandbox, static HTML export, and offline vanilla JS/CSS UI. |
-| **MCP & Runners** | `mcp_server.py`, `runner.py` | Zero-dependency JSON-RPC 2.0 stdio MCP server (`atb mcp`) and opt-in `[runners.<agent>]` launcher (`atb run`). |
-| **Session Adapters & Analytics** | `adapters/` (`base.py`, `antigravity.py`, `claude_code.py`, `codex.py`, `cursor.py`, `gemini_cli.py`, `opencode.py`), `sessions.py`, `cache.py`, `usage.py`, `budgets.py`, `stats.py`, `export.py` | Read-only local session observers, entry-point plugin loader, per-file parse cache, token usage/budgets, metrics, and JSON export. |
+| **Worktree scans** | `scan.py`, `line_hints.py`, `handoff.py`, `scan_report.py`, `web/scan.html` | Pair checks, common-base positions, draft validation and offline review. |
+| **MCP & Runners** | `mcp_server.py`, `mcp_scan.py`, `runner.py` | Zero-dependency JSON-RPC 2.0 stdio MCP server (`atb mcp`) and opt-in `[runners.<agent>]` launcher (`atb run`). |
+| **Session Adapters & Analytics** | `adapters/` (`base.py`, `antigravity.py`, `claude_code.py`, `cline.py`, `codex.py`, `cursor.py`, `gemini_cli.py`, `opencode.py`, `windsurf.py`), `sessions.py`, `cache.py`, `usage.py`, `budgets.py`, `stats.py`, `export.py` | 8 built-in read-only session adapters, entry-point plugin loader, per-file parse cache, token usage/budgets, metrics, and JSON export. |
 
 ## Strict Repository Invariants
 
-1. **Zero third-party runtime dependencies**: only the Python 3.11+ standard library and the `git` CLI may be used at runtime. Never call model APIs or external network services from core commands (only `atb ci` talks to GitHub via `gh`).
+1. **Zero third-party runtime dependencies**: use the Python 3.11+ standard library and Git. Keep core operations local and free of model API calls. Optional GitHub reads use `gh` in both `ci.py` (workflow runs) and `issues.py` (issue preview and import).
 2. **Read-only commands never mutate worktrees**: route all `git` invocations through `gitops.py` (which sets `GIT_OPTIONAL_LOCKS=0`) so polling (`status`, `conflicts`, `watch`, `serve`) never collides with an agent's `index.lock`.
-3. **Never auto-push or run destructive git operations**: never use `git push --force` or `git reset --hard`. `atb done --merge` merges locally with `--no-ff` and pushes only with an explicit `--push`; `atb serve` never pushes.
-4. **Local-first Web Console security**: `atb serve` binds to `127.0.0.1` by default, enforces `Host`, `Origin`, and `Sec-Fetch-Site` checks, requires a per-run `X-ATB-Token` CSRF header on `POST` actions, and forces `--read-only` on any non-loopback `--host`. See [`SECURITY.md`](SECURITY.md).
+3. **Never auto-push or run destructive git operations**: never use `git push --force` or `git reset --hard`. `atb done --merge` merges locally with `--no-ff` and pushes only with an explicit `--push`; `atb serve` never pushes. Legacy `push_after_done` is deprecated and ignored.
+4. **Local-first Web Console security**: `atb serve` binds to `127.0.0.1` by default, enforces `Host`, `Origin`, and `Sec-Fetch-Site` checks, requires a per-run `X-ATB-Token` CSRF header on `POST` actions, and forces `--read-only` on any non-loopback `--host`. Keep the strict CSP. Reject the `test` field on create and edit over HTTP and MCP. See [`SECURITY.md`](SECURITY.md).
 5. **Offline UI & palette guardrails**: `src/agent_taskboard/web/` must contain zero external URLs, zero CSS gradients, and zero monospace font declarations, and must keep `locales/en.json` and `locales/zh.json` in lockstep (`test_web_theme.py`, `test_web_locales.py`).
-6. **Docs parity**: every CLI subcommand and `--long-option` must be documented in both `docs/guide.md` and `docs/guide.zh-CN.md` (`test_docs_commands.py`).
+6. **Docs parity**: every CLI subcommand and `--long-option` must be documented in both `docs/guide.md` and `docs/guide.zh-CN.md` (`test_docs_commands.py`). Keep both READMEs free of relative links. Use `test_recipes_doc.py` to check both cookbooks against the live parser, 24 MCP tools (15 read-only and 9 write) and one prompt (`atb_review_file`). Keep prompts outside the tool tables.
 7. **Dogfooded tasks**: `atb` tracks its own development under `.taskboard/tasks/`. Browse existing task sheets for real examples of `allow`/`deny` scopes and acceptance checklists.
 
 ## Publishing a Third-Party Session Adapter Plugin
@@ -118,7 +132,10 @@ atb sessions --adapter my-agent --json
 
 ## Reading a Red CI Run
 
-CI runs Python 3.11–3.14 on Ubuntu plus Python 3.13 on `macos-15` and `windows-latest` (`timeout-minutes: 30`; newer commits cancel older PR runs, while pushes to `main` are never cancelled). When a run turns red, inspect its jobs before rerunning:
+CI runs Python 3.11–3.14 on Ubuntu and Python 3.13 on `macos-15` and `windows-latest`.
+Each matrix job runs both time zones and installs the wheel. Windows has a 60-minute timeout.
+Ubuntu and macOS have a 45-minute timeout. New commits cancel superseded PR runs.
+Every push to `main` keeps its own CI run. Inspect the jobs before retrying a failed run.
 
 ```bash
 gh run view <run-id> --json jobs
@@ -127,3 +144,20 @@ gh run view <run-id> --log-failed
 
 - **Runner-capacity cancellation (infrastructure)**: a job is `cancelled` with zero steps executed (`steps: []`, empty runner name) and empty `--log-failed` (*"not acquired by Runner"*). `.github/workflows/ci-retry-infra.yml` automatically retries first-attempt infrastructure cancellations once; if a retry still hits capacity, rerun only failed/cancelled jobs with `gh run rerun <run-id> --failed`.
 - **Real failure or timeout**: any job with `failure`, a failed step, or executed steps before timing out. Do not mask it by rerunning blindly; reproduce locally under both `TZ=UTC` and `TZ=Asia/Shanghai`.
+
+## Worktree scan preview and UI tests
+
+Build the bilingual preview locally with `python3 scripts/build_scan_demo.py --out dist/preview/index.html`.
+The generator creates a disposable repository with five checkouts and verifies one
+conflict, one pending edit and one clean overlap before writing the page. Use
+`--ref BRANCH` for preview install commands that point at an unmerged branch.
+Opening the HTML requires no server.
+
+The Ubuntu Python 3.13 matrix job exercises the installed MCP tools over stdio.
+The separate `console-ui` job runs the [browser checks](#running-tests) on
+Chromium and Firefox, with touch interactions on WebKit.
+To inspect the checks for a specific PR without retrying them, use `atb ci --pr URL`.
+The separate `board-cost` job runs `scripts/bench_board.py` on a synthetic board.
+Use its measurement JSON to compare Git calls, session reads and idle CPU on the same runner.
+
+For tagged builds and publication, follow the [release procedure](docs/release.md).

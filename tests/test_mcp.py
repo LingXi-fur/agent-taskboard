@@ -10,8 +10,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from agent_taskboard import mcp_server
+from agent_taskboard import mcp_server, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -251,6 +252,369 @@ class McpServerTests(unittest.TestCase):
                 "params": {"uri": "atb://stats"},
             })
             self.assertIn("agents", json.loads(res_resp["result"]["contents"][0]["text"]))
+
+    def test_stdio_framing_hardening_rejects_bad_length_huge_length_and_bad_utf8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+
+            def frame(obj: dict) -> bytes:
+                raw = json.dumps(obj).encode("utf-8")
+                return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
+
+            bad_utf8_body = b'{"jsonrpc":"2.0","id":9,"method":"\xff\xfe"}'
+            stream_bytes = (
+                b"Content-Length: notanint\r\n\r\n"
+                + b"Content-Length: -5\r\n\r\n"
+                + b"Content-Length: 0\r\n\r\n"
+                + b"X-Other: 1\r\n\r\n"
+                + f"Content-Length: {len(bad_utf8_body)}\r\n\r\n".encode("ascii")
+                + bad_utf8_body
+                + b'{"jsonrpc":"2.0","id":10,"method":"\xff"}\n'
+                + frame({"jsonrpc": "2.0", "id": 99, "method": "ping"})
+            )
+            in_buf = io.BytesIO(stream_bytes)
+            out_buf = io.BytesIO()
+            rc = mcp_server.serve_stdio(repo, read_only=True, stdin=in_buf, stdout=out_buf)
+            self.assertEqual(rc, 0)
+
+            out_buf.seek(0)
+            responses: list[dict] = []
+            while True:
+                msg, _framing = mcp_server._read_framed_message(out_buf)
+                if msg is mcp_server._EOF:
+                    break
+                responses.append(msg)
+
+            # 6 recoverable malformed frames -> 6 JSON-RPC -32700 Parse errors, followed by valid ping
+            self.assertEqual(len(responses), 7, responses)
+            for err in responses[:6]:
+                self.assertIn("error", err, err)
+                self.assertEqual(err["error"]["code"], -32700, err)
+            self.assertEqual(responses[6], {"jsonrpc": "2.0", "id": 99, "result": {}})
+
+            # Oversized Content-Length emits -32700 AND stops reading so the body
+            # cannot be dispatched as a subsequent JSON-RPC request!
+            smuggled = b'{"jsonrpc":"2.0","id":77,"method":"ping"}\n'
+            oversized_stream = (
+                f"Content-Length: {mcp_server._MAX_MESSAGE_BYTES + 1}\r\n\r\n".encode("ascii")
+                + smuggled
+            )
+            in_over = io.BytesIO(oversized_stream)
+            out_over = io.BytesIO()
+            rc_over = mcp_server.serve_stdio(repo, read_only=True, stdin=in_over, stdout=out_over)
+            self.assertEqual(rc_over, 0)
+            out_over.seek(0)
+            over_responses: list[dict] = []
+            while True:
+                msg, _framing = mcp_server._read_framed_message(out_over)
+                if msg is mcp_server._EOF:
+                    break
+                over_responses.append(msg)
+            self.assertEqual(len(over_responses), 1, over_responses)
+            self.assertEqual(over_responses[0]["error"]["code"], -32700)
+
+    def test_stdio_framing_null_deep_nesting_and_lone_surrogate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+
+            def frame_raw(raw: bytes) -> bytes:
+                return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
+
+            deep_json = ("[" * 5000 + "]" * 5000).encode("ascii")
+            surrogate_req = b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}'
+            surrogate_method = b'{"jsonrpc":"2.0","id":2,"method":"\\ud800"}'
+            ping_req = b'{"jsonrpc":"2.0","id":3,"method":"ping"}'
+
+            stream = (
+                frame_raw(b"null")
+                + frame_raw(deep_json)
+                + frame_raw(surrogate_req)
+                + frame_raw(surrogate_method)
+                + frame_raw(ping_req)
+            )
+            in_buf = io.BytesIO(stream)
+            out_buf = io.BytesIO()
+            rc = mcp_server.serve_stdio(repo, read_only=True, stdin=in_buf, stdout=out_buf)
+            self.assertEqual(rc, 0)
+
+            out_buf.seek(0)
+            responses: list[dict] = []
+            while True:
+                msg, framing = mcp_server._read_framed_message(out_buf)
+                if msg is mcp_server._EOF:
+                    break
+                self.assertEqual(framing, "header")
+                responses.append(msg)
+
+            self.assertEqual(len(responses), 5, responses)
+            # 1. Header-framed JSON null -> -32600 Invalid Request (NOT EOF!)
+            self.assertEqual(responses[0]["error"]["code"], -32600)
+            # 2. Deeply nested JSON -> -32700 (Python 3.11 RecursionError) or -32600 (Python 3.12+ iterative parser -> non-object list)
+            self.assertIn(responses[1]["error"]["code"], (-32700, -32600))
+            # 3. Escaped lone surrogate in id -> valid response (NO UnicodeEncodeError!)
+            self.assertEqual(responses[2]["id"], "\ud800")
+            self.assertEqual(responses[2]["result"], {})
+            # 4. Escaped lone surrogate in unknown method -> -32601 (NO UnicodeEncodeError!)
+            self.assertEqual(responses[3]["id"], 2)
+            self.assertEqual(responses[3]["error"]["code"], -32601)
+            # 5. Server stays alive and processes final ping cleanly
+            self.assertEqual(responses[4], {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+            # Also verify line-framed deeply nested JSON returns -32700 or -32600 cleanly
+            in_line = io.BytesIO(deep_json + b"\n" + ping_req + b"\n")
+            out_line = io.BytesIO()
+            self.assertEqual(
+                mcp_server.serve_stdio(repo, read_only=True, stdin=in_line, stdout=out_line),
+                0,
+            )
+            line_resps = [
+                json.loads(line)
+                for line in out_line.getvalue().decode("utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(line_resps), 2, line_resps)
+            self.assertIn(line_resps[0]["error"]["code"], (-32700, -32600))
+            self.assertEqual(line_resps[1], {"jsonrpc": "2.0", "id": 3, "result": {}})
+
+            # Guarantee RecursionError inside json.loads always produces -32700 on all Python versions
+            with mock.patch.object(
+                mcp_server.json, "loads", side_effect=RecursionError("max depth")
+            ):
+                in_rec = io.BytesIO(frame_raw(b"{}"))
+                out_rec = io.BytesIO()
+                self.assertEqual(
+                    mcp_server.serve_stdio(repo, read_only=True, stdin=in_rec, stdout=out_rec),
+                    0,
+                )
+            out_rec.seek(0)
+            rec_msg, _ = mcp_server._read_framed_message(out_rec)
+            self.assertEqual(rec_msg["error"]["code"], -32700)
+
+    def test_notifications_without_id_keyerror_and_action_400_propagation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            server = mcp_server.McpServer(repo, read_only=False)
+
+            # Per JSON-RPC 2.0, any message without "id" is a notification (no response)
+            for notif in (
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "method": "ping"},
+                {"jsonrpc": "2.0", "method": "tools/list"},
+                {"jsonrpc": "2.0", "method": "custom/event", "params": {"x": 1}},
+            ):
+                self.assertIsNone(server.handle_message(notif), notif)
+
+            # Verify stdio loop emits zero bytes for notifications without "id"
+            in_buf = io.BytesIO(
+                (
+                    json.dumps({"jsonrpc": "2.0", "method": "ping"})
+                    + "\n"
+                    + json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+                    + "\n"
+                ).encode("utf-8")
+            )
+            out_buf = io.BytesIO()
+            self.assertEqual(mcp_server.serve_stdio(repo, stdin=in_buf, stdout=out_buf), 0)
+            out_lines = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+            self.assertEqual(out_lines, [{"jsonrpc": "2.0", "id": 1, "result": {}}])
+
+            # Unknown tool returns -32601 in both RW and RO modes
+            unknown_rw = server.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "atb_nonexistent", "arguments": {}},
+            })
+            self.assertEqual(unknown_rw["error"]["code"], -32601)
+            ro_server = mcp_server.McpServer(repo, read_only=True)
+            unknown_ro = ro_server.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "atb_nonexistent", "arguments": {}},
+            })
+            self.assertEqual(unknown_ro["error"]["code"], -32601)
+
+            # Internal KeyError inside a tool must be -32603 Internal error, NOT -32601,
+            # and must NOT leak raw internal exception text!
+            with mock.patch.object(serve, "_payload_tasks", side_effect=KeyError("PRIVATE_SECRET_MARKER")):
+                internal_err = server.handle_message({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "atb_status", "arguments": {}},
+                })
+            self.assertEqual(internal_err["error"]["code"], -32603)
+            self.assertEqual(internal_err["error"]["message"], "internal server error")
+            self.assertNotIn("PRIVATE_SECRET_MARKER", internal_err["error"]["message"])
+
+            # serve._action_create_task returning 400 must set isError=True (never False)
+            bad_url_resp = server.handle_message({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "atb_new",
+                    "arguments": {
+                        "title": "Bad URL",
+                        "agent": "claude",
+                        "issue_url": "javascript:alert(1)",
+                    },
+                },
+            })
+            self.assertTrue(bad_url_resp["result"]["isError"], bad_url_resp)
+            self.assertIn("issue_url", bad_url_resp["result"]["content"][0]["text"])
+
+    def test_atb_scan_and_atb_edit_parity_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            rw_server = mcp_server.McpServer(repo, read_only=False)
+            ro_server = mcp_server.McpServer(repo, read_only=True)
+
+            # Create and start T001
+            created_resp = rw_server.handle_message({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {
+                    "name": "atb_new",
+                    "arguments": {"title": "Initial title", "agent": "claude", "allow": ["src/**"]},
+                },
+            })
+            self.assertFalse(created_resp["result"]["isError"], created_resp)
+            rw_server.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "atb_start", "arguments": {"id": "T001"}},
+            })
+
+            # atb_scan works in --read-only mode (counts-only by default, detailed worktrees with details=True)
+            scan_resp = ro_server.handle_message({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "atb_scan", "arguments": {}},
+            })
+            self.assertFalse(scan_resp["result"]["isError"], scan_resp)
+            scan_data = json.loads(scan_resp["result"]["content"][0]["text"])
+            self.assertEqual(scan_data["counts"]["worktrees"], 2)
+            self.assertEqual(scan_data["counts"]["conflicting_pairs"], 0)
+            detail_resp = ro_server.handle_message({
+                "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                "params": {"name": "atb_scan", "arguments": {"details": True}},
+            })
+            self.assertFalse(detail_resp["result"]["isError"], detail_resp)
+            detail_data = json.loads(detail_resp["result"]["content"][0]["text"])
+            self.assertGreaterEqual(len(detail_data["worktrees"]), 1)
+            self.assertEqual(detail_data["findings"], [])
+
+            # atb_edit updates fields cleanly in write mode
+            edit_resp = rw_server.handle_message({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "atb_edit",
+                    "arguments": {
+                        "id": "T001",
+                        "title": "Edited title",
+                        "agent": "codex",
+                        "allow": ["src/**", "tests/**"],
+                        "deny": ["README.md"],
+                        "body": "## Context\n\nUpdated body\n",
+                    },
+                },
+            })
+            self.assertFalse(edit_resp["result"]["isError"], edit_resp)
+            edited = json.loads(edit_resp["result"]["content"][0]["text"])
+            self.assertEqual(edited["task"]["title"], "Edited title")
+            self.assertEqual(edited["task"]["agent"], "codex")
+            self.assertEqual(edited["task"]["allow"], ["src/**", "tests/**"])
+            self.assertEqual(edited["task"]["deny"], ["README.md"])
+
+            # atb_edit rejects custom test override with isError=True
+            bad_edit = rw_server.handle_message({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {
+                    "name": "atb_edit",
+                    "arguments": {"id": "T001", "test": "echo pwned"},
+                },
+            })
+            self.assertTrue(bad_edit["result"]["isError"], bad_edit)
+            self.assertIn("not allowed over HTTP/MCP", bad_edit["result"]["content"][0]["text"])
+
+            # atb_edit is blocked in --read-only mode
+            ro_edit = ro_server.handle_message({
+                "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                "params": {"name": "atb_edit", "arguments": {"id": "T001", "title": "Nope"}},
+            })
+            self.assertTrue(ro_edit["result"]["isError"], ro_edit)
+            self.assertIn("read-only", ro_edit["result"]["content"][0]["text"].lower())
+
+    def test_atb_new_from_issue_writes_atomically_via_storage_once(self):
+        from agent_taskboard import issues, storage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            server = mcp_server.McpServer(repo, read_only=False)
+            fake_issue = {
+                "number": 55,
+                "ref": "acme/repo#55",
+                "title": "Atomic issue creation",
+                "body": "- [ ] Single write\n",
+                "labels": ["bug"],
+                "url": "https://github.com/acme/repo/issues/55",
+                "state": "OPEN",
+                "repo": "acme/repo",
+            }
+            with (
+                mock.patch.object(issues, "fetch_issue", return_value=fake_issue),
+                mock.patch.object(
+                    storage, "create_task_sheet", wraps=storage.create_task_sheet
+                ) as spy_create,
+                mock.patch.object(
+                    storage, "update_task_sheet", wraps=storage.update_task_sheet
+                ) as spy_update,
+            ):
+                resp = server.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "atb_new",
+                        "arguments": {
+                            "from_issue": "acme/repo#55",
+                            "agent": "claude",
+                            "allow": ["src/**"],
+                        },
+                    },
+                })
+            self.assertFalse(resp["result"]["isError"], resp)
+            spy_create.assert_called_once()
+            spy_update.assert_not_called()
+            created = json.loads(resp["result"]["content"][0]["text"])
+            self.assertEqual(created["issue"], "acme/repo#55")
+            self.assertEqual(created["issue_url"], "https://github.com/acme/repo/issues/55")
+            self.assertEqual(created["task"]["issue"], "acme/repo#55")
+            self.assertEqual(created["task"]["issue_url"], "https://github.com/acme/repo/issues/55")
+
+    def test_stdio_huge_digit_content_length_is_fatal_without_body_desync(self):
+        """A 5,000-digit numeric Content-Length must abort fatally and never dispatch the body."""
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = self._make_repo(base)
+            smuggled = b'{"jsonrpc":"2.0","id":88,"method":"ping"}\n'
+            for raw_len in ("9" * 5000, "+" + ("9" * 5000), "9999999999"):
+                with self.subTest(digits=len(raw_len)):
+                    stream = (
+                        f"Content-Length: {raw_len}\r\n\r\n".encode("ascii")
+                        + smuggled
+                    )
+                    in_buf = io.BytesIO(stream)
+                    out_buf = io.BytesIO()
+                    rc = mcp_server.serve_stdio(
+                        repo, read_only=True, stdin=in_buf, stdout=out_buf
+                    )
+                    self.assertEqual(rc, 0)
+                    out_buf.seek(0)
+                    responses: list[dict] = []
+                    while True:
+                        msg, _framing = mcp_server._read_framed_message(out_buf)
+                        if msg is mcp_server._EOF:
+                            break
+                        responses.append(msg)
+                    self.assertEqual(len(responses), 1, responses)
+                    self.assertEqual(responses[0]["error"]["code"], -32700)
 
 
 if __name__ == "__main__":

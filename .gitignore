@@ -5,3 +5,4 @@ dist/
 .venv/
 .taskboard/runs/
 .taskboard/notes/
+.taskboard/agent-runs/

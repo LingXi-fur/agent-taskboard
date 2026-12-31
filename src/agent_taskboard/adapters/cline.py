@@ -18,21 +18,20 @@ Strictly read-only; malformed task folders are skipped without raising.
 from __future__ import annotations
 
 import json
-import os
 import re
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from . import _paths
 from .base import (
     AdapterError,
     Session,
+    adapter_home as home,
     add_usage,
     classify_state,
     epoch_ms,
     finish_usage,
-    home,
     parse_iso,
     pretty_model,
     summarize,
@@ -41,11 +40,6 @@ from .base import (
 
 NAME = "cline"
 
-_EDITORS = ("Code", "Cursor", "Windsurf", "Code - Insiders")
-_EXTENSION_VARIANTS: tuple[tuple[str, str], ...] = (
-    ("saoudrizwan.claude-dev", "cline"),
-    ("rooveterinaryinc.roo-cline", "roo-code"),
-)
 _CWD_RE = re.compile(r"#\s*Current Working Directory\s*\(([^)\r\n]+)\)")
 _WAITING_ASKS = frozenset(
     {
@@ -58,53 +52,6 @@ _WAITING_ASKS = frozenset(
         "plan_mode_respond",
     }
 )
-
-
-def _tasks_dirs_under(root: Path) -> list[tuple[Path, str]]:
-    """Discover ``(tasks_dir, variant)`` pairs under an explicit root."""
-    results: list[tuple[Path, str]] = []
-    seen: set[Path] = set()
-
-    def _add(path: Path, variant: str) -> None:
-        if path.is_dir() and path not in seen:
-            seen.add(path)
-            results.append((path, variant))
-
-    for ext_id, variant in _EXTENSION_VARIANTS:
-        _add(root / ext_id / "tasks", variant)
-        _add(root / "globalStorage" / ext_id / "tasks", variant)
-        _add(root / "User" / "globalStorage" / ext_id / "tasks", variant)
-
-    if (root / "tasks").is_dir():
-        variant = "roo-code" if "roo" in root.name.lower() else "cline"
-        _add(root / "tasks", variant)
-
-    if not results and root.is_dir():
-        variant = "roo-code" if "roo" in str(root).lower() else "cline"
-        _add(root, variant)
-    return results
-
-
-def _default_task_dirs() -> list[tuple[Path, str]]:
-    override = os.environ.get("ATB_CLINE_HOME")
-    if override:
-        return _tasks_dirs_under(Path(override))
-
-    if sys.platform == "darwin":
-        base = home() / "Library" / "Application Support"
-    elif os.name == "nt":
-        appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else home() / "AppData" / "Roaming"
-    else:
-        xdg = os.environ.get("XDG_CONFIG_HOME")
-        base = Path(xdg) if xdg else home() / ".config"
-
-    dirs: list[tuple[Path, str]] = []
-    for editor in _EDITORS:
-        gs = base / editor / "User" / "globalStorage"
-        for ext_id, variant in _EXTENSION_VARIANTS:
-            dirs.append((gs / ext_id / "tasks", variant))
-    return dirs
 
 
 def _parse_ts(value: Any) -> datetime | None:
@@ -318,12 +265,10 @@ class ClineAdapter:
         self._root = Path(root) if root is not None else None
 
     def task_dirs(self) -> list[tuple[Path, str]]:
-        if self._root is not None:
-            return _tasks_dirs_under(self._root)
-        return _default_task_dirs()
+        return _paths.cline_task_dirs(self._root, get_home=home)
 
     def available(self) -> bool:
-        return any(path.is_dir() for path, _ in self.task_dirs())
+        return _paths.cline_available(self.task_dirs())
 
     def sessions(self, since: datetime) -> Iterator[Session]:
         seen: set[str] = set()

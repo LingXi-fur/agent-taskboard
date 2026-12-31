@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import re
 import subprocess
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
 from . import gitops, scope
 from .errors import AtbError
-from .sheet import Sheet, parse
+from .sheet import TASK_ID_RE, Sheet, _split, acceptance_items, parse, scan_markdown
 
 #: File extensions recognized for root-level paths without a ``/``.
 _KNOWN_EXTENSIONS = frozenset({
@@ -41,16 +42,25 @@ _NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-#: Explicit "modify existing" verbs used to avoid over-broad "new file" suppression.
-_EDIT_ONLY_RE = re.compile(r"(?:修改|改动|更新)")
-
-#: Non-empty list item or checkbox inside an acceptance section.
-_ACCEPTANCE_ITEM_RE = re.compile(
-    r"^\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)(?!\[[ xX]\]\s*$)\S"
+#: Explicit "new file" cues safe for whole-body detection (Chinese + specific English phrases).
+_NEW_FILE_BODY_RE = re.compile(
+    r"(?:新文件|新建|\bnew\s+files?\b|"
+    r"\bcreate(?:d|s|ing)?\s+(?:a\s+|the\s+)?(?:new\s+)?(?:file|module|script|test|doc|sheet|page|component)s?\b|"
+    r"\badd(?:ed|s|ing)?\s+(?:a\s+)?new\s+(?:file|module|script|test|doc|sheet|page|component)s?\b)",
+    re.IGNORECASE,
 )
 
-_ID_PREFIX_RE = re.compile(r"^([A-Za-z]+)\d+$")
+#: Broader creation verbs recognized when appearing on the exact line mentioning the path.
+_NEW_FILE_LINE_RE = re.compile(
+    r"(?:新文件|新建|\bnew\s+files?\b|\bcreate(?:d|s|ing)?\b|\badd(?:ed|s|ing)?\s+(?:a\s+)?new\b|\bintroduce(?:d|s|ing)?\b)",
+    re.IGNORECASE,
+)
 
+#: Explicit "modify existing" verbs used to avoid over-broad "new file" suppression.
+_EDIT_ONLY_RE = re.compile(
+    r"(?:修改|改动|更新|\b(?:edit|edits|edited|editing|modify|modifies|modified|modifying|update|updates|updated|updating)\b)",
+    re.IGNORECASE,
+)
 
 @dataclass(frozen=True)
 class Finding:
@@ -60,8 +70,9 @@ class Finding:
     id: str
     rule: str
     message: str
+    excerpt: str = ""
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "level": self.level,
             "id": self.id,
@@ -116,9 +127,9 @@ def _is_glob(pattern: str) -> bool:
 
 
 def _sheet_prefix(sheet_id: str, fallback: str = "T") -> str:
-    match = _ID_PREFIX_RE.match(sheet_id)
-    if match:
-        return match.group(1)
+    prefix = sheet_id.rstrip("0123456789")
+    if prefix and prefix != sheet_id:
+        return prefix
     return fallback or "T"
 
 
@@ -128,42 +139,26 @@ def _sheet_prefix(sheet_id: str, fallback: str = "T") -> str:
 
 def _strip_background_sections(body: str) -> str:
     """Drop ``## 背景`` / ``## Background`` sections (historical narrative)."""
-    kept: list[str] = []
-    skipping = False
-    for line in body.splitlines():
-        if line.startswith("## "):
-            title = line[3:].strip()
-            low = title.lower()
-            skipping = (
-                title == "背景"
-                or title.startswith("背景")
-                or low == "background"
-                or low.startswith("background ")
-                or low.startswith("background:")
-            )
-            if not skipping:
-                kept.append(line)
-            continue
-        if not skipping:
-            kept.append(line)
-    return "\n".join(kept)
+    return "\n".join(row.text for row in scan_markdown(body)
+                     if row.section != "background" and not row.fenced)
 
 
 def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
     """Error when start/check/prompt/worktree commands in body name another ID."""
     prefix = re.escape(_sheet_prefix(sheet.id, id_prefix))
     patterns = (
-        re.compile(rf"(?:\batb\s+|\bagent_taskboard\s+)?\b(?:start|check)\s+({prefix}\d+)\b"),
-        re.compile(rf"(?:\batb\s+|\bagent_taskboard\s+)prompt\s+({prefix}\d+)\b"),
-        re.compile(rf"\bworktree\b(?:\s+add)?[:\s]+[^\s`\"']*[\\/]({prefix}\d+)\b(?!\.md\b)"),
-        re.compile(rf"\bcd\s+[^\s`\"';&|]*[\\/]({prefix}\d+)\b(?!\.md\b)"),
+        # Explicit commands can refer to a different family on a mixed board.
+        re.compile(rf"\b(?:atb|agent_taskboard)\s+(?:start|check|prompt)\s+({TASK_ID_RE.pattern})(?![\w-])"),
+        re.compile(rf"\b(?:start|check)\s+({prefix}\d+)(?![\w-])"),
+        re.compile(rf"\bworktree\b(?:\s+add)?[:\s]+[^\s`\"']*[\\/]({prefix}\d+)(?![\w-])(?!\.md\b)"),
+        re.compile(rf"\bcd\s+[^\s`\"';&|]*[\\/]({prefix}\d+)(?![\w-])(?!\.md\b)"),
     )
     scan_text = _strip_background_sections(sheet.body)
     snippets_by_id: dict[str, list[str]] = {}
     for pattern in patterns:
         for match in pattern.finditer(scan_text):
             found = match.group(1)
-            if found == sheet.id:
+            if found == sheet.id or re.fullmatch(rf"{prefix}[0-9]*[Xx]+", found):
                 continue
             snippet = match.group(0).strip()
             bucket = snippets_by_id.setdefault(found, [])
@@ -178,6 +173,7 @@ def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
                 level="error",
                 id=sheet.id,
                 rule="id-mismatch",
+                excerpt=snippets[0],
                 message=f"body references {wrong_id} instead of {sheet.id} ({shown})",
             )
         )
@@ -185,8 +181,8 @@ def _check_id_mismatch(sheet: Sheet, id_prefix: str = "T") -> list[Finding]:
 
 
 def _body_marks_path_new(body: str, path: str) -> bool:
-    """Return whether ``body`` mentions ``path`` alongside '新文件' or '新建'."""
-    if "新文件" not in body and "新建" not in body:
+    """Return whether ``body`` marks ``path`` as a newly created file (zh/en)."""
+    if not _NEW_FILE_LINE_RE.search(body):
         return False
     norm = path.strip("/")
     if not norm:
@@ -196,17 +192,20 @@ def _body_marks_path_new(body: str, path: str) -> bool:
     if norm not in body:
         if basename and "." in basename:
             return any(
-                basename in line and ("新文件" in line or "新建" in line)
+                basename in line and bool(_NEW_FILE_LINE_RE.search(line))
                 for line in lines
             )
         return False
 
     path_lines = [line for line in lines if norm in line]
-    if any("新文件" in line or "新建" in line for line in path_lines):
+    if any(_NEW_FILE_LINE_RE.search(line) for line in path_lines):
         return True
+    # Only apply whole-body new-file suppression when the body contains a
+    # specific file-creation cue (avoiding generic prose like "create a PR").
+    if not _NEW_FILE_BODY_RE.search(body):
+        return False
     # If every mention of the path explicitly says "modify/update" without
-    # mentioning "新文件"/"新建", treat it as an edit of an expected existing
-    # file rather than a new file.
+    # mentioning creation, treat it as an edit of an expected existing file.
     if path_lines and all(_EDIT_ONLY_RE.search(line) for line in path_lines):
         return False
     return True
@@ -291,77 +290,44 @@ def _looks_like_repo_path(
 
 def _extract_rule_chunks(body: str) -> list[str]:
     """Collect lines from '规则'/'Rules' sections and '只改以下文件' blocks."""
-    lines = body.splitlines()
-    chunks: list[str] = []
-    covered_ranges: list[tuple[int, int]] = []
-
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith("## "):
-            title = line[3:].strip()
-            low = title.lower()
-            if (
-                title.startswith("规则")
-                or title.startswith("只改以下文件")
-                or low == "rules"
-                or low.startswith("rules ")
-                or low.startswith("rules:")
-                or low.startswith("rules(")
-            ):
-                end = index + 1
-                while end < len(lines) and not lines[end].startswith("## "):
-                    end += 1
-                chunks.append("\n".join(lines[index + 1:end]))
-                covered_ranges.append((index, end))
-                index = end
-                continue
-        index += 1
-
-    def _in_covered(line_idx: int) -> bool:
-        return any(start <= line_idx < end for start, end in covered_ranges)
-
-    for line_idx, line in enumerate(lines):
-        if _in_covered(line_idx) or "只改以下文件" not in line:
+    rows = list(scan_markdown(body))
+    chunks = []
+    current = []
+    for index, row in enumerate(rows):
+        if row.fenced:
             continue
-        if line.startswith("#"):
-            level = len(line) - len(line.lstrip("#"))
-            end = line_idx + 1
-            while end < len(lines):
-                nxt = lines[end]
-                if nxt.startswith("#") and (len(nxt) - len(nxt.lstrip("#"))) <= level:
+        if row.section == "rules" and not row.level:
+            current.append(row.text)
+            continue
+        if current:
+            chunks.append("\n".join(current))
+            current = []
+        if not row.level and "只改以下文件" in row.text:
+            block = [row.text]
+            base = len(row.text) - len(row.text.lstrip())
+            for child in rows[index + 1:]:
+                if child.fenced or child.level or len(child.text) - len(child.text.lstrip()) <= base:
                     break
-                end += 1
-            chunks.append("\n".join(lines[line_idx + 1:end]))
-        else:
-            block = [line]
-            base_indent = len(line) - len(line.lstrip(" "))
-            for nxt in lines[line_idx + 1:]:
-                if not nxt.strip() or nxt.startswith("#"):
-                    break
-                indent = len(nxt) - len(nxt.lstrip(" "))
-                if indent > base_indent:
-                    block.append(nxt)
-                else:
-                    break
+                block.append(child.text)
             chunks.append("\n".join(block))
+    if current:
+        chunks.append("\n".join(current))
     return chunks
 
 
 def _extract_rule_paths(
-    body: str, tree: tuple[set[str], set[str]] | None
+    body: str,
+    tree: tuple[set[str], set[str]] | None,
+    *,
+    chunks: list[str] | None = None,
 ) -> list[str]:
     """Extract backticked paths to be edited from rule / only-edit sections."""
     paths: list[str] = []
-    for chunk in _extract_rule_chunks(body):
-        in_fence = False
+    for chunk in (chunks if chunks is not None else _extract_rule_chunks(body)):
         negated_indent: int | None = None
         for line in chunk.splitlines():
             stripped = line.strip()
-            if stripped.startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence or not stripped or stripped.startswith("#"):
+            if not stripped or stripped.startswith("#"):
                 continue
             indent = len(line) - len(line.lstrip(" "))
             if negated_indent is not None:
@@ -387,18 +353,22 @@ def _extract_rule_paths(
 
 
 def _check_body_path_not_allowed(
-    sheet: Sheet, tree: tuple[set[str], set[str]] | None
+    sheet: Sheet,
+    tree: tuple[set[str], set[str]] | None,
+    *,
+    chunks: list[str] | None = None,
 ) -> list[Finding]:
     """Warn when paths listed in rule / only-edit sections are not allowed.
 
     Reuses :func:`scope.classify` (which delegates to :func:`scope.match`) so
     lint matches ``atb check`` exactly.
     """
-    paths = _extract_rule_paths(sheet.body, tree)
+    paths = _extract_rule_paths(sheet.body, tree, chunks=chunks)
     if not paths:
         return []
     classification = scope.classify(paths, sheet.allow, sheet.deny)
     files, dirs = tree if tree is not None else (set(), set())
+    by_basename: dict[str, list[str]] | None = None
     findings: list[Finding] = []
     for path in paths:
         status = classification[path]
@@ -413,8 +383,12 @@ def _check_body_path_not_allowed(
                 and path not in files
                 and path not in dirs
             ):
-                suffix = "/" + path
-                sub_matches = [f for f in files if f.endswith(suffix)]
+                if by_basename is None:
+                    by_basename = {}
+                    for tracked in files:
+                        if "/" in tracked:
+                            by_basename.setdefault(tracked.rsplit("/", 1)[1], []).append(tracked)
+                sub_matches = by_basename.get(path, [])
                 if sub_matches and all(
                     v == "ok"
                     for v in scope.classify(sub_matches, sheet.allow, sheet.deny).values()
@@ -425,6 +399,7 @@ def _check_body_path_not_allowed(
                     level="warn",
                     id=sheet.id,
                     rule="body-path-not-allowed",
+                    excerpt=path,
                     message=f"`{path}` is not allowed by scope ({status})",
                 )
             )
@@ -463,44 +438,20 @@ def _check_allow_deny_overlap(sheet: Sheet) -> list[Finding]:
     return findings
 
 
-def _check_no_acceptance(sheet: Sheet) -> list[Finding]:
+def _check_no_acceptance(sheet: Sheet, *, lang: str = "zh") -> list[Finding]:
     """Warn when there is no acceptance section or it has no checklist/list items."""
-    lines = sheet.body.splitlines()
-    acc_sections: list[list[str]] = []
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith("## "):
-            title = line[3:].strip()
-            if "验收" in title or "acceptance" in title.lower():
-                end = index + 1
-                while end < len(lines) and not lines[end].startswith("## "):
-                    end += 1
-                acc_sections.append(lines[index + 1:end])
-                index = end
-                continue
-        index += 1
-
-    if not acc_sections:
+    if not any(row.section == "acceptance" for row in scan_markdown(sheet.body)):
         return [
             Finding(
                 level="warn",
                 id=sheet.id,
                 rule="no-acceptance",
-                message="missing acceptance section (## 验收)",
+                message="missing acceptance section (## Acceptance)" if lang == "en" else "missing acceptance section (## 验收)",
             )
         ]
 
-    for section_lines in acc_sections:
-        in_fence = False
-        for line in section_lines:
-            if line.strip().startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            if _ACCEPTANCE_ITEM_RE.match(line):
-                return []
+    if acceptance_items(sheet.body):
+        return []
 
     return [
         Finding(
@@ -552,6 +503,7 @@ def lint_sheet(
     *,
     known_ids: set[str] | None = None,
     id_prefix: str = "T",
+    lang: str = "zh",
     tree_cache: dict[str, tuple[set[str], set[str]] | None] | None = None,
 ) -> list[Finding]:
     """Run all lint rules on one :class:`Sheet` and return its findings."""
@@ -560,24 +512,80 @@ def lint_sheet(
         known_ids = (
             {p.stem for p in tasks_dir.glob("*.md")} if tasks_dir.is_dir() else set()
         )
+    rule_chunks = _extract_rule_chunks(sheet.body)
+    needs_tree = any(
+        not _is_glob(entry) and entry.strip("/") for entry in sheet.allow
+    ) or any("`" in chunk for chunk in rule_chunks)
     ref = sheet.base or "HEAD"
     ref_label = sheet.base[:12] if sheet.base else "HEAD"
-    if tree_cache is not None:
-        if ref not in tree_cache:
-            tree_cache[ref] = _git_tree_paths(repo_root, ref)
-        tree = tree_cache[ref]
-    else:
-        tree = _git_tree_paths(repo_root, ref)
+    tree: tuple[set[str], set[str]] | None = None
+    if needs_tree:
+        if tree_cache is not None:
+            if ref not in tree_cache:
+                tree_cache[ref] = _git_tree_paths(repo_root, ref)
+            tree = tree_cache[ref]
+        else:
+            tree = _git_tree_paths(repo_root, ref)
 
     findings: list[Finding] = []
     findings.extend(_check_id_mismatch(sheet, id_prefix=id_prefix))
     findings.extend(_check_allow_missing_path(sheet, tree, ref_label))
-    findings.extend(_check_body_path_not_allowed(sheet, tree))
+    findings.extend(_check_body_path_not_allowed(sheet, tree, chunks=rule_chunks))
     findings.extend(_check_allow_deny_overlap(sheet))
-    findings.extend(_check_no_acceptance(sheet))
+    findings.extend(_check_no_acceptance(sheet, lang=lang))
     findings.extend(_check_depends_missing(sheet, known_ids))
     findings.extend(_check_empty_allow(sheet))
     return findings
+
+
+def header_line(text: str, key: str) -> int | None:
+    """Locate a root TOML key, ignoring lookalikes in strings and tables."""
+    header, _ = _split(text)
+    pattern = rf"""(?m)^[ \t]*(?:{key}|"{key}"|'{key}')[ \t]*="""
+    matches = list(re.finditer(pattern, header))
+    if len(matches) != 1:
+        return None
+    match = matches[0]
+    try:
+        # A truncated multiline value is invalid. A table's key is nested.
+        prefix = tomllib.loads(header[:match.end()] + " 0")
+    except (ValueError, RecursionError):
+        return None
+    if prefix.get(key) == 0:
+        return header.count("\n", 0, match.start()) + 2
+    return None
+
+
+def invalid_line(text: str, exc: Exception) -> int | None:
+    """Only point at an invalid field when the sheet parser identified it."""
+    field = re.match(r"field '([a-z_]+)' must ", str(exc))
+    if field:
+        return header_line(text, field[1])
+    if str(exc).startswith("invalid status "):
+        return header_line(text, "status")
+    if str(exc) == "task id does not match its filename":
+        return header_line(text, "id")
+    return None
+
+
+def _finding_line(text: str, finding: Finding) -> int | None:
+    key = {
+        "depends-missing": "depends", "empty-allow": "allow",
+        "allow-missing-path": "allow", "allow-deny-overlap": "deny",
+    }.get(finding.rule)
+    if key:
+        return header_line(text, key)
+    header, body = _split(text)
+    first = header.count("\n") + 4
+    rows = enumerate(scan_markdown(body), first)
+    if finding.rule == "no-acceptance":
+        return next((n for n, row in rows if row.level and row.section == "acceptance"), None)
+    if finding.excerpt:
+        hits = [n for n, row in rows if not row.fenced and row.section != "background"
+                and finding.excerpt in row.text]
+        if len(hits) == 1:
+            return hits[0]
+    return None
 
 
 def run_lint(
@@ -585,7 +593,10 @@ def run_lint(
     sheets: Iterable[Sheet],
     *,
     all_known_ids: set[str] | None = None,
+    sources: dict[int, tuple[str, str]] | None = None,
+    invalid_files: list[tuple[str, str, int | None]] | None = None,
     id_prefix: str = "T",
+    lang: str = "zh",
 ) -> tuple[dict[str, Any], int]:
     """Lint ``sheets`` and return ``(payload, exit_code)``."""
     target_sheets = list(sheets)
@@ -601,20 +612,32 @@ def run_lint(
         all_known_ids = known
 
     tree_cache: dict[str, tuple[set[str], set[str]] | None] = {}
-    findings: list[Finding] = []
+    items: list[dict[str, Any]] = []
     for sheet in target_sheets:
-        findings.extend(
-            lint_sheet(
-                sheet,
-                repo_root,
-                known_ids=all_known_ids,
-                id_prefix=id_prefix,
-                tree_cache=tree_cache,
-            )
+        findings = lint_sheet(
+            sheet, repo_root, known_ids=all_known_ids, id_prefix=id_prefix,
+            tree_cache=tree_cache, lang=lang,
         )
+        for finding in findings:
+            item = finding.to_dict()
+            if sources is not None:
+                filename, text = sources[id(sheet)]
+                item["sheet_file"] = filename
+                line = _finding_line(text, finding)
+                if line is not None:
+                    item["line"] = line
+            items.append(item)
 
-    errors = sum(1 for item in findings if item.level == "error")
-    warnings = sum(1 for item in findings if item.level == "warn")
+    for task_id, filename, line in invalid_files or ():
+        item = Finding("error", task_id, "invalid-sheet", "Malformed or unreadable task sheet").to_dict()
+        if sources is not None:
+            item["sheet_file"] = filename
+            if line is not None:
+                item["line"] = line
+        items.append(item)
+
+    errors = sum(1 for item in items if item["level"] == "error")
+    warnings = sum(1 for item in items if item["level"] == "warn")
     exit_code = 1 if errors > 0 else 0
     payload: dict[str, Any] = {
         "checked": [sheet.id for sheet in target_sheets],
@@ -622,7 +645,7 @@ def run_lint(
         "warnings": warnings,
         "ok": errors == 0,
         "exit_code": exit_code,
-        "findings": [item.to_dict() for item in findings],
+        "findings": items,
     }
     return payload, exit_code
 

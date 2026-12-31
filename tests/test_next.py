@@ -128,7 +128,7 @@ class NextCommandTests(unittest.TestCase):
         os.chdir(repo)
         try:
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                code = cli.main(argv)
+                code = cli.main([*argv, "--lang", "zh"])
         finally:
             os.chdir(prev)
         return code, stdout.getvalue(), stderr.getvalue()

@@ -134,11 +134,23 @@ class ServeTests(unittest.TestCase):
         (worktree / "src" / "app.py").write_text("T001\n", encoding="utf-8")
         cls._git("add", "-A", cwd=worktree)
         cls._git("commit", "-qm", "agent work", cwd=worktree)
+        cls.task_head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(worktree),
+            env=cls._env(base),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        ).stdout.strip()
         cls._git("add", ".taskboard", cwd=repo)
         cls._git("commit", "-qm", "mark doing", cwd=repo)
 
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "head_sha": cls.task_head_sha,
+            "dirty": False,
             "exit_code": 0, "duration": 0.1,
             "command": "python3 -c 'pass'", "output": "",
         }
@@ -166,7 +178,8 @@ class ServeTests(unittest.TestCase):
                     return response.status, json.loads(body), content_type
                 return response.status, body, content_type
         except urllib.error.HTTPError as error:
-            body = error.read().decode("utf-8")
+            with error:
+                body = error.read().decode("utf-8")
             try:
                 return error.code, json.loads(body), error.headers.get("Content-Type", "")
             except json.JSONDecodeError:
@@ -181,8 +194,12 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("text/html", content_type)
         for marker in ('id="summary"', 'id="swimlanes"', 'id="task-rows"',
-                       'id="detail"', 'id="theme-toggle"', "/app.js", "/style.css"):
+                       'id="detail"', 'id="theme-toggle"', 'id="view-table-btn"',
+                       'id="inbox-toggle"', 'id="inbox-view"', 'id="check-pr"', 'id="pr-checks"',
+                       "/interactions.js", "/interactions.css", "/app.js", "/style.css"):
             self.assertIn(marker, body)
+        for path in ("/inbox.js", "/inbox.css", "/pr-checks.js", "/pr-checks.css"):
+            self.assertNotIn(path, body)  # Only fetch these on demand.
 
     def test_static_assets_and_locales(self):
         status, js, content_type = self._get("/app.js")
@@ -190,6 +207,19 @@ class ServeTests(unittest.TestCase):
         self.assertIn("text/javascript", content_type)
         self.assertIn("EventSource", js)  # live updates without any CDN
         self.assertNotIn("http://", js.replace("http://127.0.0.1", ""))
+
+        for path, mime, marker in (
+            ("/interactions.js", "text/javascript", "const BoardUI"),
+            ("/interactions.css", "text/css", ".task-table"),
+            ("/inbox.js", "text/javascript", "export function buildInbox"),
+            ("/inbox.css", "text/css", ".inbox-list"),
+            ("/pr-checks.js", "text/javascript", "export function mountChecks"),
+            ("/pr-checks.css", "text/css", ".checks-run"),
+        ):
+            status, asset, content_type = self._get(path)
+            self.assertEqual(status, 200)
+            self.assertIn(mime, content_type)
+            self.assertIn(marker, asset)
 
         status, css, _ = self._get("/style.css")
         self.assertEqual(status, 200)
@@ -491,7 +521,10 @@ class ServeTests(unittest.TestCase):
 
         marker = self.repo / ".taskboard" / "runs" / "T001.jsonl"
         record = {
-            "timestamp": "2026-11-20T09:00:00+00:00", "exit_code": 0,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "head_sha": self.task_head_sha,
+            "dirty": False,
+            "exit_code": 0,
             "duration": 0.2, "command": "python3 -c 'pass'", "output": "",
         }
         with marker.open("a", encoding="utf-8") as handle:

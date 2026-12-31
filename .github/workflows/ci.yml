@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      ui_only:
+        description: "Run console checks only (include the benchmark when comparing commits)"
+        type: boolean
+        default: false
+      compare_commit:
+        description: "Optional full ancestor SHA for the synthetic board benchmark"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -18,8 +27,11 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name != 'workflow_dispatch' || !inputs.ui_only
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # A single timezone can take 23 minutes on Windows. Leave room for
+    # the second suite and wheel installation without changing the matrix.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || 45 }}
     # Use bash everywhere (Git Bash on Windows) so PYTHONPATH=... and heredocs
     # work the same on every runner.
     defaults:
@@ -44,10 +56,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -119,3 +133,110 @@ jobs:
           echo "expected: atb $EXPECTED"
           echo "actual:   $ACTUAL"
           test "$ACTUAL" = "atb $EXPECTED"
+
+      - name: Exercise installed MCP tools over stdio
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+        timeout-minutes: 5
+        run: |
+          .pkg-venv/bin/python -m pip install "mcp==2.4.1"
+          .pkg-venv/bin/python scripts/mcp_smoke.py --installed
+
+  console-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Verify console assets and translations
+        run: |
+          git config --global user.name "CI Runner"
+          git config --global user.email "ci@example.com"
+          node --check src/agent_taskboard/web/app.js
+          node --check src/agent_taskboard/web/interactions.js
+          TZ=UTC PYTHONPATH=src:tests python -m unittest test_web_locales test_web_theme test_packaging -v
+
+      - name: Install Playwright and system browser dependencies
+        timeout-minutes: 10
+        run: |
+          python -m pip install playwright==1.66.1
+          python -m playwright install --with-deps chromium firefox webkit
+
+      - name: Smoke-test offline reports and the live console
+        env:
+          ATB_SMOKE_ARTIFACTS: ${{ runner.temp }}/atb-screen-check
+        timeout-minutes: 5
+        run: python scripts/browser_smoke.py chromium firefox --touch-webkit
+
+      - name: Save synthetic board screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-board
+          path: ${{ runner.temp }}/atb-screen-check/saver-*.png
+          retention-days: 3
+          if-no-files-found: warn
+
+  board-cost:
+    if: github.event_name != 'workflow_dispatch' || !inputs.ui_only || inputs.compare_commit != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.compare_commit && '0' || '1' }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Check resource reuse and live change detection
+        env:
+          PYTHONPATH: src:tests
+        run: |
+          git config --global user.name "CI Runner"
+          git config --global user.email "ci@example.com"
+          python -m unittest -v \
+            test_console_cost test_note_updates \
+            test_live.LiveBoardTests.test_saver_probe_tracks_edits_saves_and_staging \
+            test_serve_security.ServeSecurityTests.test_static_revalidation_does_not_cover_dynamic_responses
+      - name: Measure an isolated 80-task board
+        shell: bash
+        env:
+          BASE_COMMIT: ${{ inputs.compare_commit }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/console"
+          package_console() {
+            git archive --format=zip --output="$2" "$1:src" agent_taskboard
+            python - "$2" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "a") as app:
+              app.writestr(zipfile.ZipInfo("__main__.py"),
+                           b"from agent_taskboard.cli import main\nraise SystemExit(main())\n")
+          PY
+            python -I -B "$2" --version
+          }
+          compare=()
+          if [[ -n "$BASE_COMMIT" ]]; then
+            [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$BASE_COMMIT" HEAD || exit 1
+            echo "Baseline $BASE_COMMIT"
+            base="$RUNNER_TEMP/baseline.pyz"
+            package_console "$BASE_COMMIT" "$base"
+            PYTHONPATH="$base" python scripts/bench_board.py --baseline --out "$RUNNER_TEMP/console/baseline.json"
+            compare=(--compare "$RUNNER_TEMP/console/baseline.json")
+          fi
+          echo "Candidate $GITHUB_SHA"
+          app="$RUNNER_TEMP/console/atb.pyz"
+          package_console "$GITHUB_SHA" "$app"
+          sha256sum "$app"
+          PYTHONPATH="$app" python scripts/bench_board.py "${compare[@]}" --out "$RUNNER_TEMP/console/board-cost.json"
+      - name: Retain the tested console and synthetic measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-console
+          path: ${{ runner.temp }}/console/
+          retention-days: 3
+          if-no-files-found: error

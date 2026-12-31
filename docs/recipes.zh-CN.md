@@ -28,6 +28,7 @@
 `atb init` 会自动探测仓库默认分支与常见测试命令（`pytest`、`unittest`、`cargo test`、`go test ./...`、`npm`/`pnpm`/`yarn`/`bun test`、`make test`）。传入 `--agent-rules` 会幂等写入 `AGENTS.md` 协作规则片段（也可传 `--agent-rules CLAUDE.md`）；传入 `--hooks` 会安装 worktree 感知的 `pre-commit` 范围守卫与 `pre-push` 防误推钩子，在主 worktree 上零开销直通：
 
 ```bash
+atb init --detect --lang zh
 atb init --agent-rules --hooks
 ```
 
@@ -42,6 +43,8 @@ atb new --from-issue 42 --agent claude --allow "src/**" --allow "tests/**" --den
 *（同时支持 `#42`、`owner/repo#42` 或完整 GitHub Issue URL，并可自由搭配 `--issue-repo OWNER/REPO`、`--template`、`--like` 与 `--dry-run`。）*
 
 ### 3. 开独立 worktree 并复制交接提示词
+
+先在 `.taskboard/tasks/T001.md` 检查导入的验收项。若内容为空，补上一条可复现的预期结果再启动。
 
 ```bash
 atb start T001
@@ -60,7 +63,7 @@ atb check T001 --test
 ```
 
 - `atb diff T001 --stat` 按文件展示增删行统计，并逐文件标注 `[ok]`、`[OUTSIDE]`、`[DENIED]` 范围徽章（运行 `atb diff T001` 可查看终端彩色 unified diff）。
-- `atb check T001 --test` 对已提交与未提交变更执行 `allow`/`deny` 范围校验，在任务 worktree 内实跑测试并将命令、退出码与耗时记录到 `.taskboard/runs/`（可加 `--strict` 在存在未提交改动时报错，或加 `--isolate-home` 使用临时隔离 `HOME` 跑测）。
+- `atb check T001 --test` 对已提交与未提交变更执行 `allow`/`deny` 范围校验，在任务 worktree 内实跑测试并将任务提交（`head_sha`）、工作树状态、命令、退出码与耗时记录到 `.taskboard/runs/`（可加 `--strict` 在存在未提交改动时报错，或加 `--isolate-home` 使用临时隔离 `HOME` 跑测）。
 
 ### 5. 一键生成带证据的 PR 描述（自动附加 `Closes #42`）
 
@@ -112,13 +115,19 @@ atb dispatch --lang zh --copy
 
 每个任务都会获得专属分支与独立 worktree 目录（`../<repo>-tasks/T001`、`T002`、`T003`），3 个 Agent 可同时改代码、构建与跑测试，互不干扰。
 
+若已有独立分支的工作树，可跳过该任务的创建与启动。先预览建议范围，再去掉 `--dry-run` 登记为进行中。
+
+```bash
+atb adopt ../api-fix --agent codex --dry-run
+```
+
 ### 3. 实时监控全部 Agent（终端 TUI 或液态玻璃 Web 控制台）
 
 按你的工作习惯任选其一，或左右分屏同时开启：
 
 ```bash
 # 方案 A：零依赖只读终端实时交互看板
-# 快捷键：↑/↓ 或 j/k 切换 · s 仅看卡住 · r 刷新 · l 切换中英文 · ? 帮助 · q 退出
+# 快捷键：↑/↓ 或 j/k 切换 · s 仅看卡住 · r 工作树雷达 · R / Space 刷新 · l 切换中英文 · ? 帮助 · q 退出
 atb top
 
 # 方案 B：离线 Apple 液态玻璃 Web 控制台（看板 + 列表 + 内联 Diff + 依赖 DAG）
@@ -148,12 +157,13 @@ atb sync --all --dry-run
 ```
 
 - `atb conflicts` 使用只读 `git merge-tree --write-tree` 对所有活跃分支做两两模拟合并——在不触碰任何 worktree 的前提下，精准区分**真实合并冲突**、同文件可自动合并重叠与主线基线漂移。
-- `atb check --all --test` 一条命令批量校验所有活跃任务的范围约束并实跑测试。
+- `atb check --all --test` 批量核对活跃任务的改动范围并执行已配置的测试。任务单损坏、不可读，或活跃任务缺少 `base`、`branch`、工作树时，`atb check --all` 默认报告覆盖不完整。CI 可用 `atb check --all --test --strict` 将漏检和未提交改动视为失败。
 - `atb sync --all --dry-run` 在零改动前提下预演所有活跃分支向目标分支 rebase 时是否会撞车。
 
 当 `T001` 率先合并回主分支、导致 `T002`/`T003` 落后于基线时，一键安全同步其余分支（若某条分支发生冲突会自动撤回原提交，不波及健康分支）：
 
 ```bash
+atb review T001 --lang zh
 atb done T001 --merge --clean
 atb sync --all --rebase
 ```
@@ -169,17 +179,29 @@ atb prompt T002 --lang zh --copy
 
 ## 配方 3 — 为 Claude Code、Cursor、Windsurf、Codex、OpenCode 与 Antigravity 接入零依赖原生 MCP
 
-**目标**：通过 `agent-taskboard` 内置的零依赖 stdio **Model Context Protocol（MCP）** 服务（`atb mcp`——共 **21 个工具**与 **5 个只读资源**）直连编程 Agent，让 Agent 原生查询看板状态、校验范围与测试、记录进度备注、起草 PR、拉取站会摘要和检查归档，告别脆弱的命令行输出解析。
+先用临时仓库试一次交接，再为客户端选择合适的访问范围。如果 GUI 客户端找不到 PATH 中的 `atb`，请用 `--command` 指定可执行文件。
 
 ### 1. 一键生成目标客户端的配置片段
 
 ```bash
 # 打印所有内置客户端配置（claude, cursor, codex, antigravity, opencode）
-atb mcp --print-config all
+atb mcp --print-config all --read-only
+atb mcp --demo --print-config codex
+atb mcp --scan-only --repo /path/to/your-repo --print-config codex
 
 # 或仅生成单个客户端并绑定具体仓库路径（可选 --read-only）
 atb mcp --print-config claude --repo /path/to/your-repo
 atb mcp --print-config cursor --repo /path/to/your-repo --read-only
+
+# OpenCode 2 / OpenCode 1
+atb mcp-config --format v2 --repo /path/to/your-repo --read-only
+atb mcp-config --format v1 --repo /path/to/your-repo --read-only
+```
+
+对于使用 `mcpServers` JSON 的其他客户端，先预览通用安装计划。将 `--dry-run` 换成 `--apply` 才会写入。`--config` 指向客户端配置，`--command` 指向单个可执行文件。
+
+```bash
+atb mcp install --client generic --config client.json --command "/opt/My Tools/bin/atb" --read-only --dry-run --json
 ```
 
 ### 2. 将片段放入对应客户端配置
@@ -211,14 +233,16 @@ command = "atb"
 args = ["mcp", "--repo", "/path/to/your-repo"]
 ```
 
-**OpenCode**（`opencode.json`）：
+**OpenCode 2** 使用项目目录或全局的 `opencode.json`。用 `atb mcp --repo /path/to/your-repo --print-config opencode` 生成 JSON，并将条目合并到 [`mcp.servers`](https://opencode.ai/docs/mcp-servers/) 下。旧版 OpenCode 1 用 `--print-config opencode-v1` 生成直接放在 `mcp` 下的格式。只选一个版本，保留原有服务。
 
 ```json
 {
   "mcp": {
-    "agent-taskboard": {
-      "type": "local",
-      "command": ["atb", "mcp", "--repo", "/path/to/your-repo"]
+    "servers": {
+      "agent-taskboard": {
+        "type": "local",
+        "command": ["atb", "mcp", "--repo", "/path/to/your-repo"]
+      }
     }
   }
 }
@@ -234,10 +258,18 @@ atb mcp --repo /path/to/your-repo --read-only
 
 | 运行模式 | 暴露能力清单 |
 |---|---|
-| **`--read-only`（只读）** | **13 个只读工具**：`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list` + **5 个只读资源**（`atb://status`、`atb://conflicts`、`atb://stats`、`atb://standup`、`atb://tasks/<ID>`）。 |
-| **默认模式（读 + 写）** | 上述 13 个只读工具 + **8 个写工具**（共 **21 个工具**）：`atb_new`（支持 `template` 与 `from_issue`）、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）、`atb_archive_apply`。本地合并（`done --merge`）与 `git push` **永不**通过 MCP 暴露。 |
+| `--demo` 或 `--scan-only` | `atb_scan`、`atb_handoff` 和统计资源 `atb://scan`。未初始化看板时自动限制为扫描模式。 |
+| 看板加 `--read-only` | 15 个只读工具，包括 `atb_scan`、`atb_handoff`、`atb_status`、`atb_next`、`atb_show`、`atb_prompt`、`atb_conflicts`、`atb_lint`、`atb_doctor`、`atb_log`、`atb_diff`、`atb_stats`、`atb_pr`、`atb_standup`、`atb_archive_list`。 |
+| **看板默认模式（读 + 写）** | 上述 15 个只读工具 + **9 个写工具**（共 **24 个工具**）：`atb_new`（支持 `template` 与 `from_issue`）、`atb_edit`、`atb_start`、`atb_check`、`atb_note`、`atb_review`、`atb_rework`、`atb_sync`（默认 `dry_run: true`）、`atb_archive_apply`。本地合并（`done --merge`）与 `git push` **永不**通过 MCP 暴露。 |
+
+两种看板模式均提供 5 个固定资源，包括 `atb://scan`、`atb://status`、`atb://conflicts`、`atb://stats` 和 `atb://standup`，另有 `atb://tasks/<ID>`。
+用 `atb_edit` 修改未完成任务的范围。`atb_new` 和 `atb_edit` 都拒绝 `test` 字段，请在本地配置测试命令。
 
 ### 4. 即拷即用的 MCP Agent 提示词
+
+如果客户端支持 MCP 提示词，选择 `atb_review_file`，设置 `file=src/cart.ts`，中文用 `lang=zh`，英文用 `lang=en`。也可直接使用下面的请求。
+
+> 动手修改 `src/cart.ts` 前，请用 `atb_scan` 检查这个文件并设置 `details=true`。先看 `edits`，即使我还没动手也能知道哪些工作树已改过它。若 `findings` 有重叠，把该条的 `file` 和 `id` 分别传给 `atb_handoff` 的 `file` 和 `finding`，加 `lang=zh`。显示共同复核草稿，保留两边改动，不要发送。若编号过期，重新扫描。
 
 - **开工前看板与冲突雷达巡检**：
   > “先调用 `atb_status` 和 `atb_conflicts` 查看当前并行活跃任务及是否存在文件重叠，再用 `atb_show` 读取 `T001` 的范围契约与验收清单，确认无误后再改代码。”
@@ -264,7 +296,9 @@ atb run --list-presets
 
 ### 2. 在 `.taskboard/config.toml` 中仅启用你信任的 Runner
 
-将需要的 `[runners.<agent>]` 配置段粘贴进 `.taskboard/config.toml`。`atb` 支持 5 个占位符（`{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}`），并在拼装命令时自动完成 shell 安全转义：
+将所需配置写入本地配置文件。占位符 `{prompt_file}`、`{worktree}`、`{branch}`、`{id}`、`{title}` 由 atb 转义，请勿给占位符再加引号。
+
+POSIX 示例
 
 ```toml
 [runners.claude]
@@ -280,17 +314,34 @@ command = 'opencode run "$(cat {prompt_file})"'
 timeout = 1800
 ```
 
+Windows 下可从 PowerShell 运行 `atb run --list-presets`。以下模板由 Windows 命令解释器执行，使用标准输入。只需选择对应平台的一组配置。
+
+```toml
+[runners.claude]
+command = "claude -p < {prompt_file}"
+
+[runners.codex]
+command = "codex exec - < {prompt_file}"
+
+[runners.opencode]
+command = "opencode run < {prompt_file}"
+
+[runners.gemini]
+command = 'gemini -p "Follow the instructions on stdin." < {prompt_file}'
+```
+
 ### 3. 执行前务必先用 `--dry-run` 预演最终命令
 
 ```bash
 # 若 T001 已经启动 worktree：
 atb run T001 --dry-run
 
-# 或先确保创建/复用 worktree、生成提示词文件，再打印解析后的真实命令：
+# 即使加了 --start，预演也不会创建工作树。
 atb run T001 --start --dry-run
+atb run T001 --preset antigravity --dry-run --json --lang zh
 ```
 
-`--dry-run` 会把完整交接提示词写入 `.taskboard/agent-runs/`（默认 gitignore）并打印经过安全转义的最终命令，不会拉起任何子进程。
+纯文本预演只显示命令和路径等信息。Antigravity 的 `--dry-run --json` 会在 `prompt_preview` 中显示交接正文，实际启动后才通过 `agy` 发送给模型提供方。预演只读。显示的提示词路径仅供预览，不会写入文件、改变任务状态或启动 Agent。
 
 ### 4. 无头执行并自动跑范围检查与测试
 
@@ -306,6 +357,14 @@ atb run T001 --start --check
   atb run T001 --cmd 'claude -p "$(cat {prompt_file})"' --lang zh --timeout 1800 --json
   ```
 
+在另一个终端查看运行状态和最近日志。仅在需要停止任务进程组时执行最后一行。
+
+```bash
+atb run T001 --status
+atb run T001 --tail
+atb run T001 --cancel
+```
+
 ### 5. 在 Web 控制台抽屉内安全预演 / 启动并查看日志
 
 启动本地 Web 控制台，将无头运行日志与内联 Diff、范围徽章放在同一抽屉中对照查看：
@@ -316,7 +375,7 @@ atb serve --open
 
 点开任务 `T001` 的详情抽屉：
 
-- **抽屉内安全预演与启动**：可先执行预演（`dry_run: true`）确认当前任务对应的 `[runners.<agent>]` 已就绪，再一键后台启动（`POST /api/v1/tasks/T001/run` 仅允许调用 `.taskboard/config.toml` 中预先配置的 Runner，严格拒绝任何 HTTP 自定义命令覆盖）。运行期间抽屉会显示脉冲式「运行中…」状态胶囊，并每 2.5 秒轮询 `GET /api/v1/tasks/T001/run-log` 直至任务完成。
+- **抽屉内安全预演与启动**：可先执行预演（`dry_run: true`）确认当前任务对应的 `[runners.<agent>]` 已就绪，再一键后台启动（`POST /api/v1/tasks/T001/run` 仅允许调用服务端启用的 Runner，严格拒绝任何 HTTP 自定义命令覆盖）。运行期间抽屉会显示脉冲式「运行中…」状态胶囊，并每 2.5 秒轮询 `GET /api/v1/tasks/T001/run-log` 直至任务完成。
 - **展开最近一次 Agent 运行日志**：直接查看退出码、运行耗时与捕获的日志尾部。出于安全考虑，`GET /api/v1/runners` 绝不暴露原始命令字符串或密钥。随时运行 `atb doctor` 即可确认 `.taskboard/agent-runs/` 已被 `.gitignore` 正确忽略。
 
 ---

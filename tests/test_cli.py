@@ -19,6 +19,7 @@ SRC = ROOT / "src"
 class CliTests(unittest.TestCase):
     def _env(self, tmp: str) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = "zh"  # The template and report assertions below use Chinese.
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -203,6 +204,8 @@ class CliTests(unittest.TestCase):
             (runs / f"{task_id}.jsonl").write_text(
                 json.dumps({
                     "timestamp": "2026-12-10T00:00:00+00:00",
+                    "head_sha": subprocess.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=_worktree, text=True).strip(),
                     "exit_code": 0,
                     "duration": 1.2,
                     "command": "python3 -m unittest",
@@ -253,6 +256,7 @@ class NewLikeTests(unittest.TestCase):
 
     def _env(self, home: Path) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = "zh"  # The template and report assertions below use Chinese.
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull

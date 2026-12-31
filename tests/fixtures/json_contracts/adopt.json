@@ -1,0 +1,44 @@
+{
+  "keys": {
+    "adopted": "boolean",
+    "agent": "string",
+    "allow": {
+      "items": "string",
+      "type": "array"
+    },
+    "base": "string",
+    "branch": "string",
+    "changed_files": {
+      "items": "string",
+      "type": "array"
+    },
+    "committed_files": {
+      "items": null,
+      "type": "array"
+    },
+    "deny": {
+      "items": "string",
+      "type": "array"
+    },
+    "depends": {
+      "items": "string",
+      "type": "array"
+    },
+    "dirty": "boolean",
+    "dry_run": "boolean",
+    "head": "string",
+    "id": "string",
+    "path": "string",
+    "title": "string",
+    "uncommitted_files": {
+      "items": "string",
+      "type": "array"
+    },
+    "warnings": {
+      "items": null,
+      "type": "array"
+    },
+    "worktree": "string"
+  },
+  "type": "object"
+}

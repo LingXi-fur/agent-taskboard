@@ -63,7 +63,7 @@ GhRunner = Callable[[list[str]], tuple[int, str, str]]
 # Subprocess seam (read-only)
 # --------------------------------------------------------------------------- #
 
-def run_gh(args: list[str]) -> tuple[int, str, str]:
+def run_gh(args: list[str], *, timeout: float = 20) -> tuple[int, str, str]:
     """Run ``gh`` with ``args`` and return ``(returncode, stdout, stderr)``.
 
     This is the sole subprocess entry point in this module so tests can
@@ -71,11 +71,13 @@ def run_gh(args: list[str]) -> tuple[int, str, str]:
     """
     proc = subprocess.run(
         ["gh", *args],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout,
         check=False,
     )
     return proc.returncode, proc.stdout, proc.stderr
@@ -101,6 +103,7 @@ _TEXTS = {
             "not_git_repo": "当前目录不是 GitHub git 仓库；请在仓库内运行，或使用 --repo OWNER/NAME",
             "not_logged_in": "gh 未登录；请先运行 gh auth login",
             "network": "无法连接 GitHub（请检查网络）：{detail}",
+            "timeout": "gh 执行超时（请检查网络或认证状态）：{detail}",
             "gh_failed": "gh 执行失败（退出码 {rc}）：{detail}",
             "bad_json": "gh 返回了无法解析的 JSON：{detail}",
             "bad_limit": "--limit 必须为正整数",
@@ -122,6 +125,7 @@ _TEXTS = {
             "not_git_repo": "not inside a GitHub git repository; run in one or pass --repo OWNER/NAME",
             "not_logged_in": "gh is not authenticated; run 'gh auth login' first",
             "network": "cannot reach GitHub (check your network): {detail}",
+            "timeout": "gh command timed out (check network or auth): {detail}",
             "gh_failed": "gh command failed (exit {rc}): {detail}",
             "bad_json": "gh returned invalid JSON: {detail}",
             "bad_limit": "--limit must be a positive integer",
@@ -583,6 +587,8 @@ def _call_gh_json(
         rc, stdout, stderr = runner(args)
     except FileNotFoundError as exc:
         raise AtbError(errors["gh_missing"]) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise AtbError(errors["timeout"].format(detail=str(exc))) from exc
     except OSError as exc:
         raise AtbError(errors["gh_failed"].format(rc=2, detail=str(exc))) from exc
 
@@ -638,6 +644,10 @@ def _fetch_attempt_jobs(
         rc, stdout, stderr = runner(["api", path])
     except FileNotFoundError as exc:
         raise AtbError(_texts(lang)["errors"]["gh_missing"]) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise AtbError(
+            _texts(lang)["errors"]["timeout"].format(detail=str(exc))
+        ) from exc
     except OSError as exc:
         raise AtbError(
             _texts(lang)["errors"]["gh_failed"].format(rc=2, detail=str(exc))
@@ -775,6 +785,18 @@ def fetch_ci_report(
 
 def cmd_ci(args: argparse.Namespace) -> int:
     """CLI handler for ``atb ci``."""
+    if getattr(args, "pr", None) is not None:
+        from . import pr_checks
+
+        try:
+            if args.repo is not None or args.branch is not None:
+                raise pr_checks.Unavailable("scope")
+            result = pr_checks.inspect_pr(args.pr, limit=args.limit)
+        except pr_checks.Unavailable as exc:
+            raise AtbError(pr_checks.message(str(exc), args.lang)) from None
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else pr_checks.render(result, args.lang))
+        return 0
+
     report = fetch_ci_report(
         repo=args.repo,
         branch=args.branch,

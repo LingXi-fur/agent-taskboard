@@ -1,105 +1,83 @@
-# PyPI Release Checklist
+# Release agent-taskboard
 
-This repository prepares PyPI-ready artifacts (`sdist` and `wheel`) without auto-publishing. All tagging and uploads are run manually by a maintainer.
+[简体中文](release.zh-CN.md) · [Release workflow](../.github/workflows/release.yml)
 
-## Pre-release Checklist
+**Pushing a release tag starts publication.** A maintainer selects the reviewed
+commit and pushes one tag. GitHub Actions builds the distributions and handles
+both destinations. No separate Twine upload or manual GitHub Release is needed.
 
-Before tagging or uploading, confirm every item passes:
+| Trigger | Result |
+|---|---|
+| Push a `v*.*.*` tag | Verify the tag, build, publish to PyPI and create or refresh the GitHub Release. |
+| `workflow_dispatch` with `publish_pypi: false` (default) | Verify and build only, even on a tag. Download the `release-dist` artifact for inspection. |
+| `workflow_dispatch` with `publish_pypi: true` | Same publication path as a tag push. A branch or malformed tag fails verification. |
 
-- [ ] `pyproject.toml` (`[project].version`) and `src/agent_taskboard/__init__.py` (`__version__`) match the target version (`atb --version` agrees).
-- [ ] Packaging metadata matches PEP 639 (`license = "MIT"`, `license-files = ["LICENSE"]`, no `License ::` classifier, `build-system.requires = ["setuptools>=77.0"]`, absolute links in `README.md`).
-- [ ] `CHANGELOG.md` has the target version heading with the actual release date (`## [X.Y.Z] - YYYY-MM-DD`), an empty `## [Unreleased]` section above it, bilingual EN/ZH entries, and updated comparison links at the bottom.
-- [ ] Full test suite passes under both `TZ=UTC` and `TZ=Asia/Shanghai`, `bash examples/walkthrough.sh` exits `0`, and CI is green on Ubuntu, macOS, and Windows.
-- [ ] Clean build succeeds, archive contents are verified, `python3 -m twine check --strict` passes on both `.tar.gz` and `.whl`, and a fresh venv smoke test succeeds.
-- [ ] No build artifacts (`dist/`, `build/`, `*.egg-info`) are left tracked or uncommitted in the repository.
+For publication, `GITHUB_REF` must be `refs/tags/vX.Y.Z` with three numeric parts.
+`X.Y.Z` must match both `[project].version` in `pyproject.toml` and
+`__version__` in `src/agent_taskboard/__init__.py`.
 
-## 1. Bump version
+## 1. Prepare and review the release commit
 
-Keep the version identical in both places:
-
-- `pyproject.toml` (`[project].version`)
-- `src/agent_taskboard/__init__.py` (`__version__`)
-
-Verify locally (including `tests/test_release.py` and `tests/test_packaging.py`):
+- Set both versions. Move the bilingual [changelog](../CHANGELOG.md) entries
+  to `## [X.Y.Z] - YYYY-MM-DD` using the actual date. Leave an empty
+  `## [Unreleased]` above and update comparison links.
+- Confirm PyPI Trusted Publishing is configured for this repository,
+  `release.yml` and the `pypi` environment. Only the PyPI job requests
+  `id-token: write`. Only the GitHub Release job requests `contents: write`.
+- Check both READMEs for absolute links and keep local build artifacts out of Git.
+  Run the checks below and confirm [CI](../.github/workflows/ci.yml) passes
+  on Linux, macOS and Windows.
 
 ```bash
 PYTHONPATH=src python3 -m agent_taskboard --version
-PYTHONPATH=src python3 -m unittest tests/test_release.py tests/test_packaging.py
-```
-
-## 2. Update `CHANGELOG.md`
-
-Move items under `## [Unreleased]` into a dated `## [X.Y.Z] - YYYY-MM-DD` section (bilingual EN/ZH entries matching the existing format), leave an empty `## [Unreleased]` section at the top, and update the comparison links at the bottom of the file.
-
-## 3. Run the full test suite
-
-```bash
 TZ=UTC PYTHONPATH=src python3 -m unittest discover -s tests
 TZ=Asia/Shanghai PYTHONPATH=src python3 -m unittest discover -s tests
 bash examples/walkthrough.sh
 ```
 
-## 4. Build `sdist` and `wheel` cleanly
+For a rehearsal, run **Actions → Release → Run workflow** on the release
+branch with publishing disabled. Inspect the wheel and sdist for unexpected
+files, especially `.taskboard/`, tests, examples and local caches.
 
-Build into a clean output directory (never commit `dist/` or `build/`). The build backend requires `setuptools>=77.0` (for PEP 639 license metadata and bundled `bdist_wheel`):
+## 2. Push the tag once
 
-```bash
-rm -rf /tmp/atb-dist
-python3 -m build --outdir /tmp/atb-dist
-```
-
-If a local pip mirror cannot resolve `setuptools>=77.0` during isolated build, set `PIP_INDEX_URL`:
+From the verified release commit on `main`, derive the tag from the package
+version. Check that the printed version is the intended release before pushing.
 
 ```bash
-PIP_INDEX_URL=https://pypi.org/simple python3 -m build --outdir /tmp/atb-dist
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+echo "v$version"
+git tag -a "v$version" -m "Release v$version"
+git push origin "refs/tags/v$version"
 ```
 
-If offline without build-env downloads (requires `setuptools>=77.0` in the active environment):
+On Ubuntu with Python 3.13, `verify-and-build` checks the tag for publication,
+runs both time zones, builds the sdist and wheel, runs `twine check --strict`,
+installs the wheel in a clean venv and compares `atb --version`. It packages
+both distributions and `SHA256SUMS.txt` as `release-dist`.
 
-```bash
-pip wheel . --no-deps --no-build-isolation -w /tmp/atb-dist
-```
+## 3. Verify both publication jobs
 
-Inspect archive contents to confirm only source files, `LICENSE`, and `README.md` are shipped (no `.taskboard/`, `tests/`, `examples/`, or temporary files):
+The jobs run independently after the build. Check both outcomes.
 
-```bash
-tar -tzf /tmp/atb-dist/*.tar.gz
-python3 -m zipfile -l /tmp/atb-dist/*.whl
-```
+- **PyPI** uses OIDC Trusted Publishing in the `pypi` environment. Approve the
+  environment if required. Only the wheel and sdist go to PyPI. Confirm the
+  version and hashes on [PyPI](https://pypi.org/project/agent-taskboard/).
+- **GitHub Release** checks the hashes and runs
+  [gen_homebrew_formula.py](../scripts/gen_homebrew_formula.py) with the
+  release sdist URL and its SHA-256. The release contains the wheel, sdist,
+  `SHA256SUMS.txt` and `agent-taskboard.rb`. New releases use the versioned
+  changelog section or fall back to `Release vX.Y.Z`.
+- Download all four assets into an empty directory. Run `sha256sum --check SHA256SUMS.txt`
+  there (`shasum -a 256 -c SHA256SUMS.txt` on macOS). The manifest covers the
+  two distributions. Check the formula URL and sdist digest separately.
+  The generator omits a redundant `version` for matching PyPI or GitHub Release
+  sdist filenames. Updating a Homebrew tap remains a separate maintainer action.
 
-## 5. Validate package metadata (`twine check --strict`)
+## Recovery
 
-```bash
-python3 -m twine check --strict /tmp/atb-dist/*
-```
-
-Both the `.whl` and `.tar.gz` must report `PASSED` with zero warnings (PEP 639 `License-Expression` / `License-File` metadata and README rendering are validated strictly).
-
-## 6. Smoke-test in a fresh temporary venv
-
-```bash
-VENV_DIR=$(mktemp -d)
-python3 -m venv "$VENV_DIR"
-"$VENV_DIR/bin/pip" install --no-deps /tmp/atb-dist/*.whl
-"$VENV_DIR/bin/atb" --version
-"$VENV_DIR/bin/atb" --help
-rm -rf "$VENV_DIR"
-```
-
-## 7. Tag first, then upload (maintainer only)
-
-**Always tag and push the release commit BEFORE uploading to PyPI**, so the uploaded distributions correspond to an immutable Git tag on GitHub and changelog comparison links resolve immediately. **Never automated by agents — executed manually by a maintainer:**
-
-```bash
-# 1. Tag the verified release commit on main and push
-git tag -a vX.Y.Z -m "Release vX.Y.Z"
-git push origin main --tags
-
-# 2. Optional: verify on TestPyPI first
-python3 -m twine upload --repository testpypi /tmp/atb-dist/*
-
-# 3. Publish to PyPI
-python3 -m twine upload /tmp/atb-dist/*
-```
-
-After uploading, create the GitHub Release for `vX.Y.Z` using the release notes, and remove `/tmp/atb-dist`.
+Prefer rerunning just the failed job so it reuses the verified build. An existing
+GitHub Release keeps its notes and gets replacement assets via `gh release upload --clobber`.
+PyPI skips existing filenames. A rebuild can produce different bytes, so compare
+hashes before announcing a release. Never move a published tag or reuse a version
+to correct published files. Prepare a new patch release instead.

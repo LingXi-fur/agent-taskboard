@@ -35,9 +35,12 @@ def _dt_to_utc_timestamp(value: datetime | None) -> float | None:
     return value.timestamp()
 
 
-def uncommitted_entries(sheet, cfg) -> list[tuple[str, list[str]]]:
-    worktree = checks.resolve_worktree(cfg, sheet)
-    if not worktree.exists():
+@gitops.per_worktree()
+def uncommitted_entries(
+    sheet, cfg, *, repo_root: Path | None = None
+) -> list[tuple[str, list[str]]]:
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+    if not worktree.exists() or not (worktree / ".git").exists():
         return []
     try:
         return gitops.uncommitted_entries(worktree)
@@ -46,12 +49,17 @@ def uncommitted_entries(sheet, cfg) -> list[tuple[str, list[str]]]:
 
 
 def file_activity_at(
-    sheet, cfg, repo_root: Path, *, commit_ts: float | None = None
+    sheet,
+    cfg,
+    repo_root: Path,
+    *,
+    commit_ts: float | None = None,
+    uncommitted_paths: list[str] | None = None,
 ) -> float | None:
     """Latest commit/uncommitted-file/worktree-creation time, or ``None``."""
     if not sheet.branch:
         return None
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     if not worktree.exists():
         return None
     try:
@@ -60,10 +68,13 @@ def file_activity_at(
     except (gitops.GitError, OSError):
         commit_ts = None
     activity = commit_ts
-    uncommitted = [
-        path for _status, paths in uncommitted_entries(sheet, cfg)
-        for path in paths
-    ]
+    if uncommitted_paths is None:
+        uncommitted = [
+            path for _status, paths in uncommitted_entries(sheet, cfg, repo_root=repo_root)
+            for path in paths
+        ]
+    else:
+        uncommitted = uncommitted_paths
     latest = gitops.latest_mtime(worktree, uncommitted)
     if latest is not None:
         activity = max(activity or 0.0, latest)
@@ -93,7 +104,9 @@ def find_conflict_markers(worktree: Path, paths: list[str]) -> str | None:
         if not target.is_file() or target.is_symlink():
             continue
         try:
-            data = target.read_bytes()[:limit].decode("utf-8", errors="ignore")
+            with target.open("rb") as fh:
+                raw = fh.read(limit)
+            data = raw.decode("utf-8", errors="ignore")
         except OSError:
             continue
         stage = 0  # 0: none, 1: saw <<<<<<<, 2: saw =======

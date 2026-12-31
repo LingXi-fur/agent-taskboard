@@ -154,7 +154,7 @@ class StatsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._prepared(Path(tmp))
 
-            result = self._atb(repo, "stats")
+            result = self._atb(repo, "stats", "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
             out = result.stdout
             self.assertIn("按 Agent 统计", out)
@@ -274,7 +274,7 @@ class StatsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._setup(Path(tmp))  # no tasks at all
 
-            result = self._atb(repo, "stats")
+            result = self._atb(repo, "stats", "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("（没有任务）", result.stdout)
             self.assertIn("无缺少历史的任务", result.stdout)
@@ -298,7 +298,7 @@ class StatsTests(unittest.TestCase):
             repo.mkdir()
             self._git(repo, "init", "-q", "-b", "main")
 
-            result = self._atb(repo, "stats")
+            result = self._atb(repo, "stats", "--lang", "zh")
             self.assertEqual(result.returncode, 2, result.stdout)
             self.assertIn("atb init", result.stderr)
 

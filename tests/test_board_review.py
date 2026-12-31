@@ -7,9 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
-from agent_taskboard import sheet as sheet_mod
+from agent_taskboard import config, sheet as sheet_mod
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -78,10 +79,10 @@ class BoardReviewTests(unittest.TestCase):
         runs_dir = tmp / ".taskboard" / "runs"
         runs_dir.mkdir(parents=True, exist_ok=True)
         record = {
-            "timestamp": "2026-11-11T00:00:00+00:00",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "exit_code": exit_code,
             "duration": 0.1,
-            "command": "python3 -c 'pass'",
+            "command": config.load_config(tmp).test,
             "output": "",
         }
         with (runs_dir / f"{tid}.jsonl").open("a", encoding="utf-8") as handle:
@@ -111,7 +112,7 @@ class BoardReviewTests(unittest.TestCase):
             self._git(tmp / "worktrees" / "T002", "add", "-A")
             self._git(tmp / "worktrees" / "T002", "commit", "-qm", "T002 edit")
 
-            result = self._atb(tmp, "conflicts")
+            result = self._atb(tmp, "conflicts", "--lang", "zh")
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertIn("真实冲突", result.stdout)
             self.assertIn("f.txt", result.stdout)
@@ -164,9 +165,53 @@ class BoardReviewTests(unittest.TestCase):
             self.assertTrue(data["errors"])
             self.assertIn("T001", data["errors"][0]["tasks"])
 
-            result = self._atb(tmp, "conflicts")
+            result = self._atb(tmp, "conflicts", "--lang", "zh")
             self.assertEqual(result.returncode, 2)
             self.assertIn("无法判断", result.stdout)
+
+    def test_uncommitted_overlap_is_not_a_clean_merge(self):
+        from unittest.mock import patch
+        from agent_taskboard import config, serve
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._setup_repo(root)
+            for tid in ("T001", "T002"):
+                self._write_sheet(root, tid, tid)
+                self.assertEqual(self._atb(root, "start", tid).returncode, 0)
+                wt = root / "worktrees" / tid
+                self._edit_line(wt / "f.txt", "l1", tid)
+                (wt / "shared.txt").write_text(tid, encoding="utf-8")
+            self._git(wt, "add", "f.txt")
+            self._git(wt, "commit", "-qm", "only one side committed")
+
+            result = self._atb(root, "conflicts", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = json.loads(result.stdout)
+            self.assertEqual(data["mergeable"], [])
+            self.assertEqual(data["conflicts"], [])
+            expected = [{"a": "T001", "b": "T002", "files": ["f.txt", "shared.txt"]}]
+            self.assertEqual(data["pending"], expected)
+            cfg = config.load_config(root)
+            sheets = serve._sheets(root)
+            # Both tasks are still doing, before anyone requests review.
+            with patch.dict(os.environ, self._env(root)):
+                tasks = serve._payload_tasks(root, cfg, sheets)
+                self.assertEqual(tasks["conflicts"]["pending"], expected)
+                self.assertEqual(serve._payload_conflicts(root, cfg, sheets)["pending"], expected)
+                detail = serve._payload_task(root, cfg, "T001")
+            stamp = serve._worktree_checksum(root, cfg)
+            (wt / "new.txt").write_text("hello", encoding="utf-8")
+            self.assertNotEqual(stamp, serve._worktree_checksum(root, cfg))
+            self.assertEqual(detail["pending"], expected)
+            self.assertIn("pending_overlap", {w["code"] for w in detail["warnings"]})
+
+            # A real conflict must survive even when another overlap is pending.
+            wt = root / "worktrees" / "T001"
+            self._git(wt, "commit", "-qam", "other side")
+            data = json.loads(self._atb(root, "conflicts", "--json").stdout)
+            self.assertEqual(data["conflicts"][0]["files"], ["f.txt"])
+            self.assertEqual(data["pending"][0]["files"], ["shared.txt"])
 
     def test_conflicts_mergeable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -271,7 +316,7 @@ class BoardReviewTests(unittest.TestCase):
             self._write_sheet(tmp, "T001", "审查任务")
             self.assertEqual(self._atb(tmp, "start", "T001").returncode, 0)
 
-            result = self._atb(tmp, "review", "T001")
+            result = self._atb(tmp, "review", "T001", "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("## 验收清单", result.stdout)
             self.assertIn("- [ ] item one", result.stdout)
@@ -284,7 +329,7 @@ class BoardReviewTests(unittest.TestCase):
             self.assertEqual(sheet.status, "review")
 
             # running review again keeps the status
-            self._atb(tmp, "review", "T001")
+            self._atb(tmp, "review", "T001", "--lang", "zh")
             self.assertEqual(self._read_sheet(tmp, "T001").status, "review")
 
     def test_review_out_file(self):
@@ -295,7 +340,7 @@ class BoardReviewTests(unittest.TestCase):
             self.assertEqual(self._atb(tmp, "start", "T001").returncode, 0)
 
             out = tmp / "review.md"
-            result = self._atb(tmp, "review", "T001", "--out", str(out))
+            result = self._atb(tmp, "review", "T001", "--out", str(out), "--lang", "zh")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(out.exists())
             self.assertIn("## 验收清单", out.read_text(encoding="utf-8"))
@@ -311,7 +356,7 @@ class BoardReviewTests(unittest.TestCase):
             self._git(tmp, "worktree", "remove", str(tmp / "worktrees" / "T001"))
             self._git(tmp, "branch", "-D", "opencode/t001")
 
-            result = self._atb(tmp, "review", "T001")
+            result = self._atb(tmp, "review", "T001", "--lang", "zh")
             self.assertEqual(result.returncode, 2, result.stdout)
             self.assertEqual(self._read_sheet(tmp, "T001").status, "doing")
 
@@ -322,8 +367,8 @@ class BoardReviewTests(unittest.TestCase):
             self._write_sheet(tmp, "T001", "返工任务")
             self.assertEqual(self._atb(tmp, "start", "T001").returncode, 0)
 
-            self.assertEqual(self._atb(tmp, "rework", "T001", "--note", "第一次意见").returncode, 0)
-            self.assertEqual(self._atb(tmp, "rework", "T001", "--note", "第二次意见").returncode, 0)
+            self.assertEqual(self._atb(tmp, "rework", "T001", "--note", "第一次意见", "--lang", "zh").returncode, 0)
+            self.assertEqual(self._atb(tmp, "rework", "T001", "--note", "第二次意见", "--lang", "zh").returncode, 0)
 
             sheet = self._read_sheet(tmp, "T001")
             self.assertEqual(sheet.status, "rework")
@@ -364,7 +409,7 @@ class BoardReviewTests(unittest.TestCase):
             sheet.status = "done"
             path.write_text(sheet_mod.dump(sheet), encoding="utf-8")
 
-            result = self._atb(tmp, "rework", "T001", "--note", "x")
+            result = self._atb(tmp, "rework", "T001", "--note", "x", "--lang", "zh")
             self.assertEqual(result.returncode, 2, result.stdout)
             after = sheet_mod.parse(path.read_text(encoding="utf-8"))
             self.assertEqual(after.status, "done")

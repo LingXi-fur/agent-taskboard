@@ -71,7 +71,7 @@ class PromptSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = self._setup(Path(tmp))
 
-            zh = self._atb(repo, "prompt", "T001")
+            zh = self._atb(repo, "prompt", "T001", "--lang", "zh")
             self.assertEqual(zh.returncode, 0, zh.stderr)
             self.assertNotIn("atb sync", zh.stdout)
 
@@ -80,7 +80,7 @@ class PromptSyncTests(unittest.TestCase):
             repo = self._setup(Path(tmp))
             self._advance_main(repo)
 
-            zh = self._atb(repo, "prompt", "T001")
+            zh = self._atb(repo, "prompt", "T001", "--lang", "zh")
             self.assertEqual(zh.returncode, 0, zh.stderr)
             self.assertIn("开工前先运行 `atb sync T001`", zh.stdout)
             self.assertIn("落后目标分支 1 个提交", zh.stdout)

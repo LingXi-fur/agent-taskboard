@@ -84,7 +84,7 @@ class BoardActivityTests(unittest.TestCase):
         path.write_text(sheet_mod.dump(s), encoding="utf-8")
 
     def _row_for(self, html_text: str, tid: str) -> str:
-        match = re.search(rf"<tr[^>]*><td>{re.escape(tid)}</td>.*?</tr>", html_text, re.DOTALL)
+        match = re.search(rf'<tr[^>]*><td data-sort="{re.escape(tid)}">{re.escape(tid)}</td>.*?</tr>', html_text, re.DOTALL)
         self.assertIsNotNone(match, f"row for {tid} not found in board html")
         return match.group(0)
 
@@ -149,13 +149,13 @@ class BoardActivityTests(unittest.TestCase):
             self._set_status(repo, t5, "done")
 
             out_html = base / "board.html"
-            res = self._atb(repo, "board", "--html", str(out_html), "--stall", "30")
+            res = self._atb(repo, "board", "--html", str(out_html), "--stall", "30", "--lang", "zh")
             self.assertEqual(res.returncode, 0, res.stderr)
             html_text = out_html.read_text(encoding="utf-8")
 
             # Headers include Dirty and Idle (zh by default)
-            self.assertIn("<th>未提交</th>", html_text)
-            self.assertIn("<th>空闲</th>", html_text)
+            self.assertIn(">未提交</button></th>", html_text)
+            self.assertIn(">空闲</button></th>", html_text)
 
             # Top summary shows generated timestamp, threshold, and stall count = 1
             self.assertRegex(html_text, r"生成于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}（阈值 30 分钟）")
@@ -169,27 +169,29 @@ class BoardActivityTests(unittest.TestCase):
             row1 = self._row_for(html_text, t1)
             self.assertIn('class="stall-row"', row1)
             self.assertIn("可能卡住", row1)
-            self.assertIn("<td>2</td>", row1)
+            self.assertIn('<td data-sort="2">2</td>', row1)
             self.assertIn("3h", row1)
 
             # T002 active: not stalled, dirty=1
             row2 = self._row_for(html_text, t2)
             self.assertNotIn("stall-row", row2)
             self.assertNotIn("可能卡住", row2)
-            self.assertIn("<td>1</td>", row2)
+            self.assertIn('<td data-sort="1">1</td>', row2)
 
             # T003 review: not stalled even with 3h idle
             row3 = self._row_for(html_text, t3)
             self.assertNotIn("stall-row", row3)
             self.assertNotIn("可能卡住", row3)
-            self.assertIn("<td>3h</td>", row3)
+            self.assertRegex(row3, r'<td data-sort="\d+">3h</td>')
 
             # T004 todo and T005 done: "—" for Dirty and Idle, not stalled
             for tid in (t4, t5):
                 row = self._row_for(html_text, tid)
                 self.assertNotIn("stall-row", row)
                 self.assertNotIn("可能卡住", row)
-                self.assertGreaterEqual(row.count("<td>—</td>"), 2)
+                cells = re.findall(r"<td\b[^>]*>.*?</td>", row, re.S)
+                for column in (7, 9):
+                    self.assertEqual(cells[column], '<td data-sort="">—</td>')
 
     def test_board_invalid_stall_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import tempfile
+import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Iterator
 
 from . import config, gitops, notes, sheet as sheet_mod
 
@@ -30,9 +32,13 @@ class DemoEnv:
     root: Path
     repo_root: Path
     sessions_env: dict[str, str]
+    _directory: tempfile.TemporaryDirectory[str]
 
     def cleanup(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
+        # TemporaryDirectory retries read-only Git objects on Windows.
+        self._directory.cleanup()
+        if self.root.exists():
+            warnings.warn(f"Some demo files could not be removed from {self.root}", RuntimeWarning, stacklevel=2)
 
 
 def _git(cwd: Path, env: dict[str, str], *args: str, date_iso: str | None = None) -> str:
@@ -59,11 +65,15 @@ def _write_sheet(repo: Path, item: sheet_mod.Sheet) -> None:
     path.write_text(sheet_mod.dump(item), encoding="utf-8")
 
 
-def _write_run(repo: Path, task_id: str, exit_code: int, duration: float, stamp: datetime) -> None:
+def _write_run(
+    repo: Path, task_id: str, exit_code: int, duration: float, stamp: datetime,
+    head_sha: str | None = None,
+) -> None:
     runs_dir = repo / ".taskboard" / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
     record = {
         "timestamp": stamp.isoformat().replace("+00:00", "Z"),
+        "head_sha": head_sha,
         "exit_code": exit_code,
         "duration": duration,
         "command": "python3 -m unittest discover -s tests",
@@ -155,18 +165,83 @@ def _write_demo_claude_sessions(home_dir: Path, wt_root: Path, now: datetime) ->
         )
 
 
+@contextmanager
+def isolated_git_environment() -> Iterator[None]:
+    """Keep the CLI demo and its child processes out of the caller's repository."""
+    saved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+    for key in saved:
+        del os.environ[key]
+    try:
+        os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        yield
+    finally:
+        for key in tuple(os.environ):
+            if key.startswith("GIT_"):
+                del os.environ[key]
+        os.environ.update(saved)
+
+
+@contextmanager
+def scan_repository() -> Iterator[Path]:
+    """Five synthetic checkouts for the CLI, MCP and the standalone preview."""
+    with tempfile.TemporaryDirectory(prefix="atb-sample-") as tmp, isolated_git_environment():
+        root = Path(tmp).resolve()
+        repo = root / "storefront"
+        repo.mkdir()
+        # Ignore the user's global attributes and excludes as well as Git config.
+        os.environ.update(
+            GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z",
+            GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="core.attributesFile", GIT_CONFIG_VALUE_0=os.devnull,
+            GIT_CONFIG_KEY_1="core.excludesFile", GIT_CONFIG_VALUE_1=os.devnull,
+        )
+        git = gitops._run
+        git(["init", "-q", "-b", "main"], repo)
+        git(["config", "user.name", "Example"], repo)
+        git(["config", "user.email", "example@example.org"], repo)
+        git(["config", "core.autocrlf", "false"], repo)
+        (repo / "src").mkdir()
+        (repo / "src/routes.ts").write_bytes(b"export const routes = []\n")
+        cart = [f"export const price{i} = {i * 50}\n" for i in range(1, 41)]
+        (repo / "src/cart.ts").write_bytes("".join(cart).encode())
+        (repo / "CHANGELOG.md").write_bytes(b"initial\n" + b"line\n" * 12 + b"last\n")
+        git(["add", "-A"], repo)
+        git(["commit", "-qm", "Initial catalog"], repo)
+        for i, branch in enumerate(("claude/checkout", "codex/payments", "cursor/cart", "docs/setup")):
+            wt = root / branch.split("/")[1]
+            gitops.worktree_add(wt, branch, "main", repo)
+            if i < 2:
+                (wt / "src/routes.ts").write_bytes(f"export const routes = ['/{wt.name}']\n".encode())
+            if i >= 2:
+                path = wt / "CHANGELOG.md"
+                path.write_bytes(path.read_bytes().replace(b"initial" if i == 2 else b"last", b"updated"))
+            git(["commit", "-qam", branch], wt)
+            if i in (0, 2):
+                edited = cart.copy()
+                for n in range(9 + i, 13 + i):
+                    edited[n - 1] = f"export const price{n} = {n * (45 + i)}\n"
+                (wt / "src/cart.ts").write_bytes("".join(edited).encode())
+        yield repo
+
+
 def create_demo_env() -> DemoEnv:
-    """Build a complete showcase repository for ``atb serve --demo``."""
-    root = Path(tempfile.mkdtemp(prefix="atb-demo-")).resolve()
+    """Build a disposable showcase even when started inside a Git hook."""
+    directory = tempfile.TemporaryDirectory(prefix="atb-demo-", ignore_cleanup_errors=True)
+    try:
+        with isolated_git_environment():
+            return _populate_demo(directory)
+    except BaseException:
+        directory.cleanup()
+        raise
+
+
+def _populate_demo(directory: tempfile.TemporaryDirectory[str]) -> DemoEnv:
+    root = Path(directory.name).resolve()
     repo = root / "showcase-app"
     wt_root = root / "showcase-app-tasks"
     repo.mkdir(parents=True)
     wt_root.mkdir(parents=True)
 
-    env = dict(gitops.git_env())
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_CONFIG_SYSTEM"] = os.devnull
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env = gitops.git_env()
     env["HOME"] = str(root)
 
     now = datetime.now(timezone.utc)
@@ -212,6 +287,16 @@ def create_demo_env() -> DemoEnv:
 
     tb_dir = repo / ".taskboard"
     (tb_dir / "tasks").mkdir(parents=True)
+    claude_runner_cmd = (
+        "claude -p - < {prompt_file}"
+        if os.name == "nt"
+        else 'claude -p "$(cat {prompt_file})"'
+    )
+    opencode_runner_cmd = (
+        "opencode run - < {prompt_file}"
+        if os.name == "nt"
+        else 'opencode run "$(cat {prompt_file})"'
+    )
     (tb_dir / "config.toml").write_text(
         config.render_config_toml(target="main", test="python3 -m unittest discover -s tests")
         + "\n[budgets.claude-code]\ntokens_per_day = 1500000\ntokens_per_week = 6000000\n"
@@ -220,8 +305,8 @@ def create_demo_env() -> DemoEnv:
         + 'body = "## Context\\n\\nReproduce and fix the issue.\\n\\n## Acceptance\\n\\n- [ ] Regression test added and passing\\n"\n'
         + "\n[templates.feature]\nagent = \"opencode\"\nallow = [\"src/api/**\", \"tests/**\"]\ndeny = [\"src/auth/**\"]\n"
         + 'body = "## Context\\n\\nImplement the requested capability.\\n\\n## Acceptance\\n\\n- [ ] Unit tests cover happy & edge cases\\n"\n'
-        + '\n[runners.claude]\ncommand = \'claude -p "$(cat {prompt_file})"\'\ntimeout = 600\n'
-        + '\n[runners.opencode]\ncommand = \'opencode run "$(cat {prompt_file})"\'\ntimeout = 600\n',
+        + f"\n[runners.claude]\ncommand = '{claude_runner_cmd}'\ntimeout = 600\n"
+        + f"\n[runners.opencode]\ncommand = '{opencode_runner_cmd}'\ntimeout = 600\n",
         encoding="utf-8",
     )
     _git(repo, env, "add", "-A")
@@ -261,10 +346,11 @@ def create_demo_env() -> DemoEnv:
 
     t001.status = "done"
     _write_sheet(repo, t001)
-    _write_run(repo, "T001", 0, 0.35, now - timedelta(hours=2))
     _git(repo, env, "add", ".taskboard/tasks/T001.md")
     _git(repo, env, "commit", "-qm", "Merge claude/add-jwt-session-middleware (T001: Add JWT session middleware)", date_iso=t_2h)
     base_sha = _git(repo, env, "rev-parse", "HEAD")
+    # Finished tasks have no leftover topic refs. Record their merge commits.
+    _write_run(repo, "T001", 0, 0.35, now - timedelta(hours=2), head_sha=base_sha)
 
     # T007: done (clean, independent & archivable; merged before T002..T006 branch)
     t_1h50m = (now - timedelta(hours=1, minutes=50)).isoformat().replace("+00:00", "Z")
@@ -309,7 +395,6 @@ def create_demo_env() -> DemoEnv:
     )
     t007.status = "done"
     _write_sheet(repo, t007)
-    _write_run(repo, "T007", 0, 0.28, now - timedelta(hours=1))
     _git(repo, env, "add", ".taskboard/tasks/T007.md", "src/api/health.py", "tests/test_health.py")
     _git(
         repo,
@@ -320,6 +405,7 @@ def create_demo_env() -> DemoEnv:
         date_iso=t_1h,
     )
     base_sha = _git(repo, env, "rev-parse", "HEAD")
+    _write_run(repo, "T007", 0, 0.28, now - timedelta(hours=1), head_sha=base_sha)
 
     # T002: review & READY (mergeable, clean, tests pass, in-scope)
     t002_wt = wt_root / "T002"
@@ -356,7 +442,8 @@ def create_demo_env() -> DemoEnv:
         },
     )
     _write_sheet(repo, t002)
-    _write_run(repo, "T002", 0, 0.42, now - timedelta(minutes=12))
+    _write_run(repo, "T002", 0, 0.42, now - timedelta(minutes=12),
+               head_sha=_git(repo, env, "rev-parse", t002_branch))
     notes.append_note(repo, "T002", "Implemented configurable RPM cap; all 18 tests green.", by="opencode")
     agent_runs = repo / ".taskboard" / "agent-runs"
     agent_runs.mkdir(parents=True, exist_ok=True)
@@ -412,7 +499,8 @@ def create_demo_env() -> DemoEnv:
         body="\n## Context\n\nMove profile response to v2 schema without touching auth signing.\n\n## Acceptance\n\n- [ ] Profile route updated cleanly\n- [ ] `src/auth/tokens.py` untouched\n",
     )
     _write_sheet(repo, t003)
-    _write_run(repo, "T003", 0, 0.39, now - timedelta(minutes=15))
+    _write_run(repo, "T003", 0, 0.39, now - timedelta(minutes=15),
+               head_sha=_git(repo, env, "rev-parse", t003_branch))
 
     # T004: doing (active, overlaps src/api/routes.py with T003 -> real merge-tree conflict!)
     t004_wt = wt_root / "T004"
@@ -520,4 +608,4 @@ def create_demo_env() -> DemoEnv:
         "ATB_WINDSURF_HOME": str(empty_store),
         "ATB_CACHE_DIR": str(root / "cache"),
     }
-    return DemoEnv(root=root, repo_root=repo, sessions_env=sessions_env)
+    return DemoEnv(root=root, repo_root=repo, sessions_env=sessions_env, _directory=directory)

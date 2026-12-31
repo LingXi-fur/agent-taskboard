@@ -19,6 +19,7 @@ SRC = ROOT / "src"
 class BoardLangTests(unittest.TestCase):
     def _env(self, home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = os.environ.copy()
+        env["ATB_LANG"] = ""  # Exercise the fallback without inheriting a system locale.
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_SYSTEM"] = os.devnull
         env["GIT_CONFIG_GLOBAL"] = os.devnull
@@ -101,11 +102,11 @@ class BoardLangTests(unittest.TestCase):
 
             self.assertIn('<html lang="zh-CN">', zh_html)
             for expected in (
-                "<th>状态</th>",
-                "<th>分支</th>",
-                "<th>未提交</th>",
-                "<th>空闲</th>",
-                "<th>测试</th>",
+                ">状态</button></th>",
+                ">分支</button></th>",
+                ">未提交</button></th>",
+                ">空闲</button></th>",
+                ">测试</button></th>",
                 "可能卡住",
                 "生成于 ",
                 "真实冲突",
@@ -117,9 +118,9 @@ class BoardLangTests(unittest.TestCase):
             ):
                 self.assertIn(expected, zh_html)
             for forbidden_ui in (
-                "<th>Status</th>",
-                "<th>Dirty</th>",
-                "<th>Idle</th>",
+                ">Status</button></th>",
+                ">Dirty</button></th>",
+                ">Idle</button></th>",
                 "Real conflicts",
                 "Baseline drift",
                 "possibly stalled",
@@ -129,6 +130,7 @@ class BoardLangTests(unittest.TestCase):
 
             # Chinese UI shell (excluding <style>, <tbody> task data, and <ul> conflict items) allows only ID/Agent/atb
             zh_ui = re.sub(r"<style>.*?</style>", "", zh_html, flags=re.S)
+            zh_ui = re.sub(r"<script>.*?</script>", "", zh_ui, flags=re.S)
             zh_ui = re.sub(r"<tbody>.*?</tbody>", "", zh_ui, flags=re.S)
             zh_ui = re.sub(r"<ul>.*?</ul>", "", zh_ui, flags=re.S)
             zh_ui_text = re.sub(r"<[^>]+>", " ", zh_ui)
@@ -148,9 +150,9 @@ class BoardLangTests(unittest.TestCase):
             self.assertIn('<html lang="en">', en_html)
             self.assertIsNone(re.search(r"[\u4e00-\u9fff]", en_html), en_html)
             for expected in (
-                "<th>Status</th>",
-                "<th>Dirty</th>",
-                "<th>Idle</th>",
+                ">Status</button></th>",
+                ">Dirty</button></th>",
+                ">Idle</button></th>",
                 "possibly stalled",
                 "Possibly stalled: 1",
                 "Generated at ",

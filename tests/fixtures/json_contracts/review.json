@@ -85,6 +85,10 @@
       "items": null,
       "type": "array"
     },
+    "pending": {
+      "items": null,
+      "type": "array"
+    },
     "ready": "boolean",
     "scope": {
       "keys": {

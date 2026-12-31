@@ -524,16 +524,19 @@ class DiffviewAndRunnerTests(unittest.TestCase):
             self._git(repo, base, "add", ".taskboard")
             self._git(repo, base, "commit", "-qm", "add T001")
 
-            # Dry-run with --start starts worktree and prints resolved command without running
+            # Dry-run with --start is strictly read-only: previews command without creating worktree or prompt files
             dry = self._atb(repo, base, "run", "T001", "--start", "--dry-run", "--json")
             self.assertEqual(dry.returncode, 0, dry.stderr)
             dry_data = json.loads(dry.stdout)
             self.assertTrue(dry_data["dry_run"])
-            self.assertTrue(dry_data["started"])
-            self.assertTrue(Path(dry_data["prompt_file"]).is_file())
+            self.assertFalse(dry_data["started"])
+            self.assertFalse(dry_data["worktree_exists"])
+            self.assertEqual(dry_data["prompt_path"], dry_data["prompt_file"])
+            self.assertFalse(Path(dry_data["prompt_file"]).exists())
+            self.assertFalse((repo / ".taskboard" / "agent-runs").exists())
 
-            # Real run with --check executes inside worktree, captures log, and verifies scope+tests
-            ran = self._atb(repo, base, "run", "T001", "--check", "--json")
+            # Real run with --start --check creates worktree, executes, captures log, and verifies scope+tests
+            ran = self._atb(repo, base, "run", "T001", "--start", "--check", "--json")
             self.assertEqual(ran.returncode, 0, ran.stderr + ran.stdout)
             ran_data = json.loads(ran.stdout)
             self.assertEqual(ran_data["exit_code"], 0)

@@ -333,7 +333,7 @@ class BudgetStatsTests(unittest.TestCase):
             self.assertEqual(entry["status"], "ok")
 
             text = subprocess.run(
-                [sys.executable, "-m", "agent_taskboard", "stats"],
+                [sys.executable, "-m", "agent_taskboard", "stats", "--lang", "zh"],
                 cwd=str(repo), env=env, capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
             )
@@ -358,7 +358,7 @@ class BudgetStatsTests(unittest.TestCase):
                         "ATB_OPENCODE_HOME"):
                 env[key] = str(base / f"empty-{key}")
             result = subprocess.run(
-                [sys.executable, "-m", "agent_taskboard", "stats"],
+                [sys.executable, "-m", "agent_taskboard", "stats", "--lang", "zh"],
                 cwd=str(repo), env=env, capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
             )
