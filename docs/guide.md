@@ -629,6 +629,21 @@ TIME              WORKFLOW                    BRANCH  EVENT         CONCLUSION  
 - **Mixed failures**: if any job/step genuinely failed alongside runner-capacity cancellations, the run is always classified as `real-failure` and lists up to 3 failing `job / step` pairs.
 - **Error handling**: missing `gh`, unauthenticated `gh`, offline network, or running outside a git repo without `--repo` exits 2 with a concise message and no traceback.
 
+#### Inspect a PR commit
+
+Use a full github.com URL with a local `gh` account that can read the PR and its Actions.
+
+```bash
+atb ci --pr https://github.com/OWNER/REPO/pull/42 --lang en
+atb ci --pr https://github.com/OWNER/REPO/pull/42 --limit 5 --json
+```
+
+Each row is one workflow run on the PR head SHA. Multiple attempts of that run share a row. Another event on the same commit can produce a separate run. A successful retry does not erase a different workflow's failure. Open the run to verify job details. This view does not evaluate branch protection, external checks, test merge commits or approvals.
+
+The default is 10 runs, with a range of 1–20. The reader looks up job history for at most two runs, prioritizing failures. A limited history or an empty list is not evidence of a pass. The final PR read checks that the head and state still match. Use `--pr` separately from `--repo` and `--branch`.
+
+In a task sheet, optional `pr_url` and `review_head` (40 lowercase hex digits) in the TOML header identify a review. The [console](console-interactions.md#checking-a-pull-request) can also look up a URL without saving it. The query makes no edits and never reruns a workflow.
+
 ---
 
 ## State machine
@@ -703,6 +718,7 @@ Notes:
 | `atb export --json [--since YYYY-MM-DD] [--max-days N] [--no-cache]` | Schema-versioned read-only JSON export of tasks, agent session IDs and token usage (see `docs/export.md`). |
 | `atb board --html FILE [--stall MINUTES] [--lang zh\|en]` | Export a standalone static HTML board (default `zh`, stall threshold `120` min). |
 | `atb serve [--port 8766] [--host 127.0.0.1] [--poll SECONDS] [--open] [--demo] [--workspace FILE] [--read-only] [--observe] [--redact] [--enable-antigravity] [--low-resource]` | Serve the local interactive console (Liquid Glass topbar with Live SSE pill, guarded Kanban drag-and-drop, `+ New task` GitHub Issue quick-import, Linear/Raycast keyboard navigation `j`/`k`/`Enter`/`a`/`p`/`⌘K`/`/`/`v`/`n`/`s`/`c`/`t`/`?`/`Esc`, read-only frosted Liquid Glass PR Description Preview modal `p`, graceful zero-active/all-done hero card, Archive Manager modal, one-click Check all & Sync preview batch controls, safe in-drawer configured runner preview/launch & live `Running…` status, clickable sanitized GitHub Issue tile, Daily Standup modal via `s` / `⌘K`, inline diff, DAG, upgraded `--demo` showcase, responsive layout) and JSON API v1 (stdlib only, no CDN); `--observe` serves local agent sessions only; `--redact` hides session message summaries. |
+| `atb ci --pr URL [--limit N] [--json] [--lang zh\|en]` | Read-only snapshot of GitHub Actions for the PR head SHA. |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json] [--lang zh\|en]` | Read-only CI status via local `gh`: distinguishes `real-failure` (up to 3 failing jobs/steps) from `runner-capacity`, `superseded`, `running`, `ok`, and `unknown`, with rerun annotations. |
 | `atb completion zsh\|bash\|fish` | Print a shell completion script with live task-ID completion, generated dynamically from the CLI parser. |
 

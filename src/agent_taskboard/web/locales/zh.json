@@ -11,6 +11,13 @@
     "done": "完成",
     "dropped": "放弃"
   },
+  "prChecks": {
+    "title": "PR 检查",
+    "back": "返回任务",
+    "example": "检查示例",
+    "loading": "正在打开检查面板…",
+    "loadError": "面板未能加载。请返回任务，稍后再试。"
+  },
   "inbox": {
     "title": "协作台",
     "intro": "按任务归类，独立于下方筛选。负责人来自任务单，不代表 Agent 正在运行。",

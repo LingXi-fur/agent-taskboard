@@ -75,6 +75,28 @@ the live connection fails, the brief disappears until a full read succeeds.
 With `?live=0`, reload the page to refresh a manual snapshot.
 This view is unavailable in session-only `--observe` mode.
 
+## Checking a pull request
+
+1. In **Coordination inbox**, follow `T008` to `T002` and choose **PR checks**.
+   The demo runs offline. CI passed on its second attempt, while Web still
+   has a failed keyboard check. Use Enter on the history summary to expand or collapse it.
+2. On a writable local board, open **PR checks** in a task drawer. Confirm the
+   linked PR or paste a full github.com PR URL for this lookup only. Choose
+   **Read from GitHub**. The console uses the local `gh` account. Opening the
+   drawer, loading the assets and viewing a sample make no GitHub requests.
+3. Open **Compare a notification's commit** and enter only its 7–40 hex digits.
+   This comparison stays on the page. A matching prefix alone is inconclusive.
+   Match the remote commit to the recorded and local commits. A warning means
+   the result applies only to the displayed remote revision. Follow **View run**
+   for the complete job list. A cancelled job with no runner and zero steps
+   doesn't tell us why it was cancelled.
+4. Expand **Preview handoff** and review the text before copying. It can
+   contain private project and job names. It excludes task notes and logs.
+   Escape returns to the task without erasing an unfinished note. Changing
+   tasks, a connection loss or a changed task link clears the snapshot.
+
+[Command and limits](guide.md#inspect-a-pr-commit) · [API](api.md#pr-checks)
+
 ## Motion and feedback
 
 **Motion** sits next to the task count. **Auto** follows Resource saver.
@@ -137,6 +159,15 @@ This URL alone leaves your stored motion setting intact.
 数量按未完成且未放弃的任务计算。每项展示一个主要原因。提交冲突、未提交重叠、检查缺失和前置异常会排在本地就绪判断之前。提交能自动合并的重叠不会触发警报。建议下方列明其他依据，包括上次本地测试。请另行确认测试对应的版本、远端 CI 和审批。
 
 协作台复用已有任务快照，不增加扫描、定时器或事件流。负责人来自任务单，实际进度请查任务历史。收到新任务列表但 Git 检查还没回来，或实时连接中断时，摘要会收起，直到完整读取成功。`?live=0` 下是手动快照，需要刷新页面。仅观察会话的 `--observe` 模式不提供协作台。
+
+## 核对 PR
+
+1. 在演示协作台从 `T008` 跳到 `T002`，点「PR 检查」。演示完全离线。CI 第二次通过，Web 仍有一项键盘操作检查失败。用回车展开或收起尝试记录。
+2. 本机可写看板的任务详情里也有「PR 检查」。先确认关联的 PR，尚未关联时可临时粘贴完整的 github.com PR 地址。点「从 GitHub 读取」才会使用本机 `gh` 账号，打开面板不会查询。
+3. 点「核对通知中的提交号」，只输入 7–40 位提交号。本页直接比对，不上传。短前缀相符时可用完整提交号确认。再核对远端提交、登记提交和本地分支。出现版本提示时，结果仅适用于所示远端提交。点「查看运行」核实所有作业。作业取消前没有分配运行机、执行了零步，具体原因仍需另查。
+4. 打开「预览交接摘要」再决定是否复制。内容可能含私有仓库名和作业名，省去任务备注和日志。按 Esc 返回任务并保留备注草稿。切换任务、断线或关联变化时清空本次结果。
+
+[命令与范围](guide.zh-CN.md#核对-pr-提交) · [接口说明](api.md#pr-checks)
 
 ## 动效与反馈
 

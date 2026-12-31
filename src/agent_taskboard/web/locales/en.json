@@ -11,6 +11,13 @@
     "done": "Done",
     "dropped": "Dropped"
   },
+  "prChecks": {
+    "title": "PR checks",
+    "back": "Back to task",
+    "example": "Sample checks",
+    "loading": "Opening checks…",
+    "loadError": "Could not load the panel. Go back to the task and try again."
+  },
   "inbox": {
     "title": "Coordination inbox",
     "intro": "Open tasks across all board filters. Task assignments do not indicate live sessions.",

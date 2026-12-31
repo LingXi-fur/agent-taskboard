@@ -42,7 +42,7 @@ from stat import S_ISREG
 from typing import Any
 
 from . import archive, budgets, checks, config, diffview, gitops, history, issues, lint, notes, pr, prompts, runner, scope, standup, stats
-from . import render, usage
+from . import pr_checks, render, usage
 from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
@@ -69,6 +69,8 @@ STATIC_FILES: dict[str, tuple[str, str]] = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/interactions.js": ("interactions.js", "text/javascript; charset=utf-8"),
     "/interactions.css": ("interactions.css", "text/css; charset=utf-8"),
+    "/pr-checks.js": ("pr-checks.js", "text/javascript; charset=utf-8"),
+    "/pr-checks.css": ("pr-checks.css", "text/css; charset=utf-8"),
     "/inbox.js": ("inbox.js", "text/javascript; charset=utf-8"),
     "/inbox.css": ("inbox.css", "text/css; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -134,15 +136,49 @@ def _sanitize_github_issue_url(value: Any) -> str | None:
 
 def _pull_request_url(sheet: Sheet | None) -> str | None:
     """A link from the local sheet, without a GitHub request or status claim."""
-    raw = sheet.extra.get("pr_url") if sheet and isinstance(sheet.extra, dict) else None
-    if not isinstance(raw, str):
-        return None
-    match = re.fullmatch(
-        r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/[1-9][0-9]*/?", raw,
-    )
-    if match and not any(part in (".", "..") for part in match.groups()):
-        return raw
-    return None
+    return pr_checks.pull_url(sheet.extra.get("pr_url")) if sheet and isinstance(sheet.extra, dict) else None
+
+
+def _review_head(sheet: Sheet) -> str | None:
+    return pr_checks.revision(sheet.extra.get("review_head")) if isinstance(sheet.extra, dict) else None
+
+
+def _pr_inspection(server: _ServeServer, root: Path, task_id: str, data: dict) -> tuple[int, dict]:
+    """Read exactly the PR selected by a person. Never run the network call under the write lock."""
+    if server.demo or server.redact:
+        return 403, {"error": "offline"}
+    if not _cli()._TASK_ID_RE.fullmatch(task_id):
+        return 400, {"error": "invalid"}
+    url = pr_checks.pull_url(data.get("url"))
+    if not url:
+        return 400, {"error": "url"}
+    if not server._checks_slot.acquire(blocking=False):
+        return 429, {"error": "busy"}
+    try:
+        sheet = _cli()._load_task(root, task_id)
+        linked = _pull_request_url(sheet)
+        recorded = _review_head(sheet)
+        if (sheet.id != task_id or data.get("linked") is not bool(linked) or (linked and linked != url)
+                or data.get("review_head") != recorded):
+            return 409, {"error": "changed"}
+        report = pr_checks.inspect_pr(url)
+        latest = _cli()._load_task(root, task_id)
+        if (latest.id != task_id or _pull_request_url(latest) != linked or _review_head(latest) != recorded
+                or (latest.branch, latest.status) != (sheet.branch, sheet.status)):
+            return 409, {"error": "changed"}
+        # A pasted URL is a temporary lookup, never a new task association.
+        local = None
+        if linked and latest.branch:
+            try:
+                local = gitops.resolve_commit(f"refs/heads/{latest.branch}", root)
+            except GitError:
+                pass
+        report.update(linked=bool(linked), review_head=recorded if linked else None, local_head=local)
+        return 200, report
+    except pr_checks.Unavailable as exc:
+        return (409 if str(exc) == "changed" else 502), {"error": str(exc)}
+    finally:
+        server._checks_slot.release()
 
 
 def _extract_issue_meta(sheet: Sheet | None) -> tuple[str | None, str | None]:
@@ -205,6 +241,7 @@ def _progress_rows(sheets: list[Sheet], note_dir: Path | None) -> list[dict]:
         {
             "id": s.id, "title": s.title, "agent": s.agent, "branch": s.branch,
             "status": s.status, "depends": s.depends, "pr_url": _pull_request_url(s),
+            **({"review_head": head} if (head := _review_head(s)) else {}),
             "created_at": _created_at(s),
             "latest_note": _note_preview(note_dir, s.id) if s.status in checks.ACTIVE_STATUSES else None,
         }
@@ -308,6 +345,8 @@ def _payload_tasks(
         row["issue_url"] = issue_url
         if pr_url := _pull_request_url(sheet):
             row["pr_url"] = pr_url
+        if sheet and (head := _review_head(sheet)):
+            row["review_head"] = head
         if activity_state != "ready" and row.get("stale"):
             # Do not declare an agent idle while evidence is still arriving.
             row.update(stale=False, stale_reason=None)
@@ -386,6 +425,8 @@ def _payload_task(
     payload["issue_url"] = issue_url
     if pr_url := _pull_request_url(sheet):
         payload["pr_url"] = pr_url
+    if review_head := _review_head(sheet):
+        payload["review_head"] = review_head
     return payload
 
 
@@ -1893,6 +1934,7 @@ class _ServeServer(ThreadingHTTPServer):
         self._conn_sem = threading.BoundedSemaphore(self.max_connections)
         self._sse_sem = threading.BoundedSemaphore(self.max_sse_connections)
         self._stop_event = threading.Event()
+        self._checks_slot = threading.Lock()
         self._write_lock = threading.Lock()
         self._runner_lock = threading.Lock()
         self._active_runs: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2409,6 +2451,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 ws_payload = _payload_workspace(self.server.workspace, active)
                 ws_payload["read_only"] = bool(self.server.read_only)
                 ws_payload["demo"] = bool(self.server.demo)
+                if self.server.redact:
+                    ws_payload["redacted"] = True
                 ws_payload["repo_name"] = (
                     active
                     or (self.server.repo_root.name if self.server.repo_root else None)
@@ -2659,6 +2703,11 @@ class _RequestHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_json_body()
+            if match := re.fullmatch(r"/api/v1/tasks/([^/]+)/pr-checks", path):
+                repo_root, _ = self._resolve_repo(query)
+                status, payload = _pr_inspection(self.server, repo_root, match[1], body)
+                self._send_json(payload, status=status)
+                return
             repo_root, cfg, _sheets_list, _ = self._context(query)
             if path == "/api/v1/issues/preview":
                 status, payload = _action_preview_issue(self.server, repo_root, body)

@@ -118,8 +118,11 @@ def measure_transfer(server, baseline: bool) -> dict:
     optional = []
     if not baseline or "/inbox.js" in serve.STATIC_FILES:
         optional = [("/inbox.js", b"export function buildInbox"), ("/inbox.css", b".inbox-list")]
+    checks = []
+    if not baseline or "/pr-checks.js" in serve.STATIC_FILES:
+        checks = [("/pr-checks.js", b"export function mountChecks"), ("/pr-checks.css", b".checks-run")]
     raw, cold, repeat = {}, {}, {}
-    for path, needle in assets + optional:
+    for path, needle in assets + optional + checks:
         code, _, body = read(path, {})
         assert code == 200 and needle in body
         if path == "/" and getattr(server, "low_resource", False):
@@ -149,7 +152,9 @@ def measure_transfer(server, baseline: bool) -> dict:
             "first_zh_bytes": zh(cold), "reload_zh_bytes": zh(repeat),
             "not_modified": sum(repeat[path] == 0 for path, _ in assets),
             "inbox_zh_bytes": sum(cold[path] for path, _ in optional),
-            "inbox_not_modified": sum(repeat[path] == 0 for path, _ in optional)}
+            "inbox_not_modified": sum(repeat[path] == 0 for path, _ in optional),
+            "pr_checks_bytes": sum(cold[path] for path, _ in checks),
+            "pr_checks_not_modified": sum(repeat[path] == 0 for path, _ in checks)}
 
 
 def measure(baseline: bool) -> dict:
@@ -361,6 +366,8 @@ def main():
                 ("Default static resources returning HTTP 304 across both locales", ["not_modified"]),
                 ("Extra bytes on first opening the inbox, gzip", ["inbox_zh_bytes"]),
                 ("Inbox resources returning HTTP 304", ["inbox_not_modified"]),
+                ("Extra bytes on first opening PR checks, gzip", ["pr_checks_bytes"]),
+                ("PR check resources returning HTTP 304", ["pr_checks_not_modified"]),
                 ("Board JSON body, bytes", ["board_json_bytes"]),
                 ("Rows per note update per tab", ["note", "rows"]),
                 ("SSE bytes for one note update per tab", ["note", "event_bytes"]),
@@ -406,6 +413,8 @@ def main():
     assert report["first_zh_bytes"] < report["console_zh_bytes"] // 2
     assert report["inbox_not_modified"] == 2
     assert 0 < report["inbox_zh_bytes"] <= 7 * 1024
+    assert report["pr_checks_not_modified"] == 2
+    assert 0 < report["pr_checks_bytes"] <= 8 * 1024
     # Cap the default entry independently of which ancestor is compared.
     assert report["first_zh_bytes"] <= 140 * 1024
     if old:

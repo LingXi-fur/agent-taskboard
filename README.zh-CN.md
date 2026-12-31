@@ -49,6 +49,8 @@ atb scan --fail-on overlap             # 未提交重叠、自动合并重叠也
 
 **回来先看哪一项？** 在演示看板的任务总数旁打开「协作台」。先看 `T003` 和 `T004` 为什么冲突，再看 `T008` 在等谁。点进前置任务 `T002` 就能预览交接摘要。[试一遍完整流程](https://github.com/LingXi-fur/agent-taskboard/blob/61fbdb61471e5cd6c1a17fc97228d6212620a172/docs/console-interactions.md#协作台)。
 
+**失败邮件里的那次检查后来通过了吗？** 在演示协作台点 `T002` 的「PR 检查」，可以看到一条重试后通过的运行和另一条仍失败的工作流。在本机可写看板里点「从 GitHub 读取」，才会通过 `gh` 查询 PR 当前提交。不会后台轮询或重跑。
+
 扫描只使用本地 Git 数据，保持工作树和索引不变，不读取助手会话记录。报告包含分支名和相对路径，分享前请检查。[扫描边界与退出码](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.zh-CN.md#扫描现有工作树) · [反馈试用体验](https://github.com/LingXi-fur/agent-taskboard/issues/new/choose)
 
 <details>
@@ -383,6 +385,7 @@ created = 2026-11-14T08:00:00Z
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json]` | 只读观察本机 8 大工具会话并映射至任务 |
 | `atb stats [--since DATE] [--agent NAME] [--json]` | 按 Agent 统计产出、返工率、周期中位/P90、测试失败率与 Token 预算 |
 | `atb export --json [--since DATE] [--max-days N] [--no-cache]` | 有版本号的只读 JSON 导出（含按证据切段的会话与 Token 用量） |
+| `atb ci --pr URL [--limit N] [--json]` | 只读核对 GitHub PR 当前提交的 Actions，按运行归并多次尝试。 |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json]` | 只读汇总 GitHub Actions，区分真失败与 Runner 容量不足取消 |
 | `atb gc [ID...] [--apply] [--foreign ...] [--json]` / `atb doctor [--json]` | 安全清理已完成遗留 worktree / 一次性环境、模板、`[runners.*]`、钩子、`agent-runs` `.gitignore`、`archive` 与适配器体检 |
 | `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | 默认 dry-run 预览：安全归档 `done`/`dropped` 任务单至 `.taskboard/archive/`，支持列表与恢复 |

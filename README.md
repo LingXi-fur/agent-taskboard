@@ -49,6 +49,8 @@ atb scan --fail-on overlap         # also flag pending edits and clean overlaps
 
 **Which task needs you first?** In the demo, open **Coordination inbox** beside the task count. Compare the conflict between `T003` and `T004` with `T008` waiting for `T002`. Follow the prerequisite and preview a brief before copying it. [Try the walkthrough](https://github.com/LingXi-fur/agent-taskboard/blob/61fbdb61471e5cd6c1a17fc97228d6212620a172/docs/console-interactions.md#coordination-inbox).
 
+**Did that failed check recover?** In the demo, open **PR checks** on `T002` to see a retry that passed alongside a separate failing workflow. In a writable local board, choose **Read from GitHub** to check the PR's current commit with `gh`. No background polling or reruns.
+
 The scanner uses local Git data, leaves worktrees and indexes alone, and skips agent logs. Reports include branch names and relative paths. Review them before sharing. [Scan limits and exit codes](https://github.com/LingXi-fur/agent-taskboard/blob/main/docs/guide.md#scan-existing-worktrees) · [Tell us where you got stuck](https://github.com/LingXi-fur/agent-taskboard/issues/new/choose)
 
 <details>
@@ -384,6 +386,7 @@ created = 2026-11-14T08:00:00Z
 | `atb sessions [--since SPEC] [--adapter NAME] [--redact] [--json]` | Observe local sessions across 8 built-in adapters mapped to tasks |
 | `atb stats [--since DATE] [--agent NAME] [--json]` | Per-agent throughput, rework rate, cycle median/P90, test failure rate, and token budgets |
 | `atb export --json [--since DATE] [--max-days N] [--no-cache]` | Versioned read-only JSON export of tasks, segmented sessions, and token usage |
+| `atb ci --pr URL [--limit N] [--json]` | Check Actions for one GitHub PR head and group retries by run. |
 | `atb ci [--repo OWNER/NAME] [--branch NAME] [--limit N] [--json]` | Read-only GitHub Actions summary separating real failures from runner-capacity cancellations |
 | `atb gc [ID...] [--apply] [--foreign ...] [--json]` / `atb doctor [--json]` | Clean merged leftovers safely / run one-shot environment, template, `[runners.*]`, hook, `agent-runs` `.gitignore`, `archive` & adapter health checks |
 | `atb archive [ID ...] [--before DATE] [--older-than DAYS] [--keep-recent N] [--apply] [--list] [--restore ID] [--lang en\|zh] [--json]` | Dry-run by default: safely archive eligible `done`/`dropped` sheets into `.taskboard/archive/`, list, or restore |

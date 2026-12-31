@@ -775,6 +775,18 @@ def fetch_ci_report(
 
 def cmd_ci(args: argparse.Namespace) -> int:
     """CLI handler for ``atb ci``."""
+    if getattr(args, "pr", None) is not None:
+        from . import pr_checks
+
+        try:
+            if args.repo is not None or args.branch is not None:
+                raise pr_checks.Unavailable("scope")
+            result = pr_checks.inspect_pr(args.pr, limit=args.limit)
+        except pr_checks.Unavailable as exc:
+            raise AtbError(pr_checks.message(str(exc), args.lang)) from None
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else pr_checks.render(result, args.lang))
+        return 0
+
     report = fetch_ci_report(
         repo=args.repo,
         branch=args.branch,

@@ -5,6 +5,11 @@ All notable changes to `atb` are documented in this file.
 
 ## [Unreleased]
 
+### PR checks / PR 检查
+
+- Inspect a PR's current commit from a task or with `atb ci --pr URL`. Compare the local and recorded commits, group workflow retries and preview a handoff. Reads are manual and the demo stays offline.
+- 在任务详情或协作台核对 PR 当前提交，按运行归并重试，保留失败步骤、版本差异和未分配运行机的记录。仅手动查询，支持预览和复制交接摘要。
+
 ### Coordination inbox / 协作台
 
 - [Trace prerequisites](docs/console-interactions.md#coordination-inbox), distinguish Git conflicts from pending edits and preview a shareable brief on demand. / [查看前置关系](docs/console-interactions.md#协作台)，区分提交冲突与未提交重叠，按需生成交接预览。

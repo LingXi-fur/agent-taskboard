@@ -104,7 +104,7 @@ export function firstPrerequisite({ items }, id) {
 
 // Keep board filters, keyboard focus and writes outside this component. No
 // network requests or timers are needed to traverse the dependency graph.
-export function createInbox(host, { t, openTask, copy, clearCopies }) {
+export function createInbox(host, { t, openTask, copy, clearCopies, showChecks }) {
   const label = (key, params) => t(`inbox.${key}`, params);
   const groups = ["all", "act", "wait", "watch"];
   const pageSize = 5;
@@ -240,6 +240,10 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
     }, "ctrl-btn ctrl-btn-accent");
     toggle.setAttribute("aria-expanded", String(preview));
     actions.append(open, toggle);
+    if (showChecks && (row.pr_url || row.status === "review")) {
+      const checks = control("checks", t("prChecks.title"), () => showChecks(row.id, checks), "ctrl-btn");
+      actions.append(checks);
+    }
     info.append(actions);
     if (preview) {
       const section = el("div", "inbox-brief");
@@ -345,7 +349,7 @@ export function createInbox(host, { t, openTask, copy, clearCopies }) {
     // Only signatures of visible evidence are needed here. A new /tasks
     // response may differ only in age counters or a private note.
     const key = JSON.stringify([lang, next.result.map(({ row, reason, waits, unknown, pairs, next, drift, flags }) =>
-      [row.id, row.agent, row.title, row.status, row.ready, row.test, reason, waits, unknown,
+      [row.id, row.agent, row.title, row.status, row.ready, row.test, row.pr_url, reason, waits, unknown,
         pairs.map(({ code, peer, files }) => [code, peer, files.length, files.slice(0, 3)]),
         next, drift?.length, drift?.slice(0, 3), [...flags]])]);
     if (signature === key) return;
