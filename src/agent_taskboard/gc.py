@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from fnmatch import fnmatch
+import errno
 import os
-import shutil
+import stat
 import subprocess
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from . import checks, config, gitops, sheet as sheet_mod
@@ -15,6 +16,33 @@ from .gitops import _same_directory
 from .sheet import Sheet
 
 GC_STATUSES = ("done", "dropped")
+
+
+def _is_reparse(info: os.stat_result) -> bool:
+    return bool(
+        getattr(info, "st_reparse_tag", 0)
+        or (
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+    )
+
+
+def _is_valid_worktree_dir(path: Path) -> bool:
+    """True only when ``path`` and its ``.git`` marker are plain non-linked entries."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or _is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+        return False
+    try:
+        git_info = (path / ".git").lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(git_info.st_mode) or _is_reparse(git_info):
+        return False
+    return stat.S_ISREG(git_info.st_mode) or stat.S_ISDIR(git_info.st_mode)
 
 
 def is_branch_merged(branch: str, target: str, cwd: str | Path) -> bool:
@@ -61,8 +89,8 @@ def evaluate_candidate(
     merged_branches: set[str] | None = None,
 ) -> dict[str, Any]:
     """Classify one ``done`` or ``dropped`` task for garbage collection."""
-    worktree_path = checks.resolve_worktree(cfg, sheet)
-    has_worktree = worktree_path.exists()
+    worktree_path = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+    has_worktree = os.path.lexists(worktree_path)
     branch_name = sheet.branch or None
     has_branch = case_match = False
     if branch_name:
@@ -87,8 +115,18 @@ def evaluate_candidate(
         }
 
     if has_worktree:
+        if not _is_valid_worktree_dir(worktree_path):
+            return {
+                "id": sheet.id,
+                "status": sheet.status,
+                "worktree": worktree_str,
+                "branch": branch_str,
+                "action": "skip: dirty",
+                "reason": "worktree path is not a valid git worktree",
+            }
         try:
-            dirty = gitops.uncommitted_files(worktree_path)
+            with gitops.per_worktree():
+                dirty = gitops.uncommitted_files(worktree_path)
         except gitops.GitError as exc:
             return {
                 "id": sheet.id,
@@ -224,6 +262,7 @@ def _is_commit_merged(oid: str, target: str, cwd: str | Path) -> bool:
         ["git", "merge-base", "--is-ancestor", oid, target_oid],
         cwd=str(cwd),
         env=gitops.git_env(),
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -264,7 +303,8 @@ def _check_worktree_ancestry(
         if error := _check_merged(sheet_branch, target, repo_root):
             return error
     try:
-        live_branch = gitops.current_branch(cwd=worktree)
+        with gitops.per_worktree():
+            live_branch = gitops.current_branch(cwd=worktree)
     except (gitops.GitError, OSError) as exc:
         return f"cannot inspect worktree branch: {exc}"
     if require_branch_match and branch and live_branch != branch:
@@ -277,7 +317,8 @@ def _check_worktree_ancestry(
         if target is None:
             return "cannot verify merge status of detached worktree: target branch unknown"
         try:
-            head_oid = gitops.rev_parse("HEAD", cwd=worktree)
+            with gitops.per_worktree():
+                head_oid = gitops.rev_parse("HEAD", cwd=worktree)
         except (gitops.GitError, OSError) as exc:
             return f"cannot inspect worktree HEAD: {exc}"
         if not _is_commit_merged(head_oid, target, repo_root):
@@ -327,29 +368,36 @@ def apply_candidate(
             and task_id not in (".", "..")
         ):
             task_file = Path(repo_root) / ".taskboard" / "tasks" / f"{task_id}.md"
-            if task_file.is_file():
+            if not task_file.is_symlink() and task_file.is_file():
                 try:
                     sheet_branch = sheet_mod.parse(task_file.read_text(encoding="utf-8")).branch or None
                 except (SheetError, OSError, UnicodeDecodeError):
                     pass
     worktree = candidate.get("worktree")
     if worktree:
-        if _same_directory(Path(worktree), invoking_root or repo_root):
+        wt_path = Path(worktree)
+        if not wt_path.is_absolute():
+            wt_path = Path(repo_root) / wt_path
+        invoker = invoking_root or repo_root
+        if not _is_valid_worktree_dir(wt_path):
+            return f"worktree {worktree!r} is not a valid git worktree"
+        if _same_directory(invoker, wt_path) or _contains_cwd(wt_path, Path.cwd()):
             return "refusing to remove the invoking checkout"
         try:
-            if gitops.uncommitted_files(worktree):
-                return f"worktree {worktree!r} has uncommitted changes"
+            with gitops.per_worktree():
+                if gitops.uncommitted_files(wt_path):
+                    return f"worktree {worktree!r} has uncommitted changes"
         except (gitops.GitError, OSError) as exc:
             return f"cannot inspect worktree status: {exc}"
         if action == "remove":
             if error := _check_worktree_ancestry(
-                worktree, branch, effective_target, repo_root, sheet_branch=sheet_branch
+                wt_path, branch, effective_target, repo_root, sheet_branch=sheet_branch
             ):
                 return error
-        if _same_directory(Path(worktree), invoking_root or repo_root):
+        if _same_directory(invoker, wt_path) or _contains_cwd(wt_path, Path.cwd()):
             return "refusing to remove the invoking checkout"
         try:
-            gitops.worktree_remove(worktree, cwd=repo_root)
+            gitops.worktree_remove(wt_path, cwd=repo_root)
         except (gitops.GitError, OSError) as exc:
             return f"worktree_remove failed: {exc}"
 
@@ -463,6 +511,7 @@ def _git_text(args: list[str], cwd: str | Path) -> subprocess.CompletedProcess:
         ["git", *args],
         cwd=str(cwd),
         env=gitops.git_env(),
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -537,7 +586,8 @@ def _foreign_entry(
     ignored: list[str] = []
     if not prunable:
         try:
-            entries = gitops.uncommitted_entries(path)
+            with gitops.per_worktree():
+                entries = gitops.uncommitted_entries(path)
         except gitops.GitError as exc:
             prunable = True
             entries = []
@@ -736,6 +786,115 @@ def collect_foreign_worktrees(
     return items
 
 
+_USE_DIR_FD = (
+    os.open in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.rmdir in os.supports_dir_fd
+    and os.lstat in os.supports_dir_fd
+    and os.listdir in os.supports_fd
+    and hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+)
+
+
+def _safe_relative_parts(relative: str) -> tuple[str, ...] | None:
+    if not isinstance(relative, str) or "\x00" in relative or "\\" in relative:
+        return None
+    cleaned = relative.rstrip("/")
+    if not cleaned or cleaned.startswith("/") or PureWindowsPath(cleaned).drive:
+        return None
+    parts = tuple(cleaned.split("/"))
+    if any(part in ("", ".", "..") for part in parts) or parts[0].lower() == ".git":
+        return None
+    return parts
+
+
+def _rmtree_dir_fd(parent_fd: int, name: str) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    child_fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        for entry_name in os.listdir(child_fd):
+            info = os.lstat(entry_name, dir_fd=child_fd)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                os.unlink(entry_name, dir_fd=child_fd)
+            else:
+                _rmtree_dir_fd(child_fd, entry_name)
+    finally:
+        os.close(child_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _remove_leaf_dir_fd(root_fd: int, parts: tuple[str, ...]) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    opened: list[int] = []
+    cur_fd = root_fd
+    try:
+        for part in parts[:-1]:
+            cur_fd = os.open(part, flags, dir_fd=cur_fd)
+            opened.append(cur_fd)
+        leaf = parts[-1]
+        info = os.lstat(leaf, dir_fd=cur_fd)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            os.unlink(leaf, dir_fd=cur_fd)
+        else:
+            _rmtree_dir_fd(cur_fd, leaf)
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+
+
+def _unlink_or_chmod(target: Path, *, allow_chmod: bool = True) -> None:
+    try:
+        os.unlink(target)
+    except PermissionError:
+        if os.name != "nt" or not allow_chmod:
+            raise
+        os.chmod(target, stat.S_IWRITE)
+        os.unlink(target)
+
+
+def _rmdir_or_chmod(target: Path, *, allow_chmod: bool = True) -> None:
+    try:
+        os.rmdir(target)
+    except PermissionError:
+        if os.name != "nt" or not allow_chmod:
+            raise
+        os.chmod(target, stat.S_IWRITE)
+        os.rmdir(target)
+
+
+def _rmtree_checked(directory: Path) -> None:
+    for entry_name in os.listdir(directory):
+        child = directory / entry_name
+        info = child.lstat()
+        is_link = stat.S_ISLNK(info.st_mode) or _is_reparse(info)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            _unlink_or_chmod(child, allow_chmod=not is_link)
+        elif _is_reparse(info):
+            _rmdir_or_chmod(child, allow_chmod=False)
+        else:
+            _rmtree_checked(child)
+    _rmdir_or_chmod(directory, allow_chmod=True)
+
+
+def _remove_leaf_checked(root_dir: Path, parts: tuple[str, ...]) -> None:
+    cur = root_dir
+    for part in parts[:-1]:
+        cur = cur / part
+        info = cur.lstat()
+        if stat.S_ISLNK(info.st_mode) or _is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+            raise OSError(f"refusing to traverse linked or non-directory parent: {part!r}")
+    target = cur / parts[-1]
+    info = target.lstat()
+    is_link = stat.S_ISLNK(info.st_mode) or _is_reparse(info)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        _unlink_or_chmod(target, allow_chmod=not is_link)
+    elif _is_reparse(info):
+        _rmdir_or_chmod(target, allow_chmod=False)
+    else:
+        _rmtree_checked(target)
+
+
 def _discard_ignored_untracked(
     path: str | Path,
     ignore_untracked: list[str],
@@ -748,32 +907,78 @@ def _discard_ignored_untracked(
     so these paths must go first. Tracked files are never touched here.
     """
     root = Path(path)
+    if not _is_valid_worktree_dir(root):
+        return f"worktree {str(root)!r} is not a valid git worktree", 0
     try:
-        entries = gitops.uncommitted_entries(root)
+        initial_stat = root.lstat()
+    except OSError as exc:
+        return f"cannot stat worktree root {str(root)!r}: {exc}", 0
+    try:
+        with gitops.per_worktree():
+            entries = gitops.uncommitted_entries(root)
     except (gitops.GitError, OSError) as exc:
         return f"cannot inspect worktree status: {exc}", 0
     # Validate the entire fresh status before deleting even the first allowed file.
-    allowed = []
+    allowed: list[tuple[str, tuple[str, ...]]] = []
     for status, paths in entries:
         if status != "??":
             return f"worktree {str(root)!r} has uncommitted tracked changes", 0
         for relative in paths:
             if not _ignored_untracked(relative, ignore_untracked):
                 return f"worktree has a non-ignored untracked file {relative!r}", 0
-            allowed.append(relative)
+            parts = _safe_relative_parts(relative)
+            if parts is None:
+                return f"refusing unsafe ignored untracked path {relative!r}", 0
+            allowed.append((relative, parts))
     if allowed and before_delete is not None:
         if err := before_delete():
             return err, 0
-    for relative in allowed:
-        target = root / relative
+    if not allowed:
+        return None, 0
+    if not _is_valid_worktree_dir(root):
+        return f"worktree {str(root)!r} is not a valid git worktree", 0
+    root_fd: int | None = None
+    if _USE_DIR_FD:
         try:
-            if target.is_symlink() or not target.is_dir():
-                target.unlink()
-            else:
-                shutil.rmtree(target)
+            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd_stat = os.fstat(root_fd)
+            if not stat.S_ISDIR(fd_stat.st_mode) or not os.path.samestat(initial_stat, fd_stat):
+                os.close(root_fd)
+                root_fd = None
+                return f"worktree root changed during cleanup: {str(root)!r}", 0
         except OSError as exc:
-            return f"cannot delete ignored untracked {relative!r}: {exc}", len(allowed)
-    return None, len(allowed)
+            if root_fd is not None:
+                os.close(root_fd)
+                root_fd = None
+            if exc.errno not in (errno.ENOTSUP, errno.ENOSYS, errno.EINVAL):
+                return f"cannot open worktree root {str(root)!r}: {exc}", 0
+    if root_fd is None:
+        try:
+            fresh_stat = root.lstat()
+        except OSError as exc:
+            return f"cannot stat worktree root {str(root)!r}: {exc}", 0
+        if (
+            stat.S_ISLNK(fresh_stat.st_mode)
+            or _is_reparse(fresh_stat)
+            or not stat.S_ISDIR(fresh_stat.st_mode)
+            or not os.path.samestat(initial_stat, fresh_stat)
+        ):
+            return f"worktree root changed during cleanup: {str(root)!r}", 0
+    removed = 0
+    try:
+        for relative, parts in allowed:
+            try:
+                if root_fd is not None:
+                    _remove_leaf_dir_fd(root_fd, parts)
+                else:
+                    _remove_leaf_checked(root, parts)
+                removed += 1
+            except OSError as exc:
+                return f"cannot delete ignored untracked {relative!r}: {exc}", removed
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    return None, removed
 
 
 def apply_foreign_worktree(

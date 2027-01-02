@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from . import checks, config, gitops, scope
@@ -39,13 +40,34 @@ _SCOPE_BADGES: dict[str, tuple[str, str]] = {
 }
 
 
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x9b[0-9;?]*[ -/]*[@-~]|\x1b[@-_]"
+)
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]+")
+
+
+def _sanitize_terminal_text(text: str) -> str:
+    """Neutralize untrusted terminal escapes and control characters (preserving tabs)."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    return _CTRL_CHARS_RE.sub(" ", cleaned)
+
+
 def _validate_file_path(file_path: str | None) -> str | None:
     if file_path is None:
         return None
+    if not isinstance(file_path, str):
+        raise AtbError(f"invalid diff file path: {file_path!r}")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in file_path):
+        raise AtbError(f"invalid diff file path: {file_path!r}")
     cleaned = file_path.strip()
     if not cleaned:
         return None
-    if "\x00" in cleaned or cleaned.startswith("-") or cleaned.startswith("/") or ".." in Path(cleaned).parts:
+    if (
+        "\\" in cleaned
+        or cleaned.startswith(("-", "/", ":"))
+        or bool(PureWindowsPath(cleaned).drive or PureWindowsPath(cleaned).anchor)
+        or any(part == ".." or part.lower() == ".git" for part in cleaned.split("/"))
+    ):
         raise AtbError(f"invalid diff file path: {file_path!r}")
     return cleaned
 
@@ -149,9 +171,71 @@ def parse_unified_diff(
     hunk: dict[str, Any] | None = None
     old_no = 0
     new_no = 0
+    old_rem = 0
+    new_rem = 0
     file_line_count = 0
 
-    for line in raw.splitlines():
+    if not raw:
+        return files
+    raw_lines = raw[:-1].split("\n") if raw.endswith("\n") else raw.split("\n")
+
+    for raw_line in raw_lines:
+        line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+
+        if current is not None and hunk is not None and (old_rem > 0 or new_rem > 0):
+            if line == r"\ No newline at end of file":
+                continue
+            if line.startswith("+") and new_rem > 0:
+                current["additions"] += 1
+                if file_line_count < max_lines_per_file:
+                    hunk["lines"].append({
+                        "kind": "add",
+                        "old_no": None,
+                        "new_no": new_no,
+                        "text": line[1:],
+                    })
+                    file_line_count += 1
+                else:
+                    current["truncated"] = True
+                new_no += 1
+                new_rem -= 1
+                continue
+            if line.startswith("-") and old_rem > 0:
+                current["deletions"] += 1
+                if file_line_count < max_lines_per_file:
+                    hunk["lines"].append({
+                        "kind": "del",
+                        "old_no": old_no,
+                        "new_no": None,
+                        "text": line[1:],
+                    })
+                    file_line_count += 1
+                else:
+                    current["truncated"] = True
+                old_no += 1
+                old_rem -= 1
+                continue
+            if (line.startswith(" ") or not line) and old_rem > 0 and new_rem > 0:
+                if file_line_count < max_lines_per_file:
+                    hunk["lines"].append({
+                        "kind": "ctx",
+                        "old_no": old_no,
+                        "new_no": new_no,
+                        "text": line[1:] if line else "",
+                    })
+                    file_line_count += 1
+                else:
+                    current["truncated"] = True
+                old_no += 1
+                new_no += 1
+                old_rem -= 1
+                new_rem -= 1
+                continue
+            # Unexpected non-hunk line (e.g. truncated or synthetic diff): leave hunk mode.
+            old_rem = 0
+            new_rem = 0
+            hunk = None
+
         if line.startswith("diff --git "):
             # diff --git a/foo b/bar
             rest = line[len("diff --git "):]
@@ -168,12 +252,16 @@ def parse_unified_diff(
             }
             files.append(current)
             hunk = None
+            old_rem = 0
+            new_rem = 0
             file_line_count = 0
             continue
 
         if current is None:
             continue
 
+        if line == r"\ No newline at end of file":
+            continue
         if line.startswith("new file mode "):
             current["status"] = "A"
             continue
@@ -205,56 +293,13 @@ def parse_unified_diff(
         match = _HUNK_RE.match(line)
         if match:
             old_no = int(match.group(1))
+            old_rem = int(match.group(2)) if match.group(2) is not None else 1
             new_no = int(match.group(3))
+            new_rem = int(match.group(4)) if match.group(4) is not None else 1
             hunk = {"header": line, "lines": []}
-            if not current["truncated"]:
+            if file_line_count < max_lines_per_file:
                 current["hunks"].append(hunk)
             continue
-
-        if hunk is None:
-            continue
-        if line == r"\ No newline at end of file":
-            continue
-
-        if line.startswith("+"):
-            current["additions"] += 1
-            if file_line_count < max_lines_per_file:
-                hunk["lines"].append({
-                    "kind": "add",
-                    "old_no": None,
-                    "new_no": new_no,
-                    "text": line[1:],
-                })
-                file_line_count += 1
-            else:
-                current["truncated"] = True
-            new_no += 1
-        elif line.startswith("-"):
-            current["deletions"] += 1
-            if file_line_count < max_lines_per_file:
-                hunk["lines"].append({
-                    "kind": "del",
-                    "old_no": old_no,
-                    "new_no": None,
-                    "text": line[1:],
-                })
-                file_line_count += 1
-            else:
-                current["truncated"] = True
-            old_no += 1
-        elif line.startswith(" "):
-            if file_line_count < max_lines_per_file:
-                hunk["lines"].append({
-                    "kind": "ctx",
-                    "old_no": old_no,
-                    "new_no": new_no,
-                    "text": line[1:],
-                })
-                file_line_count += 1
-            else:
-                current["truncated"] = True
-            old_no += 1
-            new_no += 1
 
     return files
 
@@ -274,13 +319,19 @@ def _run_diff(
         "GIT_ICASE_PATHSPECS",
     ):
         env.pop(key, None)
-    proc = subprocess.Popen(
-        ["git", "-c", "core.quotePath=false", *argv],
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
+    try:
+        proc = subprocess.Popen(
+            ["git", "--literal-pathspecs", "-c", "core.quotePath=false", *argv],
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except FileNotFoundError as exc:
+        raise AtbError("git executable not found") from exc
+    except OSError as exc:
+        raise AtbError(f"failed to run git diff: {exc}") from exc
     chunks: list[bytes] = []
     total = 0
     truncated = False
@@ -354,6 +405,38 @@ def _annotate_scope(files: list[dict[str, Any]], sheet: Sheet) -> list[dict[str,
     return files
 
 
+def _is_valid_worktree_dir(path: Path) -> bool:
+    """True only when ``path`` and its ``.git`` marker are plain non-linked entries."""
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_reparse_tag", 0)
+        or (
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+        or not stat.S_ISDIR(info.st_mode)
+    ):
+        return False
+    try:
+        git_info = (path / ".git").lstat()
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(git_info.st_mode)
+        or getattr(git_info, "st_reparse_tag", 0)
+        or (
+            getattr(git_info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+    ):
+        return False
+    return stat.S_ISREG(git_info.st_mode) or stat.S_ISDIR(git_info.st_mode)
+
+
 def task_diff(
     repo_root: Path,
     cfg: config.Config,
@@ -384,32 +467,38 @@ def task_diff(
     trunc_committed = False
     if include_committed:
         base_ref = target_ref or gitops.local_branch_ref(sheet.base, repo_root)
-        argv = [
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-relative",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--unified=3",
-            "-M",
-            f"{base_ref}...refs/heads/{sheet.branch}",
-            "--",
-        ]
-        if safe_file:
-            argv.append(safe_file)
-        raw_committed, trunc_committed = _run_diff(argv, repo_root, max_bytes)
-        committed_files = _annotate_scope(
-            parse_unified_diff(raw_committed, max_lines_per_file=max_lines_per_file),
-            sheet,
-        )
+        if base_ref and not base_ref.startswith("-") and not sheet.branch.startswith("-"):
+            argv = [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-relative",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--unified=3",
+                "-M",
+                f"{base_ref}...refs/heads/{sheet.branch}",
+                "--",
+            ]
+            if safe_file:
+                argv.append(safe_file)
+            with gitops.per_worktree():
+                raw_committed, trunc_committed = _run_diff(argv, repo_root, max_bytes)
+            committed_files = _annotate_scope(
+                parse_unified_diff(raw_committed, max_lines_per_file=max_lines_per_file),
+                sheet,
+            )
 
     uncommitted_files: list[dict[str, Any]] = []
     trunc_uncommitted = False
     if include_uncommitted:
-        worktree = checks.resolve_worktree(cfg, sheet)
-        if worktree.is_dir():
+        worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+        if (
+            _is_valid_worktree_dir(worktree)
+            and not gitops._same_directory(repo_root, worktree)
+            and checks.RegisteredWorktrees(repo_root).contains(worktree.resolve())
+        ):
             wt_argv = [
                 "diff",
                 "--no-color",
@@ -421,10 +510,12 @@ def task_diff(
                 "--unified=3",
                 "-M",
                 "HEAD",
+                "--",
             ]
             if safe_file:
-                wt_argv.extend(["--", safe_file])
-            raw_wt, trunc_uncommitted = _run_diff(wt_argv, worktree, max_bytes // 2)
+                wt_argv.append(safe_file)
+            with gitops.per_worktree():
+                raw_wt, trunc_uncommitted = _run_diff(wt_argv, worktree, max_bytes // 2)
             if raw_wt.strip():
                 uncommitted_files = _annotate_scope(
                     parse_unified_diff(raw_wt, max_lines_per_file=max_lines_per_file),
@@ -465,13 +556,13 @@ def _scope_badge(scope_value: str | None, use_color: bool) -> tuple[str, str]:
     if key in _SCOPE_BADGES:
         plain, code = _SCOPE_BADGES[key]
         return plain, _style(plain, code, use_color)
-    plain = f"[{key}]"
+    plain = _sanitize_terminal_text(f"[{key}]")
     return plain, plain
 
 
 def _display_path(entry: dict[str, Any]) -> str:
-    path = str(entry.get("path") or "")
-    old_path = str(entry.get("old_path") or path)
+    path = _sanitize_terminal_text(str(entry.get("path") or ""))
+    old_path = _sanitize_terminal_text(str(entry.get("old_path") or path))
     if old_path and old_path != path:
         return f"{old_path} -> {path}"
     return path
@@ -480,7 +571,7 @@ def _display_path(entry: dict[str, Any]) -> str:
 def _render_stat_block(files: list[dict[str, Any]], use_color: bool) -> list[str]:
     rows: list[tuple[str, str, str, str, str, str, bool]] = []
     for entry in files:
-        status = str(entry.get("status") or "M")
+        status = _sanitize_terminal_text(str(entry.get("status") or "M"))
         path_text = _display_path(entry)
         ins_text = f"+{int(entry.get('additions') or 0)}"
         del_text = f"-{int(entry.get('deletions') or 0)}"
@@ -543,9 +634,9 @@ def _render_stat_block(files: list[dict[str, Any]], use_color: bool) -> list[str
 
 
 def _render_file_diff(entry: dict[str, Any], use_color: bool) -> list[str]:
-    path = str(entry.get("path") or "")
-    old_path = str(entry.get("old_path") or path)
-    status = str(entry.get("status") or "M")
+    path = _sanitize_terminal_text(str(entry.get("path") or ""))
+    old_path = _sanitize_terminal_text(str(entry.get("old_path") or path))
+    status = _sanitize_terminal_text(str(entry.get("status") or "M"))
     additions = int(entry.get("additions") or 0)
     deletions = int(entry.get("deletions") or 0)
     is_binary = bool(entry.get("binary"))
@@ -576,12 +667,12 @@ def _render_file_diff(entry: dict[str, Any], use_color: bool) -> list[str]:
         lines.append(_style(f"--- {old_hdr}", _ANSI_BOLD, use_color))
         lines.append(_style(f"+++ {new_hdr}", _ANSI_BOLD, use_color))
         for hunk in hunks:
-            header = str(hunk.get("header") or "")
+            header = _sanitize_terminal_text(str(hunk.get("header") or ""))
             if header:
                 lines.append(_style(header, _ANSI_CYAN, use_color))
             for item in hunk.get("lines") or ():
                 kind = item.get("kind")
-                text = str(item.get("text") or "")
+                text = _sanitize_terminal_text(str(item.get("text") or ""))
                 if kind == "add":
                     lines.append(_style(f"+{text}", _ANSI_GREEN, use_color))
                 elif kind == "del":

@@ -19,13 +19,15 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import config, gitops, scope, sheet
+from . import config, gitops, scope, sheet, storage
 from .errors import AtbError, GitError, SheetError
 
 #: Hook names managed by ``atb hooks``.
@@ -97,6 +99,7 @@ def _run_git(
             ["git", *args],
             cwd=str(cwd) if cwd is not None else None,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -202,23 +205,115 @@ def _check_append_shebang(path: Path, existing: str) -> None:
         )
 
 
-def _write_hook_file(path: Path, content: str) -> None:
-    """Write ``content`` with LF line endings and executable mode ``0o755``."""
-    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
-    with path.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write(normalized)
-    if os.name != "nt":
-        path.chmod(0o755)
+_MAX_HOOK_BYTES = 1024 * 1024
+
+
+def _is_reparse(info: os.stat_result) -> bool:
+    return bool(
+        getattr(info, "st_reparse_tag", 0)
+        or (
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+    )
+
+
+def _is_linked_hook(path: Path) -> bool:
+    """True when ``path`` is a symlink or Windows reparse point."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise AtbError(f"cannot inspect hook path {path}: {exc}") from exc
+    return stat.S_ISLNK(info.st_mode) or _is_reparse(info)
+
+
+def _read_hook_bytes(path: Path, *, max_bytes: int = _MAX_HOOK_BYTES) -> tuple[bytes, int]:
+    """Read a regular non-linked hook file atomically with ``O_NOFOLLOW`` and size cap."""
+    try:
+        before = path.lstat()
+    except OSError as exc:
+        raise AtbError(f"cannot read hook {path}: {exc}") from exc
+    if stat.S_ISLNK(before.st_mode) or _is_reparse(before):
+        raise AtbError(f"refusing to read symlinked hook: {path}")
+    if not stat.S_ISREG(before.st_mode):
+        raise AtbError(f"hook path is not a regular file: {path}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise AtbError(f"cannot open hook {path}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if (
+            _is_reparse(info)
+            or not stat.S_ISREG(info.st_mode)
+            or not os.path.samestat(before, info)
+        ):
+            raise AtbError(f"refusing to read changed or linked hook: {path}")
+        mode = stat.S_IMODE(info.st_mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise AtbError(f"cannot read hook {path}: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise AtbError(f"hook file exceeds {max_bytes} bytes: {path}")
+    return raw, mode
+
+
+def _write_hook_file(path: Path, content: str, *, mode: int | None = 0o755) -> None:
+    """Atomically write ``content`` with LF line endings and mode ``mode``."""
+    if _is_linked_hook(path):
+        raise AtbError(f"refusing to modify symlinked hook: {path}")
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(normalized)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.name != "nt" and mode is not None:
+            os.chmod(tmp_path, mode)
+        if _is_linked_hook(path):
+            raise AtbError(f"refusing to modify symlinked hook: {path}")
+        storage.replace_atomic(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _is_executable(path: Path) -> bool:
-    """Return whether ``path`` exists and is executable."""
-    if not path.is_file():
+    """Return whether ``path`` exists as a regular file and is executable."""
+    try:
+        if _is_linked_hook(path) or not path.is_file():
+            return False
+    except (AtbError, OSError):
         return False
     if os.name == "nt":
         return os.access(path, os.X_OK)
     try:
-        return bool(path.stat().st_mode & 0o111)
+        return bool(path.lstat().st_mode & 0o111)
     except OSError:
         return False
 
@@ -617,15 +712,19 @@ def install_hooks(
     plan: list[tuple[str, Path, str, str]] = []
     for hook in selected:
         hook_path = hooks_dir / hook
+        if _is_linked_hook(hook_path):
+            raise AtbError(f"refusing to modify symlinked hook: {hook_path}")
         if hook_path.is_dir():
             raise AtbError(f"hook path is a directory: {hook_path}")
+        if os.path.lexists(hook_path) and not hook_path.is_file():
+            raise AtbError(f"hook path is not a regular file: {hook_path}")
 
         block = _render_managed_block(hook)
-        if not hook_path.exists():
+        if not os.path.lexists(hook_path):
             plan.append((hook, hook_path, "installed", f"#!/bin/sh\n{block}"))
             continue
 
-        raw_bytes = hook_path.read_bytes()
+        raw_bytes, _orig_mode = _read_hook_bytes(hook_path)
         existing = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
         if _BLOCK_RE.search(existing) is not None:
@@ -697,27 +796,43 @@ def uninstall_hooks(
     selected = _validate_hooks(hooks)
     hooks_dir = resolve_hooks_dir(repo_root)
 
+    # Plan and validate every selected hook before mutating disk so a linked or
+    # unreadable later hook never leaves an earlier hook half-uninstalled.
+    plan: list[tuple[str, Path, str, str, int | None]] = []
+    for hook in selected:
+        hook_path = hooks_dir / hook
+        if _is_linked_hook(hook_path):
+            raise AtbError(f"refusing to modify symlinked hook: {hook_path}")
+        if not os.path.lexists(hook_path) or not hook_path.is_file():
+            plan.append((hook, hook_path, "not_installed", "", None))
+            continue
+
+        raw_bytes, file_mode = _read_hook_bytes(hook_path)
+        orig_mode = file_mode if os.name != "nt" else None
+        existing = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        remainder, found = _strip_managed_block(existing)
+        if not found:
+            plan.append((hook, hook_path, "not_installed", "", None))
+            continue
+
+        if _has_custom_content(remainder):
+            plan.append((hook, hook_path, "stripped", remainder, orig_mode))
+        else:
+            plan.append((hook, hook_path, "removed", "", None))
+
     removed: list[str] = []
     stripped: list[str] = []
     not_installed: list[str] = []
 
-    for hook in selected:
-        hook_path = hooks_dir / hook
-        if not hook_path.is_file():
+    for hook, hook_path, action, remainder, orig_mode in plan:
+        if action == "not_installed":
             not_installed.append(hook)
-            continue
-
-        existing = hook_path.read_text(encoding="utf-8", errors="replace")
-        remainder, found = _strip_managed_block(existing)
-        if not found:
-            not_installed.append(hook)
-            continue
-
-        if _has_custom_content(remainder):
-            with hook_path.open("w", encoding="utf-8", newline="\n") as handle:
-                handle.write(remainder)
+        elif action == "stripped":
+            _write_hook_file(hook_path, remainder, mode=orig_mode)
             stripped.append(hook)
         else:
+            if _is_linked_hook(hook_path):
+                raise AtbError(f"refusing to modify symlinked hook: {hook_path}")
             hook_path.unlink()
             removed.append(hook)
 
@@ -737,7 +852,17 @@ def hooks_status(repo_root: Path) -> dict[str, Any]:
 
     for hook in MANAGED_HOOKS:
         hook_path = hooks_dir / hook
-        if not hook_path.is_file():
+        try:
+            if _is_linked_hook(hook_path) or not os.path.lexists(hook_path) or not hook_path.is_file():
+                per_hook[hook] = {
+                    "installed": False,
+                    "custom_present": False,
+                    "executable": False,
+                    "path": str(hook_path),
+                }
+                continue
+            raw_bytes, file_mode = _read_hook_bytes(hook_path)
+        except (AtbError, OSError):
             per_hook[hook] = {
                 "installed": False,
                 "custom_present": False,
@@ -746,10 +871,10 @@ def hooks_status(repo_root: Path) -> dict[str, Any]:
             }
             continue
 
-        text = hook_path.read_text(encoding="utf-8", errors="replace")
+        text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         remainder, installed = _strip_managed_block(text)
         custom_present = _has_custom_content(remainder) if installed else True
-        executable = _is_executable(hook_path)
+        executable = os.access(hook_path, os.X_OK) if os.name == "nt" else bool(file_mode & 0o111)
         if installed:
             installed_count += 1
         per_hook[hook] = {

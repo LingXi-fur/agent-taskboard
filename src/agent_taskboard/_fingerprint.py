@@ -234,6 +234,24 @@ def _git_line(path: Path, parent: _Directory | None = None, *, directory_ctx=_di
     return os.fsdecode(line)
 
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+    *(f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "123456789¹²³"),
+})
+_WINDOWS_RESERVED_CHARS = frozenset('<>:"/\\|?*' + "".join(chr(code) for code in range(32)))
+
+
+def _is_windows_reserved(name: str) -> bool:
+    """Match CPython's Windows reserved-name check without deprecated PurePath.is_reserved()."""
+    if not name:
+        return False
+    if name[-1] in (".", " "):
+        return name not in (".", "..")
+    if _WINDOWS_RESERVED_CHARS.intersection(name):
+        return True
+    return name.partition(".")[0].rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES
+
+
 def _pointer_path(base: Path, value: str) -> Path:
     """Normalize Git's relative paths without resolving arbitrary host paths."""
     raw = value.replace("\\", "/")
@@ -251,7 +269,7 @@ def _pointer_path(base: Path, value: str) -> Path:
         parts = path.parts
     for name in parts:
         if (name == ".." or ":" in name or name.endswith((" ", "."))
-                or PureWindowsPath(name).is_reserved()):
+                or _is_windows_reserved(name)):
             raise ValueError("invalid Git component")
     return _native_path(base.joinpath(*parts))
 
@@ -273,7 +291,7 @@ def _is_valid_ref(ref: str) -> bool:
         or any(
             name in ("", ".", "..")
             or name.endswith((" ", "."))
-            or PureWindowsPath(name).is_reserved()
+            or _is_windows_reserved(name)
             for name in names
         )
     )

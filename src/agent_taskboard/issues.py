@@ -18,6 +18,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .errors import AtbError
+from .sheet import scan_markdown
 
 _ISSUE_FIELDS = "number,title,body,labels,url,state"
 
@@ -26,7 +27,6 @@ _ISSUE_NUMBER_RE = re.compile(r"\A[1-9][0-9]*\Z")
 #: GitHub ``owner/repo`` slug (ASCII letters, digits, ``_``, ``.``, ``-``).
 _REPO_SLUG_RE = re.compile(r"\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _UNCHECKED_TASK_RE = re.compile(r"^\s*[-*+]\s+\[\s\]\s+(.+?)\s*$")
 
 MAX_ACCEPTANCE_ITEMS = 12
@@ -120,13 +120,17 @@ def _validate_number(raw: str) -> str:
 def _validate_repo(raw: str) -> str:
     if not isinstance(raw, str):
         raise AtbError("repo must be a string in 'owner/repo' format")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw):
+        raise AtbError(
+            f"invalid repository {raw!r}; expected 'owner/repo'"
+        )
     cleaned = raw.strip()
     if not _REPO_SLUG_RE.fullmatch(cleaned) or cleaned.startswith("-"):
         raise AtbError(
             f"invalid repository {raw!r}; expected 'owner/repo'"
         )
     owner, name = cleaned.split("/", 1)
-    if owner in (".", "..") or name in (".", ".."):
+    if owner in (".", "..") or name in (".", "..") or owner.startswith("-") or name.startswith("-"):
         raise AtbError(
             f"invalid repository {raw!r}; expected 'owner/repo'"
         )
@@ -147,8 +151,10 @@ def parse_issue_ref(raw: str) -> tuple[str, str | None]:
     """
     if not isinstance(raw, str):
         raise AtbError("issue reference must be a string")
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw):
+        raise AtbError(f"invalid issue reference {raw!r}")
     text = raw.strip()
-    if not text or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+    if not text or any(ch.isspace() for ch in text):
         raise AtbError(f"invalid issue reference {raw!r}")
 
     if "://" in text:
@@ -188,18 +194,30 @@ def parse_issue_ref(raw: str) -> tuple[str, str | None]:
 # Fetching via gh (read-only)
 # --------------------------------------------------------------------------- #
 
+_ANSI_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x9b[0-9;?]*[ -/]*[@-~]|\x1b[@-_]"
+)
 _SECRET_TOKEN_RE = re.compile(
-    r"(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|Bearer\s+\S+)",
-    re.IGNORECASE,
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b"
+    r"|(?i:\bauthorization\s*:\s*(?:bearer|token|basic)\s+\S+)"
+    r"|(?i:\bbearer\s+[A-Za-z0-9._~+/=-]{6,})"
+    r'|(?i:(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_-]{0,32}[_-])?token["\']?(?:\s*[:=]\s*|\s+)["\']?(?:(?=[A-Za-z0-9._~+/=-]*[0-9_+/=-])[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{20,})["\']?)'
 )
 
 
+def _clean_single_line(value: Any) -> str:
+    raw = str(value or "")
+    cleaned = _ANSI_RE.sub("", raw)
+    cleaned = re.sub(r"[\r\n\x00-\x1f\x7f-\x9f]+", " ", cleaned)
+    return cleaned.strip()
+
+
 def _first_error_line(text: str) -> str:
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            cleaned = "".join(ch if ord(ch) >= 0x20 and ord(ch) != 0x7F else " " for ch in stripped)
-            cleaned = _SECRET_TOKEN_RE.sub("[redacted]", cleaned)
+    for line in re.split(r"\r\n|\n|\r", text):
+        cleaned = _ANSI_RE.sub("", line)
+        cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", cleaned)
+        cleaned = _SECRET_TOKEN_RE.sub("[redacted]", cleaned).strip()
+        if cleaned:
             return cleaned[:200]
     return ""
 
@@ -298,9 +316,9 @@ def fetch_issue(
     if isinstance(raw_labels, list):
         for item in raw_labels:
             if isinstance(item, dict):
-                name = str(item.get("name") or "").strip()
+                name = _clean_single_line(item.get("name"))
             elif isinstance(item, str):
-                name = item.strip()
+                name = _clean_single_line(item)
             else:
                 name = ""
             if name and name not in labels:
@@ -312,11 +330,11 @@ def fetch_issue(
     return {
         "number": issue_number,
         "ref": canonical_ref,
-        "title": str(payload.get("title") or "").strip(),
+        "title": _clean_single_line(payload.get("title")),
         "body": str(payload.get("body") or ""),
         "labels": labels,
-        "url": str(payload.get("url") or "").strip(),
-        "state": str(payload.get("state") or "").strip(),
+        "url": _clean_single_line(payload.get("url")),
+        "state": _clean_single_line(payload.get("state")),
         "repo": target_repo,
     }
 
@@ -325,43 +343,21 @@ def fetch_issue(
 # Body parsing & task-sheet rendering
 # --------------------------------------------------------------------------- #
 
-def _update_fence(line: str, fence_marker: str | None) -> tuple[str | None, bool]:
-    """Track fenced code blocks; return ``(new_marker, is_fence_line)``."""
-    match = _FENCE_RE.match(line)
-    if not match:
-        return fence_marker, False
-    token = match.group(1)
-    if fence_marker is None:
-        return token, True
-    if token[0] == fence_marker[0] and len(token) >= len(fence_marker):
-        stripped = line.strip()
-        if stripped == token[0] * len(stripped):
-            return None, True
-    return fence_marker, False
-
-
 def extract_acceptance_items(body: str) -> list[str]:
     """Extract unchecked Markdown task-list lines (deduplicated, trimmed, max 12)."""
     if not body:
         return []
 
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
     items: list[str] = []
     seen: set[str] = set()
-    fence_marker: str | None = None
 
-    for line in text.split("\n"):
-        new_marker, is_fence = _update_fence(line, fence_marker)
-        if is_fence:
-            fence_marker = new_marker
+    for row in scan_markdown(body):
+        if row.fenced:
             continue
-        if fence_marker is not None:
-            continue
-
-        match = _UNCHECKED_TASK_RE.match(line)
+        match = _UNCHECKED_TASK_RE.match(row.text)
         if not match:
             continue
-        cleaned = match.group(1).strip()
+        cleaned = _clean_single_line(match.group(1))
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             items.append(cleaned)
@@ -371,9 +367,17 @@ def extract_acceptance_items(body: str) -> list[str]:
     return items
 
 
+def _open_fence(text: str) -> str | None:
+    """Return the active opening fence marker if ``text`` leaves a fenced block open."""
+    rows = list(scan_markdown(text))
+    if not rows:
+        return None
+    return rows[-1].open_fence or None
+
+
 def _clean_excerpt(body: str, *, max_chars: int = MAX_EXCERPT_CHARS) -> str:
     """Collapse excessive blank lines and cap ``body`` to ``max_chars``."""
-    if not body:
+    if not body or max_chars <= 0:
         return ""
 
     text = body.replace("\r\n", "\n").replace("\r", "\n")
@@ -394,20 +398,31 @@ def _clean_excerpt(body: str, *, max_chars: int = MAX_EXCERPT_CHARS) -> str:
         collapsed.pop()
 
     cleaned = "\n".join(collapsed)
-    if not cleaned or len(cleaned) <= max_chars:
-        return cleaned
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_chars:
+        dangling = _open_fence(cleaned)
+        if dangling is None:
+            return cleaned
+        closed = f"{cleaned}\n{dangling}"
+        if len(closed) <= max_chars:
+            return closed
 
-    truncated = cleaned[: max(1, max_chars - 1)].rstrip()
-    # Close an open fenced code block if truncation cut inside one.
-    fence_marker: str | None = None
-    for line in truncated.split("\n"):
-        fence_marker, _ = _update_fence(line, fence_marker)
-    if fence_marker is not None:
-        closing = f"\n{fence_marker}\n…"
-        head_budget = max(0, max_chars - len(closing))
-        truncated = cleaned[:head_budget].rstrip()
-        return f"{truncated}{closing}" if truncated else closing.lstrip("\n")
-    return f"{truncated}…"
+    budget = max(0, max_chars - 1)
+    while True:
+        candidate = cleaned[:budget].rstrip()
+        if not candidate:
+            return "…" if max_chars >= 1 else ""
+        active = _open_fence(candidate)
+        if active is None:
+            return f"{candidate}…"
+        closing = f"\n{active}\n…"
+        if len(candidate) + len(closing) <= max_chars:
+            return f"{candidate}{closing}"
+        next_budget = max(0, max_chars - len(closing))
+        if next_budget >= budget:
+            next_budget = budget - 1
+        budget = next_budget
 
 
 def _is_zh(lang: str) -> bool:
@@ -417,19 +432,20 @@ def _is_zh(lang: str) -> bool:
 def render_issue_body(issue: dict[str, Any], *, lang: str = "en") -> str:
     """Render a task-sheet Markdown body from a normalized ``issue`` dict."""
     zh = _is_zh(lang)
-    url = str(issue.get("url") or "").strip()
+    url = _clean_single_line(issue.get("url"))
     number = issue.get("number")
-    ref = str(issue.get("ref") or "").strip()
+    ref = _clean_single_line(issue.get("ref"))
     if not ref and isinstance(number, int) and not isinstance(number, bool):
         ref = f"#{number}"
     source_display = url or ref
 
     raw_labels = issue.get("labels") or []
-    labels = [
-        str(label).strip()
-        for label in raw_labels
-        if isinstance(label, str) and label.strip()
-    ]
+    labels: list[str] = []
+    for label in raw_labels:
+        if isinstance(label, str):
+            clean_label = _clean_single_line(label)
+            if clean_label:
+                labels.append(clean_label)
     raw_body = str(issue.get("body") or "")
     excerpt = _clean_excerpt(raw_body)
 
