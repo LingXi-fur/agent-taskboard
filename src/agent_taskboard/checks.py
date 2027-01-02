@@ -899,11 +899,11 @@ def compute_conflicts(
         record_overlap(result, a, b, common, local_a | local_b | pending, conflicts)
 
     try:
-        target_head = (
-            target_tip
-            if target_tip is not None
-            else gitops.resolve_local_branch(cfg.target, cwd=repo_root)
-        )
+        if target_tip is not None:
+            target_head = target_tip
+        else:
+            ref = base_ref(cfg, repo_root)
+            target_head = gitops.rev_parse(ref or cfg.target, cwd=repo_root)
     except gitops.GitError:
         target_head = None
     if target_head:

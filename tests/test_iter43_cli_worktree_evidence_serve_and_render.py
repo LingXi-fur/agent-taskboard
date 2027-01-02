@@ -340,13 +340,13 @@ class TestIter43WorktreeIsolationAndRefs(unittest.TestCase):
                     checks.task_uncommitted(task, cfg, repo_root=repo),
                 )
                 # compute_conflicts with branches=None, target_tip=None, explicit changes
-                # genuinely exercises gitops.resolve_local_branch(cfg.target, ...) for drift.
+                # genuinely exercises base_ref(cfg, repo) + rev_parse("refs/heads/main") for drift.
                 (repo / "src" / "app.py").write_text("main = 9\n", encoding="utf-8")
                 _git(repo, "add", "src/app.py")
                 _git(repo, "commit", "-qm", "main drift")
                 with mock.patch.object(
-                    gitops, "resolve_local_branch", wraps=gitops.resolve_local_branch
-                ) as spy_resolve:
+                    gitops, "rev_parse", wraps=gitops.rev_parse
+                ) as spy_rev:
                     res = checks.compute_conflicts(
                         [task],
                         cfg,
@@ -356,7 +356,10 @@ class TestIter43WorktreeIsolationAndRefs(unittest.TestCase):
                         target_tip=None,
                     )
                 self.assertEqual(res["drift"], [{"task": "T001", "files": ["src/app.py"]}])
-                self.assertGreaterEqual(spy_resolve.call_count, 1)
+                self.assertTrue(
+                    any(call.args and call.args[0] == "refs/heads/main" for call in spy_rev.call_args_list),
+                    spy_rev.call_args_list,
+                )
 
                 # _worktree_checksum resolves refs/heads/main and skips plain non-git dirs.
                 cs1 = serve._worktree_checksum(repo, cfg, [task])
