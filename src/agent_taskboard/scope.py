@@ -9,48 +9,64 @@ directory.
 
 from __future__ import annotations
 
-import re
 from typing import Iterable
 
 
 def _match_segment(segment: str, pattern: str) -> bool:
-    """Match a single path segment (no ``/``) against a segment pattern."""
-    regex = []
-    for char in pattern:
-        if char == "*":
-            regex.append(".*")
-        elif char == "?":
-            regex.append(".")
+    """Match a single path segment (no ``/``) in O(|segment| * |pattern|) time.
+
+    Matches every character including ``\\n`` (so filenames with embedded
+    newlines cannot bypass ``deny`` rules) and collapses consecutive ``*``
+    wildcards without regex backtracking.
+    """
+    si = pi = 0
+    n, m = len(segment), len(pattern)
+    star_pi = -1
+    star_si = 0
+    while si < n:
+        if pi < m and pattern[pi] == "*":
+            while pi < m and pattern[pi] == "*":
+                pi += 1
+            star_pi = pi - 1
+            star_si = si
+        elif pi < m and (pattern[pi] == "?" or pattern[pi] == segment[si]):
+            si += 1
+            pi += 1
+        elif star_pi != -1:
+            star_si += 1
+            si = star_si
+            pi = star_pi + 1
         else:
-            regex.append(re.escape(char))
-    return re.fullmatch("".join(regex), segment) is not None
+            return False
+    while pi < m and pattern[pi] == "*":
+        pi += 1
+    return pi == m
 
 
 def _match_parts(path_parts: list[str], pattern_parts: list[str]) -> bool:
-    """Match path segments against pattern segments in O(|path| * |pattern|)."""
+    """Match path segments against pattern segments iteratively in O(|path| * |pattern|)."""
+    pi = qi = 0
     n, m = len(path_parts), len(pattern_parts)
-    memo: dict[tuple[int, int], bool] = {}
-
-    def _go(i: int, j: int) -> bool:
-        if j == m:
-            return i == n
-        key = (i, j)
-        cached = memo.get(key)
-        if cached is not None:
-            return cached
-        head = pattern_parts[j]
-        if head == "**":
-            res = _go(i, j + 1) or (i < n and _go(i + 1, j))
-        elif i >= n:
-            res = False
-        elif _match_segment(path_parts[i], head):
-            res = _go(i + 1, j + 1)
+    star_qi = -1
+    star_pi = 0
+    while pi < n:
+        if qi < m and pattern_parts[qi] == "**":
+            while qi < m and pattern_parts[qi] == "**":
+                qi += 1
+            star_qi = qi - 1
+            star_pi = pi
+        elif qi < m and _match_segment(path_parts[pi], pattern_parts[qi]):
+            pi += 1
+            qi += 1
+        elif star_qi != -1:
+            star_pi += 1
+            pi = star_pi
+            qi = star_qi + 1
         else:
-            res = False
-        memo[key] = res
-        return res
-
-    return _go(0, 0)
+            return False
+    while qi < m and pattern_parts[qi] == "**":
+        qi += 1
+    return qi == m
 
 
 def match(path: str, pattern: str) -> bool:

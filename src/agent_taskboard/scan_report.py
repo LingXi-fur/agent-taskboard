@@ -39,9 +39,15 @@ def render_report(data: dict, lang: str, *, demo: bool = False) -> str:
 
 
 def write_report(data: dict, path: Path, lang: str) -> None:
+    from . import storage
+
     html = render_report(data, lang)
     try:
-        with path.open("x", encoding="utf-8") as handle:
+        safe = storage.prepare_safe_output_path(path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise AtbError(f"cannot write --html report: {exc}") from exc
+    try:
+        with safe.open("x", encoding="utf-8") as handle:
             handle.write(html)
     except FileExistsError as exc:
         raise AtbError("report already exists. Choose a new --html filename.") from exc

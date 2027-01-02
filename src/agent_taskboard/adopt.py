@@ -27,15 +27,26 @@ _ZH_WARNINGS = {
 
 
 def _read_sheets(root: Path) -> list[Sheet]:
+    from . import storage
+
     tasks = root / ".taskboard" / "tasks"
-    if tasks.parent.is_symlink() or tasks.is_symlink():
-        raise AtbError(f"refusing to read symlinked task directory: {tasks}")
+    try:
+        if storage._is_linked(tasks.parent) or storage._is_linked(tasks):
+            raise AtbError(f"refusing to read symlinked task directory: {tasks}")
+        if not tasks.is_dir():
+            return []
+        entries = sorted(
+            (p for p in tasks.iterdir() if p.suffix.lower() == ".md"),
+            key=lambda p: (p.name.casefold(), p.suffix != ".md", p.name),
+        )
+    except OSError as exc:
+        raise AtbError(f"cannot inspect task directory {tasks}: {exc}") from exc
     sheets = []
-    for path in sorted(tasks.glob("*.md")):
-        if path.is_symlink() or not path.is_file():
-            continue
+    for path in entries:
         try:
-            sheet = parse(path.read_text(encoding="utf-8"))
+            if storage._is_linked(path) or not path.is_file():
+                continue
+            sheet = parse(storage._read_regular_bytes(path).decode("utf-8"))
         except (OSError, UnicodeError, SheetError) as exc:
             raise SheetError(f"{path.name}: cannot verify task ownership: {exc}") from exc
         sheets.append(sheet)
@@ -269,6 +280,14 @@ def render_adopt(payload: dict[str, Any], *, lang: str = "en") -> str:
     for warning in payload["warnings"]:
         lines.append(f"注意  {_ZH_WARNINGS.get(warning, warning)}" if zh else f"Warning  {warning}")
     lines.append(f"{'下一步' if zh else 'Next'}  atb check {task_id} --test")
-    # Keep control characters in checkout names and dirty paths off the terminal.
-    return "\n".join(line if line.isprintable() else json.dumps(line, ensure_ascii=False)[1:-1]
-                     for line in lines)
+    # Keep C0/C1 control characters and BiDi overrides in checkout names and dirty paths off the terminal.
+    def _safe_line(line: str) -> str:
+        safe = line if line.isprintable() else json.dumps(line, ensure_ascii=False)[1:-1]
+        return "".join(
+            f"\\u{ord(ch):04x}"
+            if (0x7F <= ord(ch) <= 0x9F or 0x2028 <= ord(ch) <= 0x202E or 0x2066 <= ord(ch) <= 0x2069)
+            else ch
+            for ch in safe
+        )
+
+    return "\n".join(_safe_line(line) for line in lines)

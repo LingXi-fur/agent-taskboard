@@ -86,7 +86,7 @@ def _structured_diffstat(
 
 def _md_cell(text: str) -> str:
     """Escape text for safe inclusion inside a Markdown table cell."""
-    return text.replace("\r\n", " ").replace("\n", " ").replace("|", r"\|")
+    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("|", r"\|")
 
 
 def _md_code(text: str) -> str:
@@ -615,10 +615,14 @@ def render_pr_markdown(data: dict[str, Any], *, lang: str = "en") -> str:
             else f"Progress Notes ({len(task_notes)})"
         )
         note_lines = [f"<details><summary>{notes_title}</summary>", ""]
+        _details_close_re = re.compile(r"</\s*details(?=\s|/|>|$)[^>]*>", flags=re.IGNORECASE)
         for note in task_notes:
             ts = str(note.get("timestamp") or "").strip()
-            author = str(note.get("by") or "").strip()
-            raw_text = str(note.get("text") or "").replace("\r\n", "\n")
+            author = _details_close_re.sub(
+                lambda m: "&lt;" + m.group(0)[1:], str(note.get("by") or "").strip()
+            )
+            raw_text = str(note.get("text") or "").replace("\r\n", "\n").replace("\r", "\n")
+            raw_text = _details_close_re.sub(lambda m: "&lt;" + m.group(0)[1:], raw_text)
             text_lines = raw_text.split("\n") if raw_text else [""]
             prefix_parts: list[str] = []
             if ts:

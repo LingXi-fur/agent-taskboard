@@ -7,6 +7,7 @@ branch, or worktree.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shlex
@@ -220,16 +221,20 @@ _TEXTS: dict[str, dict[str, str]] = {
 
 _TERMINAL_ESCAPE = re.compile(
     r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|\Z)"  # OSC
-    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]",  # CSI
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|\Z)"  # DCS/SOS/PM/APC
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # CSI
+    r"|\x1b[ -/]*[0-~]",  # 2-byte / nF ESC
     re.DOTALL,
 )
+_BIDI_OR_CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
 def _sanitize_terminal_text(text: str) -> str:
-    """Remove terminal sequences and nonprintable characters before layout."""
-    if text.isprintable():
+    """Remove terminal sequences, BiDi overrides, and nonprintable characters before layout."""
+    if text.isprintable() and not _BIDI_OR_CTRL.search(text):
         return text
     text = _TERMINAL_ESCAPE.sub("", text)
+    text = _BIDI_OR_CTRL.sub("", text)
     return "".join(ch for ch in text if ch.isprintable())
 
 
@@ -301,9 +306,15 @@ def _pad(text: str, target_width: int, *, right: bool = False) -> str:
 
 
 def _fmt_idle(seconds: Any) -> str:
-    if seconds is None:
+    if seconds is None or isinstance(seconds, bool):
         return "—"
-    sec = max(0, int(seconds))
+    try:
+        val = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        return "—"
+    if not math.isfinite(val):
+        return "—"
+    sec = max(0, int(val))
     if sec < 60:
         return f"{sec}s"
     if sec < 3600:
@@ -314,12 +325,14 @@ def _fmt_idle(seconds: Any) -> str:
 
 
 def _fmt_duration(seconds: Any) -> str:
-    if seconds is None:
+    if seconds is None or isinstance(seconds, bool):
         return ""
     try:
         val = float(seconds)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return str(seconds)
+    if not math.isfinite(val):
+        return ""
     if val < 0:
         val = 0.0
     if val < 60:

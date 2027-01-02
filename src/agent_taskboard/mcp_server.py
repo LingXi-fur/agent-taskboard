@@ -506,10 +506,21 @@ class McpServer:
         return tools
 
     def _validate_id(self, task_id: Any) -> str:
-        tid = str(task_id or "").strip()
+        if not isinstance(task_id, str):
+            raise AtbError(f"invalid task id: {task_id!r}")
+        tid = task_id.strip()
         if not tid or not _cli()._TASK_ID_RE.fullmatch(tid):
             raise AtbError(f"invalid task id: {task_id!r}")
         return tid
+
+    def _optional_str(self, args: dict[str, Any], key: str, default: str | None = None) -> str | None:
+        if key not in args or args[key] is None:
+            return default
+        val = args[key]
+        if not isinstance(val, str):
+            raise AtbError(f"{key} must be a string")
+        cleaned = val.strip()
+        return cleaned if cleaned else default
 
     def _call_tool(self, name: str, args: dict[str, Any]) -> Any:
         if name in ("atb_scan", "atb_handoff"):
@@ -534,7 +545,7 @@ class McpServer:
             return payload
 
         if name == "atb_next":
-            agent_filter = str(args.get("agent") or "").strip() or None
+            agent_filter = self._optional_str(args, "agent")
             sheets = cli._load_tasks(self.repo_root)
             return next_cmd.collect_next(
                 self.repo_root, cfg, sheets, agent=agent_filter
@@ -551,7 +562,7 @@ class McpServer:
 
         if name == "atb_prompt":
             tid = self._validate_id(args.get("id"))
-            lang = str(args.get("lang") or "en")
+            lang = self._optional_str(args, "lang", "en") or "en"
             return serve._task_prompt(self.repo_root, cfg, tid, lang=lang)
 
         if name == "atb_conflicts":
@@ -606,12 +617,12 @@ class McpServer:
 
         if name == "atb_diff":
             tid = self._validate_id(args.get("id"))
-            file_path = str(args.get("file") or "").strip() or None
+            file_path = self._optional_str(args, "file")
             return serve._payload_diff(self.repo_root, cfg, tid, file_path=file_path)
 
         if name == "atb_stats":
-            since_raw = str(args.get("since") or "").strip() or None
-            agent_filter = str(args.get("agent") or "").strip() or None
+            since_raw = self._optional_str(args, "since")
+            agent_filter = self._optional_str(args, "agent")
             sheets = cli._load_tasks(self.repo_root)
             return serve._payload_stats(
                 self.repo_root, cfg, sheets, since_raw=since_raw, agent=agent_filter
@@ -621,15 +632,15 @@ class McpServer:
             tid = self._validate_id(args.get("id"))
             include_notes = _strict_bool(args, "include_notes", True)
             task = cli._load_task(self.repo_root, tid)
-            lang = str(args.get("lang") or "en")
+            lang = self._optional_str(args, "lang", "en") or "en"
             return pr.build_pr(
                 self.repo_root, cfg, task, include_notes=include_notes, lang=lang
             )
 
         if name == "atb_standup":
-            since_raw = str(args.get("since") or "24h").strip() or "24h"
-            agent_filter = str(args.get("agent") or "").strip() or None
-            lang = str(args.get("lang") or "en")
+            since_raw = self._optional_str(args, "since", "24h") or "24h"
+            agent_filter = self._optional_str(args, "agent")
+            lang = self._optional_str(args, "lang", "en") or "en"
             if lang not in ("en", "zh"):
                 lang = "en"
             sheets = cli._load_tasks(self.repo_root)
@@ -923,8 +934,20 @@ class McpServer:
         req_id = msg.get("id")
         params = msg.get("params", {})
 
+        # Per JSON-RPC 2.0, id must be str, number (excluding bool / non-finite), or null.
+        valid_id = (
+            req_id is None
+            or isinstance(req_id, str)
+            or (
+                isinstance(req_id, (int, float))
+                and not isinstance(req_id, bool)
+                and (not isinstance(req_id, float) or (req_id == req_id and abs(req_id) < float("inf")))
+            )
+        )
+        if has_id and not valid_id:
+            return _jsonrpc_error(None, -32600, "Invalid Request: id must be a string, number, or null")
         if not isinstance(method, str):
-            return _jsonrpc_error(req_id, -32600, "Invalid Request")
+            return _jsonrpc_error(req_id if valid_id else None, -32600, "Invalid Request")
         # Per JSON-RPC 2.0, any message without "id" is a notification and
         # must never produce a response. Also ignore id=None notifications.
         if not has_id or req_id is None:
@@ -987,7 +1010,10 @@ class McpServer:
             if method == "tools/list":
                 return _jsonrpc_result(req_id, {"tools": self._tools()})
             if method == "tools/call":
-                tool_name = str(params.get("name") or "")
+                raw_name = params.get("name")
+                if not isinstance(raw_name, str) or not raw_name.strip():
+                    return _jsonrpc_error(req_id, -32602, "tool name must be a non-empty string")
+                tool_name = raw_name
                 tool_args = params.get("arguments")
                 if tool_args is None:
                     tool_args = {}

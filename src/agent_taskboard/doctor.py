@@ -242,12 +242,21 @@ def _check_sheets(repo_root: Path) -> tuple[dict[str, Any], list[Sheet]]:
             problems.append(f"{path.name} refused (not a regular file)")
             continue
         try:
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or getattr(st, "st_reparse_tag", 0)
+                or (getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+            ):
+                problems.append(f"{path.name} refused (symlink or reparse point)")
+                continue
             if not path.resolve().is_relative_to(resolved_tasks):
                 problems.append(f"{path.name} refused (outside .taskboard/tasks)")
                 continue
-            text = path.read_text(encoding="utf-8")
+            from . import storage
+
+            text = storage._read_regular_bytes(path).decode("utf-8")
             sheet = parse(text)
-        except (AtbError, UnicodeDecodeError, OSError) as exc:
+        except (AtbError, UnicodeDecodeError, OSError, RuntimeError) as exc:
             problems.append(f"{path.name} failed to parse ({exc})")
             continue
         if path.stem != sheet.id:
@@ -1031,6 +1040,7 @@ def _gitignored_paths(repo_root: Path, rel_paths: list[str]) -> dict[str, bool]:
             input=payload,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            timeout=15,
             check=False,
         )
         if proc.returncode == 1:
@@ -1046,7 +1056,7 @@ def _gitignored_paths(repo_root: Path, rel_paths: list[str]) -> dict[str, bool]:
                 p: (p in raw_hits or p.rstrip("/") in norm_hits)
                 for p in rel_paths
             }
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     return {p: _is_path_gitignored(repo_root, p) for p in rel_paths}
 
@@ -1061,17 +1071,22 @@ def _is_path_gitignored(repo_root: Path, rel_path: str) -> bool:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            timeout=15,
             check=False,
         )
         if proc.returncode == 0:
             return True
         if proc.returncode == 1:
             return False
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     gitignore = repo_root / ".gitignore"
     try:
-        text = gitignore.read_text(encoding="utf-8", errors="replace")
+        from . import storage
+
+        text = storage._read_regular_bytes(
+            gitignore, max_bytes=1024 * 1024
+        ).decode("utf-8", errors="replace")
     except OSError:
         return False
     # Without Git, recognize the common directory and file rules only.

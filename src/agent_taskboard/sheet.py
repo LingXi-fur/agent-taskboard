@@ -25,6 +25,7 @@ as inline tables so the sheet survives a parse/dump round trip.
 
 from __future__ import annotations
 
+import os
 import re
 import stat
 import tomllib
@@ -395,8 +396,10 @@ def load_archived_statuses(repo_root: str | Path) -> dict[str, str]:
                 continue
             if not path.resolve().is_relative_to(resolved_archive):
                 continue
-            sheet = parse(path.read_text(encoding="utf-8"))
-        except (SheetError, UnicodeDecodeError, OSError, RuntimeError):
+            from . import storage
+
+            sheet = parse(storage._read_regular_bytes(path).decode("utf-8"))
+        except (SheetError, UnicodeDecodeError, OSError, RuntimeError, ValueError):
             continue
         if sheet.id == path.stem:
             statuses[sheet.id] = sheet.status
@@ -414,7 +417,17 @@ def next_id(tasks_dir: str | Path, prefix: str = "T") -> str:
     scan_dirs: list[Path] = [tasks_dir]
     if tasks_dir.name == "tasks" and tasks_dir.parent.name == ".taskboard":
         arch_dir = tasks_dir.parent / "archive"
-        if not arch_dir.is_symlink() and arch_dir.is_dir():
+        try:
+            ainfo = arch_dir.lstat()
+        except OSError:
+            ainfo = None
+        if (
+            ainfo is not None
+            and stat.S_ISDIR(ainfo.st_mode)
+            and not stat.S_ISLNK(ainfo.st_mode)
+            and not getattr(ainfo, "st_reparse_tag", 0)
+            and not (getattr(ainfo, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+        ):
             scan_dirs.append(arch_dir)
     for folder in scan_dirs:
         if folder.is_dir():
@@ -426,9 +439,9 @@ def next_id(tasks_dir: str | Path, prefix: str = "T") -> str:
         candidate = f"{prefix}{number:03d}"
         if candidate not in taken:
             validate_task_id(candidate)
-            # A differently cased filename can occupy this name on Windows
-            # and case-insensitive macOS volumes.
-            if not any((folder / f"{candidate}.md").exists() for folder in scan_dirs):
+            # A differently cased filename or dangling symlink can occupy this name
+            # on Windows and case-insensitive macOS volumes.
+            if not any(os.path.lexists(folder / f"{candidate}.md") for folder in scan_dirs):
                 return candidate
         number += 1
 

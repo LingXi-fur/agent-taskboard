@@ -7,6 +7,7 @@ never writes anything: adapters are read-only observers.
 
 from __future__ import annotations
 
+import math
 import ntpath
 import os
 import posixpath
@@ -1713,11 +1714,18 @@ def _segment_session(
                 event_tasks.append(None)
             continue
         if task_id is None and stamp is not None:
-            moment = stamp.timestamp()
-            candidates = [
-                candidate for candidate, (start, end) in windows.items()
-                if start <= moment and (end is None or moment < end)
-            ]
+            try:
+                moment = stamp.timestamp()
+            except (ValueError, OverflowError, OSError):
+                moment = None
+            candidates = (
+                [
+                    candidate for candidate, (start, end) in windows.items()
+                    if start <= moment and (end is None or moment < end)
+                ]
+                if moment is not None
+                else []
+            )
             if current is None:
                 # nothing assigned yet: a unique window may claim this event,
                 # unless the session's evidence points at another project.
@@ -1728,6 +1736,7 @@ def _segment_session(
                 current_window = windows.get(current["task"])
                 inside = (
                     current_window is None
+                    or moment is None
                     or (
                         current_window[0] <= moment
                         and (current_window[1] is None or moment < current_window[1])
@@ -1756,10 +1765,15 @@ def _segment_session(
             }
         if event_tasks is not None:
             event_tasks.append(current["task"] if current is not None else None)
-        if current is not None and event.usage:
+        if current is not None and isinstance(event.usage, dict) and event.usage:
             for key in USAGE_KEYS:
                 value = event.usage.get(key)
-                if value is None:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or (isinstance(value, float) and not math.isfinite(value))
+                    or value < 0
+                ):
                     continue
                 current["totals"][key] = current["totals"].get(key, 0) + int(value)
                 current["present"].add(key)

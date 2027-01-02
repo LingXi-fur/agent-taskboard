@@ -726,11 +726,11 @@ def _parse_iso_local(value: Any) -> datetime | None:
     raw = value[:-1] + "+00:00" if value.endswith("Z") else value
     try:
         parsed = datetime.fromisoformat(raw)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone()
+    except (ValueError, OverflowError, OSError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone()
 
 
 def _payload_sessions(
@@ -1338,23 +1338,23 @@ def _load_task_with_revision(repo_root: Path, task_id: str) -> tuple[Sheet, Path
         raise AtbError("invalid task id")
     board_dir = repo_root / ".taskboard"
     tasks_dir = cli._tasks_dir(repo_root)
-    if board_dir.is_symlink() or tasks_dir.is_symlink():
-        raise AtbError(f"task {task_id!r} not found")
-    path = tasks_dir / f"{task_id}.md"
-    if path.is_symlink():
-        raise AtbError(f"task {task_id!r} not found")
     try:
+        if storage._is_linked(board_dir) or storage._is_linked(tasks_dir):
+            raise AtbError(f"task {task_id!r} not found")
+        path = tasks_dir / f"{task_id}.md"
+        if storage._is_linked(path):
+            raise AtbError(f"task {task_id!r} not found")
         resolved_repo = repo_root.resolve()
         resolved_root = tasks_dir.resolve()
         resolved_path = path.resolve()
-    except OSError as exc:
-        raise SheetError(f"{path.name}: cannot read task sheet") from exc
+    except (OSError, RuntimeError) as exc:
+        raise SheetError(f"{task_id}.md: cannot read task sheet") from exc
     if not resolved_root.is_relative_to(resolved_repo) or not resolved_path.is_relative_to(resolved_root):
         raise AtbError(f"task {task_id!r} not found")
     if not path.is_file():
         raise AtbError(f"task {task_id!r} not found")
     try:
-        raw = path.read_bytes()
+        raw = storage._read_regular_bytes(path)
     except FileNotFoundError as exc:
         raise AtbError(f"task {task_id!r} not found") from exc
     except OSError as exc:
@@ -1410,7 +1410,11 @@ def _action_start_task(
             continue
         dep_path = tasks_dir / f"{dep}.md"
         if os.path.lexists(dep_path):
-            if dep_path.is_symlink() or not dep_path.is_file():
+            try:
+                if storage._is_linked(dep_path) or not dep_path.is_file():
+                    unmet.append(dep)
+                    continue
+            except OSError:
                 unmet.append(dep)
                 continue
         else:
@@ -1418,7 +1422,7 @@ def _action_start_task(
                 unmet.append(dep)
             continue
         try:
-            dep_sheet = parse(dep_path.read_text(encoding="utf-8"))
+            dep_sheet = parse(storage._read_regular_bytes(dep_path).decode("utf-8"))
         except (AtbError, UnicodeDecodeError, OSError):
             unmet.append(dep)
             continue
@@ -1723,8 +1727,8 @@ def _action_done_task(
         raise CheckError(
             f"cannot merge: {evidence['reason']}. Run {evidence['next_step']}"
         )
-    message = cfg.merge_message.format(
-        branch=sheet.branch, id=sheet.id, title=sheet.title
+    message = config.format_merge_message(
+        cfg.merge_message, branch=sheet.branch, task_id=sheet.id, title=sheet.title
     )
     proc = gitops.merge_no_ff(task_head, message, cwd=repo_root)
     if proc.returncode != 0:

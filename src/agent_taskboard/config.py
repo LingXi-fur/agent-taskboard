@@ -369,9 +369,7 @@ def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
             return ("uv run python -m unittest discover -s tests", "python-uv-unittest")
         if marker("poetry.lock"):
             return ("poetry run python -m unittest discover -s tests", "python-poetry-unittest")
-        if (not make_test and (requirements or marker("pyproject.toml") or marker("setup.py"))) or any(
-            not path.is_symlink() and path.is_file() for path in (root / "tests").rglob("*.py")
-        ):
+        if (not make_test and (requirements or marker("pyproject.toml") or marker("setup.py"))) or _has_plain_py_under(root / "tests"):
             return (DEFAULTS["test"], "python-unittest")
     if make_test:
         return ("make test", "make")
@@ -383,43 +381,160 @@ def detect_test_command(repo_root: str | os.PathLike) -> tuple[str, str]:
     return ("", "none")
 
 
+def _has_plain_py_under(root: Path) -> bool:
+    """Return True if ``root`` contains a non-linked ``.py`` file without following dir links/junctions."""
+    from . import storage
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        kept: list[str] = []
+        for name in dirnames:
+            if name.startswith(".") or name in ("__pycache__", "node_modules", ".venv", "venv"):
+                continue
+            try:
+                if not storage._is_linked(current / name):
+                    kept.append(name)
+            except OSError:
+                continue
+        dirnames[:] = kept
+        for fname in filenames:
+            if fname.endswith(".py"):
+                cand = current / fname
+                try:
+                    if not storage._is_linked(cand) and cand.is_file():
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
+def format_merge_message(template: str, *, branch: str, task_id: str, title: str) -> str:
+    """Safely render ``config.merge_message`` allowing only ``{branch}``, ``{id}``, ``{title}``."""
+    from string import Formatter
+
+    if not isinstance(template, str) or not template.strip() or "\x00" in template:
+        raise ConfigError("merge_message must be a non-empty string without NUL bytes")
+    try:
+        fields = list(Formatter().parse(template))
+    except ValueError as exc:
+        raise ConfigError(f"invalid merge_message template: {exc}") from exc
+    for _literal, field_name, format_spec, conversion in fields:
+        if field_name is None:
+            continue
+        if field_name not in ("branch", "id", "title") or format_spec or conversion:
+            raise ConfigError(
+                f"invalid placeholder in merge_message: only {{branch}}, {{id}}, {{title}} are supported"
+            )
+    try:
+        rendered = template.format(branch=branch, id=task_id, title=title)
+    except (KeyError, ValueError, IndexError, AttributeError) as exc:
+        raise ConfigError(f"invalid merge_message template: {exc}") from exc
+    if not rendered.strip() or "\x00" in rendered:
+        raise ConfigError("rendered merge_message must be non-empty and contain no NUL bytes")
+    return rendered
+
+
 def write_agent_rules(repo_root: Path, filename: str = "AGENTS.md") -> tuple[Path, str]:
     """Create or idempotently update an agent rules snippet inside ``repo_root``.
 
     Returns ``(resolved_path, action)`` where ``action`` is ``created``,
-    ``updated``, or ``appended``. Rejects paths that escape ``repo_root``.
+    ``updated``, or ``appended``. Rejects paths that escape ``repo_root`` or
+    traverse/overwrite symlinks, junctions, or non-regular files.
     """
+    from . import storage
+
     raw = (filename or "AGENTS.md").strip()
-    if not raw:
+    if not raw or "\x00" in raw:
         raise ConfigError("agent rules path must not be empty")
-    root_resolved = repo_root.resolve()
-    target = (root_resolved / raw).resolve()
     try:
-        target.relative_to(root_resolved)
-    except ValueError as exc:
+        root_resolved = storage._native_path(repo_root.resolve())
+        root_native = storage._native_path(repo_root.absolute())
+        raw_path = Path(raw)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError(f"invalid agent rules path {filename!r}: {exc}") from exc
+    if (raw_path.drive or raw_path.anchor) and not raw_path.is_absolute():
+        raise ConfigError(f"agent rules path must stay inside repository: {filename!r}")
+
+    if raw_path.is_absolute():
+        norm_abs = storage._native_path(raw_path)
+        rel_parts: tuple[str, ...] | None = None
+        for anchor in (root_resolved, root_native):
+            try:
+                rel_parts = norm_abs.relative_to(anchor).parts
+                break
+            except ValueError:
+                continue
+        if rel_parts is None:
+            raise ConfigError(f"agent rules path must stay inside repository: {filename!r}")
+    else:
+        rel_parts = raw_path.parts
+
+    # Walk lexical path components strictly inside root_resolved, rejecting any symlink/reparse
+    # component (including those traversed before a '..' or via an absolute path).
+    stack: list[str] = []
+    for part in rel_parts:
+        if not part or part == ".":
+            continue
+        if part == "..":
+            if not stack:
+                raise ConfigError(f"agent rules path must stay inside repository: {filename!r}")
+            cur = root_resolved.joinpath(*stack)
+            try:
+                if storage._is_linked(cur):
+                    raise ConfigError(f"refusing to write agent rules through symlink: {filename!r}")
+            except OSError as exc:
+                raise ConfigError(f"cannot inspect agent rules path {filename!r}: {exc}") from exc
+            stack.pop()
+            continue
+        stack.append(part)
+        cur = root_resolved.joinpath(*stack)
+        try:
+            if storage._is_linked(cur):
+                raise ConfigError(f"refusing to write agent rules through symlink: {filename!r}")
+        except OSError as exc:
+            raise ConfigError(f"cannot inspect agent rules path {filename!r}: {exc}") from exc
+
+    if not stack:
+        raise ConfigError(f"agent rules path is a directory: {filename!r}")
+    lexical_target = root_resolved.joinpath(*stack)
+    try:
+        resolved_target = lexical_target.resolve()
+        resolved_target.relative_to(root_resolved)
+    except (OSError, RuntimeError, ValueError) as exc:
         raise ConfigError(f"agent rules path must stay inside repository: {filename!r}") from exc
-    if target.is_dir():
+    if resolved_target == root_resolved or lexical_target.is_dir():
         raise ConfigError(f"agent rules path is a directory: {filename!r}")
 
     block = f"{AGENT_RULES_START}\n{AGENT_RULES_BODY.rstrip()}\n{AGENT_RULES_END}\n"
-    if not target.exists():
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(block, encoding="utf-8")
-        return target, "created"
+    if not os.path.lexists(lexical_target):
+        try:
+            storage.atomic_write_text(lexical_target, block)
+        except OSError as exc:
+            raise ConfigError(f"cannot write agent rules {filename!r}: {exc}") from exc
+        return lexical_target, "created"
 
-    existing = target.read_text(encoding="utf-8")
+    try:
+        existing = storage._read_regular_bytes(lexical_target).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"cannot read agent rules {filename!r}: {exc}") from exc
     pattern = re.compile(
         re.escape(AGENT_RULES_START) + r".*?" + re.escape(AGENT_RULES_END) + r"\n?",
         flags=re.DOTALL,
     )
     if pattern.search(existing):
         updated = pattern.sub(block, existing, count=1)
-        target.write_text(updated, encoding="utf-8")
-        return target, "updated"
+        try:
+            storage.atomic_write_text(lexical_target, updated)
+        except OSError as exc:
+            raise ConfigError(f"cannot write agent rules {filename!r}: {exc}") from exc
+        return lexical_target, "updated"
 
     sep = "" if not existing else ("\n" if existing.endswith("\n\n") else ("\n" if existing.endswith("\n") else "\n\n"))
-    target.write_text(existing + sep + block, encoding="utf-8")
-    return target, "appended"
+    try:
+        storage.atomic_write_text(lexical_target, existing + sep + block)
+    except OSError as exc:
+        raise ConfigError(f"cannot write agent rules {filename!r}: {exc}") from exc
+    return lexical_target, "appended"
 
 
 @gitops.per_worktree()
@@ -442,9 +557,12 @@ def find_repo_root(start: str | os.PathLike | None = None) -> Path:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=15,
         )
     except FileNotFoundError as exc:  # git is not on PATH
         raise ConfigError("git executable not found on PATH") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ConfigError(f"could not locate repository root: {exc}") from exc
     if proc.returncode != 0:
         detail = proc.stderr.strip()
         if "not a git repository" in detail.lower():
@@ -970,8 +1088,9 @@ def git_version() -> tuple[int, int] | None:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=10,
         )
-    except FileNotFoundError:
+    except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
         return None

@@ -176,22 +176,40 @@ def _last_test(repo_root: Path, task_id: str) -> tuple[float | None, int | None]
         return None, exit_code
 
 
+def _utc_from_epoch(ts: float | None) -> datetime | None:
+    if ts is None or isinstance(ts, bool):
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def collect_task_facts(repo_root: Path, sheets: list[Sheet]) -> list[dict[str, Any]]:
     """Gather the raw per-task numbers, all from read-only sources."""
+    import stat
+
     transitions, committed = _status_history(repo_root)
     facts: list[dict[str, Any]] = []
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     for sheet in sheets:
         events = list(transitions.get(sheet.id, []))
         last_committed = committed.get(sheet.id)
         sheet_path = repo_root / ".taskboard" / "tasks" / f"{sheet.id}.md"
-        if (
-            last_committed is not None
-            and sheet.status != last_committed
-            and sheet_path.exists()
-        ):
-            # an uncommitted status change: mirror `atb log` and date it by
-            # the sheet's mtime so a finished-but-uncommitted task still counts
-            events.append((sheet_path.stat().st_mtime, last_committed, sheet.status))
+        if last_committed is not None and sheet.status != last_committed:
+            try:
+                info = sheet_path.lstat()
+                if (
+                    not stat.S_ISLNK(info.st_mode)
+                    and stat.S_ISREG(info.st_mode)
+                    and not getattr(info, "st_reparse_tag", 0)
+                    and not (getattr(info, "st_file_attributes", 0) & reparse_flag)
+                ):
+                    # an uncommitted status change: mirror `atb log` and date it by
+                    # the sheet's mtime so a finished-but-uncommitted task still counts
+                    events.append((info.st_mtime, last_committed, sheet.status))
+            except OSError:
+                pass
 
         done_ts = next((ts for ts, _f, to in events if to == "done"), None)
         start_ts = next((ts for ts, _f, to in events if to == "doing"), None)
@@ -294,11 +312,8 @@ def summarize(
 
     per_task_usage: dict[str, dict] = {}
     if cfg is not None:
-        scan_since = (
-            datetime.fromtimestamp(since, tz=timezone.utc)
-            if since is not None
-            else usage.scan_since(None, now=now)
-        )
+        since_dt = _utc_from_epoch(since) if since is not None else None
+        scan_since = since_dt if since_dt is not None else usage.scan_since(None, now=now)
         per_task_usage = usage.task_usage(
             repo_root, cfg, sheets, since=scan_since, usage_sessions=usage_sessions
         )
@@ -363,12 +378,9 @@ def summarize(
             "missing_history": len(missing),
         })
 
+    since_iso_dt = _utc_from_epoch(since) if since is not None else None
     return {
-        "since": (
-            datetime.fromtimestamp(since, tz=timezone.utc).isoformat()
-            if since is not None
-            else None
-        ),
+        "since": since_iso_dt.isoformat() if since_iso_dt is not None else None,
         "agent_filter": agent,
         "agents": agents,
         "missing_history_total": missing_total,
@@ -399,11 +411,8 @@ def summarize_with_budgets(
         moment = moment.replace(tzinfo=timezone.utc)
 
     if want_tokens and want_budgets:
-        stats_since = (
-            datetime.fromtimestamp(since, tz=timezone.utc)
-            if since is not None
-            else usage.scan_since(None, now=moment)
-        )
+        since_dt = _utc_from_epoch(since) if since is not None else None
+        stats_since = since_dt if since_dt is not None else usage.scan_since(None, now=moment)
         _day_start, week_start = budgets.window_bounds(moment, tz)
         budget_since = week_start.astimezone(timezone.utc)
         combined_since = min(stats_since, budget_since)

@@ -147,6 +147,7 @@ def _sheet_transitions(item: Sheet) -> Iterator[datetime]:
 
 
 _MAX_EVENT_LINE = 1024 * 1024
+_MAX_EVENTS_BYTES = 16 * 1024 * 1024
 
 
 def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
@@ -159,6 +160,7 @@ def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
         if (
             stat.S_ISLNK(parent_info.st_mode)
             or not stat.S_ISDIR(parent_info.st_mode)
+            or getattr(parent_info, "st_reparse_tag", 0)
             or (getattr(parent_info, "st_file_attributes", 0) & reparse_flag)
         ):
             return result
@@ -166,23 +168,41 @@ def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
         if (
             stat.S_ISLNK(file_info.st_mode)
             or not stat.S_ISREG(file_info.st_mode)
+            or getattr(file_info, "st_reparse_tag", 0)
             or (getattr(file_info, "st_file_attributes", 0) & reparse_flag)
             or file_info.st_nlink != 1
         ):
             return result
     except OSError:
         return result
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(events_path, flags)
     except OSError:
         return result
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_reparse_tag", 0)
+            or (getattr(info, "st_file_attributes", 0) & reparse_flag)
+            or info.st_nlink != 1
+            or not os.path.samestat(file_info, info)
+        ):
             os.close(fd)
             return result
-        remaining = info.st_size
+        truncated_head = info.st_size > _MAX_EVENTS_BYTES
+        if truncated_head:
+            # Seek 1 byte before the tail window so an exact newline boundary is preserved.
+            os.lseek(fd, info.st_size - _MAX_EVENTS_BYTES - 1, os.SEEK_SET)
+            remaining = _MAX_EVENTS_BYTES + 1
+        else:
+            remaining = info.st_size
         handle = os.fdopen(fd, "rb")
     except OSError:
         try:
@@ -192,6 +212,14 @@ def _done_activity_map(repo_root: Path) -> dict[str, datetime]:
         return result
     try:
         with handle:
+            if truncated_head:
+                while remaining:
+                    discard = handle.readline(min(remaining, _MAX_EVENT_LINE))
+                    if not discard:
+                        return result
+                    remaining -= len(discard)
+                    if discard.endswith(b"\n"):
+                        break
             while remaining:
                 raw_line = handle.readline(min(remaining, _MAX_EVENT_LINE + 1))
                 if not raw_line:
@@ -255,7 +283,10 @@ def _completion_times(
             times.append(events[tid])
         for ts, _, to in transitions.get(tid, []):
             if to == "done":
-                times.append(datetime.fromtimestamp(ts, timezone.utc))
+                try:
+                    times.append(datetime.fromtimestamp(ts, timezone.utc))
+                except (ValueError, OverflowError, OSError):
+                    continue
         if times:
             result[tid] = max(times)
 
@@ -272,11 +303,18 @@ def _completion_times(
 
 def _sheet_mtime_utc(repo_root: Path, task_id: str) -> datetime | None:
     path = Path(repo_root) / ".taskboard" / "tasks" / f"{task_id}.md"
-    if not path.is_file() or path.is_symlink():
-        return None
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     try:
-        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-    except OSError:
+        info = path.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_reparse_tag", 0)
+            or (getattr(info, "st_file_attributes", 0) & reparse_flag)
+        ):
+            return None
+        return datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
+    except (OSError, ValueError, OverflowError):
         return None
 
 
@@ -859,14 +897,18 @@ def render_standup(
     # Plain terminal text rendering
     _ansi_escape_re = re.compile(
         r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|\Z)"
-        r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]",
+        r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|\Z)"
+        r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+        r"|\x1b[ -/]*[0-~]",
         re.DOTALL,
     )
+    _bidi_ctrl_re = re.compile(r"[\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
     def _one_line(value: Any) -> str:
         raw = _ansi_escape_re.sub("", str(value or ""))
         for sep in ("\r\n", "\r", "\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\u2028", "\u2029"):
             raw = raw.replace(sep, " ")
+        raw = _bidi_ctrl_re.sub("", raw)
         return "".join(ch for ch in raw if ch.isprintable()).strip()
 
     clean_agent = _one_line(agent_filter) if agent_filter else ""

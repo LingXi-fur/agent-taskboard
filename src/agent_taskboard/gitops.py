@@ -644,7 +644,12 @@ def worktree_add(
     path: str | Path, branch: str, base: str, cwd: str | Path | None = None
 ) -> None:
     """Create a new worktree at ``path`` on new branch ``branch`` from ``base``."""
-    _run(["worktree", "add", "-b", branch, str(path), base], cwd=cwd)
+    _validate_rev(branch)
+    _validate_rev(base)
+    raw_path = str(path)
+    if not raw_path or "\x00" in raw_path:
+        raise GitError(f"invalid worktree path: {raw_path!r}")
+    _run(["worktree", "add", "-b", branch, "--", raw_path, base], cwd=cwd)
 
 
 def worktree_list(cwd: str | Path | None = None) -> list[dict[str, str]]:
@@ -700,12 +705,16 @@ def rev_list_count(
 
 def merge_base(a: str, b: str, cwd: str | Path | None = None) -> str:
     """Return the merge base of revs ``a`` and ``b``."""
+    _validate_rev(a)
+    _validate_rev(b)
     proc = _run(["merge-base", local_branch_ref(a, cwd), local_branch_ref(b, cwd)], cwd=cwd)
     return proc.stdout.strip()
 
 
 def is_ancestor(base: str, tip: str, cwd: Path) -> bool:
     """Compare two resolved commit IDs, distinguishing failure from divergence."""
+    _validate_rev(base)
+    _validate_rev(tip)
     if base == tip:
         return True
     proc = _run(["merge-base", "--is-ancestor", base, tip], cwd=cwd, check=False)
@@ -716,6 +725,8 @@ def is_ancestor(base: str, tip: str, cwd: Path) -> bool:
 
 def unique_merge_base(a: str, b: str, cwd: Path) -> str | None:
     """Line numbers require one unambiguous common ancestor."""
+    _validate_rev(a)
+    _validate_rev(b)
     if a == b:
         return a
     oid = _run(["merge-base", "--all", a, b], cwd=cwd).stdout.strip()
@@ -829,6 +840,8 @@ def merge_tree_conflicts(
     without producing a tree OID (e.g. an invalid ref), it raises
     :class:`GitError` carrying git's stderr.
     """
+    _validate_rev(a)
+    _validate_rev(b)
     proc = _run(
         ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z",
          local_branch_ref(a, cwd), local_branch_ref(b, cwd)],
@@ -1017,6 +1030,9 @@ def merge_no_ff(
     branch: str, message: str, cwd: str | Path | None = None
 ) -> subprocess.CompletedProcess:
     """Run ``git merge --no-ff <branch> -m <message>`` without raising."""
+    _validate_rev(branch)
+    if not isinstance(message, str) or "\x00" in message:
+        raise GitError("invalid git merge message")
     return _run(["merge", "--no-ff", branch, "-m", message], cwd=cwd, check=False)
 
 
@@ -1027,6 +1043,7 @@ def merge_abort(cwd: str | Path | None = None) -> None:
 
 def rebase(target: str, cwd: str | Path | None = None) -> subprocess.CompletedProcess:
     """Run ``git rebase <target>`` without raising."""
+    _validate_rev(target)
     return _run(["rebase", local_branch_ref(target, cwd)], cwd=cwd, check=False)
 
 
@@ -1039,6 +1056,7 @@ def merge_branch(
     target: str, cwd: str | Path | None = None
 ) -> subprocess.CompletedProcess:
     """Run ``git merge <target> --no-edit`` without raising."""
+    _validate_rev(target)
     return _run(["merge", local_branch_ref(target, cwd), "--no-edit"], cwd=cwd, check=False)
 
 
@@ -1075,12 +1093,16 @@ def remote_tracking_name(
 
 def worktree_remove(path: str | Path, cwd: str | Path | None = None) -> None:
     """Remove a worktree; refuses (``GitError``) when it has local changes."""
-    _run(["worktree", "remove", str(path)], cwd=cwd)
+    raw_path = str(path)
+    if not raw_path or "\x00" in raw_path:
+        raise GitError(f"invalid worktree path: {raw_path!r}")
+    _run(["worktree", "remove", "--", raw_path], cwd=cwd)
 
 
 def branch_delete(name: str, cwd: str | Path | None = None) -> None:
     """Delete a fully-merged branch with ``-d`` (never the force flag)."""
-    _run(["branch", "-d", name], cwd=cwd)
+    _validate_rev(name)
+    _run(["branch", "-d", "--", name], cwd=cwd)
 
 
 def upstream_ref(target: str, cwd: str | Path | None = None) -> str | None:
@@ -1114,7 +1136,9 @@ def preferred_remote(cwd: str | Path | None = None) -> str | None:
 
 def config_value(key: str, cwd: str | Path | None = None) -> str | None:
     """Read a single routing value. Only an absent key permits fallback."""
-    proc = _run(["config", "--get-all", "-z", key], cwd=cwd, check=False, raw=True)
+    if not isinstance(key, str) or not key or "\x00" in key or key.startswith("-"):
+        raise GitError(f"invalid git config key: {key!r}")
+    proc = _run(["config", "--get-all", "-z", "--", key], cwd=cwd, check=False, raw=True)
     if proc.returncode == 1 and not proc.stdout and not proc.stderr:
         return None
     if proc.returncode or not proc.stdout.endswith(b"\0"):
@@ -1458,10 +1482,12 @@ def changed_files(
     proc = _run(
         [
             "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
-            "--name-status", "-z", "-M", revision_range(base, head, cwd),
+            "--name-status", "-z", "-M", revision_range(base, head, cwd), "--",
         ],
         cwd=cwd,
     )
+    if proc.stdout and not proc.stdout.endswith("\0"):
+        raise GitError("malformed git diff --name-status output")
     tokens = proc.stdout.split("\0")
     if tokens and tokens[-1] == "":
         tokens.pop()
@@ -1471,12 +1497,16 @@ def changed_files(
         status = tokens[i]
         i += 1
         if status[:1] in ("R", "C"):  # rename/copy: two paths follow
+            if i + 1 >= len(tokens):
+                raise GitError("malformed git diff --name-status output")
             if renamed is not None:
                 renamed.update(tokens[i:i + 2])
             paths.append(tokens[i])
             paths.append(tokens[i + 1])
             i += 2
         else:
+            if i >= len(tokens):
+                raise GitError("malformed git diff --name-status output")
             paths.append(tokens[i])
             i += 1
     return _dedup(paths)
@@ -1547,6 +1577,8 @@ def uncommitted_entries(
         ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
         cwd=worktree,
     )
+    if proc.stdout and not proc.stdout.endswith("\0"):
+        raise GitError("malformed git status output")
     tokens = proc.stdout.split("\0")
     if tokens and tokens[-1] == "":
         tokens.pop()
@@ -1582,7 +1614,8 @@ def uncommitted_files(
 
 def commit_time(ref: str, cwd: str | Path | None = None) -> float:
     """Return the committer timestamp (Unix seconds) of ``ref``'s tip commit."""
-    out = _run(["log", "-1", "--format=%ct", local_branch_ref(ref, cwd)], cwd=cwd).stdout.strip()
+    _validate_rev(ref)
+    out = _run(["log", "-1", "--format=%ct", local_branch_ref(ref, cwd), "--"], cwd=cwd).stdout.strip()
     return float(out) if out else 0.0
 
 

@@ -516,8 +516,18 @@ class Iteration30(unittest.TestCase):
 
     def test_read_only_preview_first_run_and_existing_board(self):
         def inventory():
-            return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
-                    for p in self.repo.rglob("*")}
+            snap = {}
+            for p in self.repo.rglob("*"):
+                if p.is_file() or p.is_symlink():
+                    snap[p] = (p.lstat().st_mtime_ns, p.read_bytes() if p.is_file() and not p.is_symlink() else None)
+                else:
+                    # On macOS APFS, Git read-only commands can occasionally bump a `.git/`
+                    # directory's mtime by ~3ms without creating, deleting, or modifying any
+                    # entry. Still track exact directory existence and all file bytes/mtimes.
+                    rel_parts = p.relative_to(self.repo).parts
+                    in_git_dir = bool(rel_parts and rel_parts[0] == ".git")
+                    snap[p] = (None if in_git_dir else p.stat().st_mtime_ns, None)
+            return snap
 
         before = inventory()
         out, _ = self.atb("init", "--detect", "--lang", "en")

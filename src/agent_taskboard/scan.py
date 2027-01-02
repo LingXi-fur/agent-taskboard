@@ -263,8 +263,14 @@ def collect_scan(
                     with_tasks=with_tasks, board_root=board_root)
 
     # Don't report a green snapshot across a concurrent commit or checkout.
-    current = [e for e in gitops.worktree_list(cwd=root) if not e.get("bare")]
-    if current != entries or _target(root, current, target) != (ref, base):
+    changed = False
+    try:
+        current = [e for e in gitops.worktree_list(cwd=root) if not e.get("bare")]
+        if not current or current != entries or _target(root, current, target) != (ref, base):
+            changed = True
+    except (gitops.GitError, IndexError, KeyError, OSError):
+        changed = True
+    if changed:
         result["errors"].append({"tasks": [], "code": "worktrees_changed"})
     if result["errors"]:
         # Partial evidence can still guide a review. It cannot authorize a draft.
@@ -287,7 +293,13 @@ def exit_code(data: dict, fail_on: str) -> int:
 
 
 def _display(value: str) -> str:
-    return json.dumps(value, ensure_ascii=False)[1:-1]
+    escaped = json.dumps(value, ensure_ascii=False)[1:-1]
+    return "".join(
+        f"\\u{ord(ch):04x}"
+        if (0x7F <= ord(ch) <= 0x9F or 0x2028 <= ord(ch) <= 0x202E or 0x2066 <= ord(ch) <= 0x2069)
+        else ch
+        for ch in escaped
+    )
 
 
 def _adopt_hint(data: dict, paths: dict[str, str], zh: bool) -> str | None:

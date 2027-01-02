@@ -122,20 +122,53 @@ def latest_note(path: Path) -> dict[str, str] | None:
     return latest
 
 
+_MAX_NOTES_BYTES = 16 * 1024 * 1024
+
+
 def _iter_notes(path: Path) -> Iterator[dict[str, str]]:
     if not local_record(path):
         return
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    try:
+        before = path.lstat()
+        if (
+            stat.S_ISLNK(before.st_mode)
+            or not stat.S_ISREG(before.st_mode)
+            or getattr(before, "st_reparse_tag", 0)
+            or (getattr(before, "st_file_attributes", 0) & reparse_flag)
+            or before.st_nlink != 1
+        ):
+            return
+    except OSError:
+        return
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError:
         return
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_reparse_tag", 0)
+            or (getattr(info, "st_file_attributes", 0) & reparse_flag)
+            or info.st_nlink != 1
+            or not os.path.samestat(before, info)
+        ):
             os.close(fd)
             return
-        remaining = info.st_size
+        truncated_head = info.st_size > _MAX_NOTES_BYTES
+        if truncated_head:
+            # Seek 1 byte before the tail window so an exact newline boundary is preserved.
+            os.lseek(fd, info.st_size - _MAX_NOTES_BYTES - 1, os.SEEK_SET)
+            remaining = _MAX_NOTES_BYTES + 1
+        else:
+            remaining = info.st_size
         handle = os.fdopen(fd, "rb")
     except OSError:
         try:
@@ -145,6 +178,14 @@ def _iter_notes(path: Path) -> Iterator[dict[str, str]]:
         return
     try:
         with handle:
+            if truncated_head:
+                while remaining:
+                    discard = handle.readline(min(remaining, _MAX_NOTE_LINE))
+                    if not discard:
+                        return
+                    remaining -= len(discard)
+                    if discard.endswith(b"\n"):
+                        break
             while remaining:
                 raw_line = handle.readline(min(remaining, _MAX_NOTE_LINE + 1))
                 if not raw_line:

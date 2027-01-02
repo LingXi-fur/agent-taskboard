@@ -474,9 +474,11 @@ def _write(
                 # claimed the name. Never replace a newly created config.
                 if parent_fd is None:
                     os.link(path, directory.path / name)
-                else:
+                elif os.link in os.supports_follow_symlinks:
                     os.link(path.name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
                             follow_symlinks=False)
+                else:
+                    os.link(path.name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
             else:
                 _verify_target(directory, name, existing_fd, expected, original)
                 # CPython lists rename (which shares replace's dir_fd

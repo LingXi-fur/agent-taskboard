@@ -192,7 +192,7 @@ def _require_commits(repo_root: Path) -> None:
         )
 
 
-_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
 
 def _load_task(repo_root: Path, task_id: str) -> Sheet:
@@ -218,28 +218,31 @@ def _load_task_with_revision(
         raise AtbError("invalid task id")
     board_dir = repo_root / ".taskboard"
     tasks_dir = _tasks_dir(repo_root)
-    if board_dir.is_symlink() or tasks_dir.is_symlink():
-        raise AtbError(f"task {task_id!r} not found")
-    path = tasks_dir / f"{task_id}.md"
-    if path.is_symlink():
-        raise AtbError(f"task {task_id!r} not found")
     try:
+        if storage._is_linked(board_dir) or storage._is_linked(tasks_dir):
+            raise AtbError(f"task {task_id!r} not found")
+        path = tasks_dir / f"{task_id}.md"
+        if storage._is_linked(path):
+            raise AtbError(f"task {task_id!r} not found")
         resolved_repo = repo_root.resolve()
         resolved_root = tasks_dir.resolve()
         resolved_path = path.resolve()
     except (OSError, RuntimeError) as exc:
-        raise SheetError(f"{path.name}: cannot read task sheet") from exc
+        raise SheetError(f"{task_id}.md: cannot read task sheet") from exc
     if not resolved_root.is_relative_to(resolved_repo) or not resolved_path.is_relative_to(resolved_root):
         raise AtbError(f"task {task_id!r} not found")
     if not path.is_file():
         raise AtbError(f"task {task_id!r} not found")
+    text = ""
     try:
-        raw = path.read_bytes()
+        raw = storage._read_regular_bytes(path)
         text = raw.decode("utf-8")
         sheet = parse(text)
     except SheetError as exc:
         line = lint.invalid_line(text, exc) if sources is not None else None
         raise _InvalidTaskSheet(task_id, str(exc), line) from exc
+    except FileNotFoundError as exc:
+        raise AtbError(f"task {task_id!r} not found") from exc
     except (UnicodeDecodeError, OSError) as exc:
         raise SheetError(f"{path.name}: cannot read task sheet") from exc
     if sheet.id != task_id:
@@ -268,7 +271,7 @@ def _load_tasks(
     sheets: list[Sheet] = []
     try:
         resolved_root = tasks_dir.resolve()
-        if (board_dir.is_symlink() or tasks_dir.is_symlink()
+        if (storage._is_linked(board_dir) or storage._is_linked(tasks_dir)
                 or not resolved_root.is_relative_to(repo_root.resolve())):
             raise OSError("unsafe tasks directory")
         paths = sorted((p for p in tasks_dir.iterdir() if _fingerprint.is_markdown_filename(p.name)),
@@ -282,10 +285,10 @@ def _load_tasks(
     for path in paths:
         text = ""
         try:
-            if (path.is_symlink() or not path.is_file()
+            if (storage._is_linked(path) or not path.is_file()
                     or not path.resolve().is_relative_to(resolved_root)):
                 raise SheetError("expected a regular task sheet")
-            text = path.read_text(encoding="utf-8")
+            text = storage._read_regular_bytes(path).decode("utf-8")
             sheet = parse(text)
             if sheet.id != path.stem:
                 raise SheetError("task id does not match its filename")
@@ -588,12 +591,12 @@ def _copy_sheet(path: Path, copy_dir: Path | None, task_id: str) -> Path | None:
     """Copy a freshly written sheet to ``DIR/ATB_TASK_<ID>.md``."""
     if copy_dir is None:
         return None
-    import shutil
-
     destination = copy_dir / f"ATB_TASK_{task_id}.md"
     try:
-        shutil.copyfile(path, destination)
-    except OSError as exc:
+        safe_dest = storage.prepare_safe_output_path(destination)
+        content = storage._read_regular_bytes(path).decode("utf-8")
+        storage.atomic_write_text(safe_dest, content)
+    except (OSError, ValueError, RuntimeError, UnicodeDecodeError) as exc:
         raise AtbError(
             f"wrote {path} but could not copy it to {destination}: {exc}"
         ) from exc
@@ -1008,7 +1011,11 @@ def _start_task(
             continue
         dep_path = tasks_dir / f"{dep}.md"
         if os.path.lexists(dep_path):
-            if dep_path.is_symlink() or not dep_path.is_file():
+            try:
+                if storage._is_linked(dep_path) or not dep_path.is_file():
+                    unmet.append(dep)
+                    continue
+            except OSError:
                 unmet.append(dep)
                 continue
         else:
@@ -1016,7 +1023,7 @@ def _start_task(
                 unmet.append(dep)
             continue
         try:
-            dep_sheet = parse(dep_path.read_text(encoding="utf-8"))
+            dep_sheet = parse(storage._read_regular_bytes(dep_path).decode("utf-8"))
         except (AtbError, UnicodeDecodeError, OSError):
             unmet.append(dep)
             continue
@@ -1606,6 +1613,7 @@ def _stop_test_group(proc: subprocess.Popen) -> None:
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -1804,6 +1812,7 @@ def _execute_test(
             start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             bufsize=0,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
@@ -1827,11 +1836,31 @@ def _execute_test(
 def _iter_home_files(root: Path) -> set[str]:
     if not root.exists():
         return set()
-    # Always report repo-style separators so the output (and recorded JSON)
-    # matches the documented POSIX form on Windows too.
-    return {
-        p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()
-    }
+    # Always report repo-style separators without following symlinks/junctions into host paths;
+    # include links (even dangling ones) created inside the isolated HOME.
+    found: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        current = Path(dirpath)
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            candidate = current / dname
+            try:
+                is_link = storage._is_linked(candidate)
+            except OSError:
+                continue
+            if is_link:
+                found.add(candidate.relative_to(root).as_posix())
+            else:
+                kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            candidate = current / fname
+            try:
+                if storage._is_linked(candidate) or candidate.is_file():
+                    found.add(candidate.relative_to(root).as_posix())
+            except OSError:
+                continue
+    return found
 
 
 def _run_test_isolated(
@@ -3613,8 +3642,8 @@ def cmd_done(args: argparse.Namespace) -> int:
             "merge would overwrite uncommitted files: " + ", ".join(overlap)
         )
 
-    message = cfg.merge_message.format(
-        branch=sheet.branch, id=sheet.id, title=sheet.title
+    message = config.format_merge_message(
+        cfg.merge_message, branch=sheet.branch, task_id=sheet.id, title=sheet.title
     )
     # Only previously reported blockers can have been explicitly overridden.
     # Merge the checked object, so a racing branch update cannot slip through.
@@ -4451,7 +4480,7 @@ def _render_note_line(note: dict[str, str], lang: str) -> str:
     raw = stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp
     try:
         parsed = datetime.fromisoformat(raw).astimezone()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         parsed = None
     when = parsed.strftime("%Y-%m-%d %H:%M") if parsed is not None else stamp
     by = note.get("by") or "—"

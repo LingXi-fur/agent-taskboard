@@ -495,11 +495,11 @@ def _parse_utc_iso(value: Any) -> datetime | None:
         raw = raw[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(raw)
-    except ValueError:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -507,7 +507,11 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _write_text_atomic(path: Path, text: str) -> None:
+    storage._require_plain_dir(path.parent, allow_missing=True)
+    if storage._is_linked(path):
+        raise OSError(errno.ELOOP, "refusing to overwrite symlinked runner file", str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
+    storage._require_plain_dir(path.parent)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     try:
         if os.name != "nt":
@@ -596,6 +600,7 @@ def _process_identity(pid: int) -> dict[str, Any]:
         result = subprocess.run(
             ["/bin/ps", "-ww", "-p", str(pid), "-o", "stat=", "-o", "uid=,lstart=,args="],
             env={"LC_ALL": "C", "TZ": "UTC", "PATH": os.defpath},
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, check=False, timeout=2,
         )
         if result.returncode:
@@ -699,6 +704,8 @@ def _linux_group_only_zombies(pgid: int) -> bool:
     try:
         result = subprocess.run(
             ["/bin/ps", "-e", "-o", "pgid=,stat="],
+            env={"LC_ALL": "C", "TZ": "UTC", "PATH": os.defpath},
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, check=False, timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
@@ -781,46 +788,51 @@ def _validated_log_path(
     default_log = runs_dir / f"{task_id}-agent.log"
     try:
         resolved_runs = runs_dir.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return default_log
     if isinstance(candidate, str) and candidate.strip():
         cand = Path(candidate.strip())
         try:
-            if not cand.is_symlink():
+            if not storage._is_linked(cand):
                 resolved_cand = cand.resolve()
                 if (
                     resolved_cand != resolved_runs
                     and resolved_cand.is_relative_to(resolved_runs)
                 ):
                     return resolved_cand
-        except OSError:
+        except (OSError, RuntimeError, ValueError):
             pass
     return default_log
 
 
-def _read_active_json(active_path: Path, *, retries: int = 0) -> tuple[bool, Any]:
-    """Read and parse ``active_path`` safely (refuses symlinks).
+_MAX_ACTIVE_JSON_BYTES = 256 * 1024
 
-    Returns ``(ok, parsed_value)`` where ``ok=False`` indicates missing/unreadable/corrupt.
-    """
-    if active_path.is_symlink() or not active_path.is_file():
+
+def _read_active_json(active_path: Path, *, retries: int = 0) -> tuple[bool, Any]:
+    """Read and parse ``active_path`` safely (refuses symlinks/reparse/FIFOs/oversized)."""
+    try:
+        if storage._is_linked(active_path) or not active_path.is_file():
+            return False, None
+    except OSError:
         return False, None
     attempts = max(1, retries + 1)
     for attempt in range(attempts):
         try:
-            raw = active_path.read_text(encoding="utf-8", errors="replace")
+            raw = storage._read_regular_bytes(
+                active_path, max_bytes=_MAX_ACTIVE_JSON_BYTES
+            ).decode("utf-8", errors="replace")
             return True, json.loads(raw)
         except json.JSONDecodeError:
             if attempt + 1 < attempts:
                 try:
-                    age = time.time() - active_path.stat().st_mtime
+                    age = time.time() - active_path.lstat().st_mtime
                 except OSError:
                     return False, None
                 if age < 0.5:
                     time.sleep(0.02)
                     continue
             return False, None
-        except OSError:
+        except (OSError, RecursionError, ValueError):
             return False, None
     return False, None
 
@@ -843,7 +855,10 @@ def _active_record_is_live(data: dict[str, Any]) -> bool:
 
 def _live_active_record(active_path: Path) -> dict[str, Any] | None:
     """Inspect and reap stale records only while holding the runs directory lock."""
-    if active_path.is_symlink() or not active_path.is_file():
+    try:
+        if storage._is_linked(active_path) or not active_path.is_file():
+            return None
+    except OSError:
         return None
     ok, data = _read_active_json(active_path, retries=2)
     if ok and isinstance(data, dict) and _active_record_is_live(data):
@@ -859,11 +874,24 @@ def _claim_active_file(
     active_path: Path, payload: dict[str, Any], task_id: str
 ) -> None:
     """Serialize stale recovery and exclusive creation before touching logs."""
+    try:
+        storage._require_plain_dir(active_path.parent.parent, allow_missing=True)
+        storage._require_plain_dir(active_path.parent, allow_missing=True)
+    except OSError as exc:
+        raise AtbError(f"refusing to use symlinked runner directory: {active_path.parent}") from exc
     active_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        storage._require_plain_dir(active_path.parent)
+    except OSError as exc:
+        raise AtbError(f"refusing to use symlinked runner directory: {active_path.parent}") from exc
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
     with storage._directory_lock(active_path.parent):
-        if active_path.is_symlink():
+        try:
+            storage._require_plain_dir(active_path.parent)
+        except OSError as exc:
+            raise AtbError(f"refusing to use symlinked runner directory: {active_path.parent}") from exc
+        if storage._is_linked(active_path):
             raise AtbError(f"refusing to use symlinked runner state file: {active_path}")
         if _live_active_record(active_path) is not None:
             raise AtbError(f"runner already active for {task_id}")
@@ -903,6 +931,7 @@ def _terminate_process_group(
         try:
             res = subprocess.run(
                 ["taskkill", "/T", "/F", "/PID", str(pid)],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -1756,7 +1785,10 @@ def read_run_status(repo_root: Path, task_id: str) -> dict[str, Any]:
         "elapsed": None,
         "log_file": default_log,
     }
-    if not runs_dir.is_dir() or runs_dir.is_symlink() or runs_dir.parent.is_symlink():
+    try:
+        if not runs_dir.is_dir() or storage._is_linked(runs_dir) or storage._is_linked(runs_dir.parent):
+            return idle_payload
+    except OSError:
         return idle_payload
     with storage._directory_lock(runs_dir):
         data = _live_active_record(active_path)
@@ -1813,7 +1845,7 @@ def cancel_run(repo_root: Path, task_id: str) -> dict[str, Any]:
         if _read_active_json(active_path) != (True, data):
             return {**result, "error": "active runner changed during cancellation"}
         try:
-            if cancel_flag.is_symlink():
+            if storage._is_linked(cancel_flag):
                 raise OSError("refusing symlinked cancel marker")
             _write_text_atomic(cancel_flag, run_id)
         except OSError as exc:

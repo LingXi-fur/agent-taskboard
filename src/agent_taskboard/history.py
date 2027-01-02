@@ -18,7 +18,30 @@ _REWORK_LINE_RE = re.compile(r"^- \[([^\]]+)\]\s*(.*)$")
 
 
 def _format_local(dt: datetime) -> str:
-    return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    try:
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OverflowError, OSError):
+        return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def _safe_timestamp(dt: datetime | None, fallback: float = float("inf")) -> float:
+    if dt is None:
+        return fallback
+    try:
+        return dt.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return fallback
+
+
+def _safe_fromtimestamp_local(ts: float) -> datetime | None:
+    try:
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    try:
+        return dt.astimezone()
+    except (ValueError, OverflowError, OSError):
+        return dt
 
 
 def _parse_iso(text: str) -> datetime | None:
@@ -33,7 +56,10 @@ def _parse_iso(text: str) -> datetime | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone()
+    try:
+        return dt.astimezone()
+    except (ValueError, OverflowError, OSError):
+        return dt
 
 
 def _iter_commit_list(lines: Iterable[str]) -> Iterator[tuple[str, str, int, str]]:
@@ -131,19 +157,20 @@ def _build_status_events(
 
         if newer and sheet.status != newer[0]:
             status, sha, timestamp = newer
-            dt = datetime.fromtimestamp(timestamp, tz=timezone.utc).astimezone()
-            time_local = _format_local(dt)
-            events.append({
-                "kind": "status",
-                "_sort_ts": float(timestamp),
-                "_order": 0,
-                "timestamp": dt.isoformat(),
-                "time_local": time_local,
-                "commit": sha,
-                "from": sheet.status,
-                "to": status,
-                "text": f"{time_local}  {sha}  {sheet.status} → {status}",
-            })
+            dt = _safe_fromtimestamp_local(timestamp)
+            if dt is not None:
+                time_local = _format_local(dt)
+                events.append({
+                    "kind": "status",
+                    "_sort_ts": float(timestamp),
+                    "_order": 0,
+                    "timestamp": dt.isoformat(),
+                    "time_local": time_local,
+                    "commit": sha,
+                    "from": sheet.status,
+                    "to": status,
+                    "text": f"{time_local}  {sha}  {sheet.status} → {status}",
+                })
         newer = sheet.status, short_hash, commit_ts
 
     events.reverse()
@@ -283,16 +310,24 @@ def _test_events(
         time_local = _format_local(dt)
         exit_code = rec.get("exit_code")
         duration = rec.get("duration")
+        dur_f: float | None = None
+        if not isinstance(duration, bool) and isinstance(duration, (int, float)):
+            try:
+                cand_f = float(duration)
+            except OverflowError:
+                cand_f = None
+            if cand_f is not None and cand_f == cand_f and abs(cand_f) < float("inf"):
+                dur_f = cand_f
         dur_text = (
-            (f" ({float(duration):.1f}s)" if lang == "en" else f"（{float(duration):.1f}s）")
-            if isinstance(duration, (int, float))
+            (f" ({dur_f:.1f}s)" if lang == "en" else f"（{dur_f:.1f}s）")
+            if dur_f is not None
             else ""
         )
         raw_output = str(rec.get("output", ""))
         tail = raw_output.rstrip("\n").splitlines()[-5:] if raw_output.strip() else []
         event: dict[str, Any] = {
             "kind": "test",
-            "_sort_ts": dt.timestamp(),
+            "_sort_ts": _safe_timestamp(dt, 0.0),
             "_order": 1,
             "timestamp": dt.isoformat(),
             "time_local": time_local,
@@ -496,7 +531,9 @@ def collect_batch_merge_events(
                 commit_ts = int(ct_raw)
             except ValueError:
                 continue
-            dt = datetime.fromtimestamp(commit_ts, tz=timezone.utc).astimezone()
+            dt = _safe_fromtimestamp_local(commit_ts)
+            if dt is None:
+                continue
             time_local = _format_local(dt)
             text = (
                 f"{time_local}  merged ({short_hash})"
@@ -547,7 +584,7 @@ def _rework_events(
             continue  # Markdown checkboxes are not timestamped rework notes.
         dt = _parse_iso(raw_ts)
         time_local = _format_local(dt) if dt is not None else raw_ts
-        sort_ts = dt.timestamp() if dt is not None else float("inf")
+        sort_ts = _safe_timestamp(dt)
         notes.append({
             "timestamp": raw_ts,
             "time_local": time_local,
@@ -571,7 +608,7 @@ def _note_events(repo_root: Path, task_id: str, *, lang: str = "zh") -> list[dic
     for record in notes.load_notes(repo_root, task_id):
         dt = _parse_iso(record["timestamp"])
         time_local = _format_local(dt) if dt is not None else record["timestamp"]
-        sort_ts = dt.timestamp() if dt is not None else float("inf")
+        sort_ts = _safe_timestamp(dt)
         first_line = record["text"].splitlines()[0] if record["text"] else ""
         by = record.get("by") or "—"
         events.append({
@@ -602,6 +639,8 @@ def _collect_local_task_parts(
     prefetched_status: tuple[list[dict[str, Any]], int, str | None, str | None] | None = None,
 ) -> tuple[list[dict[str, Any]], int, str | None, list[dict[str, str]]]:
     """Collect non-merge task history pieces and effective branch for ``sheet``."""
+    import stat
+
     if prefetched_status is not None:
         raw_evts, parse_errors, hist_branch, last_committed_status = prefetched_status
         status_evts = list(raw_evts)
@@ -611,8 +650,21 @@ def _collect_local_task_parts(
         )
     if last_committed_status is not None and sheet.status != last_committed_status:
         sheet_path = repo_root / ".taskboard" / "tasks" / f"{sheet.id}.md"
-        mtime = sheet_path.stat().st_mtime if sheet_path.exists() else datetime.now(timezone.utc).timestamp()
-        dt = datetime.fromtimestamp(mtime, tz=timezone.utc).astimezone()
+        mtime: float | None = None
+        try:
+            info = sheet_path.lstat()
+            if (
+                not stat.S_ISLNK(info.st_mode)
+                and stat.S_ISREG(info.st_mode)
+                and not getattr(info, "st_reparse_tag", 0)
+                and not (getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+            ):
+                mtime = info.st_mtime
+        except OSError:
+            mtime = None
+        if mtime is None:
+            mtime = datetime.now(timezone.utc).timestamp()
+        dt = _safe_fromtimestamp_local(mtime) or datetime.now(timezone.utc)
         time_local = _format_local(dt)
         status_evts.append({
             "kind": "status",
