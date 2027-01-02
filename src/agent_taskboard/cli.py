@@ -30,6 +30,7 @@ from .sheet import (
     Sheet,
     append_rework_note,
     dump,
+    load_archived_statuses,
     acceptance_text,
     next_id,
     normalize_body,
@@ -740,11 +741,15 @@ def cmd_new(args: argparse.Namespace) -> int:
 
     copy_dir = None if args.dry_run else _copy_directory(args.copy_to)
 
+    archived_statuses = load_archived_statuses(repo_root) if args.depends else {}
     for dep in args.depends:
         if not _TASK_ID_RE.fullmatch(dep):
             raise AtbError(f"invalid dependency task id {dep!r}")
         dep_path = tasks_dir / f"{dep}.md"
-        if dep_path.is_symlink() or not dep_path.is_file():
+        if os.path.lexists(dep_path):
+            if dep_path.is_symlink() or not dep_path.is_file():
+                raise AtbError(f"dependency {dep!r} does not exist under {tasks_dir}")
+        elif dep not in archived_statuses:
             raise AtbError(f"dependency {dep!r} does not exist under {tasks_dir}")
 
     # Read stdin/files once, before taking the board lock. Only the copied
@@ -846,7 +851,7 @@ def cmd_new(args: argparse.Namespace) -> int:
         findings = lint.lint_sheet(
             sheet,
             repo_root,
-            known_ids={s.id for s in _load_tasks(repo_root)},
+            known_ids={s.id for s in _load_tasks(repo_root)} | set(load_archived_statuses(repo_root)),
             id_prefix=cfg.id_prefix, lang=lang,
         )
         if findings:
@@ -976,7 +981,7 @@ def _preflight_lint(
     """Run lint before start/dispatch; return (payload, blocked_by_strict)."""
     if getattr(args, "no_lint", False):
         return None, False
-    known = {sheet.id for sheet in _load_tasks(repo_root)}
+    known = {sheet.id for sheet in _load_tasks(repo_root)} | set(load_archived_statuses(repo_root))
     result, _code = lint.run_lint(
         repo_root, sheets, all_known_ids=known, id_prefix=cfg.id_prefix,
         lang=config.resolve_lang(getattr(args, "lang", None), cfg),
@@ -995,14 +1000,20 @@ def _start_task(
 ) -> Path:
     tasks_dir = _tasks_dir(repo_root)
     # dependency check: all depends must be done (--force skips with a warning)
+    archived_statuses = load_archived_statuses(repo_root) if sheet.depends else {}
     unmet: list[str] = []
     for dep in sheet.depends:
         if not _TASK_ID_RE.fullmatch(dep):
             unmet.append(dep)
             continue
         dep_path = tasks_dir / f"{dep}.md"
-        if dep_path.is_symlink() or not dep_path.is_file():
-            unmet.append(dep)
+        if os.path.lexists(dep_path):
+            if dep_path.is_symlink() or not dep_path.is_file():
+                unmet.append(dep)
+                continue
+        else:
+            if archived_statuses.get(dep) != "done":
+                unmet.append(dep)
             continue
         try:
             dep_sheet = parse(dep_path.read_text(encoding="utf-8"))
@@ -4395,7 +4406,7 @@ def _lint(args: argparse.Namespace, fmt: str) -> int:
     else:
         all_sheets = _load_tasks(repo_root, invalid_files=invalid_files, sources=sources)
         sheets = [s for s in all_sheets if s.status == "todo"]
-    all_known_ids = {s.id for s in all_sheets}
+    all_known_ids = {s.id for s in all_sheets} | set(load_archived_statuses(repo_root))
     result, exit_code = lint.run_lint(
         repo_root,
         sheets,

@@ -1234,7 +1234,7 @@ _atb_complete_ids
     def test_import_budget(self):
         counts = doctor._startup_modules()
         self.assertEqual([counts[k] for k in ("cli_parser", "mcp_server", "mcp_scan",
-                                              "top_tui", "adapters_load")], [6, 3, 3, 11, 3])
+                                              "top_tui", "adapters_load")], [6, 3, 3, 10, 3])
         self.assertIs(counts["sqlite3_loaded"], False)
 
     @unittest.skipUnless((ROOT / ".git").exists(), "requires a source checkout")

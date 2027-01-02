@@ -15,7 +15,7 @@ from typing import Any
 
 from . import checks, config, gc, gitops, hooks, runner
 from .errors import AtbError
-from .sheet import Sheet, parse
+from .sheet import Sheet, load_archived_statuses, parse
 
 MIN_GIT_VERSION = (2, 38)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -255,9 +255,10 @@ def _check_sheets(repo_root: Path) -> tuple[dict[str, Any], list[Sheet]]:
         valid_sheets.append(sheet)
 
     by_id = {sheet.id: sheet for sheet in valid_sheets}
+    known_ids = set(by_id) | set(load_archived_statuses(repo_root))
     for sheet in valid_sheets:
         for dep in sheet.depends:
-            if dep not in by_id:
+            if dep not in known_ids:
                 problems.append(f"{sheet.id} depends on missing task {dep!r}")
 
     if problems:

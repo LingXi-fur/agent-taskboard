@@ -329,7 +329,7 @@ class InteractiveBoardTests(unittest.TestCase):
     def test_locked_import_budgets(self):
         counts = doctor._startup_modules()
         self.assertEqual([counts[k] for k in ("cli_parser", "mcp_server", "mcp_scan",
-                                              "top_tui", "adapters_load")], [6, 3, 3, 11, 3])
+                                              "top_tui", "adapters_load")], [6, 3, 3, 10, 3])
         self.assertIs(counts["sqlite3_loaded"], False)
 
 

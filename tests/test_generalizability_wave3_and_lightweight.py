@@ -776,6 +776,6 @@ class PortabilityTests(unittest.TestCase):
     def test_locked_startup_modules(self):
         actual = doctor._startup_modules()
         for key, expected in (("cli_parser", 6), ("mcp_server", 3), ("mcp_scan", 3),
-                              ("top_tui", 11), ("adapters_load", 3)):
+                              ("top_tui", 10), ("adapters_load", 3)):
             self.assertEqual(actual[key], expected, actual)
         self.assertIs(actual["sqlite3_loaded"], False)

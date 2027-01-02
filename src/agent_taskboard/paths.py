@@ -15,7 +15,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 def _is_reparse(info: os.stat_result) -> bool:
     return bool(
-        getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        getattr(info, "st_reparse_tag", 0)
+        or (
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
     )
 
 
@@ -37,6 +41,63 @@ def local_record(path: Path, *, allow_missing: bool = False) -> bool:
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode) and not _is_reparse(info) and info.st_nlink == 1
+
+
+def open_local_record(path: Path, mode: str, *, mode_bits: int = 0o600):
+    """Open a regular local record for binary write/append without following links.
+
+    Creates missing files exclusively at ``mode_bits`` (default ``0o600``), and
+    verifies existing files with ``O_NOFOLLOW`` + ``fstat`` + ``samestat`` before
+    truncating (``wb``) or appending (``ab``).
+    """
+    if mode not in ("ab", "wb"):
+        raise ValueError(f"unsupported local record mode: {mode!r}")
+    if not local_record(path, allow_missing=True):
+        raise OSError(f"refusing to open non-regular or linked record: {path}")
+    base_flags = (
+        os.O_WRONLY
+        | (os.O_APPEND if "a" in mode else 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        before = None
+    if before is None:
+        try:
+            fd = os.open(path, base_flags | os.O_CREAT | os.O_EXCL, mode_bits)
+        except FileExistsError:
+            before = path.lstat()
+    if before is not None:
+        if (
+            stat.S_ISLNK(before.st_mode)
+            or _is_reparse(before)
+            or not stat.S_ISREG(before.st_mode)
+            or before.st_nlink != 1
+        ):
+            raise OSError(f"refusing to open non-regular or linked record: {path}")
+        fd = os.open(path, base_flags, mode_bits)
+    try:
+        info = os.fstat(fd)
+        if (
+            _is_reparse(info)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (before is not None and not os.path.samestat(before, info))
+        ):
+            raise OSError(f"record changed or linked during open: {path}")
+        if "w" in mode and before is not None:
+            os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        return os.fdopen(fd, mode)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def is_abs_any(path: str) -> bool:

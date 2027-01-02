@@ -252,18 +252,17 @@ class BoundedRecordTests(unittest.TestCase):
                 return super().read(n)
 
         content = ("中😀\r\né\rfinal\n" * 4096).encode("utf-8")
-        with patch.object(records, "local_record", return_value=True):
-            for limit in (1, 5, 63, 8192):
-                log = CountedBytes(content)
-                with patch.object(Path, "open", return_value=log):
-                    tail = records.log_tail(Path("test"), limit)
-                expected = content.decode().replace("\r\n", "\n").replace("\r", "\n")
-                self.assertEqual(tail, expected[-limit:])
-                self.assertLessEqual(log.count, 4 * (limit + 1))
-            stream = CountedBytes(b'{"unused":1}\n' * 4096 + b'{"exit_code":0}\n')
-            with patch.object(records, "_open_record", return_value=stream):
-                self.assertEqual(checks.last_test_result(Path("."), "T001"), "ok")
-            self.assertEqual(stream.count, 8192)
+        for limit in (1, 5, 63, 8192):
+            log = CountedBytes(content)
+            with patch.object(records, "_open_record", return_value=log):
+                tail = records.log_tail(Path("test"), limit)
+            expected = content.decode().replace("\r\n", "\n").replace("\r", "\n")
+            self.assertEqual(tail, expected[-limit:])
+            self.assertLessEqual(log.count, 4 * (limit + 1))
+        stream = CountedBytes(b'{"unused":1}\n' * 4096 + b'{"exit_code":0}\n')
+        with patch.object(records, "_open_record", return_value=stream):
+            self.assertEqual(checks.last_test_result(Path("."), "T001"), "ok")
+        self.assertEqual(stream.count, 8192)
 
     def test_receipt_boundary_blank_lines_and_malformed_last_record(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -47,7 +47,7 @@ from . import workspace as workspace_mod
 from .adapters.base import AdapterError  # noqa: F401  (documented contract)
 from .errors import AtbError, CheckError, ConfigError, GitError, SheetError
 from .live import BoardFiles, ConcurrentReads, LiveSummaries, linked_activity
-from .paths import local_record
+from .paths import local_record, open_local_record
 from .storage import RevisionConflictError
 from .sheet import (
     STATUSES,
@@ -55,6 +55,7 @@ from .sheet import (
     Sheet,
     append_rework_note,
     dump,
+    load_archived_statuses,
     next_id,
     normalize_body,
     parse,
@@ -741,6 +742,16 @@ def _payload_sessions(
     """The same data ``atb sessions --json`` prints (accelerated via parse cache)."""
     cli = _cli()
     since, spec = cli._parse_sessions_since(since_spec)
+    if not config.sessions_enabled(cfg):
+        return {
+            "since": since.isoformat(),
+            "since_spec": spec,
+            "redacted": bool(redact),
+            "adapters": [],
+            "sessions": [],
+            "unmapped": 0,
+            "disabled": True,
+        }
     sessions, entries = cli._collect_sessions(since, adapter)
     if cfg is None:
         worktrees, branches = [], {}
@@ -1263,11 +1274,15 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
 
     tasks_dir = cli._tasks_dir(repo_root)
     tasks_dir.mkdir(parents=True, exist_ok=True)
+    archived_statuses = load_archived_statuses(repo_root) if depends else {}
     for dep in depends:
         if not cli._TASK_ID_RE.fullmatch(dep):
             raise AtbError(f"dependency task {dep!r} not found")
         dep_path = tasks_dir / f"{dep}.md"
-        if dep_path.is_symlink() or not dep_path.is_file():
+        if os.path.lexists(dep_path):
+            if dep_path.is_symlink() or not dep_path.is_file():
+                raise AtbError(f"dependency task {dep!r} not found")
+        elif dep not in archived_statuses:
             raise AtbError(f"dependency task {dep!r} not found")
 
     existing_ids = [s.id for s in cli._load_tasks(repo_root)]
@@ -1302,7 +1317,10 @@ def _action_create_task(repo_root: Path, cfg: config.Config, data: dict[str, Any
     task_id = sheet.id
 
     lint_issues = lint.lint_sheet(
-        sheet, repo_root, known_ids=set(existing_ids) | {task_id}, id_prefix=cfg.id_prefix
+        sheet,
+        repo_root,
+        known_ids=set(existing_ids) | set(archived_statuses) | {task_id},
+        id_prefix=cfg.id_prefix,
     )
     return 201, {
         "task": to_dict(sheet),
@@ -1366,7 +1384,12 @@ def _parse_bool(data: dict[str, Any], key: str, default: bool = False) -> bool:
 
 
 def _action_start_task(
-    repo_root: Path, cfg: config.Config, task_id: str, data: dict[str, Any]
+    repo_root: Path,
+    cfg: config.Config,
+    task_id: str,
+    data: dict[str, Any],
+    *,
+    base_ref: str | None = None,
 ) -> tuple[int, dict]:
     cli = _cli()
     cli._require_commits(repo_root)
@@ -1379,14 +1402,20 @@ def _action_start_task(
         )
 
     force = _parse_bool(data, "force", False)
+    archived_statuses = load_archived_statuses(repo_root) if sheet.depends else {}
     unmet: list[str] = []
     for dep in sheet.depends:
         if not cli._TASK_ID_RE.fullmatch(dep):
             unmet.append(dep)
             continue
         dep_path = tasks_dir / f"{dep}.md"
-        if dep_path.is_symlink() or not dep_path.is_file():
-            unmet.append(dep)
+        if os.path.lexists(dep_path):
+            if dep_path.is_symlink() or not dep_path.is_file():
+                unmet.append(dep)
+                continue
+        else:
+            if archived_statuses.get(dep) != "done":
+                unmet.append(dep)
             continue
         try:
             dep_sheet = parse(dep_path.read_text(encoding="utf-8"))
@@ -1398,7 +1427,12 @@ def _action_start_task(
     if unmet and not force:
         raise CheckError(f"task {task_id} depends on unfinished task(s): {', '.join(unmet)}")
 
-    base = sheet.base or gitops.rev_parse(cfg.target, cwd=repo_root)
+    if base_ref:
+        base = gitops.rev_parse(base_ref, cwd=repo_root)
+    elif sheet.base:
+        base = sheet.base
+    else:
+        base = gitops.rev_parse(cfg.target, cwd=repo_root)
     branch = sheet.branch or cli._render_branch(
         cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
     )
@@ -1763,7 +1797,7 @@ def _action_edit_task(
     else:
         expected_revision = loaded_revision
     all_sheets = cli._load_tasks(repo_root)
-    known_ids = {s.id for s in all_sheets}
+    known_ids = {s.id for s in all_sheets} | set(load_archived_statuses(repo_root))
 
     if "title" in data:
         title = _clean_str_field(data, "title")
@@ -2250,11 +2284,15 @@ def _action_adopt_worktree(
         depends = _dedup_list(_clean_str_list(data.get("depends"), "depends"))
         cli = _cli()
         tasks_dir = cli._tasks_dir(repo_root)
+        archived_statuses = load_archived_statuses(repo_root) if depends else {}
         for dep in depends:
             if not cli._TASK_ID_RE.fullmatch(dep):
                 return 400, {"error": "invalid or unknown dependency task"}
             dep_path = tasks_dir / f"{dep}.md"
-            if dep_path.is_symlink() or not dep_path.is_file():
+            if os.path.lexists(dep_path):
+                if dep_path.is_symlink() or not dep_path.is_file():
+                    return 400, {"error": "invalid or unknown dependency task"}
+            elif dep not in archived_statuses:
                 return 400, {"error": "invalid or unknown dependency task"}
 
     entries = [e for e in gitops.worktree_list(cwd=repo_root) if not e.get("bare")]
@@ -2351,43 +2389,9 @@ def _record_runner_error(repo_root: Path, sheet: Sheet, exc: Exception) -> None:
             if not all(local_record(p, allow_missing=True) for p in (log_path, meta_path)):
                 return
             runner._write_text_atomic(log_path, f"[atb run error] {msg}\n")
-            base_flags = (
-                os.O_WRONLY
-                | os.O_APPEND
-                | getattr(os, "O_NOFOLLOW", 0)
-                | getattr(os, "O_BINARY", 0)
-            )
-            try:
-                before = meta_path.lstat()
-            except FileNotFoundError:
-                before = None
-            if before is None:
-                fd = os.open(meta_path, base_flags | os.O_CREAT | os.O_EXCL, 0o600)
-            else:
-                if (
-                    not _is_plain_stat(before)
-                    or not stat.S_ISREG(before.st_mode)
-                    or before.st_nlink != 1
-                ):
-                    return
-                fd = os.open(meta_path, base_flags, 0o600)
-            try:
-                info = os.fstat(fd)
-                if (
-                    not _is_plain_stat(info)
-                    or not stat.S_ISREG(info.st_mode)
-                    or info.st_nlink != 1
-                    or (before is not None and not os.path.samestat(before, info))
-                ):
-                    return
-                view = memoryview(line_bytes)
-                while view:
-                    written = os.write(fd, view)
-                    if written <= 0:
-                        return
-                    view = view[written:]
-            finally:
-                os.close(fd)
+            with open_local_record(meta_path, "ab", mode_bits=0o600) as handle:
+                handle.write(line_bytes)
+                handle.flush()
     except (OSError, AtbError):
         pass
 
@@ -2502,49 +2506,70 @@ def _action_run_task(
             )
         }
 
-    # Validate runner files, placeholders and rework worktree BEFORE mutating git/sheet.
-    runs_dir = runner.agent_runs_dir(repo_root)
-    try:
-        runner._check_run_files(
-            runs_dir / f"{sheet.id}-prompt.md",
-            runs_dir / f"{sheet.id}-agent.log",
-            runs_dir / f"{sheet.id}-agent.jsonl",
-        )
-    except AtbError as exc:
-        return 400, {"error": str(exc)}
-
-    preview_branch = sheet.branch or cli._render_branch(
-        cfg.branch_pattern, sheet.agent, slugify(sheet.title, sheet.id)
-    )
+    # Validate runner files, shell syntax, binary availability, and task worktree
+    # BEFORE mutating git/sheet via start=true (matches cli.cmd_run).
     preview_worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
-    try:
-        runner.preview_command(
-            spec,
-            {
-                "prompt_file": str(runs_dir / f"{sheet.id}-prompt.md"),
-                "worktree": str(preview_worktree),
-                "branch": preview_branch,
-                "id": sheet.id,
-                "title": sheet.title,
-            },
-        )
-    except ConfigError as exc:
-        return 400, {"error": str(exc)}
+    if (
+        (sheet.status != "todo" and sheet.branch and not preview_worktree.is_dir())
+        or (will_start and sheet.status == "rework" and not sheet.branch)
+    ):
+        return 400, {"error": f"worktree for {task_id} does not exist"}
 
-    if will_start and sheet.status == "rework":
-        if not sheet.branch or not preview_worktree.is_dir():
-            return 400, {"error": f"worktree for {task_id} does not exist"}
+    def _host_tokens(*items: Path) -> tuple[str, ...]:
+        tokens: set[str] = set()
+        for item in items:
+            raw = str(item)
+            if raw:
+                tokens.add(raw)
+            try:
+                resolved = str(item.resolve())
+            except OSError:
+                resolved = ""
+            if resolved:
+                tokens.add(resolved)
+        return tuple(sorted(tokens, key=len, reverse=True))
+
+    wt_root = config.resolve_worktree_root(cfg)
+    preview_tokens = _host_tokens(repo_root, preview_worktree, wt_root)
+
+    def _format_worktree_git_error(exc: GitError, tokens: tuple[str, ...], branch_name: str, is_started: bool) -> str:
+        msg = str(exc)
+        if any(tok in msg for tok in tokens):
+            if is_started and branch_name:
+                return f"worktree for {task_id} is not valid for branch {branch_name!r}"
+            for tok in tokens:
+                msg = msg.replace(tok, "<path>")
+        return msg
+
+    if sheet.status != "todo" and sheet.branch:
         try:
             checks.require_task_worktree(repo_root, preview_worktree, sheet.branch)
         except GitError as exc:
-            msg = str(exc)
-            if str(repo_root) in msg or str(preview_worktree) in msg:
-                msg = f"worktree for {task_id} is not valid for branch {sheet.branch!r}"
-            return 409, {"error": msg}
+            return 409, {"error": _format_worktree_git_error(exc, preview_tokens, sheet.branch, True)}
+
+    try:
+        pinned_base = runner.validate_start(
+            repo_root,
+            cfg,
+            sheet,
+            lang=lang,
+            worktree_override=preview_worktree,
+        )
+    except GitError as exc:
+        return 409, {
+            "error": _format_worktree_git_error(
+                exc, preview_tokens, sheet.branch, sheet.status != "todo"
+            )
+        }
+    except (ConfigError, AtbError) as exc:
+        msg = str(exc)
+        if any(tok in msg for tok in preview_tokens):
+            msg = "runner configuration or local files are invalid"
+        return 400, {"error": msg}
 
     worktree_started = False
     if will_start:
-        _action_start_task(repo_root, cfg, task_id, {})
+        _action_start_task(repo_root, cfg, task_id, {}, base_ref=pinned_base)
         sheet = cli._load_task(repo_root, task_id)
         worktree_started = True
 
@@ -2561,10 +2586,8 @@ def _action_run_task(
     try:
         checks.require_task_worktree(repo_root, worktree, sheet.branch)
     except GitError as exc:
-        msg = str(exc)
-        if str(repo_root) in msg or str(worktree) in msg:
-            msg = f"worktree for {task_id} is not valid for branch {sheet.branch!r}"
-        return 409, {"error": msg}
+        final_tokens = _host_tokens(repo_root, worktree, wt_root)
+        return 409, {"error": _format_worktree_git_error(exc, final_tokens, sheet.branch, True)}
 
     key = server._run_key(repo_root, task_id)
     started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -3065,6 +3088,11 @@ def _adapter_env_fingerprint() -> tuple[tuple[str, str], ...]:
     return tuple((key, os.environ.get(key, "")) for key in _ADAPTER_ENV_KEYS)
 
 
+def _sheet_worktree_key(sheet: Sheet) -> str:
+    raw = sheet.extra.get("worktree") if isinstance(sheet.extra, dict) else None
+    return raw if isinstance(raw, str) else ""
+
+
 class _ServeServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -3226,11 +3254,22 @@ class _ServeServer(ThreadingHTTPServer):
     def deferred_summary(
         self, repo_root: Path, cfg: config.Config, sheets: list[Sheet], kind: str,
     ) -> tuple[str, dict]:
-        if kind == "activity" and not any(s.status in checks.ACTIVE_STATUSES for s in sheets):
+        if not config.sessions_enabled(cfg):
+            self.summaries.clear(repo_root, kind)
             return "ready", {}
+        if kind == "activity" and not any(s.status in checks.ACTIVE_STATUSES for s in sheets):
+            self.summaries.clear(repo_root, kind)
+            return "ready", {}
+        usage_days = os.environ.get("ATB_USAGE_DAYS", "") if kind == "usage" else ""
         mapping = (
-            cfg.target, config.resolve_worktree_root(cfg), _adapter_env_fingerprint(),
-            tuple((s.id, s.branch, s.created, s.status) for s in sheets),
+            cfg.target,
+            config.resolve_worktree_root(cfg),
+            _adapter_env_fingerprint(),
+            usage_days,
+            tuple(
+                (s.id, s.branch, s.created, s.status, _sheet_worktree_key(s))
+                for s in sheets
+            ),
         )
 
         def collect() -> dict:
@@ -3440,16 +3479,26 @@ class _ServeServer(ThreadingHTTPServer):
         *,
         fresh: bool = False,
     ) -> dict:
+        enabled = config.sessions_enabled(cfg)
+        repo_key = str(repo_root) if repo_root else ""
+        if not enabled:
+            with self._sessions_cache_lock:
+                for old in [k for k in self._sessions_cache if k[0] == repo_key]:
+                    del self._sessions_cache[old]
+            return _payload_sessions(
+                repo_root, cfg, sheets, since_spec, adapter, redact=self.redact
+            )
         if self.sessions_ttl <= 0 or fresh:
             return _payload_sessions(
                 repo_root, cfg, sheets, since_spec, adapter, redact=self.redact
             )
         key = (
-            str(repo_root) if repo_root else "",
+            repo_key,
             since_spec or "",
             adapter or "",
             bool(self.redact),
-            tuple((s.id, s.branch) for s in sheets),
+            bool(enabled),
+            tuple((s.id, s.branch, _sheet_worktree_key(s)) for s in sheets),
             config.resolve_worktree_root(cfg) if cfg else None,
             _adapter_env_fingerprint(),
         )
@@ -3461,10 +3510,11 @@ class _ServeServer(ThreadingHTTPServer):
         payload = self.reads.run(("sessions", key), lambda: _payload_sessions(
             repo_root, cfg, sheets, since_spec, adapter, redact=self.redact,
         ))
-        with self._sessions_cache_lock:
-            self._sessions_cache[key] = (time.monotonic(), payload)
-            if len(self._sessions_cache) > 16:
-                self._sessions_cache.clear()
+        if config.sessions_enabled(cfg):
+            with self._sessions_cache_lock:
+                self._sessions_cache[key] = (time.monotonic(), payload)
+                if len(self._sessions_cache) > 16:
+                    self._sessions_cache.clear()
         return payload
 
     def _reject_too_many_connections(self, request) -> None:

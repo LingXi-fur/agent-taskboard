@@ -8,8 +8,6 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
-from .paths import local_record
-
 
 _MAX_RECORD = 1024 * 1024
 
@@ -95,17 +93,17 @@ def last_json_object(path: Path) -> dict | None:
 
 def log_tail(path: Path, max_chars: int) -> str:
     """Use a bounded UTF-8 suffix and preserve text-mode newline handling."""
-    if max_chars <= 0 or not local_record(path):
+    if max_chars <= 0:
         return ""
     try:
-        with path.open("rb") as handle:
+        with _open_record(path) as handle:
             end = handle.seek(0, 2)
             # A code point occupies at most four bytes. Include a boundary
             # character so a split multibyte sequence can't enter the result.
             start = max(0, end - 4 * (max_chars + 1))
             handle.seek(start)
             raw = handle.read(end - start)
-    except OSError:
+    except (OSError, ValueError):
         return ""
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     return text[-max_chars:]

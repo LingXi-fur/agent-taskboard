@@ -1342,5 +1342,5 @@ class StartupTests(unittest.TestCase):
     def test_locked_imports(self):
         counts = doctor._startup_modules()
         keys = ("cli_parser", "mcp_server", "mcp_scan", "top_tui", "adapters_load")
-        self.assertEqual(tuple(counts[k] for k in keys), (6, 3, 3, 11, 3))
+        self.assertEqual(tuple(counts[k] for k in keys), (6, 3, 3, 10, 3))
         self.assertIs(counts["sqlite3_loaded"], False)

@@ -20,7 +20,7 @@ from typing import Any
 
 from . import checks, config, gitops, notes, render, stale
 from .errors import AtbError
-from .sheet import Sheet, scan_markdown, validate_task_id
+from .sheet import Sheet, load_archived_statuses, scan_markdown, validate_task_id
 
 _REL_SPEC_RE = re.compile(r"^\s*(\d+)\s*([mhdwMHDW])\s*$")
 _SUPPORTED_FORMATS = ("text", "markdown")
@@ -412,7 +412,13 @@ def collect_standup(
     since_dt, since_spec = parse_since(since, now=now_dt)
 
     agent_filter = agent.strip() if isinstance(agent, str) and agent.strip() else None
-    done_ids = {s.id for s in sheets if s.status == "done"}
+    active_ids = {s.id for s in sheets}
+    archived_done = {
+        tid
+        for tid, st in load_archived_statuses(root).items()
+        if st == "done" and tid not in active_ids
+    }
+    done_ids = {s.id for s in sheets if s.status == "done"} | archived_done
 
     filtered = [
         s for s in sheets if agent_filter is None or s.agent == agent_filter

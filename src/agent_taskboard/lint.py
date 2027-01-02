@@ -17,7 +17,7 @@ from typing import Any, Iterable
 
 from . import gitops, scope
 from .errors import AtbError
-from .sheet import TASK_ID_RE, Sheet, _split, acceptance_items, parse, scan_markdown
+from .sheet import TASK_ID_RE, Sheet, _split, acceptance_items, load_archived_statuses, parse, scan_markdown
 
 #: File extensions recognized for root-level paths without a ``/``.
 _KNOWN_EXTENSIONS = frozenset({
@@ -511,7 +511,7 @@ def lint_sheet(
         tasks_dir = repo_root / ".taskboard" / "tasks"
         known_ids = (
             {p.stem for p in tasks_dir.glob("*.md")} if tasks_dir.is_dir() else set()
-        )
+        ) | set(load_archived_statuses(repo_root))
     rule_chunks = _extract_rule_chunks(sheet.body)
     needs_tree = any(
         not _is_glob(entry) and entry.strip("/") for entry in sheet.allow
@@ -609,7 +609,7 @@ def run_lint(
                     known.add(parse(path.read_text(encoding="utf-8")).id)
                 except (AtbError, UnicodeDecodeError, OSError):
                     known.add(path.stem)
-        all_known_ids = known
+        all_known_ids = known | set(load_archived_statuses(repo_root))
 
     tree_cache: dict[str, tuple[set[str], set[str]] | None] = {}
     items: list[dict[str, Any]] = []

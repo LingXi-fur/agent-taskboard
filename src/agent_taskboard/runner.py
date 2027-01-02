@@ -39,7 +39,7 @@ from typing import Any
 
 from . import checks, config, gitops, prompts, storage
 from .errors import AtbError, ConfigError
-from .paths import local_record
+from .paths import local_record, open_local_record
 from .records import last_json_object, log_tail
 from .sheet import Sheet, slugify, validate_task_id
 
@@ -1494,7 +1494,10 @@ def execute_run(
         # Truncate/initialize the live log BEFORE spawning so pollers never read
         # the previous run's stale log while the new run is marked Running.
         _check_run_files(log_path)
-        log_fh = log_path.open("wb")
+        try:
+            log_fh = open_local_record(log_path, "wb", mode_bits=0o600)
+        except OSError as exc:
+            raise AtbError("runner prompts and logs must use regular local files") from exc
 
         env = {**_runner_subprocess_env(), "ATB_RUN_ID": run_id, "ATB_TASK_ID": sheet.id}
         if agy:
@@ -1649,9 +1652,15 @@ def execute_run(
         }
         if termination_error:
             record["error"] = termination_error
-        _check_run_files(meta_path, log_path)
-        with meta_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with storage._directory_lock(runs_dir):
+            _check_run_files(meta_path, log_path)
+            line_bytes = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+            try:
+                with open_local_record(meta_path, "ab", mode_bits=0o600) as handle:
+                    handle.write(line_bytes)
+                    handle.flush()
+            except OSError as exc:
+                raise AtbError("runner prompts and logs must use regular local files") from exc
 
         # POSIX sh reports a missing client via its exit status. Keep the
         # standalone API's exception while CLI/server callers get the receipt.

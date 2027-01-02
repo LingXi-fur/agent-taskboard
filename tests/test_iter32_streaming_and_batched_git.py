@@ -2167,6 +2167,6 @@ class StartupBudget(unittest.TestCase):
         self.assertEqual(modules["cli_parser"], 6)
         self.assertEqual(modules["mcp_server"], 3)
         self.assertEqual(modules["mcp_scan"], 3)
-        self.assertEqual(modules["top_tui"], 11)
+        self.assertEqual(modules["top_tui"], 10)
         self.assertEqual(modules["adapters_load"], 3)
         self.assertIs(modules["sqlite3_loaded"], False)

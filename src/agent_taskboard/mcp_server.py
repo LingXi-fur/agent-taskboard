@@ -579,7 +579,7 @@ class McpServer:
                 ]
             else:
                 targets = [s for s in sheets if s.status == "todo"]
-            known_ids = {s.id for s in sheets}
+            known_ids = {s.id for s in sheets} | set(sheet.load_archived_statuses(self.repo_root))
             tree_cache: dict[str, tuple[set[str], set[str]] | None] = {}
             lint_issues = []
             for task in targets:

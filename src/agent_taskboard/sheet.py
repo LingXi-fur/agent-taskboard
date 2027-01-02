@@ -26,6 +26,7 @@ as inline tables so the sheet survives a parse/dump round trip.
 from __future__ import annotations
 
 import re
+import stat
 import tomllib
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
@@ -356,6 +357,51 @@ def to_dict(sheet: Sheet) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # Helpers for the CLI
 # --------------------------------------------------------------------------- #
+
+def load_archived_statuses(repo_root: str | Path) -> dict[str, str]:
+    """Return ``{task_id: status}`` for valid, non-symlinked archived task sheets."""
+    root = Path(repo_root)
+    board_dir = root / ".taskboard"
+    archive_dir = board_dir / "archive"
+    for directory in (board_dir, archive_dir):
+        try:
+            dinfo = directory.lstat()
+        except OSError:
+            return {}
+        if (
+            stat.S_ISLNK(dinfo.st_mode)
+            or getattr(dinfo, "st_reparse_tag", 0)
+            or getattr(dinfo, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            or not stat.S_ISDIR(dinfo.st_mode)
+        ):
+            return {}
+    try:
+        resolved_archive = archive_dir.resolve()
+        entries = sorted(archive_dir.iterdir(), key=lambda p: (p.suffix == ".md", p.name))
+    except OSError:
+        return {}
+    statuses: dict[str, str] = {}
+    for path in entries:
+        if path.suffix.lower() != ".md":
+            continue
+        try:
+            info = path.lstat()
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_reparse_tag", 0)
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                or not stat.S_ISREG(info.st_mode)
+            ):
+                continue
+            if not path.resolve().is_relative_to(resolved_archive):
+                continue
+            sheet = parse(path.read_text(encoding="utf-8"))
+        except (SheetError, UnicodeDecodeError, OSError, RuntimeError):
+            continue
+        if sheet.id == path.stem:
+            statuses[sheet.id] = sheet.status
+    return statuses
+
 
 def next_id(tasks_dir: str | Path, prefix: str = "T") -> str:
     """Return the next free task id such as ``T001``, ``T002``, ...

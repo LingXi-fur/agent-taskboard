@@ -64,11 +64,21 @@ class LiveSummaries:
         self._lock = threading.Lock()
         self._values: dict[tuple, tuple[tuple, float, str, dict]] = {}
         self._work: dict[tuple, tuple[tuple, Callable[[], dict]]] = {}
+        self._generations: dict[tuple, int] = {}
         self._revisions: dict[Path, int] = {}
 
     def revision(self, root: Path) -> int:
         with self._lock:
             return self._revisions.get(root, 0)
+
+    def clear(self, root: Path, kind: str) -> None:
+        slot = (root, kind)
+        with self._lock:
+            had_value = self._values.pop(slot, None) is not None
+            self._delays.pop(slot, None)
+            self._generations[slot] = self._generations.get(slot, 0) + 1
+            if had_value:
+                self._revisions[root] = self._revisions.get(root, 0) + 1
 
     def get(
         self, root: Path, kind: str, mapping: tuple, collect: Callable[[], dict],
@@ -82,7 +92,8 @@ class LiveSummaries:
                 cached = None
             if not cached or cached[1] <= time.monotonic():
                 running = slot in self._work
-                self._work[slot] = (mapping, collect)
+                gen = self._generations.get(slot, 0)
+                self._work[slot] = (mapping, collect, gen)
                 if not running:
                     worker = threading.Thread(
                         target=self._fill, args=(slot,), name=f"atb-{kind}", daemon=True,
@@ -93,7 +104,7 @@ class LiveSummaries:
     def _fill(self, slot: tuple) -> None:
         while True:
             with self._lock:
-                mapping, collect = self._work[slot]
+                mapping, collect, gen = self._work[slot]
             try:
                 values = collect()
                 status = "ready"
@@ -101,8 +112,14 @@ class LiveSummaries:
                 # Adapter errors must never echo private messages to the UI.
                 status, values = "unavailable", {}
             with self._lock:
-                if self._work[slot][0] != mapping:
+                current = self._work.get(slot)
+                if current is None:
+                    return
+                if current[2] != gen or current[0] != mapping:
                     continue
+                if self._generations.get(slot, 0) != gen:
+                    del self._work[slot]
+                    return
                 del self._work[slot]
                 old = self._values.get(slot)
                 changed = not old or (status, values) != old[2:]

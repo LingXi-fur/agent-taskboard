@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import unicodedata
 from datetime import datetime, timezone
@@ -170,11 +171,23 @@ def _texts(lang: str) -> dict[str, Any]:
     return _TEXTS["en"] if lang == "en" else _TEXTS["zh"]
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]")
+_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b"
+    r"|(?i:\bauthorization\s*:\s*(?:bearer|token|basic)\s+\S+)"
+    r"|(?i:\bbearer\s+[A-Za-z0-9._~+/=-]{6,})"
+    r"|(?i:\b(?:access_)?token(?:\s*[:=]\s*|\s+)(?:(?=[A-Za-z0-9._~+/=-]*[0-9_+/=-])[A-Za-z0-9._~+/=-]{8,}|[A-Za-z0-9._~+/=-]{20,}))"
+)
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+
 def _first_error_line(text: str) -> str:
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped
+    for line in re.split(r"\r\n|\n|\r", text):
+        cleaned = _ANSI_RE.sub("", line)
+        cleaned = re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", cleaned)
+        cleaned = _TOKEN_RE.sub("[redacted]", cleaned).strip()
+        if cleaned:
+            return cleaned[:240]
     return ""
 
 
@@ -219,19 +232,25 @@ def _format_local_time(stamp: Any) -> str:
     dt = _parse_iso(stamp)
     if dt is None:
         return str(stamp) if stamp else "—"
-    return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    try:
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return dt.strftime("%Y-%m-%d %H:%M")
 
 
 def _run_id(run: dict[str, Any]) -> int | None:
+    if not isinstance(run, dict):
+        return None
     raw = run.get("databaseId")
     if raw is None:
         raw = run.get("id")
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     try:
-        return int(raw)
+        value = int(raw)
     except (TypeError, ValueError):
         return None
+    return value if value > 0 else None
 
 
 def _run_number(run: dict[str, Any]) -> int | None:
@@ -297,6 +316,8 @@ def extract_failures(
 
 def has_newer_run(run: dict[str, Any], all_runs: list[dict[str, Any]]) -> bool:
     """Return True if ``all_runs`` has a newer run on the same branch & workflow."""
+    if not isinstance(run, dict):
+        return False
     branch = str(run.get("headBranch") or run.get("head_branch") or "")
     if not branch:
         return False
@@ -310,6 +331,8 @@ def has_newer_run(run: dict[str, Any], all_runs: list[dict[str, Any]]) -> bool:
     wf_name = str(run.get("workflowName") or run.get("name") or "")
 
     for other in all_runs:
+        if not isinstance(other, dict):
+            continue
         other_id = _run_id(other)
         if rid is not None and other_id == rid:
             continue
@@ -400,6 +423,8 @@ def classify_runs(
     classified: list[dict[str, Any]] = []
 
     for run in runs:
+        if not isinstance(run, dict):
+            continue
         rid = _run_id(run)
         attempt = _run_attempt(run)
         status = run.get("status")
@@ -612,14 +637,43 @@ def _call_gh_json(
 
 
 def _validate_repo(repo: str, *, lang: str) -> str:
+    if not isinstance(repo, str):
+        raise AtbError(_texts(lang)["errors"]["bad_repo"])
     cleaned = repo.strip()
+    if not _REPO_SLUG_RE.fullmatch(cleaned):
+        raise AtbError(_texts(lang)["errors"]["bad_repo"])
+    owner, name = cleaned.split("/", 1)
+    if owner in (".", "..") or name in (".", "..") or owner.startswith("-") or name.startswith("-"):
+        raise AtbError(_texts(lang)["errors"]["bad_repo"])
+    return cleaned
+
+
+def _validate_branch(branch: str, *, lang: str) -> str:
+    if not isinstance(branch, str):
+        raise AtbError("invalid --branch: must be a non-empty branch name" if lang == "en" else "无效的 --branch：必须为非空分支名")
+    cleaned = branch.strip()
     if (
         not cleaned
         or cleaned.startswith("-")
-        or "/" not in cleaned
-        or any(ch.isspace() for ch in cleaned)
+        or cleaned.startswith("/")
+        or cleaned.endswith("/")
+        or cleaned.endswith(".")
+        or ".." in cleaned
+        or "@{" in cleaned
+        or "//" in cleaned
+        or any(
+            ord(ch) < 0x20
+            or 0x7F <= ord(ch) <= 0x9F
+            or ch.isspace()
+            or ch in "?#*[~^:\\"
+            for ch in cleaned
+        )
     ):
-        raise AtbError(_texts(lang)["errors"]["bad_repo"])
+        raise AtbError(
+            f"invalid --branch {branch!r}: must not be empty, start with '-', or contain whitespace/control/invalid ref characters"
+            if lang == "en"
+            else f"无效的 --branch {branch!r}：不能为空、以 '-' 开头或包含空白/控制/非法引用字符"
+        )
     return cleaned
 
 
@@ -687,13 +741,13 @@ def fetch_ci_report(
     runner: GhRunner | None = None,
 ) -> dict[str, Any]:
     """Fetch and classify recent CI runs using ``runner`` (default :func:`run_gh`)."""
-    if limit <= 0:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise AtbError(_texts(lang)["errors"]["bad_limit"])
 
     active_runner = runner or run_gh
     explicit_repo = repo is not None
     resolved_repo = _validate_repo(repo, lang=lang) if repo is not None else None
-    resolved_branch = branch.strip() if branch else None
+    resolved_branch = _validate_branch(branch, lang=lang) if branch is not None else None
 
     if resolved_repo is None or resolved_branch is None:
         view_args = ["repo", "view"]
@@ -710,12 +764,19 @@ def fetch_ci_report(
             raise AtbError(
                 _texts(lang)["errors"]["bad_json"].format(detail="expected object")
             )
-        resolved_repo = str(repo_info.get("nameWithOwner") or resolved_repo or "")
-        if not resolved_repo:
+        raw_repo = repo_info.get("nameWithOwner")
+        if raw_repo is None or raw_repo == "":
+            raw_repo = resolved_repo
+        if not raw_repo:
             raise AtbError(_texts(lang)["errors"]["not_git_repo"])
+        resolved_repo = _validate_repo(raw_repo, lang=lang)
         if resolved_branch is None:
-            default_ref = repo_info.get("defaultBranchRef") or {}
-            resolved_branch = str(default_ref.get("name") or "main")
+            default_ref = repo_info.get("defaultBranchRef")
+            default_name = default_ref.get("name") if isinstance(default_ref, dict) else None
+            resolved_branch = _validate_branch(
+                "main" if default_name is None or default_name == "" else default_name,
+                lang=lang,
+            )
 
     list_args = [
         "run",
@@ -739,9 +800,10 @@ def fetch_ci_report(
         raise AtbError(
             _texts(lang)["errors"]["bad_json"].format(detail="expected list")
         )
+    runs = [item for item in raw_runs if isinstance(item, dict)]
 
     jobs_by_run_attempt: dict[tuple[int, int], list[dict[str, Any]]] = {}
-    for run in raw_runs:
+    for run in runs:
         rid = _run_id(run)
         if rid is None:
             continue
@@ -772,7 +834,7 @@ def fetch_ci_report(
                 if latest_jobs is not None:
                     jobs_by_run_attempt[(rid, attempt)] = latest_jobs
 
-    classified = classify_runs(raw_runs, jobs_by_run_attempt)
+    classified = classify_runs(runs, jobs_by_run_attempt)
     summary = summarize_branch(resolved_branch, classified, lang=lang)
     return {
         "repo": resolved_repo,

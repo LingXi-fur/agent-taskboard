@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import checks, config, gitops
-from .sheet import Sheet
+from .sheet import Sheet, load_archived_statuses
 
 MAX_SECTION_ITEMS = 10
 _INSPECT_STATUSES = ("doing", "review", "rework")
@@ -107,7 +107,14 @@ def collect_next(
     current_time = time.time() if now is None else float(now)
 
     # Dependencies are always evaluated against the full board, even with --agent.
-    done_ids = {sheet.id for sheet in sheets if sheet.status == "done"}
+    # Active task sheets always take precedence over any same-ID archive entry.
+    active_ids = {sheet.id for sheet in sheets}
+    archived_done = {
+        tid
+        for tid, st in load_archived_statuses(repo_root).items()
+        if st == "done" and tid not in active_ids
+    }
+    done_ids = {sheet.id for sheet in sheets if sheet.status == "done"} | archived_done
     agent_doing = _agent_doing_counts(sheets, agent=agent)
 
     visible = (

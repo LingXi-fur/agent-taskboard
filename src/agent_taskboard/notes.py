@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import storage
 from .errors import AtbError
-from .paths import local_record
+from .paths import local_record, open_local_record
 from .sheet import validate_task_id
 
 #: Maximum length of a single note, in characters (no truncation).
@@ -67,13 +67,19 @@ def append_note(
     if not local_record(path, allow_missing=True):
         raise AtbError("notes must be stored in a regular local file")
     line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Keep each complete JSON record together, even for multi-byte text on
     # Windows where append mode alone cannot serialize concurrent writers.
-    with storage._directory_lock(path.parent), path.open("ab") as handle:
-        handle.write(line)
-        handle.flush()
-        os.fsync(handle.fileno())
+    with storage._directory_lock(path.parent):
+        if not local_record(path, allow_missing=True):
+            raise AtbError("notes must be stored in a regular local file")
+        try:
+            with open_local_record(path, "ab", mode_bits=0o600) as handle:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise AtbError(f"cannot write note: {exc}") from exc
     return record
 
 
