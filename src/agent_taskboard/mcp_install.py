@@ -482,7 +482,9 @@ def _write(
                 # CPython lists rename (which shares replace's dir_fd
                 # implementation) even on builds that omit replace itself.
                 if parent_fd is None:
-                    os.replace(path, directory.path / name)
+                    from . import storage
+
+                    storage.replace_atomic(path, directory.path / name)
                 elif os.replace in os.supports_dir_fd or os.rename in os.supports_dir_fd:
                     os.replace(path.name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
                 else:

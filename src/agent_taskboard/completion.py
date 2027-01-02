@@ -201,7 +201,41 @@ def _configured(board: str) -> bool:
 def _extract_header_text(path: str) -> str | None:
     """Read only the text between the opening and closing ``+++`` fences."""
     try:
-        with open(path, "rb") as handle:
+        before = os.lstat(path)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or getattr(before, "st_reparse_tag", 0)
+            or (
+                getattr(before, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            )
+        ):
+            return None
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(path, flags)
+        try:
+            after = os.fstat(fd)
+            if (
+                not stat.S_ISREG(after.st_mode)
+                or getattr(after, "st_reparse_tag", 0)
+                or (
+                    getattr(after, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                )
+                or not os.path.samestat(before, after)
+            ):
+                os.close(fd)
+                return None
+            handle = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
             raw = handle.read(_HEADER_CHUNK_BYTES)
             if raw.startswith(b"\xef\xbb\xbf"):
                 raw = raw[3:]

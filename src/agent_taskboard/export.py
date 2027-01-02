@@ -12,6 +12,7 @@ sets.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ _ALL_HISTORY = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 def _iso(value: Any) -> str | None:
     """Render a datetime / epoch seconds as a UTC ISO-8601 string."""
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
         if isinstance(value, (int, float)):
@@ -96,11 +97,11 @@ def _run_last_ts(repo_root: Path, task_id: str) -> float | None:
     raw = stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp
     try:
         moment = datetime.fromisoformat(raw)
-    except ValueError:
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    return moment.timestamp()
 
 
 def _windows(
@@ -149,11 +150,16 @@ def _segment_usage(segments: list) -> dict[str, int] | None:
     totals: dict[str, int] = {}
     present: set[str] = set()
     for segment in segments:
-        if not segment.usage:
+        if not isinstance(segment.usage, dict) or not segment.usage:
             continue
         for key in USAGE_KEYS:
             value = segment.usage.get(key)
-            if value is None:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or (isinstance(value, float) and not math.isfinite(value))
+                or value < 0
+            ):
                 continue
             totals[key] = totals.get(key, 0) + int(value)
             present.add(key)
@@ -298,10 +304,18 @@ def build_export(
                     if (worktree / ".git").exists()
                     else []
                 )
+        case_only_miss = (
+            branch_heads is not None
+            and branch_entry is None
+            and bool(sheet.branch)
+            and lower_branches is not None
+            and sheet.branch.lower() in lower_branches
+        )
         file_ts = (
             stale.file_activity_at(
                 sheet, cfg, repo_root,
                 commit_ts=branch_entry.get("committer_time") if branch_entry else None,
+                commit_resolved=branch_heads is not None and not case_only_miss,
                 uncommitted_paths=uncommitted_paths,
             )
             if sheet.status in checks.ACTIVE_STATUSES

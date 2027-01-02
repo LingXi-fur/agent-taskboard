@@ -116,9 +116,16 @@ def extract_review_focus(body: str) -> dict[str, list[str]]:
 
 
 def _format_commit_time(ts: float | None) -> str | None:
-    if not ts or ts <= 0:
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0:
         return None
-    return datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+    try:
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    try:
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OverflowError, OSError):
+        return dt.strftime("%Y-%m-%d %H:%M")
 
 
 def _read_branches(cfg: config.Config, repo_root: Path) -> dict[str, dict[str, Any]]:

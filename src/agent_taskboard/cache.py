@@ -17,10 +17,12 @@ both reads and writes completely.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import time
 from dataclasses import dataclass
@@ -220,9 +222,47 @@ def _validate_meta(raw: Any) -> dict[str, Any]:
     }
 
 
+_MAX_RECORD_BYTES = 16 * 1024 * 1024
+
+
+def _is_reparse(info: os.stat_result) -> bool:
+    return bool(
+        getattr(info, "st_reparse_tag", 0)
+        or (
+            getattr(info, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+        )
+    )
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant in cache record: {token!r}")
+
+
+def _validate_cache_file(path: Path, *, max_bytes: int | None = None) -> None:
+    """Verify ``path`` is a regular, non-linked, bounded cache file before reading."""
+    limit = _MAX_RECORD_BYTES if max_bytes is None else max_bytes
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or _is_reparse(info) or not stat.S_ISREG(info.st_mode):
+        raise OSError(errno.ELOOP, "refusing to read linked or non-regular cache record", str(path))
+    if info.st_size > limit:
+        raise ValueError(f"cache record exceeds {limit} bytes: {path}")
+
+
 def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
     """Write ``payload`` as UTF-8 JSON via a 0600 temp file and atomic replace."""
     from .storage import replace_atomic
+
+    try:
+        existing = target.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None and (
+        stat.S_ISLNK(existing.st_mode)
+        or _is_reparse(existing)
+        or not stat.S_ISREG(existing.st_mode)
+    ):
+        raise OSError(errno.ELOOP, "refusing to overwrite linked or non-regular cache record", str(target))
 
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -236,6 +276,16 @@ def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
             os.chmod(tmp_path, 0o600)
         except OSError:
             pass
+        try:
+            fresh = target.lstat()
+        except FileNotFoundError:
+            fresh = None
+        if fresh is not None and (
+            stat.S_ISLNK(fresh.st_mode)
+            or _is_reparse(fresh)
+            or not stat.S_ISREG(fresh.st_mode)
+        ):
+            raise OSError(errno.ELOOP, "refusing to overwrite linked or non-regular cache record", str(target))
         replace_atomic(tmp_path, target)
     except BaseException:
         try:
@@ -365,8 +415,9 @@ class ParseCache:
     ) -> CacheRecord | None:
         target = self.directory / fname
         try:
+            _validate_cache_file(target)
             raw_text = target.read_text(encoding="utf-8")
-            data = json.loads(raw_text)
+            data = json.loads(raw_text, parse_constant=_reject_json_constant)
         except (FileNotFoundError, ValueError, RecursionError):
             return None
         except OSError:
@@ -598,9 +649,11 @@ class ParseCache:
                 if not pattern.fullmatch(name) or name in self._seen.get(adapter, ()):
                     continue
                 try:
-                    if entry.is_symlink() or not entry.is_file():
-                        break
-                    data = json.loads(entry.read_text(encoding="utf-8"))
+                    _validate_cache_file(entry)
+                    data = json.loads(
+                        entry.read_text(encoding="utf-8"),
+                        parse_constant=_reject_json_constant,
+                    )
                     if isinstance(data, dict) and data.get("adapter") == adapter:
                         # A writer may have won the lock after our scan began.
                         published = data.get("published_ns", 0)

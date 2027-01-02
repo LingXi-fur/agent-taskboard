@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 import tomllib
 from collections import deque
@@ -27,9 +28,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gitops, render, stale
+from . import checks, config, gitops, render, stale, storage
 from . import sheet as sheet_mod
 from .errors import AtbError, ConfigError
+
+_MAX_WORKSPACE_BYTES = 1024 * 1024
 
 _ATTENTION_PRIORITY: dict[str, int] = {
     "conflict_error": 0,
@@ -79,18 +82,55 @@ def default_workspace_path() -> Path:
     return base / "atb" / "workspace.toml"
 
 
+def _read_workspace_text(ws_path: Path, *, max_bytes: int | None = None) -> str:
+    """Read a workspace TOML file safely (allows dotfile symlinks, rejects FIFOs/huge files)."""
+    limit = _MAX_WORKSPACE_BYTES if max_bytes is None else max_bytes
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(ws_path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"workspace path is not a regular file: {ws_path}")
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(f"workspace file exceeds {limit} bytes: {ws_path}")
+    return data.decode("utf-8")
+
+
 def _inspect_repo(name: str, raw_path: str, base_dir: Path) -> WorkspaceRepo:
-    expanded = expand_path(raw_path)
-    resolved = (base_dir / expanded).resolve() if not expanded.is_absolute() else expanded.resolve()
-    if not resolved.is_dir():
+    try:
+        expanded = expand_path(raw_path)
+        resolved = (base_dir / expanded).resolve() if not expanded.is_absolute() else expanded.resolve()
+        is_dir = resolved.is_dir()
+    except (OSError, RuntimeError, ValueError, ConfigError):
+        return WorkspaceRepo(name=name, path=Path(raw_path), available=False, error="cannot resolve directory")
+    if not is_dir:
         return WorkspaceRepo(name=name, path=resolved, available=False, error="directory not found")
-    if ((resolved / "HEAD").is_file() and (resolved / "objects").is_dir()
-            and not (resolved / ".git").exists()):
-        with gitops.per_worktree():
-            bare = gitops._run(["rev-parse", "--is-bare-repository"], cwd=resolved, check=False)
+    try:
+        looks_bare = (
+            (resolved / "HEAD").is_file()
+            and (resolved / "objects").is_dir()
+            and not (resolved / ".git").exists()
+        )
+    except (OSError, RuntimeError, ValueError):
+        return WorkspaceRepo(name=name, path=resolved, available=False, error="cannot inspect directory")
+    if looks_bare:
+        try:
+            with gitops.per_worktree():
+                bare = gitops._run(["rev-parse", "--is-bare-repository"], cwd=resolved, check=False)
+        except (gitops.GitError, OSError):
+            return WorkspaceRepo(name=name, path=resolved, available=False, error="cannot inspect git repository")
         if bare.stdout.strip() == "true":
             return WorkspaceRepo(name, resolved, False, "bare Git storage has no checkout")
-    kind = config.checkout_kind(resolved)
+    try:
+        kind = config.checkout_kind(resolved)
+    except (OSError, RuntimeError, ValueError):
+        return WorkspaceRepo(name=name, path=resolved, available=False, error="cannot inspect git repository")
     if kind == "invalid":
         return WorkspaceRepo(name, resolved, False, "invalid Git checkout metadata")
     if kind == "linked":
@@ -114,12 +154,16 @@ def _inspect_repo(name: str, raw_path: str, base_dir: Path) -> WorkspaceRepo:
 
 def load_workspace(path: str | os.PathLike) -> list[WorkspaceRepo]:
     """Parse a workspace TOML file and validate each declared repository."""
-    ws_path = expand_path(path).resolve()
-    if not ws_path.is_file():
+    try:
+        ws_path = expand_path(path).resolve()
+        is_file = ws_path.is_file()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ConfigError(f"cannot resolve workspace file {path}: {exc}") from exc
+    if not is_file:
         raise ConfigError(f"workspace file not found: {ws_path}")
     try:
-        data = tomllib.loads(ws_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
+        data = tomllib.loads(_read_workspace_text(ws_path))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, RecursionError) as exc:
         raise ConfigError(f"invalid workspace file {ws_path}: {exc}") from exc
 
     raw_repos = data.get("repos")
@@ -242,10 +286,13 @@ def _is_linked_worktree(directory: Path) -> bool:
 
 def _is_initialized_repo(directory: Path) -> bool:
     board_dir = directory / ".taskboard"
-    if board_dir.is_symlink() or not board_dir.is_dir():
+    try:
+        if storage._is_linked(board_dir) or not board_dir.is_dir():
+            return False
+        cfg_path = board_dir / "config.toml"
+        return not storage._is_linked(cfg_path) and cfg_path.is_file()
+    except OSError:
         return False
-    cfg_path = board_dir / "config.toml"
-    return not cfg_path.is_symlink() and cfg_path.is_file()
 
 
 def discover_repos(
@@ -267,7 +314,7 @@ def discover_repos(
     for raw_root in roots:
         try:
             root = expand_path(raw_root).resolve()
-        except OSError:
+        except (OSError, RuntimeError):
             continue
         if not root.is_dir():
             continue
@@ -298,10 +345,8 @@ def discover_repos(
             for child in children:
                 if child.name in _DISCOVER_SKIP_DIRS:
                     continue
-                if child.is_symlink():
-                    continue
                 try:
-                    if not child.is_dir():
+                    if storage._is_linked(child) or not child.is_dir():
                         continue
                 except OSError:
                     continue
@@ -362,24 +407,33 @@ def _load_repo_sheets(repo_root: Path) -> list[sheet_mod.Sheet]:
     board_dir = repo_root / ".taskboard"
     tasks_dir = board_dir / "tasks"
     sheets: list[sheet_mod.Sheet] = []
-    if board_dir.is_symlink() or not tasks_dir.is_dir() or tasks_dir.is_symlink():
-        return sheets
     try:
+        if storage._is_linked(board_dir) or storage._is_linked(tasks_dir) or not tasks_dir.is_dir():
+            return sheets
         resolved_repo = repo_root.resolve()
         resolved_root = tasks_dir.resolve()
-    except OSError:
+        entries = sorted(
+            (p for p in tasks_dir.iterdir() if p.suffix.lower() == ".md"),
+            key=lambda p: (p.name.casefold(), p.suffix != ".md", p.name),
+        )
+    except (OSError, RuntimeError):
         return sheets
     if not resolved_root.is_relative_to(resolved_repo):
         return sheets
-    for path in sorted(tasks_dir.glob("*.md")):
-        if path.is_symlink() or not path.is_file():
-            continue
+    seen_ids: set[str] = set()
+    for path in entries:
         try:
+            if storage._is_linked(path) or not path.is_file():
+                continue
             if not path.resolve().is_relative_to(resolved_root):
                 continue
-            parsed = sheet_mod.parse(path.read_text(encoding="utf-8"))
-        except (AtbError, UnicodeDecodeError, OSError):
+            raw_bytes = storage._read_regular_bytes(path)
+            parsed = sheet_mod.parse(raw_bytes.decode("utf-8"))
+        except (AtbError, UnicodeDecodeError, OSError, RuntimeError, RecursionError):
             continue
+        if parsed.id != path.stem or parsed.id in seen_ids:
+            continue
+        seen_ids.add(parsed.id)
         sheets.append(parsed)
     return sheets
 
@@ -448,7 +502,7 @@ def _inspect_repo_summary(
             ),
             [],
         )
-    if not (repo.path / ".taskboard" / "config.toml").is_file():
+    if not _is_initialized_repo(repo.path):
         return (
             _empty_repo_summary(
                 repo.name,

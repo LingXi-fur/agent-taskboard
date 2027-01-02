@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import gitops, scope
+from . import gitops, scope, storage
 from .errors import AtbError
 from .sheet import TASK_ID_RE, Sheet, _split, acceptance_items, load_archived_statuses, parse, scan_markdown
 
@@ -97,17 +97,24 @@ def _git_tree_paths(
     repository with no commits yet).  Uses ``GIT_OPTIONAL_LOCKS=0`` via
     :func:`gitops.git_env` and ``-z`` so non-ASCII filenames are never quoted.
     """
-    proc = subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", "-z", ref],
-        cwd=str(repo_root),
-        env=gitops.git_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    if not isinstance(ref, str) or not ref or "\0" in ref or ref.startswith("-"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", "-z", ref, "--"],
+            cwd=str(repo_root),
+            env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
     if proc.returncode != 0:
         return None
     files: set[str] = set()
@@ -497,6 +504,43 @@ def _check_empty_allow(sheet: Sheet) -> list[Finding]:
 # Public entry points
 # --------------------------------------------------------------------------- #
 
+def _scan_known_task_ids(repo_root: Path) -> set[str]:
+    """Safely collect known active and archived task IDs under ``repo_root``."""
+    root = Path(repo_root)
+    board_dir = root / ".taskboard"
+    tasks_dir = board_dir / "tasks"
+    known: set[str] = set()
+    try:
+        if not storage._is_linked(board_dir) and not storage._is_linked(tasks_dir) and tasks_dir.is_dir():
+            resolved_repo = root.resolve()
+            resolved_tasks = tasks_dir.resolve()
+            if resolved_tasks.is_relative_to(resolved_repo):
+                entries = sorted(
+                    (p for p in tasks_dir.iterdir() if p.suffix.lower() == ".md"),
+                    key=lambda p: (p.name.casefold(), p.suffix != ".md", p.name),
+                )
+                for path in entries:
+                    try:
+                        if storage._is_linked(path) or not path.is_file():
+                            continue
+                        if not path.resolve().is_relative_to(resolved_tasks):
+                            continue
+                        raw_bytes = storage._read_regular_bytes(path)
+                    except (OSError, RuntimeError):
+                        continue
+                    try:
+                        parsed = parse(raw_bytes.decode("utf-8"))
+                    except (AtbError, UnicodeDecodeError, RecursionError):
+                        if TASK_ID_RE.fullmatch(path.stem):
+                            known.add(path.stem)
+                        continue
+                    if parsed.id == path.stem:
+                        known.add(parsed.id)
+    except (OSError, RuntimeError):
+        pass
+    return known | set(load_archived_statuses(root))
+
+
 def lint_sheet(
     sheet: Sheet,
     repo_root: Path,
@@ -508,10 +552,7 @@ def lint_sheet(
 ) -> list[Finding]:
     """Run all lint rules on one :class:`Sheet` and return its findings."""
     if known_ids is None:
-        tasks_dir = repo_root / ".taskboard" / "tasks"
-        known_ids = (
-            {p.stem for p in tasks_dir.glob("*.md")} if tasks_dir.is_dir() else set()
-        ) | set(load_archived_statuses(repo_root))
+        known_ids = _scan_known_task_ids(repo_root)
     rule_chunks = _extract_rule_chunks(sheet.body)
     needs_tree = any(
         not _is_glob(entry) and entry.strip("/") for entry in sheet.allow
@@ -601,15 +642,7 @@ def run_lint(
     """Lint ``sheets`` and return ``(payload, exit_code)``."""
     target_sheets = list(sheets)
     if all_known_ids is None:
-        tasks_dir = repo_root / ".taskboard" / "tasks"
-        known: set[str] = set()
-        if tasks_dir.is_dir():
-            for path in sorted(tasks_dir.glob("*.md")):
-                try:
-                    known.add(parse(path.read_text(encoding="utf-8")).id)
-                except (AtbError, UnicodeDecodeError, OSError):
-                    known.add(path.stem)
-        all_known_ids = known | set(load_archived_statuses(repo_root))
+        all_known_ids = _scan_known_task_ids(repo_root)
 
     tree_cache: dict[str, tuple[set[str], set[str]] | None] = {}
     items: list[dict[str, Any]] = []

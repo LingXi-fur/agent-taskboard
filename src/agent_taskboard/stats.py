@@ -141,17 +141,20 @@ def _parse_transitions(lines):
 def _created_ts(sheet: Sheet) -> float | None:
     value = sheet.created
     if isinstance(value, datetime):
-        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        try:
+            dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
     if isinstance(value, str):
         raw = value[:-1] + "+00:00" if value.endswith("Z") else value
         try:
             dt = datetime.fromisoformat(raw)
-        except ValueError:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except (ValueError, OverflowError, OSError):
             return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
     return None
 
 
@@ -166,11 +169,11 @@ def _last_test(repo_root: Path, task_id: str) -> tuple[float | None, int | None]
         stamp = stamp[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(stamp)
-    except ValueError:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp(), exit_code
+    except (ValueError, OverflowError, OSError):
         return None, exit_code
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp(), exit_code
 
 
 def collect_task_facts(repo_root: Path, sheets: list[Sheet]) -> list[dict[str, Any]]:

@@ -183,7 +183,15 @@ def local_branch_ref(branch: str, cwd: str | Path | None = None) -> str:
     return f"refs/heads/{branch}" if branch_exists(branch, cwd) else branch
 
 
+def _validate_rev(rev: str) -> str:
+    if not isinstance(rev, str) or not rev or "\x00" in rev or rev.startswith("-"):
+        raise GitError(f"invalid git revision: {rev!r}")
+    return rev
+
+
 def revision_range(base: str, head: str, cwd: str | Path | None = None) -> str:
+    _validate_rev(base)
+    _validate_rev(head)
     return f"{local_branch_ref(base, cwd)}...{local_branch_ref(head, cwd)}"
 
 
@@ -909,7 +917,7 @@ def structured_diffstat(
     """Stream numstat records without translating CR or LF in filenames."""
     args = [
         "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
-        "--numstat", "-z", "-M", revision_range(base, branch, cwd),
+        "--numstat", "-z", "-M", revision_range(base, branch, cwd), "--",
     ]
     files = []
     added = removed = 0
@@ -950,7 +958,7 @@ def diff_stat(base: str, head: str, cwd: str | Path | None = None) -> str:
     proc = _run(
         [
             "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
-            "--stat", revision_range(base, head, cwd),
+            "--stat", revision_range(base, head, cwd), "--",
         ],
         cwd=cwd,
     )

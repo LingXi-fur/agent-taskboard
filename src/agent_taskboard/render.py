@@ -156,7 +156,7 @@ def _notes_lines(info: dict, zh: bool) -> list[str]:
         raw = stamp[:-1] + "+00:00" if stamp.endswith("Z") else stamp
         try:
             when = datetime.fromisoformat(raw).astimezone().strftime("%Y-%m-%d %H:%M")
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             when = stamp
         by = note.get("by") or "—"
         note_lines = str(note.get("text") or "").splitlines() or [""]

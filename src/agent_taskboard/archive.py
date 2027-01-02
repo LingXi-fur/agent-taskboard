@@ -11,6 +11,8 @@ This module is strictly dry-run by default: files are moved only when
 
 from __future__ import annotations
 
+import os
+import stat
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -103,6 +105,24 @@ def _parse_created_value(value: Any) -> datetime | None:
     return None
 
 
+def _find_sheet_path(directory: Path, task_id: str) -> Path | None:
+    """Locate ``{task_id}.md`` or a case-insensitive ``.md`` variant inside ``directory``."""
+    exact = directory / f"{task_id}.md"
+    if os.path.lexists(exact):
+        return exact
+    try:
+        entries = sorted(
+            directory.iterdir(),
+            key=lambda p: (p.name.lower(), p.suffix != ".md", p.name),
+        )
+    except OSError:
+        return None
+    for entry in entries:
+        if entry.suffix.lower() == ".md" and entry.stem == task_id:
+            return entry
+    return None
+
+
 def _sheet_reference_timestamp(repo_root: Path, sheet: Sheet) -> datetime | None:
     """Return a sheet's reference UTC timestamp (``sheet.created`` or file mtime)."""
     parsed = _parse_created_value(sheet.created)
@@ -110,14 +130,20 @@ def _sheet_reference_timestamp(repo_root: Path, sheet: Sheet) -> datetime | None
         return parsed
     if not isinstance(sheet.id, str) or not _TASK_ID_RE.fullmatch(sheet.id):
         return None
-    path = _tasks_dir(repo_root) / f"{sheet.id}.md"
-    if path.is_symlink() or not path.is_file():
+    path = _find_sheet_path(_tasks_dir(repo_root), sheet.id)
+    if path is None:
         return None
     try:
-        mtime = path.stat().st_mtime
-    except OSError:
+        info = path.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or storage._is_reparse(info)
+            or not stat.S_ISREG(info.st_mode)
+        ):
+            return None
+        return datetime.fromtimestamp(info.st_mtime, tz=timezone.utc)
+    except (OSError, ValueError, OverflowError):
         return None
-    return datetime.fromtimestamp(mtime, tz=timezone.utc)
 
 
 def _local_branches(repo_root: Path) -> set[str] | None:
@@ -126,22 +152,25 @@ def _local_branches(repo_root: Path) -> set[str] | None:
 
 
 def _check_safe_board_dirs(repo_root: Path, *, require_archive_dir: bool = False) -> tuple[Path, Path, Path]:
-    """Validate ``.taskboard``, ``tasks``, and ``archive`` are not symlinks escaping ``repo_root``."""
+    """Validate ``.taskboard``, ``tasks``, and ``archive`` are not symlinks/reparse escaping ``repo_root``."""
     root = Path(repo_root)
     board_dir = root / ".taskboard"
     tasks_dir = _tasks_dir(root)
     arch_dir = archive_dir(root)
 
     for candidate in (board_dir, tasks_dir, arch_dir):
-        if candidate.is_symlink():
-            raise AtbError(f"refusing to operate on symlinked directory: {candidate}")
+        try:
+            if storage._is_linked(candidate):
+                raise AtbError(f"refusing to operate on symlinked directory: {candidate}")
+        except OSError as exc:
+            raise AtbError(f"cannot inspect taskboard directory {candidate}: {exc}") from exc
 
     try:
         resolved_repo = root.resolve()
         resolved_board = board_dir.resolve()
         resolved_tasks = tasks_dir.resolve()
         resolved_arch = arch_dir.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise AtbError(f"cannot resolve taskboard paths: {exc}") from exc
 
     for resolved in (resolved_board, resolved_tasks, resolved_arch):
@@ -189,7 +218,10 @@ def collect_archive_candidates(
     before_dt: datetime | None = None
     if before is not None:
         if isinstance(before, datetime):
-            before_dt = _normalize_utc(before)
+            try:
+                before_dt = _normalize_utc(before)
+            except (ValueError, OverflowError, OSError) as exc:
+                raise AtbError(f"invalid --before timestamp {before!r}: {exc}") from exc
         elif isinstance(before, str):
             before_dt = parse_before_date(before)
         else:
@@ -200,7 +232,10 @@ def collect_archive_candidates(
     if now is None:
         now_dt = datetime.now(timezone.utc)
     elif isinstance(now, datetime):
-        now_dt = _normalize_utc(now)
+        try:
+            now_dt = _normalize_utc(now)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise AtbError(f"invalid now timestamp {now!r}: {exc}") from exc
     else:
         raise AtbError(f"now must be a datetime, got {type(now).__name__}")
 
@@ -284,7 +319,7 @@ def collect_archive_candidates(
             continue
 
         worktree_path = checks.resolve_worktree(cfg, sheet, repo_root=root)
-        has_worktree = worktree_path.exists()
+        has_worktree = os.path.lexists(worktree_path)
         if sheet.branch and local_branches is None:
             skipped.append(
                 {"id": sheet.id, "status": sheet.status, "reason": REASON_UNKNOWN_BRANCHES}
@@ -321,11 +356,12 @@ def collect_archive_candidates(
     # Apply --keep-recent on eligible finished sheets (newest first by timestamp then ID).
     kept_ids: set[str] = set()
     if keep_recent > 0 and eligible:
+        min_dt = datetime.min.replace(tzinfo=timezone.utc)
         ranked = sorted(
             eligible,
             key=lambda pair: (
                 pair[1] is not None,
-                pair[1].timestamp() if pair[1] is not None else float("-inf"),
+                pair[1] if pair[1] is not None else min_dt,
                 pair[0].id,
             ),
             reverse=True,
@@ -345,13 +381,14 @@ def collect_archive_candidates(
                 }
             )
             continue
+        source_path = _find_sheet_path(tasks_dir, sheet.id) or (tasks_dir / f"{sheet.id}.md")
         candidates.append(
             {
                 "id": sheet.id,
                 "status": sheet.status,
                 "title": sheet.title,
                 "agent": sheet.agent,
-                "source": str(tasks_dir / f"{sheet.id}.md"),
+                "source": str(source_path),
                 "destination": str(arch_dir / f"{sheet.id}.md"),
                 "created": _format_utc(ref_dt),
             }
@@ -412,14 +449,22 @@ def apply_archive(
         if arch_dir.exists() and not arch_dir.is_dir():
             raise AtbError(f"archive path exists and is not a directory: {arch_dir}")
         arch_dir.mkdir(parents=True, exist_ok=True)
-        resolved_arch = arch_dir.resolve()
+        try:
+            resolved_arch = arch_dir.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise AtbError(f"cannot resolve archive directory {arch_dir}: {exc}") from exc
 
         for item in candidates:
             task_id = item["id"]
             src = Path(item["source"])
             dst = Path(item["destination"])
 
-            if src.is_symlink() or not src.is_file():
+            try:
+                src_bad = storage._is_linked(src) or not src.is_file()
+            except OSError as exc:
+                errors.append({"id": task_id, "error": str(exc)})
+                continue
+            if src_bad:
                 errors.append(
                     {"id": task_id, "error": f"source task sheet not found: {src}"}
                 )
@@ -430,20 +475,26 @@ def apply_archive(
                         {"id": task_id, "error": f"source escapes tasks directory: {src}"}
                     )
                     continue
-            except OSError as exc:
+            except (OSError, RuntimeError) as exc:
                 errors.append({"id": task_id, "error": str(exc)})
                 continue
 
-            if dst.exists() or dst.is_symlink():
+            existing_dst = _find_sheet_path(arch_dir, task_id)
+            if os.path.lexists(dst) or existing_dst is not None:
                 errors.append(
                     {
                         "id": task_id,
-                        "error": f"archive destination already exists: {dst}",
+                        "error": f"archive destination already exists: {existing_dst or dst}",
                     }
                 )
                 continue
 
-            if dst.parent.resolve() != resolved_arch:
+            try:
+                dst_parent_resolved = dst.parent.resolve()
+            except (OSError, RuntimeError) as exc:
+                errors.append({"id": task_id, "error": str(exc)})
+                continue
+            if dst_parent_resolved != resolved_arch:
                 errors.append(
                     {
                         "id": task_id,
@@ -473,26 +524,35 @@ def list_archived(repo_root: Path) -> list[dict[str, Any]]:
     root = Path(repo_root)
     board_dir = root / ".taskboard"
     arch_dir = archive_dir(root)
-    if board_dir.is_symlink() or arch_dir.is_symlink() or not arch_dir.is_dir():
-        return []
     try:
+        if storage._is_linked(board_dir) or storage._is_linked(arch_dir) or not arch_dir.is_dir():
+            return []
         resolved_repo = root.resolve()
         resolved_arch = arch_dir.resolve()
-    except OSError:
+        entries = sorted(
+            (p for p in arch_dir.iterdir() if p.suffix.lower() == ".md"),
+            key=lambda p: (p.name.casefold(), p.suffix != ".md", p.name),
+        )
+    except (OSError, RuntimeError):
         return []
     if not resolved_arch.is_relative_to(resolved_repo):
         return []
 
     items: list[dict[str, Any]] = []
-    for path in sorted(arch_dir.glob("*.md")):
-        if path.is_symlink() or not path.is_file():
-            continue
+    seen_ids: set[str] = set()
+    for path in entries:
         try:
+            if storage._is_linked(path) or not path.is_file():
+                continue
             if not path.resolve().is_relative_to(resolved_arch):
                 continue
-            sheet = sheet_mod.parse(path.read_text(encoding="utf-8"))
-        except (AtbError, UnicodeDecodeError, OSError):
+            raw_bytes = storage._read_regular_bytes(path)
+            sheet = sheet_mod.parse(raw_bytes.decode("utf-8"))
+        except (AtbError, UnicodeDecodeError, OSError, RuntimeError, RecursionError):
             continue
+        if sheet.id != path.stem or sheet.id in seen_ids:
+            continue
+        seen_ids.add(sheet.id)
 
         parsed_created = _parse_created_value(sheet.created)
         if parsed_created is not None:
@@ -523,27 +583,32 @@ def restore_archived(repo_root: Path, task_id: str) -> dict[str, Any]:
 
     arch_dir = archive_dir(root)
     tasks_dir = _tasks_dir(root)
-    src = arch_dir / f"{validated_id}.md"
+    src = _find_sheet_path(arch_dir, validated_id) or (arch_dir / f"{validated_id}.md")
     dst = tasks_dir / f"{validated_id}.md"
 
-    if src.is_symlink() or not src.is_file():
-        raise AtbError(f"archived task {validated_id!r} not found")
     try:
+        if storage._is_linked(src) or not src.is_file():
+            raise AtbError(f"archived task {validated_id!r} not found")
         resolved_src = src.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise AtbError(f"cannot access archived task {validated_id!r}: {exc}") from exc
     if not resolved_src.is_relative_to(resolved_arch):
         raise AtbError(f"archived task {validated_id!r} not found")
 
-    if dst.exists() or dst.is_symlink():
+    existing_active = _find_sheet_path(tasks_dir, validated_id)
+    if os.path.lexists(dst) or existing_active is not None:
         raise AtbError(
-            f"cannot restore {validated_id!r}: active task sheet already exists at {dst}"
+            f"cannot restore {validated_id!r}: active task sheet already exists at {existing_active or dst}"
         )
 
     if tasks_dir.exists() and not tasks_dir.is_dir():
         raise AtbError(f"tasks path exists and is not a directory: {tasks_dir}")
     tasks_dir.mkdir(parents=True, exist_ok=True)
-    if dst.parent.resolve() != resolved_tasks:
+    try:
+        dst_parent_resolved = dst.parent.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise AtbError(f"cannot resolve tasks directory {tasks_dir}: {exc}") from exc
+    if dst_parent_resolved != resolved_tasks:
         raise AtbError(f"destination escapes tasks directory: {dst}")
 
     try:

@@ -1058,6 +1058,7 @@ def _is_path_gitignored(repo_root: Path, rel_path: str) -> bool:
             ["git", "check-ignore", "-q", "--", rel_path],
             cwd=str(repo_root),
             env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,

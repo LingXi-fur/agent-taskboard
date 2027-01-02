@@ -5376,12 +5376,18 @@ def cmd_workspace(args: argparse.Namespace) -> int:
             return 0
 
         target = workspace.expand_path(args.out) if args.out else workspace.default_workspace_path()
-        if target.exists() and not args.force:
+        try:
+            safe_target = storage.prepare_safe_output_path(target)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise AtbError(f"refusing to write unsafe workspace path {target}: {exc}") from exc
+        if os.path.lexists(safe_target) and not args.force:
             raise AtbError(
                 f"workspace file already exists: {target} (re-run with --force to overwrite)"
             )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(toml_text, encoding="utf-8")
+        try:
+            storage.atomic_write_text(safe_target, toml_text)
+        except OSError as exc:
+            raise AtbError(f"cannot write workspace file {target}: {exc}") from exc
         if args.json:
             print(
                 json.dumps(

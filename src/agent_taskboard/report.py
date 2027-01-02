@@ -12,7 +12,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from . import checks, config, gitops
+from . import checks, config, gitops, storage
+from .errors import AtbError
 from .sheet import Sheet, acceptance_items
 
 
@@ -21,18 +22,27 @@ def extract_acceptance(body: str) -> list[str]:
     return [item["text"] for item in acceptance_items(body)]
 
 
+def _is_safe_rev(rev: Any) -> bool:
+    return isinstance(rev, str) and bool(rev) and "\x00" not in rev and not rev.startswith("-")
+
+
 def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        env=gitops.git_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            env=gitops.git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return subprocess.CompletedProcess(["git", *args], 1, "", str(exc))
 
 
 def _commits(
@@ -43,12 +53,17 @@ def _commits(
         return []
     base = base_rev if base_rev is not None else checks.base_ref(cfg, repo_root) or sheet.base
     head = head_rev if head_rev is not None else f"refs/heads/{sheet.branch}"
+    if not _is_safe_rev(base) or not _is_safe_rev(head):
+        return []
     if base_rev is None and head_rev is None:
         revisions = [f"{base}..{head}"]
     else:
         # A three-dot log includes target-only commits unless restricted to the right side.
-        revisions = ["--right-only", gitops.revision_range(base, head, repo_root)]
-    proc = _git(["log", "--format=%h%x09%s", *revisions], repo_root)
+        try:
+            revisions = ["--right-only", gitops.revision_range(base, head, repo_root)]
+        except (gitops.GitError, ValueError):
+            return []
+    proc = _git(["log", "--format=%h%x09%s", *revisions, "--"], repo_root)
     if proc.returncode != 0:
         return []
     commits = []
@@ -71,7 +86,7 @@ def _diffstat(
         return {"files": 0, "insertions": 0, "deletions": 0}
     start = base_rev if base_rev is not None else checks.base_ref(cfg, repo_root) or sheet.base
     head = head_rev if head_rev is not None else f"refs/heads/{sheet.branch}"
-    if not start or not head:
+    if not _is_safe_rev(start) or not _is_safe_rev(head):
         return {"files": 0, "insertions": 0, "deletions": 0}
     try:
         return gitops.structured_diffstat(start, head, cwd=repo_root)["totals"]
@@ -88,8 +103,19 @@ def _acceptance_hint(lang: str) -> str:
 @gitops.per_worktree()
 def build_report(repo_root: Path, cfg: config.Config, sheet: Sheet, *, lang: str = "zh") -> dict[str, Any]:
     """Build the machine-readable report skeleton for one task."""
-    worktree = checks.resolve_worktree(cfg, sheet)
-    uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
+    has_wt = False
+    worktree: Path | None = None
+    try:
+        worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
+        has_wt = (
+            not storage._is_linked(worktree)
+            and worktree.is_dir()
+            and not storage._is_linked(worktree / ".git")
+            and (worktree / ".git").exists()
+        )
+    except (OSError, RuntimeError, ValueError):
+        has_wt = False
+    uncommitted = gitops.uncommitted_files(worktree) if has_wt and worktree is not None else []
 
     committed: list[str] = []
     commits: list[dict] = []
@@ -117,6 +143,8 @@ def build_report(repo_root: Path, cfg: config.Config, sheet: Sheet, *, lang: str
         )
         if not base_rev:
             raise gitops.GitError(f"task {sheet.id} has no resolvable base revision")
+        if not _is_safe_rev(base_rev) or not _is_safe_rev(branch_tip):
+            raise gitops.GitError(f"task {sheet.id} has invalid revision range")
         raw_diffstat = gitops.structured_diffstat(base_rev, branch_tip, cwd=repo_root)
         diffstat = raw_diffstat["totals"]
         committed = gitops._dedup(
@@ -238,5 +266,8 @@ render_markdown = render_report
 
 
 def write_output(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    try:
+        safe = storage.prepare_safe_output_path(path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise AtbError(f"refusing to write unsafe report path {path}: {exc}") from exc
+    storage.atomic_write_text(safe, text)
