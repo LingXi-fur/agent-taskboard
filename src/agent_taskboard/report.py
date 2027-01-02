@@ -269,5 +269,5 @@ def write_output(path: Path, text: str) -> None:
     try:
         safe = storage.prepare_safe_output_path(path)
     except (OSError, ValueError, RuntimeError) as exc:
-        raise AtbError(f"refusing to write unsafe report path {path}: {exc}") from exc
+        raise AtbError(f"cannot write report to unsafe path {path}: {exc}") from exc
     storage.atomic_write_text(safe, text)
