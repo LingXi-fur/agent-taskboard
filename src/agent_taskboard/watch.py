@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -64,17 +65,33 @@ def commit_subject(rev: str, cwd: Path) -> str:
     if proc.returncode != 0:
         return ""
     lines = proc.stdout.splitlines()
-    return lines[0].strip() if lines else ""
+    return sanitize_notification_text(lines[0], single_line=True) if lines else ""
+
+
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[0-~]",
+    re.DOTALL,
+)
+_UNSAFE_NOTIFY_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+_LINE_SEP_RE = re.compile(r"[\u2028\u2029]")
 
 
 def sanitize_notification_text(text: str, *, single_line: bool = False) -> str:
-    """Strip NUL bytes and normalize line breaks for notification arguments.
+    """Strip terminal escapes, control/BiDi chars, and normalize line breaks.
 
     Quotes and backslashes are intentionally kept intact because notification
     strings are passed as literal ``argv`` entries, never interpolated into
     AppleScript or a shell command.
     """
-    cleaned = text.replace("\x00", "")
+    cleaned = _TERMINAL_ESCAPE_RE.sub("", text)
+    cleaned = cleaned.replace("\t", " ")
+    cleaned = _UNSAFE_NOTIFY_CTRL_RE.sub("", cleaned)
+    cleaned = _LINE_SEP_RE.sub("\n", cleaned)
     if single_line:
         return " ".join(cleaned.splitlines()).strip()
     return cleaned.replace("\r\n", "\n").replace("\r", "\n").strip()

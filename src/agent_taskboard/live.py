@@ -95,10 +95,14 @@ class LiveSummaries:
                 gen = self._generations.get(slot, 0)
                 self._work[slot] = (mapping, collect, gen)
                 if not running:
-                    worker = threading.Thread(
-                        target=self._fill, args=(slot,), name=f"atb-{kind}", daemon=True,
-                    )
-                    worker.start()
+                    try:
+                        worker = threading.Thread(
+                            target=self._fill, args=(slot,), name=f"atb-{kind}", daemon=True,
+                        )
+                        worker.start()
+                    except BaseException:
+                        self._work.pop(slot, None)
+                        raise
             return (cached[2], cached[3]) if cached else ("pending", {})
 
     def _fill(self, slot: tuple) -> None:
@@ -165,9 +169,9 @@ class ConcurrentReads:
                 del self._pending[key]
 
 
-def file_stamp(folder: Path, suffix: str) -> tuple:
+def file_stamp(folder: Path, suffix: str, *, check_parent: bool = True) -> tuple:
     """One directory walk. Include replacements and same-length saves."""
-    if folder.parent.is_symlink() or folder.is_symlink():
+    if (check_parent and folder.parent.is_symlink()) or folder.is_symlink():
         return ()
     items = []
     try:
@@ -233,7 +237,7 @@ class BoardFiles:
         return (
             self._stamp(notes_dir),
             file_stamp(board / "agent-runs", ".jsonl"),
-            file_stamp(board, ".toml"),
+            file_stamp(board, ".toml", check_parent=False),
         )
 
     def sample(

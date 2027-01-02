@@ -227,17 +227,62 @@ def local_ref_oid(common_dir: Path, branch: str) -> str | None:
             # A malformed or symbolic loose ref must never expose a stale
             # packed value. Only absence permits consulting packed-refs.
             packed = common_dir / "packed-refs"
-            if not stat.S_ISREG(packed.lstat().st_mode):
+            max_packed = 4 * 1024 * 1024
+            before = packed.lstat()
+            before_reparse = bool(
+                getattr(before, "st_reparse_tag", 0)
+                or (
+                    getattr(before, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                )
+            )
+            if (
+                stat.S_ISLNK(before.st_mode)
+                or before_reparse
+                or not stat.S_ISREG(before.st_mode)
+                or before.st_size > max_packed
+            ):
+                return None
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            fd = os.open(packed, flags)
+            handle = None
+            try:
+                info = os.fstat(fd)
+                reparse = bool(
+                    getattr(info, "st_reparse_tag", 0)
+                    or (
+                        getattr(info, "st_file_attributes", 0)
+                        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+                    )
+                )
+                if (
+                    reparse
+                    or not stat.S_ISREG(info.st_mode)
+                    or not os.path.samestat(before, info)
+                    or info.st_size > max_packed
+                ):
+                    return None
+                handle = os.fdopen(fd, "rb")
+            finally:
+                if handle is None:
+                    os.close(fd)
+            with handle:
+                raw = handle.read(max_packed + 1)
+            if len(raw) > max_packed:
                 return None
             wanted = ref.encode("utf-8")
-            with packed.open("rb") as stream:
-                for line in stream:
-                    value, _, name = line.rstrip(b"\r\n").partition(b" ")
-                    if name == wanted:
-                        oid = value.decode("ascii")
-                        break
-                else:
-                    return None
+            for line in raw.splitlines():
+                value, _, name = line.partition(b" ")
+                if name == wanted:
+                    oid = value.decode("ascii")
+                    break
+            else:
+                return None
         return oid if config._GIT_HEAD_OID_RE.fullmatch(oid) else None
     except (OSError, RuntimeError, ValueError):
         return None
@@ -530,8 +575,10 @@ def task_ahead_behind(
 
 
 @gitops.per_worktree()
-def task_uncommitted(sheet: Sheet, cfg: config.Config) -> list[str]:
-    worktree = resolve_worktree(cfg, sheet)
+def task_uncommitted(
+    sheet: Sheet, cfg: config.Config, *, repo_root: Path | None = None
+) -> list[str]:
+    worktree = resolve_worktree(cfg, sheet, repo_root=repo_root)
     if not worktree.exists():
         return []
     if not (worktree / ".git").exists():
@@ -544,7 +591,7 @@ def task_changed_paths(
     uncommitted: list[str] | None = None,
 ) -> list[str]:
     committed = task_committed(sheet, cfg, repo_root, base=base)
-    local = uncommitted if uncommitted is not None else task_uncommitted(sheet, cfg)
+    local = uncommitted if uncommitted is not None else task_uncommitted(sheet, cfg, repo_root=repo_root)
     return list(dict.fromkeys(committed + local))
 
 
@@ -600,7 +647,13 @@ def last_test_record(repo_root: Path, task_id: str) -> dict | None:
 def _failure_reason(record: dict) -> str | None:
     if record.get("home_writes"):
         return "tests wrote to isolated HOME"
-    if record.get("exit_code") != 0 or record.get("passed") is False:
+    code = record.get("exit_code")
+    if (
+        isinstance(code, bool)
+        or not isinstance(code, int)
+        or code != 0
+        or ("passed" in record and record["passed"] is not True)
+    ):
         return "last test run did not pass"
     return None
 
@@ -781,10 +834,15 @@ def compute_conflicts(
         try:
             if sheet.id == focus and focus_tip:
                 tip = focus_tip
-            elif branches is not None and sheet.branch not in branches:
-                raise gitops.GitError(f"branch {sheet.branch!r} does not exist")
+            elif branches is not None:
+                branch_ref = resolve_snapshot_local_branch(
+                    sheet.branch, branches, repo_root, allow_full_ref=False
+                )
+                if branch_ref is None:
+                    raise gitops.GitError(f"branch {sheet.branch!r} does not exist")
+                tip = branch_ref[1]
             else:
-                tip = branches[sheet.branch]["tip"] if branches is not None else f"refs/heads/{sheet.branch}"
+                tip = f"refs/heads/{sheet.branch}"
             if changes is not None and sheet.id in changes:
                 committed, dirty = changes[sheet.id]
             elif target_error:
@@ -792,7 +850,7 @@ def compute_conflicts(
             else:
                 start = target_tip if target_tip is not None else base_ref(cfg, repo_root)
                 committed = gitops.changed_files(start or sheet.base, tip, cwd=repo_root)
-                dirty = task_uncommitted(sheet, cfg)
+                dirty = task_uncommitted(sheet, cfg, repo_root=repo_root)
             dirty_by_id[sheet.id] = set(dirty)
             files_by_id[sheet.id] = set(committed) | dirty_by_id[sheet.id]
         except (gitops.GitError, OSError) as exc:
@@ -841,7 +899,11 @@ def compute_conflicts(
         record_overlap(result, a, b, common, local_a | local_b | pending, conflicts)
 
     try:
-        target_head = target_tip if target_tip is not None else gitops.rev_parse(cfg.target, cwd=repo_root)
+        target_head = (
+            target_tip
+            if target_tip is not None
+            else gitops.resolve_local_branch(cfg.target, cwd=repo_root)
+        )
     except gitops.GitError:
         target_head = None
     if target_head:

@@ -109,7 +109,7 @@ class _Directory:
             fd = os.open(target, flags, dir_fd=self.fd)
         try:
             opened = os.fstat(fd)
-            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+            if (not _plain(opened) or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
                     or (info is not None and not os.path.samestat(info, opened))):
                 raise ValueError("unsafe or changed record")
             if os.write(fd, data) != len(data):
@@ -564,6 +564,13 @@ def repo_fingerprint(
             if common.info("worktrees") is not None:
                 with directory_ctx(common.path / "worktrees", common) as worktrees:
                     for name in worktrees.names(128):
+                        entry_info = worktrees.info(name)
+                        if entry_info is None:
+                            raise ValueError("worktree entry disappeared")
+                        if not stat.S_ISDIR(entry_info.st_mode):
+                            if stat.S_ISREG(entry_info.st_mode):
+                                continue
+                            raise ValueError("unsafe worktree entry")
                         with directory_ctx(worktrees.path / name, worktrees) as directory:
                             parts.append(name)
                             stamp(directory, "gitdir")

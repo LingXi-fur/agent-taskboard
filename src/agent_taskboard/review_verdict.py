@@ -17,11 +17,15 @@ are rejected.
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import AtbError, CheckError
+
+_MAX_VERDICT_BYTES = 1024 * 1024
 
 _FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
@@ -392,17 +396,63 @@ def parse_verdict(text: str, task_id: str) -> VerdictResult:
 
 def parse_verdict_file(path: str | Path, task_id: str) -> VerdictResult:
     """Read a verdict Markdown file and parse the verdict for ``task_id``."""
-    resolved = Path(path).expanduser()
-    if not resolved.exists():
+    raw_path = str(path)
+    if not raw_path:
         raise AtbError(f"verdict file not found: {path}")
-    if not resolved.is_file():
-        raise AtbError(f"verdict path is not a file: {path}")
     try:
-        text = resolved.read_text(encoding="utf-8")
+        resolved = Path(path).expanduser()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise AtbError(f"cannot read verdict file {path}: {exc}") from exc
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(resolved, flags)
+    except FileNotFoundError as exc:
+        raise AtbError(f"verdict file not found: {path}") from exc
+    except IsADirectoryError as exc:
+        raise AtbError(f"verdict path is not a file: {path}") from exc
+    except PermissionError as exc:
+        try:
+            is_dir = resolved.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            raise AtbError(f"verdict path is not a file: {path}") from exc
+        raise AtbError(f"cannot read verdict file {path}: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise AtbError(f"cannot read verdict file {path}: {exc}") from exc
+    handle = None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError as exc:
+            raise AtbError(f"cannot read verdict file {path}: {exc}") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise AtbError(f"verdict path is not a file: {path}")
+        if info.st_size > _MAX_VERDICT_BYTES:
+            raise AtbError(
+                f"verdict file {path} is too large (limit {_MAX_VERDICT_BYTES} bytes)"
+            )
+        handle = os.fdopen(fd, "rb")
+    finally:
+        if handle is None:
+            os.close(fd)
+    try:
+        with handle:
+            raw = handle.read(_MAX_VERDICT_BYTES + 1)
+    except OSError as exc:
+        raise AtbError(f"cannot read verdict file {path}: {exc}") from exc
+    if len(raw) > _MAX_VERDICT_BYTES:
+        raise AtbError(
+            f"verdict file {path} is too large (limit {_MAX_VERDICT_BYTES} bytes)"
+        )
+    try:
+        text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise AtbError(
             f"verdict file {path} is not valid UTF-8: {exc}"
         ) from exc
-    except OSError as exc:
-        raise AtbError(f"cannot read verdict file {path}: {exc}") from exc
     return parse_verdict(text, task_id)

@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -165,20 +166,24 @@ def _write_demo_claude_sessions(home_dir: Path, wt_root: Path, now: datetime) ->
         )
 
 
+_ISOLATED_GIT_ENV_LOCK = threading.RLock()
+
+
 @contextmanager
 def isolated_git_environment() -> Iterator[None]:
     """Keep the CLI demo and its child processes out of the caller's repository."""
-    saved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
-    for key in saved:
-        del os.environ[key]
-    try:
-        os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-        yield
-    finally:
-        for key in tuple(os.environ):
-            if key.startswith("GIT_"):
-                del os.environ[key]
-        os.environ.update(saved)
+    with _ISOLATED_GIT_ENV_LOCK:
+        saved = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
+        for key in saved:
+            del os.environ[key]
+        try:
+            os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            yield
+        finally:
+            for key in tuple(os.environ):
+                if key.startswith("GIT_"):
+                    del os.environ[key]
+            os.environ.update(saved)
 
 
 @contextmanager

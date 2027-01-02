@@ -972,7 +972,9 @@ def _terminate_process_group(
         try:
             os.killpg(target_pgid, sig)
         except ProcessLookupError:
-            return not _alive()
+            # The process group is already gone, but a dying child can briefly
+            # remain unreaped before poll()/kill(pid, 0) observes its exit.
+            pass
         except OSError:
             # Never fall back to signalling a potentially reused bare PID.
             return False

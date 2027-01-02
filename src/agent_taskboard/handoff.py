@@ -154,7 +154,7 @@ def add_reviews(
         data["errors"].append({"code": "edits_changed", "tasks": changed})
         for item in reviews:
             if item["kind"] == "pending" and (item["a"] in changed or item["b"] in changed):
-                for key in ("a_ranges", "b_ranges", "shared", "suggested_owner"):
+                for key in ("id", "a_ranges", "b_ranges", "shared", "suggested_owner"):
                     item.pop(key, None)
                 item.update(position="unknown", reason="changed", action="compare", owners=[])
     data["reviews"] = reviews

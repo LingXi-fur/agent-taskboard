@@ -64,11 +64,14 @@ def _platform_commands(platform: str) -> list[tuple[list[str], str]]:
     ]
 
 
+_MAX_OSC52_RAW_BYTES = 74_994
+
+
 def _encode_payload(text: str, mode: str) -> bytes:
     """Encode ``text`` for the selected clipboard backend."""
     if mode == "utf-16le-bom":
-        return codecs.BOM_UTF16_LE + text.encode("utf-16-le")
-    return text.encode("utf-8")
+        return codecs.BOM_UTF16_LE + text.encode("utf-16-le", errors="replace")
+    return text.encode("utf-8", errors="replace")
 
 
 def _subprocess_env(base_env: Mapping[str, str], mode: str) -> dict[str, str]:
@@ -96,7 +99,10 @@ def _try_osc52(text: str, stream: TextIO | None) -> bool:
     try:
         if not isatty():
             return False
-        b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        raw = text.encode("utf-8", errors="replace")
+        if len(raw) > _MAX_OSC52_RAW_BYTES:
+            return False
+        b64 = base64.b64encode(raw).decode("ascii")
         stream.write(f"\x1b]52;c;{b64}\x07")
         stream.flush()
     except (OSError, ValueError):

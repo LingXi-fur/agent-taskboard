@@ -154,7 +154,7 @@ def collect_next(
 
         for sheet in inspect_sheets:
             entry = branches.get(sheet.branch) if sheet.branch else None
-            worktree = checks.resolve_worktree(cfg, sheet)
+            worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
 
             entries: list[tuple[str, list[str]]] = []
             status_known = False
@@ -311,6 +311,31 @@ def _progress_status(
     return "0 commits" if en else "0 提交"
 
 
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[0-~]",
+    re.DOTALL,
+)
+_UNSAFE_CELL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+_CELL_BREAK_RE = re.compile(r"[\r\n\u2028\u2029]+")
+
+
+def _sanitize_cell(value: str) -> str:
+    cleaned = _TERMINAL_ESCAPE_RE.sub("", value)
+    cleaned = cleaned.replace("\t", " ")
+    cleaned = _CELL_BREAK_RE.sub(" ", cleaned)
+    return _UNSAFE_CELL_RE.sub("", cleaned)
+
+
+def _sanitize_agent_cell(value: Any) -> str:
+    cleaned = _sanitize_cell(str(value)).strip() if value else ""
+    return cleaned or "—"
+
+
 def render_next(
     payload: dict[str, Any], *, lang: str = "zh", limit: int = MAX_SECTION_ITEMS
 ) -> str:
@@ -327,9 +352,9 @@ def render_next(
     else:
         rows = [
             (
-                item["id"],
-                item["agent"] or "—",
-                cli_mod._truncate_width(item["title"], max_title),
+                _sanitize_cell(str(item["id"])),
+                _sanitize_agent_cell(item["agent"]),
+                cli_mod._truncate_width(_sanitize_cell(str(item["title"])), max_title),
                 f"{item['commits']} commits" if en else f"{item['commits']} 提交",
                 f"{item['wait']} ago" if en else f"{item['wait']} 前",
                 f"{item['violations']} violations" if en else f"{item['violations']} 违规",
@@ -347,9 +372,9 @@ def render_next(
     else:
         rows = [
             (
-                item["id"],
-                item["agent"] or "—",
-                cli_mod._truncate_width(item["title"], max_title),
+                _sanitize_cell(str(item["id"])),
+                _sanitize_agent_cell(item["agent"]),
+                cli_mod._truncate_width(_sanitize_cell(str(item["title"])), max_title),
                 _progress_status(
                     item["dirty"],
                     en,
@@ -369,7 +394,8 @@ def render_next(
     agent_doing = payload.get("agent_doing") or {}
     if agent_doing:
         summary = " · ".join(
-            f"{name}: {count} " + ("in progress" if en else "在做") for name, count in agent_doing.items()
+            f"{_sanitize_agent_cell(name)}: {count} " + ("in progress" if en else "在做")
+            for name, count in agent_doing.items()
         )
         lines.append(f"  {summary}")
     if not dispatch_items:
@@ -377,9 +403,9 @@ def render_next(
     else:
         rows = [
             (
-                item["id"],
-                item["agent"] or "—",
-                cli_mod._truncate_width(item["title"], max_title),
+                _sanitize_cell(str(item["id"])),
+                _sanitize_agent_cell(item["agent"]),
+                cli_mod._truncate_width(_sanitize_cell(str(item["title"])), max_title),
             )
             for item in dispatch_items[:limit]
         ]

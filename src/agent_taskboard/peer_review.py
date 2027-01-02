@@ -155,7 +155,7 @@ def collect_task_entry(
     target_merge_verdict: list[str] | gitops.GitError | None = None,
 ) -> dict[str, Any]:
     """Collect read-only git and task-sheet metadata for one peer-review item."""
-    worktree = checks.resolve_worktree(cfg, sheet)
+    worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
     sheet_path = repo_root / ".taskboard" / "tasks" / f"{sheet.id}.md"
     entry: dict[str, Any] = {
         "id": sheet.id,
@@ -245,10 +245,18 @@ def _format_conflict(task: dict[str, Any], *, zh: bool) -> str:
     if err == "branch_missing":
         return "无法检查（分支不存在）" if zh else "unable to check (branch missing)"
     if err:
-        return f"无法检查（{err}）" if zh else f"unable to check ({err})"
+        safe_err = prompts.sanitize_inline_text(str(err))
+        return f"无法检查（{safe_err}）" if zh else f"unable to check ({safe_err})"
     conflicts = task.get("target_conflicts") or []
     if conflicts:
-        joined = ", ".join(conflicts)
+        formatted = []
+        for path in conflicts:
+            clean = prompts.sanitize_inline_text(str(path))
+            if any(ch in clean for ch in "`[]<>()") or any(ch.isspace() for ch in clean):
+                formatted.append(inline_code(clean))
+            else:
+                formatted.append(clean)
+        joined = ", ".join(formatted)
         return f"⚠️ 有冲突（{joined}）" if zh else f"CONFLICT ({joined})"
     return "无冲突" if zh else "clean"
 
@@ -291,7 +299,7 @@ def _render_focus_lines(focus: dict[str, list[str]], *, zh: bool) -> list[str]:
 def render_peer_review(context: dict[str, Any], *, lang: str = "zh") -> str:
     """Render a self-contained peer-review sheet in Chinese or English."""
     zh = lang != "en"
-    repo_name = context["repo_name"]
+    repo_name = prompts.sanitize_inline_text(str(context["repo_name"]))
     repo_root = context["repo_root"]
     target = context["target"]
     test_cmd = test_command(context["test_cmd"])

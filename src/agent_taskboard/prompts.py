@@ -20,10 +20,31 @@ def shell_name() -> str:
     return "powershell" if os.name == "nt" else "bash"
 
 
+_TERMINAL_ESCAPE_RE = re.compile(
+    r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f]).*?(?:\x1b\\|\x9c|\Z)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[ -/]*[0-~]",
+    re.DOTALL,
+)
+_UNSAFE_SINGLE_LINE_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+_LINE_BREAK_RE = re.compile(r"[\r\n\u2028\u2029]+")
+
+
 def _single_line(value: str) -> str:
-    if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", value):
+    if _UNSAFE_SINGLE_LINE_RE.search(value):
         raise AtbError("unsupported control character in handoff")
     return value
+
+
+def sanitize_inline_text(value: str) -> str:
+    """Flatten line breaks and strip terminal escapes, controls, and BiDi overrides."""
+    cleaned = _TERMINAL_ESCAPE_RE.sub("", value)
+    cleaned = _LINE_BREAK_RE.sub(" ", cleaned)
+    cleaned = _UNSAFE_SINGLE_LINE_RE.sub("", cleaned)
+    return cleaned.strip()
 
 
 def inline_code(value: str) -> str:
@@ -94,7 +115,7 @@ def split_rework(body: str) -> tuple[str, str]:
 def _bullet(items: list[str], empty: str = "（无）") -> str:
     if not items:
         return empty
-    return "\n".join(f"- {item}" for item in items)
+    return "\n".join(f"- {sanitize_inline_text(item)}" for item in items)
 
 
 def _rework_hint(sheet: Sheet, lang: str, test_cmd: str) -> str:
@@ -121,6 +142,7 @@ def render_prompt(
     sync_hint: str = "",
 ) -> str:
     """Render the handoff prompt for ``sheet`` in language ``lang``."""
+    test_cmd = (test_cmd or "").strip()
     rework, body = split_rework(sheet.body)
     if lang == "en":
         return _render_en(
@@ -145,7 +167,7 @@ def _render_zh(
             parts.append(hint)
         parts.append("")
 
-    parts.append(f"# 任务交接：{sheet.id} {sheet.title}")
+    parts.append(f"# 任务交接：{sheet.id} {sanitize_inline_text(sheet.title)}")
     parts.append("")
     parts.append("## 工作位置")
     parts.append("")
@@ -212,7 +234,7 @@ def _render_en(
             parts.append(hint)
         parts.append("")
 
-    parts.append(f"# Task handoff: {sheet.id} {sheet.title}")
+    parts.append(f"# Task handoff: {sheet.id} {sanitize_inline_text(sheet.title)}")
     parts.append("")
     parts.append("## Worktree")
     parts.append("")

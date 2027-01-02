@@ -548,23 +548,85 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
+_MAX_BODY_BYTES = 4 * 1024 * 1024
+_MAX_REWORK_NOTE_BYTES = 1024 * 1024
+
+
+def _read_bounded_input_file(raw_path: str, *, label: str, max_bytes: int) -> str:
+    """Read a user-supplied UTF-8 regular file with ``O_NONBLOCK`` and a byte cap."""
+    import stat
+
+    if not raw_path:
+        raise AtbError(f"{label} path must not be empty")
+    try:
+        path = Path(raw_path).expanduser()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise AtbError(f"cannot read {label} {raw_path}: {exc}") from exc
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError as exc:
+        raise AtbError(f"{label} {path} not found") from exc
+    except IsADirectoryError as exc:
+        raise AtbError(f"{label} {path} is not a regular file") from exc
+    except PermissionError as exc:
+        try:
+            is_dir = path.is_dir()
+        except OSError:
+            is_dir = False
+        if is_dir:
+            raise AtbError(f"{label} {path} is not a regular file") from exc
+        raise AtbError(f"cannot read {label} {path}: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise AtbError(f"cannot read {label} {path}: {exc}") from exc
+    handle = None
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError as exc:
+            raise AtbError(f"cannot read {label} {path}: {exc}") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise AtbError(f"{label} {path} is not a regular file")
+        if info.st_size > max_bytes:
+            raise AtbError(f"{label} {path} is too large (limit {max_bytes} bytes)")
+        handle = os.fdopen(fd, "rb")
+    finally:
+        if handle is None:
+            os.close(fd)
+    try:
+        with handle:
+            raw = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise AtbError(f"cannot read {label} {path}: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise AtbError(f"{label} {path} is too large (limit {max_bytes} bytes)")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise AtbError(f"{label} {path} is not valid UTF-8: {exc}") from exc
+
+
 def _read_body_argument(value: str) -> str:
     """Read a ``--body`` value: ``-`` is stdin, ``@FILE`` is UTF-8, else literal."""
     if value == "-":
         buffer = getattr(sys.stdin, "buffer", None)
         if buffer is not None:
-            return buffer.read().decode("utf-8", errors="replace")
-        return sys.stdin.read()
+            raw = buffer.read(_MAX_BODY_BYTES + 1)
+            if len(raw) > _MAX_BODY_BYTES:
+                raise AtbError(f"body stdin is too large (limit {_MAX_BODY_BYTES} bytes)")
+            return raw.decode("utf-8", errors="replace")
+        text = sys.stdin.read(_MAX_BODY_BYTES + 1)
+        if len(text) > _MAX_BODY_BYTES or len(text.encode("utf-8", errors="replace")) > _MAX_BODY_BYTES:
+            raise AtbError(f"body stdin is too large (limit {_MAX_BODY_BYTES} bytes)")
+        return text
     if value.startswith("@"):
-        path = Path(value[1:])
-        if not path.is_file():
-            raise AtbError(f"body file {path} not found")
-        try:
-            return path.read_text(encoding="utf-8")
-        except UnicodeDecodeError as exc:
-            raise AtbError(f"body file {path} is not valid UTF-8: {exc}") from exc
-        except OSError as exc:
-            raise AtbError(f"cannot read body file {path}: {exc}") from exc
+        return _read_bounded_input_file(
+            value[1:], label="body file", max_bytes=_MAX_BODY_BYTES
+        )
     return value
 
 
@@ -3307,11 +3369,14 @@ def cmd_review(args: argparse.Namespace) -> int:
             rows_by_id=rows_by_id,
         )
         if args.out:
-            out_path = Path(args.out).expanduser()
             try:
-                out_path.write_text(output_text + "\n", encoding="utf-8")
-            except OSError as exc:
-                raise AtbError(f"cannot write {out_path}: {exc}") from exc
+                out_path = Path(args.out).expanduser()
+                safe_out = storage.prepare_safe_output_path(out_path)
+                storage.atomic_write_text(
+                    safe_out, output_text + "\n", create_parents=False
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise AtbError(f"cannot write {args.out}: {exc}") from exc
             print(f"review written to {args.out}")
         else:
             print(output_text)
@@ -3340,24 +3405,48 @@ def cmd_review(args: argparse.Namespace) -> int:
     if changed:
         sheet.status = "review"
 
+    safe_out: Path | None = None
+    out_path: Path | None = None
+    if args.out:
+        try:
+            out_path = Path(args.out).expanduser()
+            safe_out = storage.prepare_safe_output_path(out_path)
+            storage._require_plain_dir(safe_out.parent)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise AtbError(f"cannot write review output to {args.out}: {exc}") from exc
+
     if args.json:
         output_text = _build_review_json(sheet, cfg, repo_root, lang=lang)
     else:
         output_text = _build_review_markdown(sheet, cfg, repo_root, lang=lang)
 
-    if changed:
-        path = _tasks_dir(repo_root) / f"{sheet.id}.md"
-        storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
-
-    if args.out:
-        out_path = Path(args.out).expanduser()
+    staged_tmp: Path | None = None
+    if safe_out is not None and out_path is not None:
         try:
-            out_path.write_text(output_text + "\n", encoding="utf-8")
-        except OSError as exc:
+            staged_tmp = storage.stage_atomic_write_text(
+                safe_out, output_text + "\n", create_parents=False
+            )
+        except (OSError, ValueError) as exc:
             raise AtbError(f"cannot write review output to {out_path}: {exc}") from exc
-        print(f"review written to {args.out}")
-    else:
-        print(output_text)
+
+    try:
+        if changed:
+            path = _tasks_dir(repo_root) / f"{sheet.id}.md"
+            storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
+
+        if staged_tmp is not None and out_path is not None:
+            try:
+                safe_out = storage.prepare_safe_output_path(out_path)
+                storage.replace_atomic(staged_tmp, safe_out)
+                staged_tmp = None
+            except (OSError, ValueError) as exc:
+                raise AtbError(f"cannot write review output to {out_path}: {exc}") from exc
+            print(f"review written to {args.out}")
+        else:
+            print(output_text)
+    finally:
+        if staged_tmp is not None:
+            staged_tmp.unlink(missing_ok=True)
     return 0
 
 
@@ -3379,15 +3468,9 @@ def cmd_rework(args: argparse.Namespace) -> int:
 
     note = args.note
     if note.startswith("@"):
-        note_path = Path(note[1:])
-        if not note_path.is_file():
-            raise AtbError(f"note file {note_path} not found")
-        try:
-            note = note_path.read_text(encoding="utf-8").rstrip("\n")
-        except UnicodeDecodeError as exc:
-            raise AtbError(f"note file {note_path} is not valid UTF-8: {exc}") from exc
-        except OSError as exc:
-            raise AtbError(f"cannot read note file {note_path}: {exc}") from exc
+        note = _read_bounded_input_file(
+            note[1:], label="note file", max_bytes=_MAX_REWORK_NOTE_BYTES
+        ).rstrip("\n")
     if not note.strip():
         raise AtbError("rework note must not be empty")
 
@@ -3412,6 +3495,7 @@ def _write_status(repo_root: Path, sheet: Sheet, status: str, *, expected_revisi
     storage.update_task_sheet(path, sheet, expected_revision=expected_revision)
 
 
+@gitops.per_worktree()
 def _done_blockers(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[str]:
     """Return the reasons ``done`` must refuse, mirroring ``check`` plus tests."""
     try:
@@ -3419,10 +3503,32 @@ def _done_blockers(sheet: Sheet, cfg: config.Config, repo_root: Path) -> list[st
     except gitops.GitError as exc:
         return [f"cannot read branch changes ({exc})"]
     worktree = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
-    uncommitted = gitops.uncommitted_files(worktree) if worktree.exists() else []
+    uncommitted: list[str] = []
+    blockers: list[str] = []
+    if worktree.exists():
+        if not (worktree / ".git").exists():
+            blockers.append(f"worktree invalid: no Git worktree at {worktree}")
+        else:
+            try:
+                registry = checks.RegisteredWorktrees(repo_root)
+                if not registry.contains(worktree.resolve()) or registry.unversioned:
+                    blockers.append(f"worktree {worktree} is not a registered Git worktree")
+                else:
+                    entries, actual_branch, _head = gitops.uncommitted_entries_and_branch(
+                        worktree, strict_paths=True
+                    )
+                    if isinstance(actual_branch, gitops.GitError):
+                        blockers.append(f"cannot inspect worktree branch ({actual_branch})")
+                    elif actual_branch != sheet.branch:
+                        blockers.append(
+                            f"worktree is on branch {actual_branch!r}, expected {sheet.branch!r}"
+                        )
+                    else:
+                        uncommitted = [p for _xy, names in entries for p in names]
+            except (gitops.GitError, OSError, RuntimeError) as exc:
+                blockers.append(f"cannot inspect worktree ({exc})")
     all_paths = list(dict.fromkeys(committed + uncommitted))
     denied, outside = checks.classify_violations(all_paths, sheet.allow, sheet.deny)
-    blockers: list[str] = []
     if denied or outside:
         blockers.append("scope violations: " + ", ".join(denied + outside))
     if uncommitted:
@@ -3749,8 +3855,10 @@ def cmd_board(args: argparse.Namespace) -> int:
         upstream_text=upstream_text,
     )
     try:
-        Path(args.html).write_text(html_text, encoding="utf-8")
-    except OSError as exc:
+        out_path = Path(args.html).expanduser()
+        safe_out = storage.prepare_safe_output_path(out_path)
+        storage.atomic_write_text(safe_out, html_text, create_parents=False)
+    except (OSError, ValueError, RuntimeError) as exc:
         raise AtbError(f"cannot write board to {args.html}: {exc}") from exc
     print(f"board written to {args.html}")
     return 0
@@ -3999,7 +4107,11 @@ def _watch_scan(
             dirty = idle = activity_ts = None
         last_run = checks.last_test_record(repo_root, task_id) if has_runs_dir else None
         last_test = (
-            (str(last_run.get("timestamp") or ""), last_run.get("exit_code"))
+            (
+                str(last_run.get("timestamp") or ""),
+                last_run.get("exit_code"),
+                checks._failure_reason(last_run),
+            )
             if last_run is not None
             else None
         )
@@ -4024,8 +4136,13 @@ def _change(task_id, kind, text, *, source=None, target=None):
 
 
 def _stall_due(state: dict, threshold: float, *, elapsed: float | None = None) -> bool:
-    if state.get("activity_ts") is not None:
-        return time.time() - state["activity_ts"] >= threshold
+    activity_ts = state.get("activity_ts")
+    if (
+        isinstance(activity_ts, (int, float))
+        and not isinstance(activity_ts, bool)
+        and math.isfinite(activity_ts)
+    ):
+        return time.time() - activity_ts >= threshold
     # A legacy row may have lost up to a second to integer truncation.
     # Use that margin only to request a scan, never to report a stall.
     margin = 0 if elapsed is None else max(0.0, elapsed) + 1.0
@@ -4053,15 +4170,24 @@ def _stall_changes(
             continue
         if not _stall_due(state, stall_seconds):
             continue
+        idle = state.get("idle")
+        if idle is None:
+            activity_ts = state.get("activity_ts")
+            if (
+                isinstance(activity_ts, (int, float))
+                and not isinstance(activity_ts, bool)
+                and math.isfinite(activity_ts)
+            ):
+                idle = max(0, int(time.time() - activity_ts))
         dirty = state["dirty"] if state["dirty"] is not None else 0
         minutes = stall_seconds / 60
         changes.append(_change(
             task_id, "stall",
-            f"{task_id} idle for {format_idle(state['idle'])} "
+            f"{task_id} idle for {format_idle(idle)} "
             f"(threshold {minutes:g} min, {dirty} uncommitted files)" if lang == "en" else
-            f"{task_id} 已 {format_idle(state['idle'])} 无活动"
+            f"{task_id} 已 {format_idle(idle)} 无活动"
             f"（阈值 {minutes:g} 分钟，未提交 {dirty} 个文件）",
-            target=state["idle"],
+            target=idle,
         ))
         reported.add(task_id)
     return changes
@@ -4186,21 +4312,36 @@ def _watch_changes(
             ))
         after_test = after.get("last_test")
         before_test = before.get("last_test")
-        if (
-            after_test is not None
-            and after_test != before_test
-            and after_test[1] is not None
-            and after_test[1] != 0
-            and (reported_test_fail is None or (task_id, after_test[0]) not in reported_test_fail)
-        ):
-            changes.append(_change(
-                task_id, "test_fail",
-                f"{task_id} tests failed (exit {after_test[1]})" if en else f"{task_id} 测试失败（exit {after_test[1]}）",
-                source=before_test[1] if before_test else None,
-                target=after_test[1],
-            ))
-            if reported_test_fail is not None:
-                reported_test_fail.add((task_id, after_test[0]))
+        if after_test is not None and after_test != before_test:
+            after_ts = after_test[0]
+            after_code = after_test[1] if len(after_test) > 1 else None
+            if len(after_test) > 2:
+                after_reason = after_test[2]
+            elif after_code is not None and (
+                isinstance(after_code, bool) or not isinstance(after_code, int) or after_code != 0
+            ):
+                after_reason = "last test run did not pass"
+            else:
+                after_reason = None
+            if (
+                after_reason is not None
+                and (reported_test_fail is None or (task_id, after_ts) not in reported_test_fail)
+            ):
+                detail = (
+                    f"exit {after_code}"
+                    if isinstance(after_code, int)
+                    and not isinstance(after_code, bool)
+                    and after_code != 0
+                    else after_reason
+                )
+                changes.append(_change(
+                    task_id, "test_fail",
+                    f"{task_id} tests failed ({detail})" if en else f"{task_id} 测试失败（{detail}）",
+                    source=before_test[1] if before_test and len(before_test) > 1 else None,
+                    target=after_code,
+                ))
+                if reported_test_fail is not None:
+                    reported_test_fail.add((task_id, after_ts))
     changes.extend(
         _stall_changes(new, stall_seconds, reported_stall, skip_ids=failed_ids, lang=lang)
     )
@@ -5233,11 +5374,14 @@ def cmd_pr(args: argparse.Namespace) -> int:
     markdown = payload["markdown"]
 
     if args.out:
-        out_path = Path(args.out).expanduser()
         try:
-            out_path.write_text(markdown + "\n", encoding="utf-8")
-        except OSError as exc:
-            raise AtbError(f"cannot write PR output to {out_path}: {exc}") from exc
+            out_path = Path(args.out).expanduser()
+            safe_out = storage.prepare_safe_output_path(out_path)
+            storage.atomic_write_text(
+                safe_out, markdown + "\n", create_parents=False
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise AtbError(f"cannot write PR output to {args.out}: {exc}") from exc
 
     if args.copy:
         clip = clipboard.copy_text(markdown, stream=sys.stderr if args.json else None)

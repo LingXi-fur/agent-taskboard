@@ -1161,17 +1161,25 @@ def _clean_str_list(value: Any, field: str) -> list[str]:
     if value is None:
         return []
     if isinstance(value, str):
-        return [item.strip() for item in value.splitlines() if item.strip()]
-    if isinstance(value, list):
-        out: list[str] = []
-        for item in value:
-            if not isinstance(item, str):
-                raise AtbError(f"{field} entries must be strings")
-            cleaned = item.strip()
-            if cleaned:
-                out.append(cleaned)
-        return out
-    raise AtbError(f"{field} must be a list of strings")
+        if "\x00" in value:
+            raise AtbError(f"{field} must not contain NUL bytes")
+        raw_items: list[Any] = value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    elif isinstance(value, list):
+        raw_items = value
+    else:
+        raise AtbError(f"{field} must be a list of strings")
+    out: list[str] = []
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise AtbError(f"{field} entries must be strings")
+        if "\x00" in item:
+            raise AtbError(f"{field} entries must not contain NUL bytes")
+        if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in item):
+            raise AtbError(f"{field} entries must not contain control characters")
+        cleaned = item.strip()
+        if cleaned:
+            out.append(cleaned)
+    return out
 
 
 def _clean_str_field(
@@ -1523,7 +1531,7 @@ def _action_check_task(
     else:
         committed = checks.task_committed(sheet, cfg, repo_root)
         ahead, behind = checks.task_ahead_behind(sheet, cfg, repo_root)
-    uncommitted = gitops.uncommitted_files(worktree) if present else []
+    uncommitted = checks.task_uncommitted(sheet, cfg, repo_root=repo_root) if present else []
     all_paths = cli._dedup(committed + uncommitted)
     classification = scope.classify(all_paths, sheet.allow, sheet.deny)
     denied = [p for p in all_paths if classification[p] == "denied"]
@@ -3023,6 +3031,7 @@ def _other_worktree_count(repo_root: Path, cfg: config.Config, sheets: list[Shee
         return None
 
 
+@gitops.per_worktree()
 def _worktree_checksum(
     repo_root: Path, cfg: config.Config, sheets: list[Sheet] | None = None,
 ) -> str:
@@ -3033,19 +3042,34 @@ def _worktree_checksum(
             sheets = _sheets(repo_root)
         active = [s for s in sheets if s.status in checks.ACTIVE_STATUSES]
         branches = gitops.branch_snapshot(cwd=repo_root)
-        parts.append(branches.get(cfg.target, {}).get("tip"))
+        target_ref = checks.resolve_snapshot_local_branch(cfg.target, branches, repo_root)
+        parts.append(target_ref[1] if target_ref else None)
+        wt_entries = gitops.worktree_list(cwd=repo_root)
+        registry = checks.RegisteredWorktrees(repo_root)
+        registry.set_entries(wt_entries)
         for sheet in active:
-            wt = checks.resolve_worktree(cfg, sheet)
+            wt = checks.resolve_worktree(cfg, sheet, repo_root=repo_root)
             try:
-                entries = gitops.uncommitted_entries(wt) if wt.exists() else None
+                entries = (
+                    gitops.uncommitted_entries(wt)
+                    if wt.exists() and (wt / ".git").exists() and registry.contains(wt.resolve())
+                    else None
+                )
                 stamps = _dirty_stamps(wt, entries) if entries else []
             except (AtbError, OSError, RuntimeError):
                 entries, stamps = None, []
-            parts.append((sheet.id, branches.get(sheet.branch, {}).get("tip"), entries, stamps))
-        parts.append(gitops.worktree_list(cwd=repo_root))
+            branch_ref = (
+                checks.resolve_snapshot_local_branch(
+                    sheet.branch, branches, repo_root, allow_full_ref=False
+                )
+                if sheet.branch
+                else None
+            )
+            parts.append((sheet.id, branch_ref[1] if branch_ref else None, entries, stamps))
+        parts.append(wt_entries)
     except (AtbError, OSError):
         parts.append("unavailable")
-    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
 
 
 def _parse_ip_address(
@@ -3516,9 +3540,9 @@ class _ServeServer(ThreadingHTTPServer):
         ))
         if config.sessions_enabled(cfg):
             with self._sessions_cache_lock:
-                self._sessions_cache[key] = (time.monotonic(), payload)
-                if len(self._sessions_cache) > 16:
+                if key not in self._sessions_cache and len(self._sessions_cache) >= 16:
                     self._sessions_cache.clear()
+                self._sessions_cache[key] = (time.monotonic(), payload)
         return payload
 
     def _reject_too_many_connections(self, request) -> None:
@@ -4200,6 +4224,21 @@ class _RequestHandler(BaseHTTPRequestHandler):
                         self._send_json(_payload_pr(repo_root, cfg, task_id, lang=lang))
             elif path == "/api/v1/events":
                 day = (query.get("day") or [None])[0]
+                if day is not None:
+                    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                        self._send_json(
+                            {"error": "day must be a valid YYYY-MM-DD date"},
+                            status=400,
+                        )
+                        return
+                    try:
+                        datetime.fromisoformat(day)
+                    except ValueError:
+                        self._send_json(
+                            {"error": "day must be a valid YYYY-MM-DD date"},
+                            status=400,
+                        )
+                        return
                 days_raw = (query.get("days") or [None])[0]
                 days = None
                 if days_raw is not None:
@@ -4504,63 +4543,68 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "unknown workspace repository"}, status=404)
                     return
 
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
             self._send_security_headers()
             self.end_headers()
-            poll = max(0.05, float(self.server.poll))
-            stop_event = self.server._stop_event
-            last = None
-            progress = repo_root is not None and query.get("progress") == ["1"]
-            note_dir = None
-            if progress and not self.server.redact and not self.server.read_only:
-                note_dir = notes.storage_root(repo_root) / ".taskboard/notes"
-            previous_stamp = None
-            if progress:
-                files = self.server.files[repo_root]
-
-                def encode_progress() -> bytes:
-                    rows = _progress_rows(files.sheets(_sheets), note_dir)
-                    data = json.dumps({"tasks": rows}, ensure_ascii=False, separators=(",", ":"))
-                    return f"event: progress\ndata: {data}\n\n".encode()
-
-            last_write = time.monotonic()
-            while not stop_event.is_set():
-                if self._client_disconnected():
-                    break
+            try:
+                poll = max(0.05, float(self.server.poll))
+                stop_event = self.server._stop_event
+                last = None
+                progress = repo_root is not None and query.get("progress") == ["1"]
+                note_dir = None
+                if progress and not self.server.redact and not self.server.read_only:
+                    note_dir = notes.storage_root(repo_root) / ".taskboard/notes"
+                previous_stamp = None
                 if progress:
-                    stamp, wire = files.sample(
-                        note_dir, encode_progress, fresh=previous_stamp is None,
+                    files = self.server.files[repo_root]
+
+                    def encode_progress() -> bytes:
+                        rows = _progress_rows(files.sheets(_sheets), note_dir)
+                        data = json.dumps({"tasks": rows}, ensure_ascii=False, separators=(",", ":"))
+                        return f"event: progress\ndata: {data}\n\n".encode("utf-8")
+
+                last_write = time.monotonic()
+                while not stop_event.is_set():
+                    if self._client_disconnected():
+                        break
+                    if progress:
+                        stamp, wire = files.sample(
+                            note_dir, encode_progress, fresh=previous_stamp is None,
+                        )
+                        if stamp != previous_stamp:
+                            if previous_stamp is None or stamp[:3] != previous_stamp[:3]:
+                                self.wfile.write(wire)
+                                self.wfile.flush()
+                            # A test receipt can change readiness without a sheet edit.
+                            previous_stamp = stamp
+                            last = None
+                    checksum = (
+                        self.server.progress_revision(repo_root) if progress
+                        else self.server.stream_checksum(repo_root)
                     )
-                    if stamp != previous_stamp:
-                        if previous_stamp is None or stamp[:3] != previous_stamp[:3]:
-                            self.wfile.write(wire)
-                            self.wfile.flush()
-                        # A test receipt can change readiness without a sheet edit.
-                        previous_stamp = stamp
-                        last = None
-                checksum = (
-                    self.server.progress_revision(repo_root) if progress
-                    else self.server.stream_checksum(repo_root)
-                )
-                now = time.monotonic()
-                if checksum != last:
-                    last = checksum
-                    payload = json.dumps(
-                        {"type": "refresh", "checksum": checksum}
-                    )
-                    self.wfile.write(
-                        f"event: refresh\ndata: {payload}\n\n".encode("utf-8")
-                    )
-                    self.wfile.flush()
-                    last_write = now
-                elif now - last_write >= 30.0:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    last_write = now
-                if stop_event.wait(poll):
-                    break
+                    now = time.monotonic()
+                    if checksum != last:
+                        last = checksum
+                        payload = json.dumps(
+                            {"type": "refresh", "checksum": checksum}
+                        )
+                        self.wfile.write(
+                            f"event: refresh\ndata: {payload}\n\n".encode("utf-8")
+                        )
+                        self.wfile.flush()
+                        last_write = now
+                    elif now - last_write >= 30.0:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_write = now
+                    if stop_event.wait(poll):
+                        break
+            except Exception:
+                return
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
         finally:

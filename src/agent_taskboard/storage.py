@@ -238,9 +238,14 @@ def _lock_root(path: Path) -> Path:
     return path.parent
 
 
-def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
-    """Durably write a sibling temporary file, then publish it in one replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+def stage_atomic_write_text(
+    path: Path, content: str, *, encoding: str = "utf-8", create_parents: bool = True
+) -> Path:
+    """Write and fsync a sibling temporary file ready for ``replace_atomic``."""
+    if create_parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        _require_plain_dir(path.parent)
     temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     tmp = Path(temp.name)
     try:
@@ -260,6 +265,20 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> N
                 ):
                     os.chmod(tmp, stat.S_IMODE(existing.st_mode))
             os.fsync(temp.fileno())
+        return tmp
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_text(
+    path: Path, content: str, *, encoding: str = "utf-8", create_parents: bool = True
+) -> None:
+    """Durably write a sibling temporary file, then publish it in one replace."""
+    tmp = stage_atomic_write_text(
+        path, content, encoding=encoding, create_parents=create_parents
+    )
+    try:
         replace_atomic(tmp, path)  # Close the temporary file first on Windows.
     except BaseException:
         tmp.unlink(missing_ok=True)
