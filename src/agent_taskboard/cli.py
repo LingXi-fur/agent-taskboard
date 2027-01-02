@@ -288,7 +288,10 @@ def _load_tasks(
             if (storage._is_linked(path) or not path.is_file()
                     or not path.resolve().is_relative_to(resolved_root)):
                 raise SheetError("expected a regular task sheet")
-            text = storage._read_regular_bytes(path).decode("utf-8")
+            if isinstance(path, os.PathLike):
+                text = storage._read_regular_bytes(path).decode("utf-8")
+            else:
+                text = path.read_text(encoding="utf-8")
             sheet = parse(text)
             if sheet.id != path.stem:
                 raise SheetError("task id does not match its filename")

@@ -31,6 +31,8 @@ def _is_reparse(info: os.stat_result) -> bool:
 
 
 def _is_linked(path: Path) -> bool:
+    if not isinstance(path, os.PathLike) and not hasattr(path, "lstat"):
+        return bool(path.is_symlink())
     try:
         info = path.lstat()
     except FileNotFoundError:
