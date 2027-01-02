@@ -907,12 +907,17 @@ def _discard_ignored_untracked(
     so these paths must go first. Tracked files are never touched here.
     """
     root = Path(path)
-    if not _is_valid_worktree_dir(root):
-        return f"worktree {str(root)!r} is not a valid git worktree", 0
     try:
         initial_stat = root.lstat()
     except OSError as exc:
         return f"cannot stat worktree root {str(root)!r}: {exc}", 0
+    if (
+        stat.S_ISLNK(initial_stat.st_mode)
+        or _is_reparse(initial_stat)
+        or not stat.S_ISDIR(initial_stat.st_mode)
+        or (before_delete is None and not _is_valid_worktree_dir(root))
+    ):
+        return f"worktree {str(root)!r} is not a valid git worktree", 0
     try:
         with gitops.per_worktree():
             entries = gitops.uncommitted_entries(root)
